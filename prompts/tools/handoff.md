@@ -1,0 +1,1 @@
+Only the currently assigned specialist may call this tool. Workers use submit; independent reviewers and verifiers use pass or reject. Complete team_todo first, or report blocked with the reason. A successful handoff ends your permissions. Send only your final reply afterward.

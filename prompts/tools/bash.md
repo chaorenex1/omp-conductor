@@ -1,0 +1,1 @@
+Run a finite Bash script in a fresh LayerFS host mount. Optional timeout in seconds. No services, persistent cwd or background processes. Work changes are committed even on a nonzero exit. Integration checks discard all changes.

@@ -1,0 +1,1 @@
+Launch one asynchronous Conductor coordinator via native task with the complete user goal. Use resume:true instead of goal only for an unfinished project without a live coordinator. To change work in flight, inspect board and use write to agent://<coordinator.member> instead. Never launch a second coordinator for feedback.

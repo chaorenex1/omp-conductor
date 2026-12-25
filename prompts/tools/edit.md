@@ -1,0 +1,1 @@
+Atomically edit one workspace file. Pass path, non-empty old_string and new_string (empty deletes the match). Text must match exactly, including line endings. Set replace_all:true for every occurrence; otherwise there must be exactly one. Patch scripts, moves and multi-file edits are unsupported.

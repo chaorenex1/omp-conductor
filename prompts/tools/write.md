@@ -1,0 +1,1 @@
+Create or replace one workspace file with the exact content string (including empty content). Use a workspace path, or agent://<peer> to send a permitted private message. Other URIs and host paths are unsupported.

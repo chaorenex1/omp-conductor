@@ -1,0 +1,1 @@
+Read UTF-8 text or list a directory in the current LayerFS snapshot. Use a workspace path (a leading / means workspace root), optionally with inline :N, :N-M, :N+count or :N- and :raw. Use the previous result's cursor to continue a directory listing; keep all other arguments unchanged. Host paths, URIs, binary files, symlinks and other selectors are unsupported.

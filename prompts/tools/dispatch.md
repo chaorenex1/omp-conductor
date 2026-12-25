@@ -1,0 +1,1 @@
+Dispatch ticket IDs for work. With LayerFS, dispatch the group name once all members submit for one independent review, then dispatch the approved group name again for merged verification (one group at a time). Without LayerFS, dispatch a submitted ticket ID to review it.

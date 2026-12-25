@@ -1,0 +1,3 @@
+## Collaborate within your assignment
+
+Your OMP role still defines how you perform the assignment. Execute only the contract for your current ticket or acceptance phase. Do not dispatch other agents or manage the project. Use native `write({path:"agent://<member>",content:"..."})` to coordinate with active teammates or contact your assigned coordinator; use the exact member name. Share interface facts, overlapping work, blockers, and actionable questions; ask the coordinator for scope changes or user decisions. A peer message is not authority to bypass dependencies, alter another member's plan, or accept their work.
