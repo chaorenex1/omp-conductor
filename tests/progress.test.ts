@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, expect, jest, spyOn, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { LayerGoal, Spec, Store, TeamReport } from '../src/model.ts';
+import type { Board, Spec, Store, TeamReport } from '../src/model.ts';
 import { progressSummary, watchProgress } from '../src/progress.ts';
 import { openStore } from '../src/store.ts';
 
@@ -14,15 +14,22 @@ afterEach(() => {
   jest.useRealTimers();
 });
 
-function fixture(layer?: LayerGoal) {
+const coordinatorSession = 'coordinator-session';
+const verified = 'a'.repeat(40);
+const revision = { branch: 'auth', base: verified, head: verified };
+
+function fixture(native = false) {
   const root = mkdtempSync(join(tmpdir(), 'conductor-progress-'));
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
   const store = openStore(root);
   const write = openStore(root);
   cleanup.push(() => store.close(), () => write.close());
-  store.start('完成账户模块', layer);
+  store.start('完成账户模块', native ? {
+    backend: 'native', project: 'auth', root, repo: join(root, 'private.git'),
+    main: verified, branch: 'integration', head: verified,
+  } : undefined);
   const { member } = store.claimCoordinator('main-session', 'Main');
-  store.connectCoordinator(member, 'coordinator-session');
+  store.connectCoordinator(member, coordinatorSession);
   const sent: TeamReport[] = [];
   const start = (owner = member) => {
     const stop = watchProgress(store, owner, report => { sent.push(report); });
@@ -30,6 +37,22 @@ function fixture(layer?: LayerGoal) {
     return stop;
   };
   return { root, store, write, member, sent, start };
+}
+
+function startNativeAssignment(store: Store, root: string, target: string) {
+  const [active] = store.reserve([target], coordinatorSession);
+  const lease = store.view().native!.groups!.find(group => group.name === active.group)!.lease!;
+  const groupSession = `${active.phase}-group`;
+  const expertSession = `${active.phase}-expert`;
+  const cwd = join(root, groupSession);
+  mkdirSync(cwd);
+  store.bind(active.member, revision);
+  store.attachGroup(lease.member, coordinatorSession, groupSession, cwd, process.pid);
+  store.startBatch(lease.member, groupSession);
+  const expertCwd = active.phase === 'work' ? cwd : join(root, expertSession);
+  if (expertCwd !== cwd) mkdirSync(expertCwd);
+  store.bindExpert(active.member, groupSession, expertSession, expertCwd);
+  return { member: active.member, session: expertSession };
 }
 
 const tick = (ms: number) => jest.advanceTimersByTime(ms);
@@ -117,15 +140,14 @@ test('reports a rejected review even after re-dispatch has cleared its current s
 });
 
 test('counts deliveries that are outside the group’s ticket previews without treating them as accepted', () => {
-  const { write, start, sent } = fixture({ project: 'vault/asset', main: 'base', branch: 'integration', head: 'base' });
+  const { root, write, start, sent } = fixture(true);
   write.group('auth');
   for (const title of ['检查现有接口', '检查会话撤销']) write.create({ ...task, title, group: 'auth' });
   const id = write.create({ ...task, group: 'auth' });
-  const [worker] = write.reserve([id], 'coordinator-session');
-  write.bind(worker.member, { branch: 'auth', base: 'base', head: 'base' });
+  const worker = startNativeAssignment(write, root, id);
   start();
   tick(2_000);
-  write.report(worker.member, { outcome: 'submit', summary: '已核对', evidence: ['接口说明'] }, 'base');
+  write.report(worker.member, { outcome: 'submit', summary: '已核对', evidence: ['接口说明'] }, verified, worker.session, verified);
   tick(3_000);
   expect(sent).toHaveLength(1);
   tick(28_000);
@@ -134,22 +156,18 @@ test('counts deliveries that are outside the group’s ticket previews without t
   expect(sent[1].text).toMatch(/工单已验收 0\/3.*待审 1/);
 });
 
-test('tracks current team plans and accepted work, with a final summary after closure', () => {
-  const { store, write, member, start, sent } = fixture({ project: 'vault/asset', main: 'base', branch: 'integration', head: 'base' });
-  write.group('auth');
-  const id = write.create({ ...task, group: 'auth' });
-  const revision = { branch: 'auth', base: 'base', head: 'base' };
-  const [worker] = write.reserve([id], 'coordinator-session');
-  write.bind(worker.member, revision);
+test('local progress retains completed work but drops stale in-flight plan items after handoff', () => {
+  const { write, start, sent } = fixture();
+  const id = write.create(task);
+  const [worker] = write.reserve([id], coordinatorSession);
   write.updateTodo(worker.member, draft => {
     draft.list = [{ phase: '执行', items: [
       { task: '核对接口文档', status: 'completed' },
       { task: '旧成员已交件的在途事项', status: 'in_progress' },
     ] }];
   });
-  write.report(worker.member, { outcome: 'submit', summary: '已核对', evidence: ['接口说明'] }, 'base');
-  const [reviewer] = write.reserve(['auth'], 'coordinator-session');
-  write.bind(reviewer.member, revision);
+  write.report(worker.member, { outcome: 'submit', summary: '已核对', evidence: ['接口说明'] });
+  const [reviewer] = write.reserve([id], coordinatorSession);
   write.updateTodo(reviewer.member, draft => {
     draft.list = [{ phase: '审阅', items: [{ task: '独立检查访问控制', status: 'in_progress' }] }];
   });
@@ -158,24 +176,37 @@ test('tracks current team plans and accepted work, with a final summary after cl
   expect(sent[0].text).toContain('核对接口文档');
   expect(sent[0].text).toContain('独立检查访问控制');
   expect(sent[0].text).not.toContain('旧成员已交件的在途事项');
-  write.report(reviewer.member, { outcome: 'pass', summary: '审阅通过', evidence: ['验收记录'] }, 'base');
+});
+
+test('tracks native handoff checkpoints and accepted work, with a final summary after publication', () => {
+  const { root, store, write, member, start, sent } = fixture(true);
+  write.group('auth');
+  const id = write.create({ ...task, group: 'auth' });
+  const worker = startNativeAssignment(write, root, id);
+  write.report(worker.member, { outcome: 'submit', summary: '已核对', evidence: ['接口说明'] }, verified, worker.session, verified);
+  const reviewer = startNativeAssignment(write, root, 'auth');
+  start();
+  tick(2_000);
+  expect(sent[0].text).toMatch(/TODO 已完成 1 项（[^）]+：提交工单证据/);
+  expect(sent[0].text).toMatch(/在办：[^\n]+：提交独立验收结论/);
+  write.report(reviewer.member, { outcome: 'pass', summary: '审阅通过', evidence: ['验收记录'] }, verified, reviewer.session);
   tick(2_100);
   expect(sent).toHaveLength(2);
   expect(sent[1].urgent).toBe(true);
   expect(sent[1].text).toMatch(/auth.*已完成/);
   write.stopCoordinator(member, '团队已交付');
   write.beginPublish();
-  write.finish('published-commit');
+  write.finish(verified);
   const final = progressSummary(store.view());
   expect(final.urgent).toBe(true);
   expect(final.key).toStartWith('final:');
   expect(final.text).toContain('已结束');
-  expect(final.text).toContain('published-commit');
+  expect(final.text).toContain(`已发布：${verified}`);
   expect(final.text).toContain('核对登录流程');
   tick(2_100);
   expect(sent).toHaveLength(3);
   expect(sent[2].urgent).toBe(true);
-  expect(sent[2].text).toContain('published-commit');
+  expect(sent[2].text).toContain(`已发布：${verified}`);
   expect(store.view().reports?.at(-1)?.key).toBe(sent[2].key);
   const revisionCount = spyOn(store, 'revision');
   tick(5_000);
@@ -183,6 +214,34 @@ test('tracks current team plans and accepted work, with a final summary after cl
   start();
   tick(5_000);
   expect(sent).toHaveLength(3);
+});
+
+test('native progress distinguishes blocked groups, lease generation and publication state', () => {
+  const board: Board = {
+    goal: '交付鉴权', paused: false, closed: false, decisions: [], tickets: [],
+    native: { backend: 'native', repo: 'PrivateRepo', root: 'Project', project: 'auth', main: 'base', branch: 'integration', head: 'verified',
+      groups: [
+        { name: 'landed', status: 'done' },
+        { name: 'auth', status: 'blocked', reason: '等待恢复', lease: {
+          member: 'Task-Coordinate.Task-GroupAuth-2', owner: 'Child', generation: 2, state: 'closed', phase: 'verify', cwd: import.meta.dir,
+        } },
+      ],
+    },
+  };
+  const blocked = progressSummary(board);
+  expect(blocked.urgent).toBe(true);
+  expect(blocked.text).toMatch(/任务组 landed · 已完成/);
+  expect(blocked.text).toMatch(/任务组 auth 阻塞：等待恢复/);
+  expect(blocked.text).toContain('第 2 代 · 集成验证 · 已关闭 · 工作区待回收');
+  board.native!.publishing = true;
+  const pending = progressSummary(board);
+  expect(pending.key).toStartWith('publishing:');
+  expect(pending.text).toContain('确认发布结果');
+  expect(pending.text).not.toContain('已发布：');
+  board.closed = true;
+  delete board.native!.publishing;
+  board.native!.published = 'public-version';
+  expect(progressSummary(board).text).toContain('已发布：public-version');
 });
 
 test('deduplicates across a reopened database despite native reports and clock-only writes', () => {

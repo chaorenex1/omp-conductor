@@ -1,4 +1,5 @@
 import { realpathSync } from 'node:fs';
+import { editInspect } from '@oh-my-pi/pi-natives';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { resourcePath } from './store.ts';
 import type { Assignment, Board, Ticket } from './model.ts';
@@ -19,23 +20,28 @@ export function coordinator(board: Board, ctx: ExtensionContext) {
 export function assigned(board: Board, ctx: ExtensionContext) {
   const a = ctx.agent;
   const c = board.coordinator;
-  if (board.closed || !c || c.state !== 'running' || a.kind !== 'sub' || a.depth !== 2 || a.parentId !== c.member) return;
+  if (board.closed || !c || c.state !== 'running' || a.kind !== 'sub') return;
   const ticket = active(board, a.id);
   const assignment = ticket?.active;
-  if (assignment && assignment.session === c.childSession && assignment.role.toLowerCase() === a.name) return ticket;
+  if (!assignment || assignment.session !== c.childSession || assignment.role.toLowerCase() !== a.name) return;
+  if (!board.native) return a.depth === 2 && a.parentId === c.member ? ticket : undefined;
+  const lease = groupOf(board, assignment.group).lease;
+  if (a.depth === 3 && lease?.state === 'active' && lease.member === a.parentId && lease.dispatched &&
+      lease.generation === assignment.generation && assignment.sid === ctx.sessionManager.getSessionId() &&
+      assignment.cwd && !relative(assignment.cwd, ctx.cwd)) return ticket;
 }
 const inspection = ['read', 'glob', 'grep', 'find', 'ast_grep', 'web_search', 'write', 'wait', 'handoff', 'yield'];
 const noChild = ['project', 'group', 'ticket', 'board', 'task', 'ask', 'manage_skill', 'learn', 'new_context'];
 
-export function workerTool(name: string, ticket?: Ticket, layered = false) {
+export function workerTool(name: string, ticket: Ticket | undefined, native: boolean) {
   if (name === 'yield') return true;
   if (!ticket?.active || noChild.includes(name)) return false;
   if (name === 'team_todo') return true;
-  if (layered) {
-    if (!ticket.active.revision) return false;
-    if (['read', 'glob', 'grep', 'write', 'wait', 'handoff', 'web_search'].includes(name)) return true;
-    if (ticket.access !== 'produce') return false;
-    return name === 'bash' ? ticket.active.phase !== 'review' : name === 'edit' && ticket.active.phase === 'work';
+  if (native) {
+    if (!ticket.active.revision || !ticket.active.sid) return false;
+    if (inspection.includes(name) || name === 'lsp') return true;
+    if (name === 'bash') return ticket.access === 'produce' && ticket.active.phase !== 'review';
+    return ticket.active.phase === 'work' && ticket.access === 'produce' && ['edit', 'ast_edit'].includes(name);
   }
   return ticket.access === 'produce' && ticket.active.phase === 'work' || inspection.includes(name);
 }
@@ -61,7 +67,7 @@ export function checkWorkerPath(board: Board, ticket: Ticket, cwd: string, path:
   const assignment = ticket.active!;
   if (path.startsWith('agent://')) {
     const member = path.slice(8).replace(/\?progress$/, '');
-    if (member === parent && parent) return;
+    if ((member === parent && parent) || (board.native && member === board.coordinator?.member)) return;
     if (member === assignment.member) throw new Error('不能向自己发送工作指令。');
     peer(board, assignment.session, member);
     return;
@@ -73,6 +79,26 @@ export function checkWorkerPath(board: Board, ticket: Ticket, cwd: string, path:
   if (!ticket.resources.some(resource => inside(resolve(root, resource), dest))) {
     throw new Error(`超出工单 ${ticket.id} 的可写范围：${path}`);
   }
+}
+
+// OMP's freeform edit variants have no top-level `path`. Inspect the actual
+// script, including move destinations, rather than trusting a supplied path list.
+export function editTargets(input: Record<string, unknown>) {
+  const script = input.input;
+  const mode = typeof script === 'string'
+    ? /^\s*@@:open\s/.test(script) ? 'sloppy' : /^\s*\*\*\* Begin Patch/.test(script) ? 'apply_patch' : 'hashline'
+    : 'old_string' in input ? 'replace' : 'patch';
+  const inspection = editInspect(mode, JSON.stringify(input));
+  const paths = new Set(inspection.paths);
+  for (const op of inspection.fileOps) {
+    paths.add(op.path);
+    if (op.kind === 'move') {
+      if (!op.to) throw new Error('缺少移动目标。');
+      paths.add(op.to);
+    }
+  }
+  if (!paths.size || [...paths].some(p => !p || p.includes('://'))) throw new Error('无法确定原生编辑范围。');
+  return paths;
 }
 
 // Capture OMP's effective catalog before installing the same-name task wrapper.
@@ -110,7 +136,8 @@ export function batch(board: Board, assignments: Assignment[]) {
       return {
         name: a.member.slice(a.member.lastIndexOf('.') + 1), agent: a.role,
         solutionSpace: review ? prompt('templates/acceptance-purpose') : t.title,
-        task: `${specialistPrompt(a.phase, t.access, !!a.revision)}\n${JSON.stringify({
+        isolated: !!board.native && review,
+        task: `${specialistPrompt(a.phase, t.access, !!board.native)}\n${JSON.stringify({
           ticket: t.id, version: a.version, member: a.member, phase: a.phase, ...contract,
         })}`,
       };

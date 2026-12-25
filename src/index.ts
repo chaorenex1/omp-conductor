@@ -2,19 +2,20 @@ import type { ExtensionAPI } from '@oh-my-pi/pi-coding-agent';
 import { registerConsole } from './console.ts';
 import { current, response } from './dispatch.ts';
 import type { Store } from './model.ts';
+import { publishNative } from './native-git.ts';
+import { deliverNative, projectRoot } from './native.ts';
 import { assigned } from './policy.ts';
 import { prompt } from './prompts.ts';
 import { registerRuntime } from './runtime.ts';
 import { openStore } from './store.ts';
-import { publish } from './layerfs.ts';
-import { handoff as deliver } from './workspace.ts';
 import { assertPlanComplete, registerTeamTodo } from './team-todo.ts';
 
 export default function conductor(pi: ExtensionAPI) {
   const handles = new Map<string, Store>();
   const open = (cwd: string) => {
-    let store = handles.get(cwd);
-    if (!store) { store = openStore(cwd); handles.set(cwd, store); }
+    const root = projectRoot(cwd);
+    let store = handles.get(root);
+    if (!store) { store = openStore(root); handles.set(root, store); }
     return store;
   };
   const getRoles = registerRuntime(pi, open);
@@ -48,12 +49,16 @@ export default function conductor(pi: ExtensionAPI) {
       if (p.action === 'decide') store.decide(p.text ?? '', p.feedbackIds ?? undefined);
       else {
         const board = store.view();
-        if (!board.layer?.publishing) assertPlanComplete(board, ctx.agent.id);
-        if (board.layer) store.finish(await publish(store.beginPublish()));
-        else store.finish();
+        if (board.native) {
+          store.beginPublish();
+          store.finish(await publishNative(store.view().native!));
+        } else {
+          assertPlanComplete(board, ctx.agent.id);
+          store.finish();
+        }
       }
-      const { goal, layer, closed } = store.view();
-      return response({ action: p.action, goal, layer, closed });
+      const { goal, native, closed } = store.view();
+      return response({ action: p.action, goal, native, closed });
     },
   });
   const group = z.object({
@@ -67,7 +72,7 @@ export default function conductor(pi: ExtensionAPI) {
       const store = current(ctx, open);
       if (p.action === 'create') store.group(p.name, p.from || undefined, p.at || undefined);
       else store.discard(p.name, p.reason ?? '');
-      return response(store.view().layer!.groups!.find(g => g.name === p.name));
+      return response(store.view().native!.groups!.find(g => g.name === p.name));
     },
   });
   const summary = z.string().regex(/^[A-Z][A-Za-z0-9]{0,23}$/);
@@ -109,8 +114,8 @@ export default function conductor(pi: ExtensionAPI) {
       const state = store.view();
       if (!assigned(state, ctx)) throw new Error('当前会话未获交件授权。');
       if (ctx.getAsyncJobSnapshot()?.running.length) throw new Error('仍有后台作业运行。请先结束并核实作业再交件。');
-      if (report.outcome !== 'blocked') assertPlanComplete(state, ctx.agent.id);
-      const revision = await deliver(store, ctx.agent.id, report);
+      if (!state.native && report.outcome !== 'blocked') assertPlanComplete(state, ctx.agent.id);
+      const revision = state.native ? await deliverNative(store, ctx, report) : store.report(ctx.agent.id, report);
       return response({ member: ctx.agent.id, outcome: report.outcome, revision });
     },
   });

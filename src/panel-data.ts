@@ -1,7 +1,7 @@
 import {
-  assignmentPhaseLabel, clean, groupLabel, noGoal, outcomeLabel, reviewReady, reviews, statusLabel, ticketStatus, ticketsByGroup,
+  assignmentPhaseLabel, clean, groupLabel, leaseLabel, noGoal, outcomeLabel, reviewReady, reviews, statusLabel, ticketStatus, ticketsByGroup,
 } from './console-data.ts';
-import type { Assignment, Board, RecordEntry, Revision, TeamPlan, Ticket, WorkGroup } from './model.ts';
+import type { Assignment, Board, GroupLease, RecordEntry, Revision, TeamPlan, Ticket, WorkGroup } from './model.ts';
 
 export const panelTabs = ['团队概览', '任务组', 'TODO 看板', '工单视图', '分支与版本', '验收记录', '团队消息', '决策记录', '运行汇报'] as const;
 export type Tone = 'accent' | 'muted' | 'warning' | 'success' | 'error';
@@ -29,9 +29,10 @@ function row(key: string, title: string, subtitle: string | undefined, detail: (
 
 export function boardStatus(board: Board): { text: string; tone: Tone } {
   if (!board.goal.trim()) return { text: '未设置目标', tone: 'muted' };
-  if (board.layer?.conflictingMain) return { text: '发布冲突 · 已归档', tone: 'warning' };
-  if (board.layer?.published) return { text: '已发布', tone: 'success' };
-  if (board.layer?.publishing) return { text: '待确认发布', tone: 'warning' };
+  const goal = board.native;
+  if (goal?.conflictingMain) return { text: '发布冲突 · 已归档', tone: 'warning' };
+  if (goal?.published) return { text: '已发布', tone: 'success' };
+  if (goal?.publishing) return { text: '待确认发布', tone: 'warning' };
   if (board.closed) return { text: '已收口', tone: 'success' };
   if (board.paused) return { text: '已暂停派发', tone: 'warning' };
   if (board.coordinator?.state === 'stopped') return { text: '协调者已停止', tone: 'warning' };
@@ -41,11 +42,25 @@ export function boardStatus(board: Board): { text: string; tone: Tone } {
 
 function version(value?: Version): string { return value ? `${value.branch}@${value.head}` : '尚未创建'; }
 function assignment(entry: Assignment): string {
-  return `${entry.member}（${entry.role} / ${assignmentPhaseLabel[entry.phase]} / v${entry.version}）`;
+  return `${entry.member}（${entry.role} / ${assignmentPhaseLabel[entry.phase]} / v${entry.version}${entry.generation === undefined ? '' : ` / 第 ${entry.generation} 代`}）`;
 }
+
+function isolationDetail(receipt: GroupLease['isolation']): string {
+  if (!receipt) return '实际后端：未知（无工作区回执）';
+  const fallback = receipt.fellBack ? `回退原因：${receipt.fallbackReason || 'OMP 未提供'}` : '未回退';
+  return `实际后端：${receipt.actualBackend}（请求 ${receipt.requestedBackend}） / ${fallback}`;
+}
+
+function leaseDetail(lease: GroupLease): string {
+  return `${lease.member} / ${leaseLabel(lease)}${lease.pid === undefined ? '' : ` / PID ${lease.pid}`}${lease.cwd ? `\n  工作区：${lease.cwd}\n  ${isolationDetail(lease.isolation)}` : ''}`;
+}
+
 function assignmentDetail(entry: Assignment): string[] {
   const lines = [assignment(entry)];
   if (entry.revision) lines.push(`版本：${version(entry.revision)}`);
+  if (entry.cwd && entry.generation !== undefined) {
+    lines.push(entry.phase === 'work' ? '工作区：继承本代组租约' : isolationDetail(entry.isolation));
+  }
   if (entry.start) lines.push(`开始版本：${entry.start}`);
   for (const commit of entry.commits ?? []) lines.push(`提交：${commit}`);
   return lines;
@@ -62,7 +77,9 @@ function evidence(entry: RecordEntry): string[] {
 }
 
 export function createPanelData(board: Board): (index: number) => PanelPage {
-  const groups = board.layer?.groups ?? [];
+  const goal = board.native;
+  const backend = goal ? '原生隔离' : '本地模式';
+  const groups = goal?.groups ?? [];
   const pages = new Map<number, PanelPage>();
   let indexes: { byGroup: Map<string, Ticket[]>; byId: Map<string, Ticket> } | undefined;
   const lookups = () => indexes ??= {
@@ -109,6 +126,9 @@ export function createPanelData(board: Board): (index: number) => PanelPage {
       ...(group.frozen ? [`冻结：${version(group.frozen)}`] : []),
       ...(group.candidate ? [`集成候选：${version(group.candidate)}`] : []),
       ...(group.reason ? [`原因：${group.reason}`] : []),
+      ...(group.lease ? [`当前组租约：${leaseDetail(group.lease)}`,
+        ...(group.lease.state === 'closed' ? [] : [`登记不代表仍在运行。确认全组停止后，可用 /reconcile ${group.name} 原因。`])] : []),
+      ...(group.previousLeases?.toReversed().map(lease => `历史组租约：${leaseDetail(lease)}`) ?? []),
       '',
       tickets.length ? '组内工单与分工' : '尚无成员工单。',
       ...tickets.flatMap(ticket => [
@@ -152,6 +172,7 @@ export function createPanelData(board: Board): (index: number) => PanelPage {
     const coordination = board.coordinator;
     const lines = [
       `目标：${board.goal}`, `状态：${boardStatus(board).text}`,
+      `工作模式：${backend}`,
       scope ? `工单已完成 ${counts.get(statusLabel.done) ?? 0}/${scope}（不含已取消 ${cancelled}）` : `没有范围内工单${cancelled ? `（已取消 ${cancelled}）` : ''}`,
       ...(counts.size ? [Array.from(counts, ([status, count]) => `${status} ${count}`).join(' / ')] : []),
       ...(groupScope ? [`任务组已验收 ${groups.filter(group => group.status === 'done').length}/${groupScope}（不含已淘汰）`] : []),
@@ -168,14 +189,41 @@ export function createPanelData(board: Board): (index: number) => PanelPage {
     ] };
   }
 
+  function isolationSummary(): string {
+    const counts = new Map<string, number>();
+    let fallback = 0;
+    const count = (workspace: GroupLease | Assignment) => {
+      if (!workspace.cwd) return;
+      const name = workspace.isolation?.actualBackend ?? '未知';
+      counts.set(name, (counts.get(name) ?? 0) + 1);
+      if (workspace.isolation?.fellBack) fallback++;
+    };
+    for (const group of groups) {
+      if (group.lease) count(group.lease);
+      group.previousLeases?.forEach(count);
+    }
+    for (const ticket of board.tickets) {
+      if (ticket.active && ticket.active.phase !== 'work') count(ticket.active);
+      for (const entry of ticket.history) if (entry.phase !== 'work') count(entry);
+    }
+    if (!counts.size) return '实际后端：尚无已绑定工作区';
+    return `实际后端：${Array.from(counts, ([name, n]) => `${name} × ${n}`).join('、')} / 已记录回退 ${fallback} 次`;
+  }
+
   function branches(): PanelPage {
-    const layer = board.layer;
-    if (!layer) return { rows: [], empty: '本地模式没有 LayerFS 分支或发布版本。' };
-    const baseline = row('integration', '集成基线', layer.branch, () => [
-      `LayerFS 项目：${layer.project}`, `开始时的 main：${layer.main}`, `已验证集成版本：${version(layer)}`,
-      ...(layer.publishing ? ['待确认发布：尚无已确认回执。'] : []),
-      ...(layer.published ? [`已确认发布至 main：${layer.published}`] : []),
-      ...(layer.conflictingMain ? [`发布冲突：main 已推进至 ${layer.conflictingMain}`, '保留已验证分支，未标记发布成功。'] : []),
+    if (!goal) return { rows: [], empty: '本地模式没有分支或发布版本。' };
+    const isolation = goal.isolation;
+    const baseline = row('integration', '集成基线', goal.branch, () => [
+      `${backend} 项目：${goal.project}`, `开始时的 main：${goal.main}`, `已验证集成版本：${version(goal)}`,
+      ...(goal.publishing ? ['待确认发布：尚无已确认回执。'] : []),
+      ...(goal.published ? [`已确认发布至 main：${goal.published}`, '用 /export-team 绝对路径 导出到空目录。'] : []),
+      ...(goal.conflictingMain ? [`发布冲突：main 已推进至 ${goal.conflictingMain}`, '保留已验证分支，未标记发布成功。'] : []),
+      ...(isolation ? [
+        `隔离配置：${isolation.configuredBackend}`, isolationSummary(),
+        '逐次回执：查看任务组租约和工单验收记录。',
+        `隔离起点：${isolation.parent === 'seed' ? '私有空仓' : '项目仓库'}`,
+        ...(isolation.seedReason ? [`空仓原因：${isolation.seedReason}`] : []),
+      ] : []),
     ]);
     return { empty: '尚无分支。', rows: [baseline, ...groups.map(group => row(group.name, group.name,
       `${group.revision?.branch ?? '未建分支'} / ${groupStatus(group)}`, () => [
@@ -186,7 +234,6 @@ export function createPanelData(board: Board): (index: number) => PanelPage {
         ...(group.inputs?.length ? [`源版本包含：${group.inputs.join('、')}`] : []),
         ...(group.frozen ? [`验收冻结：${version(group.frozen)}`] : []),
         ...(group.candidate ? [`候选：${version(group.candidate)}`, `合入基点：${group.candidate.base}`] : []),
-        ...Object.entries(group.pending ?? {}).map(([from, to]) => `待确认提交链：${from} → ${to}`),
         ...(group.reason ? [`原因：${group.reason}`] : []),
         ...members(group).flatMap(ticket => {
           const attempts = ticket.active ? [ticket.active, ...ticket.history.toReversed()] : ticket.history.toReversed();
@@ -231,7 +278,7 @@ export function createPanelData(board: Board): (index: number) => PanelPage {
     .sort((left, right) => right.item.at - left.item.at || right.index - left.index);
   const builders: (() => PanelPage)[] = [
     overview,
-    () => ({ rows: groups.map(groupRow), empty: board.layer ? '尚无任务组。' : '本地模式按工单协作，不创建 LayerFS 任务组。' }),
+    () => ({ rows: groups.map(groupRow), empty: goal ? '尚无任务组。' : '本地模式按工单协作，不创建任务组。' }),
     () => ({ rows: (board.todos ?? []).toSorted((a, b) => b.updatedAt - a.updatedAt).map(todoRow), empty: '尚无团队 TODO。' }),
     () => ({ rows: board.tickets.map(ticketRow), empty: '尚无工单。' }),
     branches, reviewPage,

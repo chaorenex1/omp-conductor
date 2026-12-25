@@ -4,8 +4,11 @@
   "workspaces": {
     "": {
       "name": "@chaorenex1/omp-conductor",
-      "devDependencies": {
+      "dependencies": {
         "@oh-my-pi/pi-coding-agent": "19.8.14",
+        "@oh-my-pi/pi-natives": "19.8.14",
+      },
+      "devDependencies": {
         "@types/bun": "1.4.0",
         "typescript": "~5.9.3",
       },

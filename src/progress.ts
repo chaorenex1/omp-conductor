@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { leaseLabel, reviewReady } from './console-data.ts';
 import type { Board, Status, Store, TeamPlan, TeamReport, Ticket, WorkGroup } from './model.ts';
 
 const probeMin = 100;
@@ -78,7 +79,8 @@ function describePlan(plan: PlanDigest): string {
 }
 
 function snapshot(board: Board): ProgressSnapshot {
-  const mode = board.closed ? 'final' : board.paused ? 'paused' : board.layer?.publishing ? 'publishing' : 'running';
+  const goal = board.native;
+  const mode = board.closed ? 'final' : board.paused ? 'paused' : goal?.publishing ? 'publishing' : 'running';
   const coordinator = board.coordinator;
   const lines = [`团队进度｜${modeLabel[mode]} · ${clip(board.goal, 96)}`];
   const blockers = new Set<string>();
@@ -88,7 +90,7 @@ function snapshot(board: Board): ProgressSnapshot {
   const active = new Set<string>();
   const delivered = new Set<string>();
   const next: string[] = [];
-  for (const group of board.layer?.groups ?? []) groups.set(group.name, { group, tickets: [], plan: newPlan() });
+  for (const group of goal?.groups ?? []) groups.set(group.name, { group, tickets: [], plan: newPlan() });
   for (const ticket of board.tickets) {
     let group = groups.get(ticket.group);
     if (!group) {
@@ -133,7 +135,7 @@ function snapshot(board: Board): ProgressSnapshot {
   } else lines.push('协调者：未启动');
 
   for (const [name, { group, tickets, plan }] of groups) {
-    const label = name ? `任务组 ${clip(name, 48)}` : board.layer ? '未分组' : '本地团队';
+    const label = name ? `任务组 ${clip(name, 48)}` : goal ? '未分组' : '本地团队';
     const accepted: string[] = [];
     const current: string[] = [];
     const statusCounts = new Map<Status, number>();
@@ -146,7 +148,8 @@ function snapshot(board: Board): ProgressSnapshot {
         continue;
       }
       if (++unfinished <= 2) {
-        const owner = ticket.active ? ` · ${clip(ticket.active.member, 48)}` : '';
+        const member = ticket.active?.member;
+        const owner = member ? ` · ${clip(group?.lease ? member.slice(member.lastIndexOf('.') + 1) : member, 48)}` : '';
         current.push(`${ticket.id} ${clip(ticket.title, 40)}（${ticketStatus[ticket.status]}${owner}）`);
       }
       statusCounts.set(ticket.status, (statusCounts.get(ticket.status) ?? 0) + 1);
@@ -156,6 +159,7 @@ function snapshot(board: Board): ProgressSnapshot {
     const states = [...statusCounts].map(([status, count]) => `${ticketStatus[status]} ${count}`).join('，');
     lines.push(`${label}${group ? ` · ${groupStatus[group.status]}` : ''}：工单已验收 ${done}/${done + unfinished}` +
       `${done ? `（${sample(accepted, 2, done)}）` : ''}${unfinished ? `；${states}；${sample(current, 2, unfinished)}` : ''}`);
+    if (group?.lease) lines.push(`  组租约 ${clip(group.lease.member, 100)}：${leaseLabel(group.lease)}`);
     if (plan.done.length || plan.current.length || plan.next.length) lines.push(`  ${describePlan(plan)}`);
     if (group?.status === 'done') signals.set(`group:${name}`, `${label} 已完成`);
     if (group?.status === 'blocked') {
@@ -164,8 +168,9 @@ function snapshot(board: Board): ProgressSnapshot {
       signals.set(`group:${name}`, detail);
     }
     if (group?.status === 'approved') next.push(`安排 ${label} 的集成验证`);
-    const submitted = statusCounts.get('submitted');
-    if (submitted && (!group || (group.status === 'open' && submitted === unfinished))) next.push(`安排 ${label} 的独立审阅`);
+    if (group ? reviewReady(group, tickets) : statusCounts.has('submitted')) {
+      next.push(`安排 ${label} 的独立审阅`);
+    }
   }
 
   let feedback: string | undefined;
@@ -185,9 +190,8 @@ function snapshot(board: Board): ProgressSnapshot {
       signals.set(`question:${i}`, `协调者提问：${question}`);
     }
   }
-  const published = board.layer?.published;
-  if (published) lines.push(`已发布：${clip(published)}`);
-  if (board.layer?.conflictingMain) lines.push(`发布冲突：未发布，已保留 ${clip(board.layer.branch)}@${clip(board.layer.head)}`);
+  if (goal?.published) lines.push(`已发布：${clip(goal.published)}`);
+  if (goal?.conflictingMain) lines.push(`发布冲突：未发布，已保留 ${clip(goal.branch)}@${clip(goal.head)}`);
   if (blockers.size) lines.push(`阻塞或返工：${sample([...blockers], 3)}`);
   if (feedback) lines.push(`最近用户意见：${feedback}`);
   if (question && !board.closed) {
@@ -198,7 +202,7 @@ function snapshot(board: Board): ProgressSnapshot {
   if (board.closed) lines.push('下一步：无，项目已结束。');
   else if (board.paused) lines.push('下一步：等待恢复；暂停期间不新增派工。');
   else if (coordinator?.state === 'stopped') lines.push('下一步：确认停止原因后再决定是否恢复团队。');
-  else if (board.layer?.publishing) lines.push('下一步：确认发布结果。');
+  else if (goal?.publishing) lines.push('下一步：确认发布结果。');
   else if (blockers.size) lines.push(`下一步：先处理阻塞或返工${next.length ? `；${sample(next)}` : ''}。`);
   else if (next.length) lines.push(`下一步：${sample(next)}。`);
   else if (coordinatorPlan.next.length) lines.push(`下一步：${sample(coordinatorPlan.next)}。`);

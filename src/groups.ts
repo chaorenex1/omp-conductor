@@ -1,8 +1,8 @@
-import type { Board, LayerGoal, Ticket, WorkGroup } from './model.ts';
+import type { Board, NativeGoal, Ticket, WorkGroup } from './model.ts';
 
 export function groupOf(board: Board, name?: string) {
-  const group = board.layer?.groups?.find(g => g.name === name);
-  if (!group) throw new Error(`请先创建 LayerFS 任务组：${name ?? '缺少 group'}`);
+  const group = board.native?.groups?.find(g => g.name === name);
+  if (!group) throw new Error(`请先创建任务组：${name ?? '缺少 group'}`);
   return group;
 }
 
@@ -10,24 +10,24 @@ export function membersOf(board: Board, name: string) {
   return board.tickets.filter(t => t.group === name && t.status !== 'cancelled');
 }
 
-export function addGroup(layer: LayerGoal, name: string, from?: string, at?: string) {
+export function addGroup(native: NativeGoal, name: string, from?: string, at?: string) {
   if (!/^[a-z][a-z0-9-]{0,30}$/.test(name) || ['main', 'integration'].includes(name)) {
     throw new Error('组名需要小写字母开头，最长 31 字符，只能包含小写字母、数字和连字符；main 和 integration 保留。');
   }
-  const groups = layer.groups!;
+  const groups = native.groups!;
   if (groups.some(g => g.name === name)) throw new Error(`任务组已存在：${name}`);
   const group: WorkGroup = { name, status: 'open' };
-  if (at !== undefined && !/^[a-f0-9]{66}$/.test(at)) throw new Error('请指定完整 LayerFS Commit。');
+  if (at !== undefined && !/^[a-f0-9]{40}$/.test(at)) throw new Error('请指定完整 Git Commit。');
   // An explicit source is pinned now. An implicit source waits for prerequisites to integrate.
   if (from !== undefined || at !== undefined) {
     const parent = groups.find(g => g.name === from);
-    const source = from === 'main' ? { branch: 'main', head: layer.main }
-      : from === undefined || from === 'integration' ? layer : parent?.revision;
+    const source = from === 'main' ? { branch: 'main', head: native.main }
+      : from === undefined || from === 'integration' ? native : parent?.revision;
     if (!source) throw new Error(`来源任务组没有可用分支：${from}`);
     group.source = { branch: source.branch, head: at ?? source.head };
     // Pin provenance with the tree. An arbitrary historical commit need not contain even the parent's base.
     const pin = group.source.head;
-    group.inputs = pin === layer.head ? groups.filter(g => g.status === 'done').map(g => g.name)
+    group.inputs = pin === native.head ? groups.filter(g => g.status === 'done').map(g => g.name)
       : pin === parent?.revision?.head || pin === parent?.revision?.base ? parent.inputs ?? [] : [];
   }
   groups.push(group);
@@ -74,8 +74,8 @@ export function checkGroupDependencies(board: Board, name: string, dependencies:
 export function reviewTarget(board: Board, group: WorkGroup) {
   const tickets = membersOf(board, group.name);
   const target = tickets.find(t => t.access === 'produce') ?? tickets[0];
-  if (!target || !group.revision || group.pending || tickets.some(t => t.active)) {
-    throw new Error(`任务组 ${group.name} 尚未全部交件或存在未确认的提交。`);
+  if (!target || !group.revision || tickets.some(t => t.active)) {
+    throw new Error(`任务组 ${group.name} 尚未全部交件。`);
   }
   if (group.status === 'open' && tickets.every(t => t.status === 'submitted')) {
     group.frozen ??= { ...group.revision };
@@ -89,37 +89,4 @@ export function reviewTarget(board: Board, group: WorkGroup) {
 export function groupScope(board: Board, target: Ticket): Ticket {
   const resources = membersOf(board, target.group!).flatMap(t => t.access === 'produce' ? t.resources : []);
   return { ...target, id: target.group!, access: resources.length ? 'produce' : 'inspect', resources };
-}
-
-export function recordCommit(group: WorkGroup, parent: string, head: string) {
-  const revision = group.revision!;
-  if (parent === head || head === revision.head) return;
-  if (parent !== revision.head) {
-    const pending = group.pending ??= {};
-    if (pending[parent] && pending[parent] !== head) throw new Error('分支提交链出现分叉。');
-    pending[parent] = head;
-    return;
-  }
-  revision.head = head;
-  while (group.pending?.[revision.head]) {
-    const next = group.pending[revision.head];
-    delete group.pending[revision.head];
-    revision.head = next;
-  }
-  if (group.pending && !Object.keys(group.pending).length) delete group.pending;
-}
-
-// Existing LayerFS goals used one branch per ticket. Preserve their actual branches and review pins.
-export function restoreGroups(board: Board) {
-  const layer = board.layer!;
-  layer.groups = board.tickets.map(t => {
-    const name = t.group = t.id.toLowerCase();
-    const last = t.active ?? t.history.at(-1);
-    const submitted = t.history.findLast(h => h.report?.outcome === 'submit' && h.version === t.version)?.revision;
-    const revision = submitted ?? t.active?.revision ?? t.history.findLast(h => h.phase === 'work')?.revision;
-    if (t.active) t.active.group = name;
-    const status = t.status === 'cancelled' ? 'discarded' : t.status === 'blocked' && last?.phase !== 'work' ? 'blocked'
-      : t.status === 'reviewing' || t.status === 'verifying' || t.status === 'approved' || t.status === 'done' ? t.status : 'open';
-    return { name, status, revision, frozen: submitted };
-  });
 }

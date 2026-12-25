@@ -4,7 +4,7 @@ import * as zod from '@oh-my-pi/omptype/zod';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { LayerGoal, Spec, Store } from '../src/model.ts';
+import type { Spec, Store } from '../src/model.ts';
 import { openStore } from '../src/store.ts';
 import { assertPlanComplete, registerTeamTodo } from '../src/team-todo.ts';
 
@@ -23,12 +23,21 @@ const spec: Spec = {
   criteria: ['有可核实结果'], resources: [], depends: [],
 };
 
-function workspace(layer?: LayerGoal) {
+const head = 'a'.repeat(40);
+
+function temporaryRoot() {
   const root = mkdtempSync(join(tmpdir(), 'conductor-todo-'));
   roots.push(root);
+  return root;
+}
+
+function workspace(native = false) {
+  const root = temporaryRoot();
   let store = openStore(root);
   handles.add(store);
-  store.start('检查项目', layer);
+  store.start('检查项目', native ? {
+    backend: 'native', project: 'native-todo', root, repo: temporaryRoot(), main: head, branch: 'integration', head,
+  } : undefined);
   let tool!: ToolDefinition<zod.ZodLikeSchema<unknown>>;
   registerTeamTodo({ zod, registerTool: (definition: typeof tool) => { tool = definition; } } as unknown as ExtensionAPI,
     cwd => {
@@ -115,32 +124,37 @@ test('append follows the active phase and abandoned items remain distinct from c
   assertPlanComplete(store.view(), member);
 });
 
-test('workers can view plans across groups, but view filters do not grant write authority', async () => {
-  const head = 'a'.repeat(66);
-  const { store, call } = workspace({ project: 'store/team-todo', main: head, branch: 'integration', head });
+test('native workers can filter automatic checkpoints across groups but cannot write them', async () => {
+  const { store, call } = workspace(true);
+  const coordinator = store.claimCoordinator('main-session', 'Main');
+  const session = 'coordinator-session';
+  store.connectCoordinator(coordinator.member, session);
   store.group('auth');
   store.group('ui');
   const auth = store.create({ ...spec, group: 'auth' });
   const ui = store.create({ ...spec, group: 'ui', taskSummary: 'CheckUI' });
-  const [alice, bob] = store.reserve([auth, ui], 'coordinator-session');
-  store.bind(alice.member, { branch: 'auth-work', base: head, head });
-  store.bind(bob.member, { branch: 'ui-work', base: head, head });
-  await call(alice.member, { op: 'init', items: ['检查接口'] });
-  await call(bob.member, { op: 'init', items: ['检查界面'] });
+  const [alice, bob] = store.reserve([auth, ui], session);
+  for (const assignment of [alice, bob]) {
+    const group = store.view().native!.groups!.find(g => g.name === assignment.group)!;
+    const sid = `${group.name}-group`;
+    store.bind(assignment.member, { branch: group.name, base: head, head });
+    const lease = store.attachGroup(group.lease!.member, session, sid, temporaryRoot(), process.pid);
+    store.startBatch(lease.member, sid);
+    store.bindExpert(assignment.member, sid, `${group.name}-worker`, lease.cwd!);
+  }
 
   expect(await call(bob.member, { op: 'view' })).toMatchObject({ plans: [
     { member: alice.member, ticket: auth, group: 'auth' }, { member: bob.member, ticket: ui, group: 'ui' },
   ] });
   expect(await call(bob.member, { op: 'view', group: 'auth', ticket: auth, member: alice.member })).toMatchObject({ plans: [
-    { member: alice.member, list: [{ items: [{ task: '检查接口', status: 'in_progress' }] }] },
+    { member: alice.member, list: [{ items: [{ task: '提交工单证据', status: 'in_progress' }] }] },
   ] });
   expect(await call(bob.member, { op: 'view', group: 'ui', ticket: auth })).toEqual({ plans: [] });
-  await expect(call(bob.member, { op: 'done', member: alice.member, task: '检查接口' })).rejects.toThrow(/只能修改自己/);
-  await expect(call(bob.member, { op: 'done', task: '检查接口' })).rejects.toThrow(/找不到/);
+  await expect(call(bob.member, { op: 'done', member: alice.member, task: '提交工单证据' })).rejects.toThrow(/只能修改自己/);
+  await expect(call(bob.member, { op: 'done', task: '提交工单证据' })).rejects.toThrow(/不能手动修改/);
   await expect(call('NotAssigned', { op: 'view' })).rejects.toThrow(/未获/);
-  await expect(call('NotAssigned', { op: 'init', items: ['假计划'] })).rejects.toThrow(/派工/);
   await expect(call(alice.member, { op: 'view' }, 'main')).rejects.toThrow(/仅项目协调者/);
-  expect(store.view().todos?.[0].list[0].items[0].status).toBe('in_progress');
+  expect(store.view().todos?.[1].list[0].items[0].status).toBe('in_progress');
 
   const other = workspace();
   const [outside] = other.store.reserve([other.store.create({ ...spec, taskSummary: 'ReadOutside' })], 'other-session');

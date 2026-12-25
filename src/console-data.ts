@@ -1,4 +1,5 @@
-import type { Board, RecordEntry, Revision, Status, Ticket, WorkGroup, Assignment } from './model.ts';
+import { existsSync } from 'node:fs';
+import type { Assignment, Board, GroupLease, RecordEntry, Revision, Status, Ticket, WorkGroup } from './model.ts';
 
 export const statusLabel: Record<Status, string> = {
   pending: '等待依赖', ready: '可派发', running: '执行中', blocked: '阻塞', submitted: '待审',
@@ -11,6 +12,13 @@ export const groupLabel: Record<WorkGroup['status'], string> = {
 export const outcomeLabel = { submit: '已提交', pass: '通过', reject: '退回', blocked: '阻塞' };
 export const noGoal = '尚未设置团队目标。请主代理先初始化团队。';
 export const assignmentPhaseLabel = { work: '执行', review: '审阅', verify: '集成验证', coordinator: '协调者' };
+
+const leaseState = { granted: '待启动', active: '已登记', closed: '已关闭' };
+
+export function leaseLabel(lease: GroupLease): string {
+  const pending = lease.state === 'closed' && lease.cwd && existsSync(lease.cwd);
+  return `第 ${lease.generation} 代 · ${assignmentPhaseLabel[lease.phase]} · ${leaseState[lease.state]}${pending ? ' · 工作区待回收' : ''}`;
+}
 
 export function safeText(value: string): string {
   return value
@@ -39,7 +47,7 @@ export function ticketsByGroup(groups: readonly WorkGroup[], tickets: readonly T
 }
 
 export function reviewReady(group: WorkGroup, tickets: readonly Ticket[]): boolean {
-  if (group.status !== 'open' || !group.revision || group.pending) return false;
+  if (group.status !== 'open' || !group.revision || (group.lease && group.lease.state !== 'closed')) return false;
   let submitted = false;
   for (const ticket of tickets) {
     if (ticket.status === 'cancelled') continue;
@@ -81,8 +89,10 @@ export function* groupReviews(group: WorkGroup, tickets: readonly Ticket[]): Gen
   }
 }
 
-export function* reviews(board: Board, grouped = ticketsByGroup(board.layer?.groups ?? [], board.tickets)): Generator<ReviewRow> {
-  for (const group of board.layer?.groups ?? []) yield* groupReviews(group, grouped.get(group.name)!);
+export function* reviews(board: Board, grouped?: ReadonlyMap<string, Ticket[]>): Generator<ReviewRow> {
+  const groups = board.native?.groups ?? [];
+  grouped ??= ticketsByGroup(groups, board.tickets);
+  for (const group of groups) yield* groupReviews(group, grouped.get(group.name)!);
   for (const ticket of board.tickets) {
     if (!ticket.group || !grouped.has(ticket.group)) yield* ticketReviews(ticket);
   }

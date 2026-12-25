@@ -3,7 +3,7 @@ import type { AsyncJobSnapshot } from '@oh-my-pi/pi-coding-agent';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { Board, Store, Ticket } from '../src/model.ts';
+import type { Board, GroupLease, Store, Ticket } from '../src/model.ts';
 import { createTeamPanel } from '../src/panel.ts';
 import { openStore } from '../src/store.ts';
 
@@ -29,7 +29,7 @@ const board: Board = {
   goal: '验收新版登录流程', paused: true, closed: false, decisions: ['保留旧入口以兼容已有用户'],
   coordinator: { member, session: 'Parent', parent: 'main', state: 'running', childSession: 'Child' },
   tickets: [auth, { ...auth, id: 'TK02', title: '准备账号', status: 'done', group: 'data', reason: undefined, depends: [], history: [] }],
-  layer: { project: 'login', branch: 'integration', head: start, main: start, groups: [
+  native: { backend: 'native', repo: 'PrivateRepo', root: 'Project', project: 'login', branch: 'integration', head: start, main: start, groups: [
     { name: 'auth', status: 'blocked', revision, frozen: revision, inputs: ['data'], reason: '补齐验收用例' },
     { name: 'data', status: 'done' },
   ] },
@@ -73,7 +73,7 @@ function terminal(store: Pick<Store, 'view' | 'revision'>, readJobs: () => Async
 test('nine readonly tabs show stored work, rationale and coordination evidence', () => {
   const term = terminal({ revision: () => 1, view: () => board });
   const cases = [
-    ['团队概览', '已暂停派发', '工单已完成 1/2', '阻塞'],
+    ['团队概览', '已暂停派发', '原生隔离', '工单已完成 1/2', '阻塞'],
     ['任务组', 'auth', '组内工单与分工', '依赖 ← TK02'],
     ['TODO 看板', member, '协调前后端', '清单完成不代表工单已交付'],
     ['工单视图', '鉴权接口', '等待测试账号', '依赖 ← TK02'],
@@ -212,12 +212,67 @@ test('heartbeat updates observed job activity and elapsed time without re-readin
   term.panel.dispose!();
 });
 
+test('native panel distinguishes lease generations, cleanup, observed jobs and published versions', () => {
+  const lease: GroupLease = {
+    member: `${member}.Task-GroupAuth-2`, owner: 'Child', generation: 2, phase: 'verify', state: 'active',
+    cwd: 'DisposableAuth2',
+  };
+  const previous: GroupLease = { ...lease, member: `${member}.Task-GroupAuth`, generation: 1, phase: 'work', state: 'closed', cwd: import.meta.dir };
+  const native: Board = { ...board, native: {
+    ...board.native!,
+    isolation: { configuredBackend: 'rcopy', parent: 'seed', seedReason: '没有 Git 历史' },
+    groups: [{ ...board.native!.groups![0], lease, previousLeases: [previous], candidate: revision }, board.native!.groups![1]],
+  } };
+  let rev = 1;
+  const jobs = (id: string): AsyncJobSnapshot => ({
+    running: [{ id, label: id, status: 'running', type: 'task', startTime: Date.now() }],
+    recent: [], delivery: { queued: 0, delivering: false, pendingJobIds: [] },
+  });
+  const term = terminal({ revision: () => rev, view: () => native }, () => jobs(`${lease.member}-2`));
+  expect(term.screen()).toContain('本会话活跃作业 1');
+  term.key('2');
+  const detail = term.screen();
+  for (const token of ['第 2 代', '集成验证', '第 1 代', '工作区待回收', '/reconcile auth']) expect(detail).toContain(token);
+  term.key('5');
+  expect(term.screen()).toContain('原生隔离 项目');
+  expect(term.screen()).toContain('隔离配置：rcopy');
+  expect(term.screen()).toContain('实际后端：未知 × 2');
+  expect(term.screen()).toContain('空仓原因：没有 Git 历史');
+  expect(term.screen()).not.toContain('/export-team');
+
+  lease.isolation = { requestedBackend: 'projfs', actualBackend: 'rcopy', fellBack: true, fallbackReason: 'ProjFS unavailable' };
+  rev++;
+  term.tick();
+  expect(term.screen()).toContain('实际后端：rcopy × 1、未知 × 1');
+  expect(term.screen()).toContain('已记录回退 1 次');
+  term.key('2');
+  expect(term.screen()).toContain('回退原因：ProjFS unavailable');
+  term.key('5');
+  native.closed = true;
+  native.native!.published = commit;
+  rev++;
+  term.tick();
+  expect(term.screen()).toContain('已确认发布至 main');
+  expect(term.screen()).toContain('/export-team');
+  expect(term.screen()).not.toContain('本会话活跃作业');
+  term.panel.dispose!();
+});
+
 test('a local board has explicit empty states and never mistakes persisted occupancy for a running job', () => {
-  const term = terminal({ revision: () => 1, view: () => ({ ...board, layer: undefined }) });
+  const local: Board = {
+    goal: board.goal, paused: false, closed: false, decisions: [], coordinator: board.coordinator,
+    tickets: [{
+      ...auth, group: undefined, status: 'running', version: 1, failures: 0, depends: [], history: [], reason: undefined,
+      active: { id: auth.id, member: worker, role: auth.role, session: 'Child', phase: 'work', version: 1 },
+    }],
+  };
+  const term = terminal({ revision: () => 1, view: () => local });
+  expect(term.screen()).toContain('工作模式：本地模式');
+  expect(term.screen()).toContain('工单占用 1 个');
   expect(term.screen()).toContain('无法核实本会话作业');
   term.key('2');
   expect(term.screen()).toContain('本地模式按工单协作');
   term.key('5');
-  expect(term.screen()).toContain('本地模式没有 LayerFS 分支');
+  expect(term.screen()).toContain('本地模式没有分支');
   term.panel.dispose!();
 });

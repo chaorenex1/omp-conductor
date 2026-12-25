@@ -1,23 +1,25 @@
 {
   "name": "@chaorenex1/omp-conductor",
   "version": "0.2.1",
-  "description": "Multi-agent teams for omp with shared LayerFS branches by default, live TODOs and independent review. Includes LayerFS for Linux x64 and Windows via WSL2.",
+  "description": "OMP teams with scoped tickets, independent review and native workspaces selected by OMP task isolation.",
   "publishConfig": { "access": "public" },
-  "files": ["bin", "vendor/layerfs", "src/*.ts", "prompts", "conductor.yml"],
+  "files": ["bin", "src/*.ts", "prompts"],
   "type": "module",
   "bin": { "omp-conductor": "bin/omp-conductor.mjs" },
   "scripts": {
     "check": "tsc --noEmit",
     "test": "bun test tests",
     "test:live": "bun tests/live.ts",
-    "test:layerfs": "bun tests/layerfs.live.ts",
     "start": "node bin/omp-conductor.mjs",
     "start:windows": "bin\\omp-conductor.cmd",
     "start:linux": "sh bin/omp-conductor.sh",
     "start:macos": "sh bin/omp-conductor.sh"
   },
-  "devDependencies": {
+  "dependencies": {
     "@oh-my-pi/pi-coding-agent": "19.8.14",
+    "@oh-my-pi/pi-natives": "19.8.14"
+  },
+  "devDependencies": {
     "@types/bun": "1.4.0",
     "typescript": "~5.9.3"
   }

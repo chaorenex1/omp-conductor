@@ -1,8 +1,9 @@
 import { Database } from 'bun:sqlite';
 import { lstatSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
-import type { Assignment, Board, Coordinator, RecordEntry, Report, Spec, Store, TeamPlan, Ticket } from './model.ts';
-import { addGroup, checkGroupDependencies, discardGroup, groupOf, membersOf, recordCommit, restoreGroups, reviewTarget } from './groups.ts';
+import type { Assignment, Board, Coordinator, GroupLease, NativeGoal, RecordEntry, Report,
+  Spec, Store, TeamPlan, Ticket, WorkGroup } from './model.ts';
+import { addGroup, checkGroupDependencies, discardGroup, groupOf, membersOf, reviewTarget } from './groups.ts';
 
 interface Snapshot {
   board: Board;
@@ -85,14 +86,17 @@ function memberBase(role: string, task: string): string {
   return `${agent.slice(0, 31 - task.length)}-${task}`;
 }
 
-function normalizeSpec(root: string, spec: Spec, layered: boolean): Spec {
+function normalizeSpec(root: string, spec: Spec, native: boolean): Spec {
   if (spec.access !== 'inspect' && spec.access !== 'produce') throw new Error('工单权限必须是 inspect 或 produce。');
   if (!Array.isArray(spec.resources)) throw new Error('资源路径必须是列表。');
   const resources = new Map<string, string>();
   for (const path of spec.resources) {
     required(path, '资源路径');
-    const normalized = layered ? relativeResource(path) : resourcePath(root, path);
-    resources.set(layered ? normalized : pathKey(normalized), normalized);
+    const normalized = native ? relativeResource(path) : resourcePath(root, path);
+    if (native && normalized.split('/').some(part => part.toLowerCase() === '.git')) {
+      throw new Error(`不可占用 Git 元数据目录：${path}`);
+    }
+    resources.set(pathKey(normalized), normalized);
   }
   if (spec.access === 'produce' && !resources.size) throw new Error('生产工单至少要声明一个写入资源。');
   const criteria = strings(spec.criteria, '验收标准');
@@ -104,7 +108,7 @@ function normalizeSpec(root: string, spec: Spec, layered: boolean): Spec {
   });
   if (new Set(depends).size !== depends.length) throw new Error('不能重复声明依赖工单。');
   return {
-    ...(layered ? { group: required(spec.group ?? '', '任务组 group') } : {}),
+    ...(native ? { group: required(spec.group ?? '', '任务组 group') } : {}),
     title: required(spec.title, '工单标题'),
     taskSummary: summary(spec.taskSummary, 'taskSummary'),
     reviewSummary: summary(spec.reviewSummary, 'reviewSummary'),
@@ -168,10 +172,10 @@ export function feedbackFor(board: Board, id: number, action: 'decide' | 'progre
 
 function finishable(board: Board) {
   const pending = board.messages?.find(m => m.kind === 'feedback' && m.followUp === undefined);
-  if (!board.layer?.publishing && pending) {
+  if (!board.native?.publishing && pending) {
     throw new Error(`用户意见 #${pending.feedbackId} 尚未闭环。请在 project decide 和发往 Main 的 progress 中指定 feedbackIds。`);
   }
-  if (board.layer?.groups?.some(g => g.status !== 'done' && g.status !== 'discarded')) {
+  if (board.native?.groups?.some(g => g.status !== 'done' && g.status !== 'discarded')) {
     throw new Error('仍有未验收的任务组；不再采用的方案需要明确淘汰。');
   }
   if (board.tickets.some(ticket => ticket.active || (ticket.status !== 'done' && ticket.status !== 'cancelled'))) {
@@ -218,10 +222,77 @@ function activeTicket(board: Board, member: string): { ticket: Ticket; active: A
   return { ticket, active };
 }
 
-function settle(ticket: Ticket, entry: RecordEntry): void {
+function leaseFor(board: Board, member: string): { group: WorkGroup; lease: GroupLease } {
+  const group = board.native?.groups?.find(g => g.lease?.member === member);
+  const lease = group?.lease;
+  const coordinator = board.coordinator;
+  if (!group || !lease || lease.state === 'closed' || coordinator?.state !== 'running' ||
+      coordinator.childSession !== lease.owner) {
+    throw new Error(`组代理 ${member} 没有当前租约。`);
+  }
+  return { group, lease };
+}
+
+function assignmentLease(group: WorkGroup, active: Assignment): GroupLease {
+  const lease = group.lease;
+  if (!lease || lease.state === 'closed' || lease.generation !== active.generation ||
+      lease.owner !== active.session || lease.phase !== active.phase) {
+    throw new Error(`成员 ${active.member} 的组租约已失效。`);
+  }
+  return lease;
+}
+
+function requireExpert(group: WorkGroup, active: Assignment, sid?: string): void {
+  if (assignmentLease(group, active).state !== 'active' || !sid || active.sid !== sid) {
+    throw new Error(`成员 ${active.member} 的专家会话未获授权。`);
+  }
+}
+
+function workspacePath(root: string, cwd: string): string {
+  if (!isAbsolute(cwd)) throw new Error('执行目录必须是绝对路径。');
+  const path = realpathSync.native(cwd);
+  if (pathKey(path) === pathKey(root)) throw new Error('执行目录不能是原项目目录。');
+  return path;
+}
+
+function sessionInUse(board: Board, sid: string): boolean {
+  const c = board.coordinator;
+  return sid === c?.session || sid === c?.childSession ||
+    !!board.native?.groups?.some(g => g.lease?.sid === sid || g.previousLeases?.some(l => l.sid === sid)) ||
+    board.tickets.some(t => t.active?.sid === sid || t.history.some(entry => entry.sid === sid));
+}
+
+function workspaceInUse(board: Board, path: string): boolean {
+  const key = pathKey(path);
+  const matches = (cwd?: string) => cwd !== undefined && pathKey(cwd) === key;
+  return !!board.native?.groups?.some(g => matches(g.lease?.cwd) || g.previousLeases?.some(l => matches(l.cwd))) ||
+    board.tickets.some(t => matches(t.active?.cwd) || t.history.some(entry => matches(entry.cwd)));
+}
+
+function nativeProgress(board: Board, active: Assignment, status: 'in_progress' | 'completed' | 'blocked', reason?: string) {
+  const plans = board.todos ??= [];
+  let plan = plans.find(p => p.member === active.member);
+  if (!plan) {
+    plan = { member: active.member, phase: active.phase, ticket: active.id, group: active.group, updatedAt: 0, list: [] };
+    plans.push(plan);
+  }
+  const task = active.phase === 'work' ? '提交工单证据' : '提交独立验收结论';
+  plan.list = [{ phase: active.phase, items: [{ task, status, reason }] }];
+  plan.updatedAt = Date.now();
+}
+
+function settle(board: Board, ticket: Ticket, entry: RecordEntry): void {
   ticket.history.push(entry);
   delete ticket.active;
   delete ticket.reason;
+  if (board.native) {
+    const group = groupOf(board, entry.group);
+    const lease = assignmentLease(group, entry);
+    if (!board.tickets.some(t => t.group === group.name && t.active)) lease.state = 'closed';
+    const report = entry.report;
+    nativeProgress(board, entry, !report || report.outcome === 'blocked' ? 'blocked' : 'completed',
+      entry.reason ?? (report?.outcome === 'blocked' ? report.summary : undefined));
+  }
 }
 
 export function openStore(cwd: string): Store {
@@ -270,18 +341,29 @@ export function openStore(cwd: string): Store {
   function decode(row: Row): Snapshot {
     if (row.format !== FORMAT) throw new Error(`不支持的协调器状态格式：${row.format}`);
     const snapshot = JSON.parse(row.snapshot) as Snapshot;
+    if ('layer' in snapshot.board && !snapshot.board.closed) {
+      throw new Error('当前未归档项目使用已移除的 LayerFS。请使用仍支持 LayerFS 的版本处理该项目；原有数据未改动。');
+    }
     // Existing tickets predate English summaries. Never rename their active or past members.
     for (const ticket of snapshot.board.tickets) {
       ticket.taskSummary ??= `${ticket.access === 'inspect' ? 'Inspect' : 'Produce'}${ticket.id}`;
       ticket.reviewSummary ??= `Review${ticket.id}`;
     }
-    if (snapshot.board.layer && !snapshot.board.layer.groups) restoreGroups(snapshot.board);
+    const native = snapshot.board.native;
+    const isolation = native?.isolation;
+    if (native && isolation && 'backend' in isolation && isolation.backend === 'rcopy') {
+      native.isolation = {
+        configuredBackend: isolation.backend, parent: isolation.parent,
+        seedReason: isolation.parent === 'seed' && 'reason' in isolation && typeof isolation.reason === 'string'
+          ? isolation.reason : undefined,
+      };
+    }
     // Old feedback had no explicit association. Never assume a blanket follow-up
     // resolved it in an unfinished goal; retain the original log for inspection.
     snapshot.board.messages?.forEach((message, index) => {
       if (message.kind !== 'feedback' || message.feedbackId !== undefined) return;
       message.feedbackId = index + 1;
-      if (!snapshot.board.closed && !snapshot.board.layer?.publishing) {
+      if (!snapshot.board.closed && !snapshot.board.native?.publishing) {
         delete message.decision;
         delete message.followUp;
       }
@@ -294,7 +376,7 @@ export function openStore(cwd: string): Store {
     if (!row) throw new Error('请先建立项目目标。');
     const snapshot = decode(row);
     if (snapshot.board.closed) throw new Error('项目已归档；请建立新的项目目标。');
-    if (!publication && snapshot.board.layer?.publishing) throw new Error('项目已冻结待发布，请继续 project finish。');
+    if (!publication && snapshot.board.native?.publishing) throw new Error('项目已冻结待发布，请继续 project finish。');
     const result = change(snapshot, row.id);
     save.run(JSON.stringify(snapshot), row.id);
     return result;
@@ -312,10 +394,19 @@ export function openStore(cwd: string): Store {
     });
   }
 
+  function allocateMember(base: string): string {
+    const { count } = allocate.get(base)!;
+    const ordinal = Object.hasOwn(reservedHandles, base.toLowerCase()) ? count + 1 : count;
+    return ordinal === 1 ? base : `${base}-${ordinal}`;
+  }
+
   return {
     view() {
       const row = latest.get();
-      return row ? decode(row).board : boardFor('');
+      const board = row ? decode(row).board : boardFor('');
+      // Archived goals are still visible, but the removed backend is not part of the board API.
+      if ('layer' in board) delete board.layer;
+      return board;
     },
     revision() {
       return version.get()!.data_version + writes.get()!.n;
@@ -355,6 +446,7 @@ export function openStore(cwd: string): Store {
     },
     updateTodo(member, change) {
       return mutate(({ board }) => {
+        if (board.native) throw new Error('原生项目自动记录检查点，不能手动修改。');
         const coordinator = board.coordinator;
         const assignment = coordinator?.member === member && coordinator.state === 'running'
           ? undefined : activeTicket(board, member).active;
@@ -362,7 +454,7 @@ export function openStore(cwd: string): Store {
         let plan = plans.find(p => p.member === member);
         if (!plan) {
           plan = { member, phase: assignment?.phase ?? 'coordinator', ticket: assignment?.id,
-            group: assignment?.group, updatedAt: Date.now(), list: [] } satisfies TeamPlan;
+            updatedAt: Date.now(), list: [] } satisfies TeamPlan;
           plans.push(plan);
         }
         change(plan);
@@ -377,6 +469,7 @@ export function openStore(cwd: string): Store {
         const { from, to, kind, text, at } = message;
         if (kind === 'feedback' ? from !== c.parent || to !== c.member :
             kind === 'peer' ? from === to || ![from, to].every(id => id === c.member ||
+              board.native?.groups?.some(g => g.lease?.member === id || g.previousLeases?.some(l => l.member === id)) ||
               board.tickets.some(t => t.active?.member === id || t.history.some(h => h.member === id))) :
             from !== c.member || to !== c.parent) throw new Error('消息不属于当前项目。');
         const messages = board.messages ??= [];
@@ -397,7 +490,7 @@ export function openStore(cwd: string): Store {
         if (!row) return false;
         const snapshot = decode(row);
         const board = snapshot.board;
-        if (board.coordinator?.member !== member || board.closed !== report.key.startsWith('final:')) return false;
+        if ('layer' in board || board.coordinator?.member !== member || board.closed !== report.key.startsWith('final:')) return false;
         const reports = board.reports ??= [];
         if (reports.findLast(r => !r.key.startsWith('native:'))?.key === report.key) return false;
         reports.push(report);
@@ -405,12 +498,15 @@ export function openStore(cwd: string): Store {
         return true;
       }).immediate();
     },
-    start(goal, layer) {
+    start(goal, native) {
       db.transaction(() => {
         const row = latest.get();
         if (row && !decode(row).board.closed) throw new Error('已有未归档项目。');
         const snapshot: Snapshot = { board: boardFor(required(goal, '项目目标')) };
-        if (layer) snapshot.board.layer = { ...layer, groups: [] };
+        if (native) {
+          if (pathKey(realpathSync.native(native.root)) !== pathKey(root)) throw new Error('原生项目目录与控制库不匹配。');
+          snapshot.board.native = { ...native, groups: [] };
+        }
         insert.run(FORMAT, JSON.stringify(snapshot));
       }).immediate();
     },
@@ -425,8 +521,8 @@ export function openStore(cwd: string): Store {
     },
     group(name, from, at) {
       mutate(({ board }) => {
-        if (!board.layer) throw new Error('任务组需要 LayerFS 模式。');
-        addGroup(board.layer, name, from, at);
+        if (!board.native) throw new Error('任务组需要原生隔离模式。');
+        addGroup(board.native, name, from, at);
       });
     },
     discard(name, reason) {
@@ -435,7 +531,7 @@ export function openStore(cwd: string): Store {
     create(input) {
       return mutate(({ board }, goalId) => {
         const id = `G${goalId}T${board.tickets.length + 1}`;
-        const spec = normalizeSpec(root, input, !!board.layer);
+        const spec = normalizeSpec(root, input, !!board.native);
         const tickets = byId(board);
         validateDependencies(tickets, id, spec.depends);
         if (spec.group) checkGroupDependencies(board, spec.group, spec.depends);
@@ -452,7 +548,7 @@ export function openStore(cwd: string): Store {
           throw new Error(`工单 ${id} 当前不可修订。`);
         }
         const mustReplan = ticket.status === 'escalated' || (ticket.status === 'rework' && ticket.failures >= 2);
-        const spec = normalizeSpec(root, input, !!board.layer);
+        const spec = normalizeSpec(root, input, !!board.native);
         if (mustReplan && spec.brief.replace(/\s+/g, ' ') === ticket.brief.replace(/\s+/g, ' ')) {
           throw new Error(`工单 ${id} 必须在说明中写明失败诊断和调整后的方案。`);
         }
@@ -477,14 +573,15 @@ export function openStore(cwd: string): Store {
         }
         const owner = required(session, '会话编号');
         const c = board.coordinator;
-        if (c && (c.state !== 'running' || c.childSession !== owner)) throw new Error('仅当前协调者会话可以派工。');
+        if ((board.native || c) && (c?.state !== 'running' || c.childSession !== owner)) {
+          throw new Error('仅当前协调者会话可以派工。');
+        }
         const tickets = byId(board);
-        const locks: { id: string; keys: string[] }[] = [];
-        // Only look up existing write locks if this batch adds a writer.
-        let checkedLocks = false;
+        const locks = new Map<string | undefined, { id: string; keys: string[] }[]>();
         const starting = new Set<string>();
+        const batch = new Map<string, GroupLease>();
         return ids.map(request => {
-          const group = board.layer?.groups?.find(g => g.name === request);
+          const group = board.native?.groups?.find(g => g.name === request);
           const ticket = group ? reviewTarget(board, group) : tickets.get(request);
           if (!ticket) throw new Error(`找不到工单或任务组：${request}`);
           const id = ticket.id;
@@ -512,28 +609,47 @@ export function openStore(cwd: string): Store {
               (phase === 'work' && ticket.status !== 'ready' && !(ticket.status === 'rework' && ticket.failures === 1))) {
             throw new Error(`工单 ${id}（${ticket.status}）当前不能派发。`);
           }
-          if (!board.layer && ticket.access === 'produce' && phase === 'work') {
-            const keys = resourceKeys(ticket);
-            if (!checkedLocks) {
-              for (const held of board.tickets) if (holdsWriteLock(held)) locks.push({ id: held.id, keys: resourceKeys(held) });
-              checkedLocks = true;
+          if (ticket.access === 'produce' && phase === 'work') {
+            const keys = board.native ? ticket.resources.map(pathKey) : resourceKeys(ticket);
+            let heldLocks = locks.get(ticket.group);
+            if (!heldLocks) {
+              heldLocks = [];
+              for (const held of board.tickets) {
+                if (held.group === ticket.group && holdsWriteLock(held)) {
+                  heldLocks.push({ id: held.id, keys: board.native ? held.resources.map(pathKey) : resourceKeys(held) });
+                }
+              }
+              locks.set(ticket.group, heldLocks);
             }
-            for (const lock of locks) {
+            for (const lock of heldLocks) {
               if (keys.some(key => lock.keys.some(held => overlaps(key, held)))) {
                 throw new Error(`工单 ${id} 的写入资源与 ${lock.id} 冲突。`);
               }
             }
-            locks.push({ id, keys });
+            heldLocks.push({ id, keys });
+          }
+          let lease: GroupLease | undefined;
+          if (board.native) {
+            const workGroup = group ?? groupOf(board, ticket.group);
+            lease = batch.get(workGroup.name);
+            if (!lease) {
+              const old = workGroup.lease;
+              if (old && old.state !== 'closed') throw new Error(`任务组 ${workGroup.name} 已有在途租约。`);
+              if (old) (workGroup.previousLeases ??= []).push(old);
+              const suffix = crypto.randomUUID().replaceAll('-', '').slice(0, 16);
+              const member = `${c!.member}.Task-Group${workGroup.name.slice(0, 4)}-${suffix}`;
+              lease = { member, owner, generation: (old?.generation ?? 0) + 1, phase, state: 'granted' };
+              workGroup.lease = lease;
+              batch.set(workGroup.name, lease);
+            }
           }
           const role = phase === 'work' ? ticket.role : ticket.reviewer;
-          const base = memberBase(role, phase === 'work' ? ticket.taskSummary : ticket.reviewSummary);
-          const { count } = allocate.get(base)!;
-          const ordinal = Object.hasOwn(reservedHandles, base.toLowerCase()) ? count + 1 : count;
-          const name = ordinal === 1 ? base : `${base}-${ordinal}`;
-          // OMP allocates a nested worker under "<parent>.<requested name>".
-          const member = c ? `${c.member}.${name}` : name;
-          const active: Assignment = { id, member, phase, session: owner, version: ticket.version, role };
+          const name = allocateMember(memberBase(role, phase === 'work' ? ticket.taskSummary : ticket.reviewSummary));
+          // OMP nests each child under its actual parent handle.
+          const parent = lease?.member ?? c?.member;
+          const active: Assignment = { id, member: parent ? `${parent}.${name}` : name, phase, session: owner, version: ticket.version, role };
           if (ticket.group) active.group = ticket.group;
+          if (lease) active.generation = lease.generation;
           ticket.status = phase === 'work' ? 'running' : phase === 'review' ? 'reviewing' : 'verifying';
           delete ticket.reason;
           ticket.active = active;
@@ -541,20 +657,76 @@ export function openStore(cwd: string): Store {
         });
       });
     },
+    attachGroup(member, parent, sid, cwd, pid, isolation) {
+      return mutate(({ board }) => {
+        const { lease } = leaseFor(board, member);
+        const session = required(sid, '任务组会话');
+        if (lease.state !== 'granted' || parent !== lease.owner || sessionInUse(board, session)) {
+          throw new Error(`组代理 ${member} 的父会话不匹配或租约已绑定。`);
+        }
+        const path = workspacePath(root, cwd);
+        if (!Number.isSafeInteger(pid) || pid < 1) throw new Error('组代理进程编号无效。');
+        if (workspaceInUse(board, path)) throw new Error('任务组必须使用独立的执行目录。');
+        Object.assign(lease, { sid: session, cwd: path, pid, state: 'active', isolation });
+        return lease;
+      });
+    },
+    startBatch(member, sid) {
+      return mutate(({ board }) => {
+        const { group, lease } = leaseFor(board, member);
+        if (board.paused) throw new Error('项目已暂停派工。');
+        if (lease.state !== 'active' || !sid || lease.sid !== sid || lease.dispatched) {
+          throw new Error(`组代理 ${member} 未获授权或已开始派工。`);
+        }
+        const assignments = membersOf(board, group.name).flatMap(t => t.active ? [t.active] : []);
+        for (const active of assignments) {
+          if (assignmentLease(group, active) !== lease || !active.revision) {
+            throw new Error('请先绑定本批派工的版本。');
+          }
+        }
+        lease.dispatched = true;
+        return assignments;
+      });
+    },
+    bindExpert(member, parent, sid, cwd, isolation) {
+      mutate(({ board }) => {
+        const { ticket, active } = activeTicket(board, member);
+        if (!board.native) throw new Error('仅原生任务组绑定专家会话。');
+        const lease = assignmentLease(groupOf(board, ticket.group), active);
+        const session = required(sid, '专家会话');
+        if (lease.state !== 'active' || !lease.dispatched || lease.sid !== parent || active.sid || sessionInUse(board, session)) {
+          throw new Error(`成员 ${member} 的父会话不匹配或专家会话已绑定。`);
+        }
+        const path = workspacePath(root, cwd);
+        const sameWorkspace = pathKey(lease.cwd!) === pathKey(path);
+        if (active.phase === 'work' ? !sameWorkspace : workspaceInUse(board, path)) {
+          throw new Error('生产专家须继承本组目录，审阅和验证须使用独立的执行目录。');
+        }
+        active.sid = session;
+        active.cwd = path;
+        if (!sameWorkspace) active.isolation = isolation;
+        nativeProgress(board, active, 'in_progress');
+      });
+    },
     bind(member, revision) {
       mutate(({ board }) => {
         const { active, ticket } = activeTicket(board, member);
-        if (!board.layer || active.revision) throw new Error('无法绑定工作分支。');
+        const native = board.native;
+        if (!native || active.revision) throw new Error('无法绑定工作分支。');
         const group = groupOf(board, ticket.group);
+        assignmentLease(group, active);
         if (active.phase === 'work') {
           if (!group.revision) {
-            if (revision.base !== (group.source?.head ?? board.layer.head) || revision.head !== revision.base) {
+            if (revision.base !== (group.source?.head ?? native.head) || revision.head !== revision.base) {
               throw new Error('分支起点已变化，请重新派工。');
             }
             group.revision = revision;
-            if (!group.source) group.inputs = board.layer.groups!.filter(g => g.status === 'done').map(g => g.name);
+            if (!group.source) group.inputs = native.groups!.filter(g => g.status === 'done').map(g => g.name);
           }
           if (group.revision.branch !== revision.branch) throw new Error('不能为同组成员绑定其他分支。');
+          if (group.revision.head !== revision.head || group.revision.base !== revision.base) {
+            throw new Error('任务组当前版本已变化，请重新派工。');
+          }
           active.revision = { ...group.revision };
           active.start = group.revision.head;
           return;
@@ -565,31 +737,41 @@ export function openStore(cwd: string): Store {
             throw new Error('复验版本与整组交付版本不匹配。');
           }
         } else {
-          if (revision.base !== board.layer.head) throw new Error('集成版本已变化，请重新派工。');
+          if (revision.base !== native.head) throw new Error('集成版本已变化，请重新派工。');
           group.candidate = revision;
         }
         active.revision = revision;
       });
     },
-    advance(member, parent, head) {
+    checkpoint(member, sid, expected, head) {
       mutate(({ board }) => {
         const { ticket, active } = activeTicket(board, member);
+        if (!board.native || active.phase !== 'work' || ticket.access !== 'produce') {
+          throw new Error('仅原生生产派工可以保存检查点。');
+        }
         const group = groupOf(board, ticket.group);
-        if (!active.revision || group.status !== 'open' || group.revision?.branch !== active.revision.branch ||
-            active.phase !== 'work' || ticket.access !== 'produce') throw new Error('工单已变更，不能推进分支。');
-        recordCommit(group, parent, head);
-        if (parent !== head) (active.commits ??= []).push(head);
-        active.revision.head = head;
+        requireExpert(group, active, sid);
+        if (!active.revision || group.status !== 'open' || group.revision?.head !== expected) {
+          throw new Error('任务组版本未绑定或已变化，不能保存检查点。');
+        }
+        const checkpoint = required(head, '检查点版本');
+        if (checkpoint !== expected) {
+          group.revision.head = checkpoint;
+          (active.commits ??= []).push(checkpoint);
+        }
+        active.revision.head = checkpoint;
       });
     },
-    report(member, result, expected) {
+    report(member, result, expected, sid, finalHead) {
       mutate(({ board }) => {
         const { ticket, active } = activeTicket(board, member);
         const { outcome } = result;
-        const group = ticket.group ? groupOf(board, ticket.group) : undefined;
+        const native = board.native;
+        const group = native ? groupOf(board, ticket.group) : undefined;
         const revision = active.revision;
-        if (board.layer && outcome !== 'blocked' && (!revision || revision.head !== expected)) {
-          throw new Error('工单版本未绑定或已变化。');
+        if (group) {
+          requireExpert(group, active, sid);
+          if (!revision || revision.head !== expected) throw new Error('工单版本未绑定或已变化。');
         }
         if (outcome !== 'blocked' && (active.phase === 'work' ? outcome !== 'submit' : outcome !== 'pass' && outcome !== 'reject')) {
           throw new Error(`成员 ${member} 的报告与派工阶段不符。`);
@@ -597,12 +779,19 @@ export function openStore(cwd: string): Store {
         const summary = required(result.summary, '报告摘要');
         const evidence = strings(outcome === 'blocked' && result.evidence === undefined ? [] : result.evidence, '报告证据');
         if (outcome !== 'blocked' && !evidence.length) throw new Error('提交和验收结论必须附带可复核证据。');
-        if (!board.layer && ticket.access === 'produce' && (outcome === 'submit' || outcome === 'pass')) resourceKeys(ticket);
-        settle(ticket, { ...active, report: { outcome, summary, evidence } });
+        if (!native && ticket.access === 'produce' && (outcome === 'submit' || outcome === 'pass')) resourceKeys(ticket);
+        if (group && outcome === 'submit' && !board.tickets.some(t => t !== ticket && t.group === group.name && t.active) &&
+            finalHead !== group.revision!.head) throw new Error('最后交件的任务组版本未审计或已变化。');
+        settle(board, ticket, { ...active, report: { outcome, summary, evidence } });
         switch (outcome) {
           case 'submit':
             ticket.status = 'submitted';
-            if (group) refreshPending(board);
+            if (group) {
+              if (membersOf(board, group.name).every(t => t.status === 'submitted')) {
+                group.frozen = { ...group.revision! };
+              }
+              refreshPending(board);
+            }
             break;
           case 'blocked':
             ticket.status = 'blocked';
@@ -617,16 +806,16 @@ export function openStore(cwd: string): Store {
             else reject(ticket, summary);
             break;
           case 'pass': {
-            if (group && board.layer && revision) {
-              if (active.phase === 'review' && (revision.head !== revision.base || group.source && revision.head !== board.layer.head)) {
+            if (group && native && revision) {
+              if (active.phase === 'review' && (revision.head !== revision.base || group.source && revision.head !== native.head)) {
                 group.status = 'approved';
                 ticket.status = 'approved';
                 break;
               }
               if (active.phase === 'verify') {
-                if (revision.base !== board.layer.head) throw new Error('集成基线已变化，禁止签收旧版本。');
-                board.layer.head = revision.head;
-                board.layer.branch = revision.branch;
+                if (revision.base !== native.head) throw new Error('集成基线已变化，禁止签收旧版本。');
+                native.head = revision.head;
+                native.branch = revision.branch;
               }
               group.status = 'done';
               delete group.reason;
@@ -642,7 +831,7 @@ export function openStore(cwd: string): Store {
       mutate(({ board }) => {
         const { ticket, active } = activeTicket(board, member);
         const reason = required(message, '停止依据');
-        settle(ticket, { ...active, reason });
+        settle(board, ticket, { ...active, reason });
         if (ticket.group && active.phase !== 'work') {
           if (conflict && active.phase === 'verify') return returnGroup(board, ticket.group, reason, true);
           const group = groupOf(board, ticket.group);
@@ -690,33 +879,35 @@ export function openStore(cwd: string): Store {
     beginPublish() {
       return edit.immediate(({ board }) => {
         finishable(board);
-        if (!board.layer) throw new Error('当前项目未启用 LayerFS。');
-        board.layer.publishing = true;
-        return board.layer;
-      }, true) as NonNullable<Board['layer']>;
+        const native = board.native;
+        if (!native) throw new Error('当前项目没有版本后端。');
+        native.publishing = true;
+        return native;
+      }, true) as NativeGoal;
     },
     archiveConflict(firstTicket, currentMain, reason) {
       edit.immediate(({ board }) => {
-        const layer = board.layer;
-        // Ticket IDs include the goal ID, even if a later goal reuses the same LayerFS project.
-        if (!layer?.publishing || board.tickets[0]?.id !== firstTicket || !currentMain || currentMain === layer.main) {
+        const native = board.native;
+        // Ticket IDs include the goal ID, even if a later goal reuses a version backend.
+        if (!native?.publishing || board.tickets[0]?.id !== firstTicket || !currentMain || currentMain === native.main) {
           throw new Error('项目已变更或不存在发布冲突，未归档。');
         }
-        board.decisions.push(`发布冲突归档：${required(reason, '归档原因')}；main=${currentMain}；保留 ${layer.branch}@${layer.head}`);
+        board.decisions.push(`发布冲突归档：${required(reason, '归档原因')}；main=${currentMain}；保留 ${native.branch}@${native.head}`);
         if (board.coordinator) board.coordinator.state = 'stopped';
-        layer.conflictingMain = currentMain;
-        delete layer.publishing;
+        native.conflictingMain = currentMain;
+        delete native.publishing;
         board.closed = true;
       }, true);
     },
     finish(published) {
       edit.immediate(({ board }) => {
         finishable(board);
-        if (board.layer) {
-          if (!board.layer.publishing || !published) throw new Error('尚未确认 LayerFS 发布结果。');
-          board.layer.published = published;
-          delete board.layer.publishing;
-        } else if (published) throw new Error('当前项目未启用 LayerFS。');
+        const native = board.native;
+        if (native) {
+          if (!native.publishing || published !== native.head) throw new Error('尚未确认发布结果。');
+          native.published = published;
+          delete native.publishing;
+        } else if (published) throw new Error('当前项目没有版本后端。');
         if (board.coordinator) board.coordinator.state = 'stopped';
         board.closed = true;
       }, true);

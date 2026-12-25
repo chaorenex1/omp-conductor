@@ -1,7 +1,0 @@
-task:
-  batch: true
-  steps: false
-  maxRecursionDepth: 2
-  speculativeLaunch: false
-  crossInstance: false
-  peerMessaging: true

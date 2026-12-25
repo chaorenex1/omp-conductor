@@ -1,4 +1,6 @@
-Track your own work in the shared TODO plan for this project. Initialize it before doing the assigned work, including investigation, review, and verification. Coordinators maintain their own plan for decomposing the goal, staffing, dispatch, tracking, acceptance, and delivery. TODO progress does not replace handoff evidence or independent acceptance.
+View shared work checkpoints. In native mode, Conductor records these checkpoints from observed events; use `view` only. TODO progress does not replace handoff evidence or independent acceptance.
+
+In local mode, initialize your own plan before doing the assigned work, including investigation and review. Coordinators maintain their own plan for decomposing the goal, staffing, dispatch, tracking, acceptance, and delivery.
 
 Omit unused fields, or pass null when the provider requires all keys. On writes always leave member, group and ticket null.
 
@@ -10,4 +12,4 @@ Omit unused fields, or pass null when the provider requires all keys. On writes 
 - `drop`: keep an item visible as abandoned, not completed, only when it is no longer required. Explain why in `reason`. `rm` removes incorrect pending or in-progress entries; use `drop` to retain the disposition of real work. Like `done`, `block`, `drop`, and `rm` target `task`, `items`, or `phase`.
 - `view`: lists this project's current and historical plans across all groups; optionally filter by `member`, `group`, or `ticket`. Filters apply together. You can change only your own plan; do not supply these filters on a write.
 
-Close all open items before ordinary handoff or project finish. Leave unresolved tasks marked blocked; never report unperformed work as done.
+For a manually maintained plan, close all open items before ordinary handoff or project finish. Leave unresolved tasks marked blocked; never report unperformed work as done.

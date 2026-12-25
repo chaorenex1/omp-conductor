@@ -1,5 +1,6 @@
 export type Status = 'pending' | 'ready' | 'running' | 'blocked' | 'submitted' | 'reviewing' | 'approved' | 'verifying' | 'rework' | 'escalated' | 'done' | 'cancelled';
-export interface LayerGoal {
+export interface NativeGoal {
+  backend: 'native';
   groups?: WorkGroup[];
   project: string;
   main: string; // Expected publication at project start.
@@ -8,11 +9,36 @@ export interface LayerGoal {
   publishing?: boolean;
   published?: string;
   conflictingMain?: string;
+  isolation?: {
+    configuredBackend: string;
+    parent: 'project' | 'seed';
+    seedReason?: string;
+  };
+  repo: string;
+  root: string;
 }
 export interface Revision {
   branch: string;
   base: string;
   head: string;
+}
+export interface IsolationReceipt {
+  requestedBackend: string;
+  actualBackend: string;
+  fellBack: boolean;
+  fallbackReason: string | null;
+}
+export interface GroupLease {
+  member: string;
+  owner: string;
+  generation: number;
+  phase: Assignment['phase'];
+  state: 'granted' | 'active' | 'closed';
+  sid?: string;
+  cwd?: string;
+  pid?: number;
+  isolation?: IsolationReceipt;
+  dispatched?: boolean;
 }
 export interface WorkGroup {
   name: string;
@@ -22,9 +48,9 @@ export interface WorkGroup {
   frozen?: Revision;
   candidate?: Revision;
   inputs?: string[];
-  // Concurrent commits may return to different OMP sessions in reverse order.
-  pending?: Record<string, string>;
   reason?: string;
+  lease?: GroupLease;
+  previousLeases?: GroupLease[];
 }
 export interface Spec {
   group?: string;
@@ -49,6 +75,10 @@ export interface Assignment {
   start?: string;
   commits?: string[];
   group?: string;
+  sid?: string;
+  cwd?: string;
+  isolation?: IsolationReceipt;
+  generation?: number;
   version: number;
 }
 export interface Report {
@@ -113,7 +143,7 @@ export interface Board {
   todos?: TeamPlan[];
   messages?: TeamMessage[];
   reports?: TeamReport[];
-  layer?: LayerGoal;
+  native?: NativeGoal;
   goal: string;
   paused: boolean;
   closed: boolean;
@@ -129,7 +159,7 @@ export interface Store {
   updateTodo(member: string, change: (plan: TeamPlan) => void): TeamPlan;
   addReport(report: TeamReport, member: string): boolean;
   message(message: TeamMessage, feedbackIds?: number[]): void;
-  start(goal: string, layer?: LayerGoal): void;
+  start(goal: string, native?: NativeGoal): void;
   pause(paused: boolean): void;
   decide(note: string, feedbackIds?: number[]): void;
   group(name: string, from?: string, at?: string): void;
@@ -137,13 +167,16 @@ export interface Store {
   create(spec: Spec): string;
   revise(id: string, spec: Spec): void;
   reserve(ids: string[], session: string): Assignment[];
+  attachGroup(member: string, parent: string, sid: string, cwd: string, pid: number, isolation?: IsolationReceipt): GroupLease;
+  startBatch(member: string, sid: string): Assignment[];
+  bindExpert(member: string, parent: string, sid: string, cwd: string, isolation?: IsolationReceipt): void;
   bind(member: string, revision: Revision): void;
-  advance(member: string, parent: string, head: string): void;
-  report(member: string, result: Report, expected?: string): void;
+  checkpoint(member: string, sid: string, expected: string, head: string): void;
+  report(member: string, result: Report, expected?: string, sid?: string, finalHead?: string): void;
   interrupt(member: string, reason: string, conflict?: boolean): void;
   unblock(id: string, reason: string): void;
   cancel(id: string, reason: string): void;
-  beginPublish(): LayerGoal;
+  beginPublish(): NativeGoal;
   archiveConflict(firstTicket: string, currentMain: string, reason: string): void;
   finish(published?: string): void;
   close(): void; // release db handle

@@ -1,1 +1,1 @@
-Inspect the current goal, assigned coordinator, available OMP roles, team TODOs, tickets, dependencies, decisions, feedback, evidence and reviews. Optionally filter tickets by id.
+Inspect the current goal, coordinator, OMP roles, tickets, dependencies, team checkpoints, feedback, decisions and acceptance evidence. In native mode, group state and revisions are in board.native. Use the full active member IDs when sending messages. Optionally filter tickets by id.

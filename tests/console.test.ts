@@ -1,7 +1,11 @@
 import { expect, test } from 'bun:test';
 import type { AsyncJobSnapshot, ExtensionAPI, ExtensionCommandContext } from '@oh-my-pi/pi-coding-agent';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { formatConsole, registerConsole } from '../src/console.ts';
-import type { Board, Coordinator, RecordEntry, Store, Ticket, WorkGroup } from '../src/model.ts';
+import type { Board, Coordinator, GroupLease, NativeGoal, RecordEntry, Store, Ticket, WorkGroup } from '../src/model.ts';
+import { captureNative, initializeNative, publicationNative, publishNative } from '../src/native-git.ts';
 
 function ticket(id: string, overrides: Partial<Ticket> = {}): Ticket {
   return {
@@ -17,10 +21,13 @@ function board(tickets: Ticket[] = [], overrides: Partial<Board> = {}): Board {
 }
 
 const revision = { branch: 'group-auth', base: 'a'.repeat(66), head: 'b'.repeat(66) };
-const layer = { project: 'migration', main: revision.base, branch: 'integration', head: revision.base };
+const nativeGoal: NativeGoal = {
+  backend: 'native', repo: 'PrivateRepo', root: 'Project', project: 'migration',
+  main: revision.base, branch: 'integration', head: revision.base,
+};
 
 function grouped(tickets: Ticket[], groups: WorkGroup[]): Board {
-  return board(tickets, { layer: { ...layer, groups } });
+  return board(tickets, { native: { ...nativeGoal, groups } });
 }
 
 const coordinator: Coordinator = {
@@ -30,11 +37,33 @@ const worker = {
   id: 'TK01', phase: 'work' as const, member: `${coordinator.member}.Backend-Auth`, version: 1, role: '开发', session: 'Child',
 };
 
+const nativeLease: GroupLease = {
+  member: `${coordinator.member}.Task-GroupAuth`, owner: 'Child', state: 'active', generation: 2, phase: 'work',
+  sid: 'group-session', cwd: 'DisposableAuth',
+};
+const nativeWorker = {
+  ...worker, member: `${nativeLease.member}.Backend-Auth`, generation: nativeLease.generation, group: 'auth', sid: 'expert-session',
+};
+const nativePeer = { ...nativeWorker, member: `${nativeLease.member}.Backend-Claims`, id: 'TK02', sid: 'peer-session' };
+const nativeOtherLease = { ...nativeLease, member: `${coordinator.member}.Task-GroupOther`, sid: 'other-group-session' };
+const nativeOther = {
+  ...nativeWorker, member: `${nativeOtherLease.member}.Backend-Other`, id: 'TK03', group: 'other', sid: 'other-expert-session',
+};
+function nativeWorking(lease = nativeLease): Board {
+  return board([nativeWorker, nativePeer, nativeOther].map(active => ticket(active.id, { group: active.group, active, status: 'running' })), {
+    coordinator,
+    native: { ...nativeGoal, groups: [
+      { name: 'auth', status: 'open', revision, lease }, { name: 'other', status: 'open', revision, lease: nativeOtherLease },
+    ] },
+  });
+}
+
 function commandHarness(initial: Board, confirm: (description: string) => Promise<boolean>) {
   let current = initial;
   const notices: string[] = [];
   const stops: string[][] = [];
   const interruptions: string[][] = [];
+  const archives: string[][] = [];
   const confirmation: string[] = [];
   const running: AsyncJobSnapshot['running'] = [];
   const handlers = new Map<string, (args: string, ctx: ExtensionCommandContext) => void | Promise<void>>();
@@ -46,6 +75,7 @@ function commandHarness(initial: Board, confirm: (description: string) => Promis
     view: () => current,
     stopCoordinator: (member: string, reason: string) => stops.push([member, reason]),
     interrupt: (member: string, reason: string) => interruptions.push([member, reason]),
+    archiveConflict: (ticket: string, head: string, reason: string) => archives.push([ticket, head, reason]),
   } as unknown as Store;
   const ctx = {
     agent: { kind: 'main' }, mode: 'tui', hasUI: true, cwd: 'Project',
@@ -61,8 +91,9 @@ function commandHarness(initial: Board, confirm: (description: string) => Promis
   } as unknown as ExtensionCommandContext;
   registerConsole(pi, () => store);
   return {
-    notices, running, stops, interrupts: interruptions, confirmation,
+    notices, running, stops, interrupts: interruptions, archives, confirmation,
     setBoard(next: Board) { current = next; },
+    async run(name: string, args: string) { await handlers.get(name)!(args, ctx); },
     async reconcile(member: string) { await handlers.get('reconcile')!(`${member} 已独立核实退出`, ctx); },
   };
 }
@@ -115,6 +146,136 @@ test('the coordinator cannot be reconciled when its numbered task turn is still 
   expect(console.confirmation).toEqual([]);
   expect(console.stops).toEqual([]);
   expect(console.notices[0]).toContain(id);
+});
+
+test('native reconcile requires affirmative verification and only releases the targeted lease members', async () => {
+  let approved = false;
+  const console = commandHarness(nativeWorking(), async () => approved);
+  await console.reconcile('auth');
+  expect(console.interrupts).toEqual([]);
+  expect(console.confirmation[0]).toContain(nativeWorker.member);
+  expect(console.confirmation[0]).toContain(nativePeer.member);
+  expect(console.confirmation[0]).not.toContain(nativeOther.member);
+
+  approved = true;
+  await console.reconcile(nativeLease.member);
+  expect(console.interrupts).toEqual([
+    [nativeWorker.member, '已独立核实退出'], [nativePeer.member, '已独立核实退出'],
+  ]);
+  expect(console.notices.at(-1)).toContain('按新代次恢复');
+});
+
+test('native group reconcile refuses a live lease process or a job started while confirming', async () => {
+  const live = commandHarness(nativeWorking({ ...nativeLease, pid: process.pid }), async () => true);
+  await live.reconcile('auth');
+  expect(live.confirmation).toEqual([]);
+  expect(live.interrupts).toEqual([]);
+  expect(live.notices[0]).toContain(String(process.pid));
+
+  const console = commandHarness(nativeWorking(), async () => {
+    const id = `${nativeLease.member}-2`;
+    console.running.push({ id, label: id, type: 'task', status: 'running', startTime: Date.now() });
+    return true;
+  });
+  await console.reconcile('auth');
+  expect(console.confirmation).toHaveLength(1);
+  expect(console.interrupts).toEqual([]);
+  expect(console.notices[0]).toContain('仍有活跃作业');
+});
+
+test('confirmation cannot release a replaced native lease or an expert who bound after confirmation opened', async () => {
+  const changed = nativeWorking({ ...nativeLease, member: `${nativeLease.member}-2`, generation: nativeLease.generation + 1 });
+  const current = nativeWorking();
+  for (const target of ['auth', nativeWorker.member]) {
+    const console = commandHarness(current, async () => {
+      console.setBoard(target === 'auth' ? changed : {
+        ...current, tickets: current.tickets.map(item => item.id === nativeWorker.id
+          ? { ...item, active: { ...nativeWorker, sid: 'replacement-session' } } : item),
+      });
+      return true;
+    });
+    await console.reconcile(target);
+    expect(console.confirmation).toHaveLength(1);
+    expect(console.interrupts).toEqual([]);
+    expect(console.notices[0]).toContain('变更');
+  }
+
+  const console = commandHarness(current, async () => true);
+  await console.reconcile(nativeWorker.member);
+  expect(console.interrupts).toEqual([[nativeWorker.member, '已独立核实退出']]);
+});
+
+test('native conflict archival requires user confirmation and does not modify the private main ref', async () => {
+  const temp = await mkdtemp(join(tmpdir(), 'conductor-console-publication-'));
+  try {
+    const root = join(temp, 'source');
+    const work = join(temp, 'work');
+    await mkdir(root);
+    await mkdir(join(work, '.git'), { recursive: true });
+    await writeFile(join(root, 'file.txt'), 'stored');
+    const goal = await initializeNative(root);
+    try {
+      const file = join(work, 'file.txt');
+      await writeFile(file, 'verified version');
+      const head = await captureNative(goal, work, goal.main);
+      const publishing = { ...goal, head, publishing: true };
+      const pending = board([ticket('TK01', { group: 'auth', status: 'done' })], { native: publishing });
+      const confirmed = commandHarness(pending, async () => true);
+      await confirmed.run('archive-conflict', '留存快照');
+      expect(confirmed.notices[0]).toContain('未发现其他发布');
+      expect(confirmed.archives).toEqual([]);
+
+      await writeFile(file, 'published elsewhere');
+      const current = await captureNative(goal, work, goal.main);
+      await publishNative({ ...goal, head: current });
+      const denied = commandHarness(pending, async () => false);
+      await denied.run('archive-conflict', '留存快照');
+      expect(denied.confirmation[0]).toContain(head);
+      expect(denied.archives).toEqual([]);
+      expect(denied.notices).toEqual([]);
+
+      await confirmed.run('archive-conflict', '留存快照');
+      expect(confirmed.archives).toEqual([['TK01', current, '留存快照']]);
+      expect(await publicationNative(publishing)).toEqual({ current, status: 'conflict' });
+    } finally {
+      await rm(dirname(goal.repo), { recursive: true, force: true });
+    }
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+});
+
+test('native export uses the published snapshot and does not overwrite a nonempty directory', async () => {
+  const temp = await mkdtemp(join(tmpdir(), 'conductor-console-export-'));
+  try {
+    const root = join(temp, 'project');
+    const destination = join(temp, 'export');
+    await mkdir(root);
+    await mkdir(destination);
+    await writeFile(join(root, 'file.txt'), 'stored');
+    const goal = await initializeNative(root);
+    try {
+      const console = commandHarness(board([], { native: goal }), async () => false);
+      await console.run('export-team', destination);
+      expect(console.notices[0]).toContain('/export-team 失败');
+
+      console.setBoard(board([], { closed: true, native: { ...goal, published: goal.head } }));
+      await writeFile(join(root, 'file.txt'), 'original directory edit');
+      await console.run('export-team', destination);
+      expect(console.notices.at(-1)).toContain(`已导出版本 ${goal.head}`);
+      expect(await readFile(join(destination, 'file.txt'), 'utf8')).toBe('stored');
+      expect(await readFile(join(root, 'file.txt'), 'utf8')).toBe('original directory edit');
+
+      await writeFile(join(destination, 'file.txt'), 'local copy');
+      await console.run('export-team', destination);
+      expect(console.notices.at(-1)).toContain('/export-team 失败');
+      expect(await readFile(join(destination, 'file.txt'), 'utf8')).toBe('local copy');
+    } finally {
+      await rm(dirname(goal.repo), { recursive: true, force: true });
+    }
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
 });
 
 test('an uninitialized board explains how to start without inventing progress', () => {
@@ -244,9 +405,9 @@ test('group review queue waits for all noncancelled tickets and lists the group 
   expect(queue.match(/^• .*auth.*待审/gm)).toHaveLength(1);
   expect(queue).not.toMatch(/TK01|TK02|empty/);
   expect(formatConsole(ready, 'reviews', 'TK02')).toMatch(/auth[^\n]*待审/);
-  const pending = grouped(ready.tickets, [{ ...auth, pending: { [revision.head]: 'c'.repeat(66) } }]);
-  expect(formatConsole(pending, 'reviews')).not.toMatch(/auth[^\n]*待审/);
-  expect(formatConsole(pending, 'groups')).not.toMatch(/auth[^\n]*待审/);
+  const leased = grouped(ready.tickets, [{ ...auth, lease: nativeLease }]);
+  expect(formatConsole(leased, 'reviews')).not.toMatch(/auth[^\n]*待审/);
+  expect(formatConsole(leased, 'groups')).not.toMatch(/auth[^\n]*待审/);
 });
 
 test('group review and verification history is reachable from any member without duplicate queue or records', () => {
@@ -281,7 +442,7 @@ test('grouped ticket status and dependencies show how separate work reaches grou
   expect(tickets).toContain('任务组 auth');
   expect(formatConsole(view, 'board', 'TK01')).toContain('/reviews auth');
   const workflow = formatConsole(view, 'workflow');
-  expect(workflow).toMatch(/同组[^\n]*共享[^\n]*分支/);
+  expect(workflow).toMatch(/组租约[^\n]*共享原生工作区/);
   expect(workflow).toMatch(/同组依赖[^\n]*提交[^\n]*跨组依赖[^\n]*完成/);
   expect(workflow).toMatch(/TK02[^\n]*auth[^\n]*←[^\n]*TK01/);
   expect(formatConsole(view, 'workflow', 'TK02')).toMatch(/TK01[^\n]*已提交/);
@@ -305,14 +466,34 @@ test('group progress is separate from ticket completion and preserves publicatio
   const groupList = formatConsole(view, 'groups');
   expect(groupList).toMatch(/dropped[^\n]*已淘汰/);
   expect(groupList).toContain('不再交付');
-  const publishing = formatConsole({ ...view, layer: { ...view.layer!, publishing: true } }, 'progress');
+  const complete = grouped([ticket('TK01', { group: 'landed', status: 'done' })], [{ name: 'landed', status: 'done' }]);
+  const publishing = formatConsole({ ...complete, native: { ...complete.native!, publishing: true } }, 'progress');
   expect(publishing).toContain('待确认发布');
   expect(publishing).toContain('/archive-conflict');
-  const archived = formatConsole({ ...view, closed: true, layer: { ...view.layer!, conflictingMain: revision.head } }, 'progress');
+  const archived = formatConsole({ ...complete, closed: true, native: { ...complete.native!, conflictingMain: revision.head } }, 'progress');
   expect(archived).toContain('发布冲突 · 已归档');
   expect(archived).toContain(`保留分支 integration@${revision.base}`);
-  const published = formatConsole({ ...view, closed: true, layer: { ...view.layer!, published: revision.head } }, 'progress');
+  expect(archived).not.toContain('/export-team');
+  const published = formatConsole({ ...complete, closed: true, native: { ...complete.native!, published: revision.base } }, 'progress');
   expect(published).toContain('/export-team');
+});
+
+test('native groups show lease recovery, revisions and one review queue entry for the whole group', () => {
+  const view = nativeWorking();
+  const groups = formatConsole(view, 'groups', 'auth');
+  expect(groups).toContain('原生隔离');
+  expect(groups).toContain(nativeLease.member);
+  expect(groups).toContain('第 2 代');
+  expect(groups).toContain('/reconcile auth');
+  expect(groups).not.toContain(nativeOther.id);
+  expect(formatConsole(view, 'workflow')).toContain('共享原生工作区');
+  expect(formatConsole(view, 'team')).toContain(nativeWorker.member);
+
+  view.native!.groups = [{ name: 'auth', status: 'open', revision, lease: { ...nativeLease, state: 'closed' } }];
+  view.tickets = view.tickets.slice(0, 2).map(item => ({ ...item, status: 'submitted', active: undefined }));
+  const queue = formatConsole(view, 'reviews');
+  expect(queue.match(/^• .*auth.*待审/gm)).toHaveLength(1);
+  expect(queue).not.toMatch(/TK01|TK02/);
 });
 
 test('local views retain ticket reviews and do not advertise group workflows', () => {
@@ -320,5 +501,5 @@ test('local views retain ticket reviews and do not advertise group workflows', (
   expect(formatConsole(view, 'reviews')).toMatch(/TK01[^\n]*待审/);
   expect(formatConsole(view, 'workflow')).not.toContain('任务组');
   expect(formatConsole(view, 'progress')).not.toContain('任务组');
-  expect(formatConsole(view, 'groups')).toContain('仅 LayerFS');
+  expect(formatConsole(view, 'groups')).toContain('任务组仅原生隔离模式可用');
 });

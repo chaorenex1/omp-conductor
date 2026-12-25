@@ -1,16 +1,17 @@
 import type { ExtensionAPI, ExtensionCommandContext } from '@oh-my-pi/pi-coding-agent';
 import { isAbsolute } from 'node:path';
-import { exportTree, publication } from './layerfs.ts';
-import type { Assignment, Board, Coordinator, Revision, Status, Store, Ticket, WorkGroup } from './model.ts';
+import { existsSync } from 'node:fs';
+import type { Assignment, Board, Coordinator, GroupLease, Revision, Status, Store, Ticket, WorkGroup } from './model.ts';
+import { exportNative, publicationNative } from './native-git.ts';
 import { openTeamPanel } from './panel.ts';
 import {
-  assignmentPhaseLabel, clean, groupLabel, groupReviews, jobBelongsTo, noGoal, outcomeLabel,
+  assignmentPhaseLabel, clean, groupLabel, groupReviews, jobBelongsTo, leaseLabel, noGoal, outcomeLabel,
   reviewReady, reviews, statusLabel, ticketReviews, ticketStatus, ticketsByGroup, type ReviewRow,
 } from './console-data.ts';
 
 const views = {
   board: '查看工单状态、任务组、负责人和阻塞原因 [工单ID | 页码]',
-  groups: '查看 LayerFS 任务组、成员工单和分支 [组名] [页码]',
+  groups: '查看任务组、成员工单、组租约和分支 [组名] [页码]',
   workflow: '查看工作流与依赖图 [工单ID] [页码]',
   reviews: '查看待审项、审阅意见和证据 [工单ID | 组名] [页码]',
   decisions: '查看团队决策，最新优先 [页码]',
@@ -29,9 +30,9 @@ function text(value: string, limit = 96): string {
 }
 
 function title(board: Board, label: string): string {
-  const state = board.layer?.conflictingMain ? '发布冲突 · 已归档' : board.closed ? '已收口' : board.paused ? '已暂停' : '进行中';
-  const layer = board.layer;
-  const version = layer ? `\nLayerFS：${text(layer.project)} · ${layer.published ? '已发布' : layer.publishing ? '待确认发布' : '集成'} ${text((layer.published ?? layer.head).slice(0, 12), 12)}` : '';
+  const goal = board.native;
+  const state = goal?.conflictingMain ? '发布冲突 · 已归档' : board.closed ? '已收口' : board.paused ? '已暂停' : '进行中';
+  const version = goal ? `\n原生隔离：${text(goal.project)} · ${goal.published ? '已发布' : goal.publishing ? '待确认发布' : '集成'} ${text((goal.published ?? goal.head).slice(0, 12), 12)}` : '';
   return `${label} · ${state}\n目标：${text(board.goal, 160)}${version}`;
 }
 
@@ -73,7 +74,8 @@ function revisionLine(revision: Pick<Revision, 'branch' | 'head'>): string {
 function assignmentLine(active: Assignment): string {
   const phase = assignmentPhaseLabel[active.phase];
   const version = active.revision ? ` · ${text(active.revision.branch, 63)}@${text(active.revision.head.slice(0, 12), 12)}` : '';
-  return `${text(active.member, 48)}（${text(active.role, 28)} · ${phase} · v${active.version}）${version}`;
+  const lease = active.generation === undefined ? '' : ` · 第 ${active.generation} 代`;
+  return `${text(active.member, 100)}（${text(active.role, 28)} · ${phase} · v${active.version}${lease}）${version}`;
 }
 
 function boardRow(ticket: Ticket): string {
@@ -90,7 +92,7 @@ function boardDetail(ticket: Ticket): string {
   if (ticket.resources.length) lines.push(`  资源：${listSummary(ticket.resources, item => text(item, 64))}`);
   if (ticket.depends.length) lines.push(`  /workflow ${text(ticket.id, 32)} 查看依赖`);
   for (const h of ticket.history.slice(-4)) {
-    if (h.revision) lines.push(`  ${text(h.member, 48)} · ${revisionLine(h.revision)}`);
+    if (h.revision) lines.push(`  ${text(h.member, 100)} · ${revisionLine(h.revision)}`);
   }
   if (ticket.group) lines.push(`  /groups ${text(ticket.group, 63)} 查看任务组 · /reviews ${text(ticket.group, 63)} 查看组审阅记录`);
   else if (ticket.history.some(entry => entry.phase === 'review')) lines.push(`  /reviews ${text(ticket.id, 32)} 查看审阅记录`);
@@ -111,6 +113,11 @@ function groupSummary(group: WorkGroup, tickets: readonly Ticket[]): string {
     `  来源：${source}`,
   ];
   if (group.frozen) lines.push(`  冻结：${revisionLine(group.frozen)}`);
+  if (group.candidate) lines.push(`  集成候选：${revisionLine(group.candidate)}`);
+  if (group.lease) lines.push(`  组租约：${text(group.lease.member, 100)} · ${leaseLabel(group.lease)}`);
+  let cleanup = 0;
+  for (const lease of group.previousLeases ?? []) if (lease.cwd && existsSync(lease.cwd)) cleanup++;
+  if (cleanup) lines.push(`  历史租约：${cleanup} 个工作区待回收`);
   if (group.reason) lines.push(`  原因：${text(group.reason, reasonLimit)}`);
   return lines.join('\n');
 }
@@ -138,7 +145,7 @@ function reviewRow(row: ReviewRow): string {
   }
   const { entry, group } = row;
   const id = group ? `任务组 ${text(group, 63)} · 工单 ${text(entry.id, 32)}` : text(entry.id, 32);
-  const reporter = entry.revision ? assignmentLine(entry) : `${text(entry.member, 48)}（${text(entry.role, 28)}）`;
+  const reporter = entry.revision || entry.generation !== undefined ? assignmentLine(entry) : `${text(entry.member, 48)}（${text(entry.role, 28)}）`;
   const report = entry.report;
   const heading = `• ${id} · v${entry.version} · ${reporter} · ${report ? outcomeLabel[report.outcome] : '已中断'}`;
   if (!report) return entry.reason ? `${heading}\n  原因：${text(entry.reason, 148)}` : heading;
@@ -152,7 +159,8 @@ function progress(board: Board): string {
   for (const ticket of board.tickets) counts[ticket.status]++;
   const inScope = board.tickets.length - counts.cancelled;
   const lines = [title(board, '团队进度')];
-  const groups = board.layer?.groups;
+  const goal = board.native;
+  const groups = goal?.groups;
   if (!board.tickets.length) lines.push('尚无工单。');
   else {
     const completed = inScope ? `已完成 ${counts.done}/${inScope}（不含已取消）` : '没有范围内工单';
@@ -178,9 +186,9 @@ function progress(board: Board): string {
       if (remaining.length) lines.push(`任务组：${remaining.map(status => `${groupLabel[status]} ${groupCounts[status]}`).join(' · ')}`);
     }
   }
-  if (board.layer?.published) lines.push('使用 /export-team 绝对路径 将发布版本导出到空目录。');
-  if (board.layer?.conflictingMain) lines.push(`未确认发布，保留分支 ${revisionLine(board.layer)}。`);
-  if (board.layer?.publishing) {
+  if (goal?.published) lines.push('使用 /export-team 绝对路径 将发布版本导出到空目录。');
+  if (goal?.conflictingMain) lines.push(`未确认发布，保留分支 ${revisionLine(goal)}。`);
+  if (goal?.publishing) {
     lines.push('请主代理重试 project finish 确认发布；若 main 已由其他提交推进，可用 /archive-conflict 原因 保留分支并归档。');
     return lines.join('\n');
   }
@@ -188,7 +196,10 @@ function progress(board: Board): string {
   if (board.paused) lines.push('允许再次派发：/resume-team。');
   if (counts.pending || counts.blocked) lines.push('用 /workflow 查前置工单；用 /board 查阻塞原因，排除后请主代理解阻。');
   if (counts.rework || counts.escalated) lines.push('用 /reviews 查返工发现；已升级工单请主代理处理后再派发。');
-  if (counts.running || counts.reviewing || counts.verifying) lines.push('用 /team 看占用、/jobs 查运行情况。成员确已停止且占用仍未释放时，才使用 /reconcile MEMBER REASON。');
+  if (counts.running || counts.reviewing || counts.verifying) {
+    lines.push('用 /team 看占用、/jobs 查运行情况。成员确已停止且占用仍未释放时，才使用 /reconcile MEMBER REASON。');
+    if (board.native) lines.push('确认整个任务组及其相关写入均已停止后，可用 /reconcile GROUP REASON 解除该组占用。');
+  }
   if (unfinishedGroups) lines.push('用 /groups 查任务组与冻结提交；用 /reviews 查整组审阅和集成验证。');
   if (inScope > 0 && counts.done === inScope && !unfinishedGroups) lines.push('范围内工单均已完成；请主代理核对交付后收口。');
   return lines.join('\n');
@@ -208,17 +219,20 @@ export function formatConsole(board: Board, view: View, args = ''): string {
       (pageArg && (!/^[1-9]\d*$/.test(pageArg) || !Number.isSafeInteger(page)))) {
     return `用法：/${view} ${selector ?? '[页码]'}`;
   }
-  const groups = board.layer?.groups;
+  const goal = board.native;
+  const groups = goal?.groups;
   const group = target && (view === 'groups' || view === 'reviews') ? groups?.find(item => item.name === target) : undefined;
   const ticket = target && !group && view !== 'groups' ? board.tickets.find(item => item.id === target) : undefined;
 
   if (view === 'groups') {
-    if (!board.layer) return '任务组仅 LayerFS 项目可用。';
+    if (!goal) return '任务组仅原生隔离模式可用。';
     if (target && !group) return `未找到任务组 ${text(target, 63)}。用 /groups 查看组名。`;
     if (group) {
       const tickets = board.tickets.filter(item => item.group === group.name);
       const rows = pageRows(tickets, page, `/groups ${text(group.name, 63)}`, ticketHeading, '尚无成员工单。');
-      return `${title(board, '任务组')}\n${groupSummary(group, tickets)}\n${rows}`;
+      const recovery = group.lease && group.lease.state !== 'closed'
+        ? `\n确认该组及所有成员停止后，用 /reconcile ${text(group.name, 63)} 原因 解除占用。` : '';
+      return `${title(board, '任务组')}\n${groupSummary(group, tickets)}\n${rows}${recovery}`;
     }
     const list = groups ?? [];
     const grouped = ticketsByGroup(list, board.tickets);
@@ -257,8 +271,7 @@ export function formatConsole(board: Board, view: View, args = ''): string {
     const dependency = byId.get(id);
     return `${text(id, 32)}（${dependency ? ticketStatus(dependency) : '缺少记录'}）`;
   };
-  const flow = groups ? '同组成员共享一个分支，各自执行并提交工单证据。所有未取消工单提交后，整组冻结 → 一次审阅 → 如需集成则验证一次 → 完成；项目收口时发布。\n同组依赖等前置工单提交，跨组依赖等前置组完成。用 /groups 查看任务组。'
-    : board.layer ? '可派发 → 执行 → 提审 → 审阅 → 变更集成验证 → 完成；项目收口时发布。'
+  const flow = goal ? '同一组租约的执行成员共享原生工作区，各自执行并提交工单证据。所有未取消工单提交后，整组冻结 → 一次审阅 → 如需集成则验证一次 → 完成；项目收口时发布。\n同组依赖等前置工单提交，跨组依赖等前置组完成。用 /groups 查看任务组。'
     : '可派发 → 执行 → 提审 → 审阅 → 完成；退回后返工，阻塞或升级时由主代理处理。';
   if (ticket) {
     const id = text(ticket.id, 32);
@@ -279,7 +292,7 @@ function findAssignment(board: Board, member: string): Assignment | undefined {
   for (const ticket of board.tickets) if (ticket.active?.member === member) return ticket.active;
 }
 
-function confirmable(ctx: ExtensionCommandContext, member: string): boolean {
+function confirmable(ctx: ExtensionCommandContext, member: string, pid?: number): boolean {
   const jobs = ctx.getAsyncJobSnapshot();
   if (!jobs) {
     ctx.ui.notify('无法检查本会话的运行情况，未释放任何占用。', 'warning');
@@ -293,6 +306,18 @@ function confirmable(ctx: ExtensionCommandContext, member: string): boolean {
   if (!ctx.isIdle()) {
     ctx.ui.notify('主会话仍在处理工作；请等待本轮结束后再释放占用。', 'warning');
     return false;
+  }
+  if (pid !== undefined) {
+    try {
+      process.kill(pid, 0);
+      ctx.ui.notify(`组租约记录的进程 ${pid} 仍在运行，未释放占用。`, 'warning');
+      return false;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') {
+        ctx.ui.notify(`无法核实组租约记录的进程 ${pid} 已退出，未释放占用。`, 'warning');
+        return false;
+      }
+    }
   }
   return true;
 }
@@ -335,11 +360,68 @@ async function reconcileCoordinator(
   ctx.ui.notify(`已确认 ${member} 停止，当前目标可重新登记协调者。`, 'info');
 }
 
+function sameAssignment(current: Assignment | undefined, prior: Assignment): boolean {
+  return current?.member === prior.member && current.id === prior.id && current.phase === prior.phase &&
+    current.version === prior.version && current.session === prior.session && current.group === prior.group &&
+    current.generation === prior.generation && current.sid === prior.sid && current.cwd === prior.cwd;
+}
+
+function leaseAssignments(board: Board, lease: GroupLease): Assignment[] {
+  const result: Assignment[] = [];
+  for (const { active } of board.tickets) {
+    if (active?.generation === lease.generation && active.member.startsWith(`${lease.member}.`)) result.push(active);
+  }
+  return result;
+}
+
+function sameLease(current: GroupLease | undefined, prior: GroupLease): boolean {
+  return current?.member === prior.member && current.owner === prior.owner && current.generation === prior.generation &&
+    current.phase === prior.phase && current.state === prior.state && current.sid === prior.sid &&
+    current.cwd === prior.cwd && current.pid === prior.pid;
+}
+
+async function reconcileGroup(
+  board: Board, name: string, lease: GroupLease, reason: string, ctx: ExtensionCommandContext, store: (cwd: string) => Store,
+): Promise<void> {
+  const assignments = leaseAssignments(board, lease);
+  if (!assignments.length) {
+    ctx.ui.notify(`任务组 ${name} 没有工单占用。`, 'warning');
+    return;
+  }
+  const cwd = ctx.cwd;
+  const session = ctx.sessionManager.getSessionId();
+  if (!confirmable(ctx, lease.member, lease.pid)) return;
+  const confirmed = await ctx.ui.confirm('确认整个任务组已经停止？', [
+    `任务组：${name} · ${lease.member} · ${leaseLabel(lease)}`,
+    ...assignments.map(entry => `工单 ${text(entry.id, 32)} · ${assignmentLine(entry)}`),
+    `原因：${reason}`,
+    '作业列表只能检查本会话。仅在你已独立确认组代理、上述所有成员及其相关写入作业全部停止时继续。',
+    '此操作只释放该组工单的占用并关闭租约，不会终止进程。',
+  ].join('\n'));
+  if (confirmed !== true) return;
+  if (ctx.cwd !== cwd || ctx.sessionManager.getSessionId() !== session) {
+    ctx.ui.notify('会话或目录已变更，未释放任何占用。', 'warning');
+    return;
+  }
+  const ledger = store(cwd);
+  const latest = ledger.view();
+  const current = latest.native?.groups?.find(group => group.name === name)?.lease;
+  const stillAssigned = leaseAssignments(latest, lease);
+  if (!sameLease(current, lease) || stillAssigned.length !== assignments.length ||
+      assignments.some((entry, index) => !sameAssignment(stillAssigned[index], entry))) {
+    ctx.ui.notify('组租约或工单占用已变更，未释放任何占用。请用 /team 查看当前状态。', 'warning');
+    return;
+  }
+  if (!confirmable(ctx, lease.member, lease.pid)) return;
+  for (const entry of assignments) ledger.interrupt(entry.member, reason);
+  ctx.ui.notify(`已解除 ${name} 第 ${lease.generation} 代的 ${assignments.length} 个工单占用。请核对已保存版本，再请主代理解阻并按新代次恢复。`, 'info');
+}
+
 async function reconcile(args: string, ctx: ExtensionCommandContext, store: (cwd: string) => Store): Promise<void> {
-  const match = /^([A-Za-z][A-Za-z0-9-]{0,47}(?:\.[A-Za-z][A-Za-z0-9-]{0,47})?)\s+([\s\S]+)$/.exec(args.trim());
+  const match = /^([A-Za-z][A-Za-z0-9-]{0,47}(?:\.[A-Za-z][A-Za-z0-9-]{0,47}){0,2})\s+([\s\S]+)$/.exec(args.trim());
   const reason = match && clean(match[2].slice(0, reasonLimit + 1));
   if (!match || !reason || match[2].length > reasonLimit) {
-    ctx.ui.notify(`用法：/reconcile MEMBER REASON（原因必填，最多 ${reasonLimit} 字符）。`, 'warning');
+    ctx.ui.notify(`用法：/reconcile MEMBER 或 GROUP，再附原因（必填，最多 ${reasonLimit} 字符）。`, 'warning');
     return;
   }
   const member = match[1];
@@ -356,7 +438,9 @@ async function reconcile(args: string, ctx: ExtensionCommandContext, store: (cwd
   }
   const assignment = findAssignment(board, member);
   if (!assignment) {
-    ctx.ui.notify(`没有找到 ${member} 的占用。用 /team 查看成员名。`, 'warning');
+    const group = board.native?.groups?.find(group => group.name === member || group.lease?.member === member);
+    if (group?.lease && group.lease.state !== 'closed') return reconcileGroup(board, group.name, group.lease, reason, ctx, store);
+    ctx.ui.notify(`没有找到 ${member} 的占用。用 /team 查看成员名或任务组。`, 'warning');
     return;
   }
   if (!confirmable(ctx, member)) return;
@@ -375,13 +459,13 @@ async function reconcile(args: string, ctx: ExtensionCommandContext, store: (cwd
   }
   const ledger = store(cwd);
   const current = findAssignment(ledger.view(), member);
-  if (!current || current.id !== assignment.id || current.phase !== assignment.phase || current.version !== assignment.version || current.session !== assignment.session) {
+  if (!sameAssignment(current, assignment)) {
     ctx.ui.notify('占用已变更，未释放任何占用。请用 /team 查看当前状态。', 'warning');
     return;
   }
   if (!confirmable(ctx, member)) return;
   ledger.interrupt(member, reason);
-  ctx.ui.notify(`已释放 ${member} 的占用；${id} 已阻塞。请核对在途产物，再请主代理解阻。`, 'info');
+  ctx.ui.notify(`已释放 ${member} 的占用；${id} 已阻塞。请核对${assignment.generation === undefined ? '在途产物' : '已保存版本'}，再请主代理解阻。`, 'info');
 }
 
 export function registerConsole(pi: ExtensionAPI, store: (cwd: string) => Store): void {
@@ -427,24 +511,25 @@ export function registerConsole(pi: ExtensionAPI, store: (cwd: string) => Store)
     const reason = clean(args.trim());
     if (!reason || reason.length > reasonLimit) throw new Error(`请提供归档原因，最多 ${reasonLimit} 字符。`);
     const cwd = ctx.cwd;
+    const session = ctx.sessionManager.getSessionId();
     const board = store(cwd).view();
-    const layer = board.layer;
-    if (!ctx.isIdle() || !layer?.publishing) throw new Error('仅在主会话空闲且项目待确认发布时可用。');
+    const goal = board.native;
+    if (!ctx.isIdle() || !goal?.publishing) throw new Error('仅在主会话空闲且原生项目待确认发布时可用。');
     const confirmed = await ctx.ui.confirm('确认在发布冲突时归档？',
-      `${text(layer.project)} · ${text(layer.branch, 63)}@${text(layer.head, 66)}\n保留已验证分支，不改写 main，不标记发布成功。\n原因：${reason}`);
-    if (!confirmed) return;
-    const { current, status } = await publication(layer);
+      `${text(goal.project)} · ${revisionLine(goal)}\n保留已验证分支，不改写 main，不标记发布成功。\n原因：${reason}`);
+    if (confirmed !== true) return;
+    const { current, status } = await publicationNative(goal);
     if (status !== 'conflict') throw new Error('未发现其他发布，请让主代理继续 project finish。');
-    if (!ctx.isIdle() || cwd !== ctx.cwd) throw new Error('会话状态已变化，未归档。');
+    if (!ctx.isIdle() || cwd !== ctx.cwd || ctx.sessionManager.getSessionId() !== session) throw new Error('会话状态已变化，未归档。');
     store(cwd).archiveConflict(board.tickets[0].id, current, reason);
     ctx.ui.notify('已按发布冲突归档，保留原分支。可以开始新目标。', 'info');
   });
-  command('export-team', '导出已发布的 LayerFS 项目到空目录 ABSOLUTE_PATH', async (args, ctx) => {
-    const layer = store(ctx.cwd).view().layer;
+  command('export-team', '导出已发布版本到空目录 ABSOLUTE_PATH', async (args, ctx) => {
+    const goal = store(ctx.cwd).view().native;
     const path = args.trim();
-    if (!layer?.published || !isAbsolute(path)) throw new Error('请在 LayerFS 发布后指定空目录的绝对路径。');
-    const answer = await exportTree(layer, path);
-    ctx.ui.notify(`已导出 ${answer.file_count} 个文件到 ${text(path, 160)}`, 'info');
+    if (!goal?.published || !isAbsolute(path)) throw new Error('请在原生项目发布后指定空目录的绝对路径。');
+    await exportNative(goal, path);
+    ctx.ui.notify(`已导出版本 ${text(goal.published, 66)} 到 ${text(path, 160)}`, 'info');
   });
-  command('reconcile', '仅用户：确认成员已停止后，释放工单占用或解除协调者登记 MEMBER REASON', (args, ctx) => reconcile(args, ctx, store));
+  command('reconcile', '仅用户：确认停止后释放工单占用、组租约或协调者登记 MEMBER|GROUP REASON', (args, ctx) => reconcile(args, ctx, store));
 }

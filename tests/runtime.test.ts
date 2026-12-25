@@ -1,14 +1,25 @@
-import { afterEach, expect, test } from 'bun:test';
+import { afterEach, beforeEach, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { exportNative } from '../src/native-git.ts';
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from '@oh-my-pi/pi-coding-agent';
 import * as zod from '@oh-my-pi/omptype/zod';
 import conductor from '../src/index.ts';
 import { openStore } from '../src/store.ts';
+import { observeIsolation } from '../src/isolation.ts';
 
 const cleanup: (() => void)[] = [];
+beforeEach(() => {
+  const previous = process.env.OMP_CONDUCTOR_MODE;
+  process.env.OMP_CONDUCTOR_MODE = 'local';
+  cleanup.push(() => {
+    if (previous === undefined) delete process.env.OMP_CONDUCTOR_MODE;
+    else process.env.OMP_CONDUCTOR_MODE = previous;
+  });
+});
 afterEach(() => { for (const close of cleanup.splice(0).reverse()) close(); });
 
 function project() {
@@ -21,12 +32,12 @@ function project() {
 // Exercise the extension boundary on independent SQLite handles. Only the OMP
 // host callbacks are supplied here; tests/live.ts also runs a native task tree.
 async function session(cwd: string, id: string, sessionId: string, parentId?: string, name = 'task') {
-  let enabled = ['task', 'read', 'write', 'todo', 'bash', 'board', 'team_todo', 'handoff', 'group', 'ticket'];
+  let enabled = ['task', 'read', 'edit', 'write', 'todo', 'bash', 'board', 'team_todo', 'handoff', 'group', 'ticket', 'wait', 'lsp'];
   const events = new Map<string, ((event: object, ctx: ExtensionContext) => {block?: boolean} | undefined)[]>();
   const tools = new Map<string, ToolDefinition<zod.ZodLikeSchema<unknown>>>();
   const native: Record<string, unknown>[] = [];
   const ctx = {
-    cwd, agent: { id, parentId, name, depth: parentId ? parentId === 'Main' ? 1 : 2 : 0, kind: parentId ? 'sub' : 'main' },
+    cwd, agent: { id, parentId, name, depth: parentId ? id.split('.').length : 0, kind: parentId ? 'sub' : 'main' },
     sessionManager: { getSessionId: () => sessionId }, ui: { setStatus() {} }, getAsyncJobSnapshot: () => null,
     invokeTool: async (params: Record<string, unknown>) => {
       native.push(params);
@@ -44,6 +55,17 @@ async function session(cwd: string, id: string, sessionId: string, parentId?: st
   await Promise.all(emit('session_start'));
   return {
     enabled, native,
+    async nativeEdit(input: string, change: () => void) {
+      const event = { toolName: 'edit', input: { input }, toolCallId: 'edit-1' };
+      if (emit('tool_call', event).some(r => r?.block)) throw new Error('blocked by policy');
+      if (tools.has('edit')) throw new Error('expected native edit');
+      change();
+      emit('tool_result', { ...event, isError: false });
+      await Promise.all(emit('turn_end'));
+    },
+    mayCall(toolName: string, input: Record<string, unknown>) {
+      return !emit('tool_call', { toolName, input }).some(r => r?.block);
+    },
     maySpawn(spawnKey: string, agent: string, invocationKind = 'task') {
       return !emit('before_subagent_spawn', { agent, spawnKey, invocationKind }).some(r => r?.block);
     },
@@ -171,13 +193,11 @@ test('restoring an unfinished legacy goal never treats an unscoped progress mess
 
 test('an interrupted session cannot take over another coordinator or reuse its worker locks', () => {
   const { cwd, store } = project();
-  store.start('第一次', { project: 's/p', main: 'base', branch: 'main', head: 'base' });
+  store.start('第一次');
   const { member } = store.claimCoordinator('root', 'Main');
   store.connectCoordinator(member, 'child');
-  store.group('auth');
-  const id = store.create({ ...spec, group: 'auth', access: 'inspect' });
+  const id = store.create({ ...spec, access: 'produce', resources: ['api.ts'] });
   const [first] = store.reserve([id], 'child');
-  store.bind(first.member, { branch: 'auth', base: 'base', head: 'base' });
   store.updateTodo(first.member, p => { p.list = [{ phase: '检查', items: [{ task: '接口', status: 'in_progress' }] }]; });
   store.pause(true);
   const other = openStore(cwd);
@@ -194,7 +214,120 @@ test('an interrupted session cannot take over another coordinator or reuse its w
   expect(() => store.reserve([id], 'child')).toThrow(/当前协调者/);
   const [replacement] = other.reserve([id], 'new child');
   expect(replacement.member).not.toBe(first.member);
-  expect(store.view().layer?.groups?.[0].revision?.branch).toBe('auth');
   expect(store.view().todos?.[0].member).toBe(first.member);
   expect(store.addReport({ key: 'running:stale', at: 1, urgent: false, text: '过期' }, member)).toBe(false);
 });
+
+test.each(['isolated', 'local'])('a %s team cannot resume with the opposite isolation setting', async original => {
+  const { cwd, store } = project();
+  store.start('未完成的项目', original === 'isolated' ? {
+    backend: 'native', project: 'native-test', main: 'a'.repeat(40), head: 'a'.repeat(40),
+    root: cwd, repo: join(cwd, 'versions.git'), branch: 'main',
+  } : undefined);
+  process.env.OMP_CONDUCTOR_MODE = original === 'isolated' ? 'local' : 'isolated';
+  const main = await session(cwd, 'Main', 'root');
+  await expect(main.call('task', { resume: true })).rejects.toThrow(/task.isolation.enabled/);
+  expect(main.native).toEqual([]);
+  expect(store.view().coordinator).toBeUndefined();
+});
+
+test('native groups publish only audited checkpoints, not the OMP exit tree, and keep the original unchanged', async () => {
+  const { cwd, store } = project();
+  const sandbox = mkdtempSync(join(tmpdir(), 'conductor-isolated-'));
+  const previousRoot = process.env.OMP_CONDUCTOR_ROOT;
+  process.env.OMP_CONDUCTOR_ROOT = cwd;
+  process.env.OMP_CONDUCTOR_MODE = 'isolated';
+  cleanup.push(() => {
+    if (previousRoot === undefined) delete process.env.OMP_CONDUCTOR_ROOT;
+    else process.env.OMP_CONDUCTOR_ROOT = previousRoot;
+    rmSync(sandbox, { recursive: true, force: true });
+  });
+  function isolated(member: string) {
+    const base = join(sandbox, `t${crypto.randomUUID().replaceAll('-', '').slice(0, 9)}`);
+    const path = join(base, 'm');
+    mkdirSync(path, { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: path });
+    writeFileSync(join(base, '.omp-isolation-owner.json'), JSON.stringify({ id: member, pid: process.pid }));
+    return path;
+  }
+  writeFileSync(join(cwd, 'api.ts'), 'before\n');
+  const main = await session(cwd, 'Main', 'root');
+  await main.call('task', { goal: 'native edit' });
+  const state = store.view();
+  const repo = state.native!.repo;
+  cleanup.push(() => rmSync(dirname(repo), { recursive: true, force: true }));
+  expect(state.native!.isolation).not.toHaveProperty('actualBackend');
+  const lead = await session(cwd, state.coordinator!.member, 'coord', 'Main');
+  await lead.call('group', { action: 'create', name: 'api' });
+  await lead.call('ticket', { action: 'create', spec: { ...spec, group: 'api', access: 'produce', resources: ['api.ts'] } });
+  const id = store.view().tickets[0].id;
+  async function dispatch(target: string, phase: string) {
+    await lead.call('task', { ids: [target] });
+    const board = store.view();
+    const proxy = board.native!.groups![0].lease!.member;
+    const expert = board.tickets[0].active!;
+    expect(lead.maySpawn(proxy, 'task')).toBe(true);
+    expect(lead.maySpawn(expert.member, expert.role)).toBe(false);
+    const path = isolated(proxy);
+    observeIsolation(path, proxy, { requestedBackend: 'rcopy', actualBackend: 'rcopy', fellBack: false, fallbackReason: null });
+    const group = await session(path, proxy, `proxy-${phase}`, state.coordinator!.member);
+    expect(group.enabled).not.toContain('edit');
+    await group.call('task', {});
+    expect(group.maySpawn(expert.member, expert.role)).toBe(true);
+    await expect(group.call('task', {})).rejects.toThrow();
+    const dir = phase === 'work' ? path : isolated(expert.member);
+    if (phase === 'review') observeIsolation(dir, expert.member, {
+      requestedBackend: 'projfs', actualBackend: 'rcopy', fellBack: true, fallbackReason: 'ProjFS unavailable',
+    });
+    const worker = await session(dir, expert.member, `worker-${phase}`, proxy, expert.role);
+    expect(worker.enabled).not.toContain('task');
+    expect(await worker.call('team_todo', { op: 'view', member: expert.member })).toMatchObject({
+      plans: [{ member: expert.member, phase, ticket: id }],
+    });
+    await expect(worker.call('team_todo', { op: 'done', phase })).rejects.toThrow(/blocked/);
+    await expect(lead.call('team_todo', { op: 'init', items: ['unexpected'] })).rejects.toThrow(/blocked/);
+    expect(worker.mayCall('lsp', { action: 'hover' })).toBe(true);
+    if (phase !== 'work') await expect(worker.call('lsp', { action: 'rename' })).rejects.toThrow(/blocked/);
+    await expect(worker.call('ast_edit', { paths: ['api.ts', 'private.ts'] })).rejects.toThrow(/blocked/);
+    expect(worker.enabled.includes('edit')).toBe(phase === 'work');
+    expect(existsSync(join(dir, '.omp/conductor/state.db'))).toBe(false);
+    return { worker, dir };
+  }
+  const { worker, dir } = await dispatch(id, 'work');
+  const file = join(dir, 'api.ts');
+  const patch = '@@:open api.ts\n@@:find\nbefore\n@@:rep\nafter';
+  await expect(worker.nativeEdit(patch + '\n@@:open other.ts\n@@:find\nx\n@@:rep\ny', () => { throw new Error('unexpected'); })).rejects.toThrow(/blocked/);
+  await worker.nativeEdit(patch, () => writeFileSync(file, 'after\n'));
+  const checkpoint = store.view().native!.groups![0].revision!.head;
+  expect(checkpoint).not.toBe(state.native!.head);
+  const outside = join(dir, 'outside');
+  writeFileSync(outside, 'unclaimed\n');
+  const report = { outcome: 'submit', summary: 'changed API', evidence: ['api.ts:1'] };
+  await expect(worker.call('handoff', report)).rejects.toThrow(/漂移|未认领/);
+  rmSync(outside);
+  await worker.call('handoff', report);
+  writeFileSync(file, 'drift after handoff\n');
+  for (const phase of ['review', 'verify']) {
+    const acceptance = await dispatch('api', phase);
+    const copy = join(acceptance.dir, 'api.ts');
+    expect(readFileSync(copy, 'utf8')).toBe('after\n');
+    writeFileSync(copy, 'tampered\n');
+    await expect(acceptance.worker.call('handoff', { ...report, outcome: 'pass' })).rejects.toThrow(/偏离/);
+    writeFileSync(copy, 'after\n');
+    await acceptance.worker.call('handoff', { ...report, outcome: 'pass' });
+  }
+  await lead.call('project', { action: 'finish' });
+  const result = store.view();
+  expect(result.closed).toBe(true);
+  expect(result.native!.groups![0].frozen!.head).toBe(checkpoint);
+  const history = result.tickets[0].history;
+  expect(result.native!.groups![0].previousLeases?.map(l => l.isolation?.actualBackend)).toEqual(['rcopy', 'rcopy']);
+  expect(history[0].isolation).toBeUndefined(); // Inherited; not a second workspace.
+  expect(history[1].isolation).toMatchObject({ actualBackend: 'rcopy', fellBack: true, fallbackReason: 'ProjFS unavailable' });
+  expect(history[2].isolation).toBeUndefined(); // Never infer a missing receipt from the proxy.
+  const output = join(sandbox, 'delivery');
+  mkdirSync(output);
+  await exportNative(result.native!, output);
+  expect(readFileSync(join(output, 'api.ts'), 'utf8')).toBe('after\n');
+  expect(readFileSync(join(cwd, 'api.ts'), 'utf8')).toBe('before\n');
+}, 30000);

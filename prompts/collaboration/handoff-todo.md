@@ -1,0 +1,1 @@
+Complete your `team_todo` before a nonblocked handoff: finish completed items and explicitly abandon anything no longer required instead of leaving active work pending. If blocked, mark the impediment with its reason and leave unfinished work visible.

@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { active, batch, catalog, checkWorkerPath, peer, workerTool } from '../src/policy.ts';
+import { active, batch, catalog, checkWorkerPath, editTargets, peer, workerTool } from '../src/policy.ts';
 import type { Assignment, Board, Ticket } from '../src/model.ts';
 
 const work: Assignment = { id: 'T01', member: 'Task-CheckAssets-2', phase: 'work', role: 'task', session: 'first', version: 2 };
@@ -24,18 +24,37 @@ test('agent messages cannot revive, cross sessions, broadcast or redirect to fil
 
 test('reviewer of a production ticket is read-only, and handoff ends all production tools', () => {
   const r = { ...t, active: review };
-  expect(workerTool('bash', t)).toBe(true);
-  expect(workerTool('read', r)).toBe(true);
+  expect(workerTool('bash', t, false)).toBe(true);
+  expect(workerTool('read', r, false)).toBe(true);
   for (const name of ['bash', 'eval', 'edit', 'ast_edit', 'task', 'ticket', 'board', 'project', 'mcp-blender']) {
-    expect(workerTool(name, r)).toBe(false);
-    expect(workerTool(name, { ...t, access: 'inspect' })).toBe(false);
+    expect(workerTool(name, r, false)).toBe(false);
+    expect(workerTool(name, { ...t, access: 'inspect' }, false)).toBe(false);
   }
-  for (const tool of ['board', 'task', 'ticket', 'project']) expect(workerTool(tool, t)).toBe(false);
-  expect(workerTool('handoff', active(board, review.member))).toBe(false);
+  for (const tool of ['board', 'task', 'ticket', 'project']) expect(workerTool(tool, t, false)).toBe(false);
+  expect(workerTool('handoff', active(board, review.member), false)).toBe(false);
   const check = (path: string) => checkWorkerPath(board, r, process.cwd(), path, 'Main');
   check('agent://Main');
   expect(() => check('src/data/report')).toThrow();
   expect(() => check('agent://all')).toThrow();
+});
+
+test('native specialists require a bound revision and keep phase-specific tool access', () => {
+  const binding = { revision: { branch: 'assets', base: 'a'.repeat(40), head: 'b'.repeat(40) }, sid: 'specialist-session' };
+  expect(workerTool('read', { ...t, active: { ...work, revision: binding.revision } }, true)).toBe(false);
+  expect(workerTool('read', { ...t, active: { ...work, sid: binding.sid } }, true)).toBe(false);
+  const producer = { ...t, active: { ...work, ...binding } };
+  for (const name of ['read', 'edit', 'ast_edit', 'bash', 'lsp']) {
+    expect(workerTool(name, producer, true)).toBe(true);
+  }
+  for (const name of ['eval', 'task', 'mcp-blender']) expect(workerTool(name, producer, true)).toBe(false);
+  const reviewer = { ...t, active: { ...review, ...binding } };
+  const verifier = { ...t, active: { ...review, ...binding, phase: 'verify' as const } };
+  expect(workerTool('lsp', reviewer, true)).toBe(true);
+  expect(workerTool('bash', reviewer, true)).toBe(false);
+  expect(workerTool('bash', verifier, true)).toBe(true);
+  for (const assignment of [reviewer, verifier, { ...producer, access: 'inspect' as const }]) {
+    for (const name of ['edit', 'ast_edit']) expect(workerTool(name, assignment, true)).toBe(false);
+  }
 });
 
 test('direct edits respect path segments and reject internal protocols', () => {
@@ -45,6 +64,19 @@ test('direct edits respect path segments and reject internal protocols', () => {
   for (const bad of ['src/data2/x', 'src/data/../private', 'proc://other/kill', '.omp/conductor/state.db', `agent://${work.member}`, 'agent://Main/model']) {
     expect(() => check(bad)).toThrow();
   }
+});
+
+test('edit authorization includes rename targets and rejects indeterminate payloads', () => {
+  const moves = [
+    { path: 'src/data/a', edits: [{ op: 'update', rename: 'private/b', diff: '@@\n-old\n+new' }] },
+    { input: '*** Begin Patch\n*** Update File: src/data/a\n*** Move to: private/b\n@@\n-old\n+new\n*** End Patch' },
+  ];
+  for (const input of moves) {
+    const paths = editTargets(input);
+    expect(paths.has('private/b')).toBe(true);
+    expect(() => { for (const path of paths) checkWorkerPath(board, t, process.cwd(), path); }).toThrow();
+  }
+  expect(() => editTargets({ paths: ['src/data/a'], input: 'unknown' })).toThrow();
 });
 
 test('junction below a permitted directory cannot redirect direct writes outside its lock', () => {
@@ -66,6 +98,7 @@ test('dispatch sends submission evidence to independent role, never stale roles 
   const [item] = batch(state, [review]).tasks;
   expect(item.agent).toBe('reviewer');
   expect(item.name).toBe('Reviewer-VerifyAssets');
+  expect(item.isolated).toBe(false);
   expect(item.task).toContain('proof-v2');
   expect(item.task).toContain('有可核实输出');
   expect(item.task).toContain('Do not make changes');

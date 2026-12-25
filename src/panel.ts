@@ -47,6 +47,7 @@ function activeMembers(board: Board): string[] {
   const members: string[] = [];
   if (board.closed) return members;
   if (board.coordinator && board.coordinator.state !== 'stopped') members.push(board.coordinator.member);
+  for (const { lease } of board.native?.groups ?? []) if (lease && lease.state !== 'closed') members.push(lease.member);
   for (const ticket of board.tickets) if (ticket.active) members.push(ticket.active.member);
   return members;
 }
