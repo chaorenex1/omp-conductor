@@ -1,0 +1,346 @@
+import { test, expect } from 'bun:test';
+import { dlopen, ptr } from 'bun:ffi';
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { grep } from '@oh-my-pi/pi-natives';
+import { prepareBaseline, type Baseline } from '../src/baseline.ts';
+import { git } from '../src/baseline-git.ts';
+import { assertWorkspaceAvailable, mountWorkspace, type Workspace } from '../src/workspace.ts';
+
+const live = test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_P0 !== '1');
+
+function fixture() {
+  const root = mkdtempSync(join(tmpdir(), 'conductor-winfsp-'));
+  try {
+    const directories = ['cold', 'hot', 'nested/changed', 'nested/深い'];
+    for (const dir of directories) mkdirSync(join(root, dir), { recursive: true });
+    for (const dir of directories) writeFileSync(join(root, dir, 'input.txt'), `baseline ${dir} needle-7397\n`);
+    writeFileSync(join(root, 'shared.txt'), 'original');
+    writeFileSync(join(root, 'replace.txt'), 'old destination');
+    writeFileSync(join(root, 'mapped.bin'), Buffer.alloc(4096, 0x61));
+    git(root, ['init', '-q']).check();
+    git(root, ['add', '.']).check();
+    git(root, ['-c', 'user.name=WinFsp Test', '-c', 'user.email=winfsp@example.test', 'commit', '-qm', 'baseline']).check();
+    return prepareBaseline(root);
+  } catch (error) {
+    rmSync(root, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+async function withWorkspace(run: (workspace: Workspace, baseline: Baseline) => Promise<void>) {
+  await assertWorkspaceAvailable();
+  const baseline = fixture();
+  let workspace: Workspace | undefined;
+  try {
+    workspace = await mountWorkspace(baseline, 1);
+    await run(workspace, baseline);
+  } finally {
+    await workspace?.close();
+    rmSync(baseline.root, { recursive: true, force: true });
+  }
+}
+
+async function expectRefusal(promise: Promise<unknown>, code: string) {
+  const error = await promise.then(() => { throw new Error(`Expected ${code}, but the operation succeeded.`); }, (reason: unknown) => reason);
+  expect(error).toMatchObject({ code });
+}
+
+async function childRead(cwd: string, file: string) {
+  const child = Bun.spawn([process.execPath, '-e', 'process.stdout.write(require("node:fs").readFileSync(process.argv[1]))', file], {
+    cwd, stdout: 'pipe', stderr: 'pipe', windowsHide: true,
+  });
+  const [exit, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+  if (exit) throw new Error(`Independent reader exited ${exit}: ${stderr}`);
+  return stdout;
+}
+
+async function holdingFile(cwd: string, name: string, mapped: boolean) {
+  const script = String.raw`
+$ErrorActionPreference = 'Stop'
+$path = Join-Path (Get-Location).Path $env:WORKSPACE_TEST_FILE
+$share = if ($env:WORKSPACE_TEST_MAP -eq '1') { [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete } else { [IO.FileShare]::None }
+$file = [IO.File]::Open($path, 'Open', 'ReadWrite', $share)
+if ($env:WORKSPACE_TEST_MAP -eq '1') {
+  $map = [IO.MemoryMappedFiles.MemoryMappedFile]::CreateFromFile($file, "conductor-test-$PID", 0, 'ReadWrite', [IO.HandleInheritability]::None, $true)
+  $view = $map.CreateViewAccessor()
+  $file.Dispose()
+}
+try {
+  [Console]::WriteLine('ready')
+  [void][Console]::ReadLine()
+  if ($null -ne $view) { $view.Write(7, [byte]0x5a); $view.Flush() }
+} finally {
+  if ($null -ne $view) { $view.Dispose(); $map.Dispose() } else { $file.Dispose() }
+}`;
+  const child = Bun.spawn(['powershell.exe', '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], {
+    cwd, env: { ...process.env, WORKSPACE_TEST_FILE: name, WORKSPACE_TEST_MAP: mapped ? '1' : '0' },
+    stdin: 'pipe', stdout: 'pipe', stderr: 'pipe', windowsHide: true,
+  });
+  const stderr = new Response(child.stderr).text();
+  const reader = child.stdout.getReader();
+  let message = '';
+  try {
+    while (!message.includes('\n')) {
+      const next = await reader.read();
+      if (next.done) throw new Error(`Win32 holder did not become ready: ${await stderr}`);
+      message += Buffer.from(next.value).toString();
+    }
+    expect(message.trim()).toBe('ready');
+  } catch (error) { child.kill(); throw error; }
+  finally { reader.releaseLock(); }
+  return async () => {
+    child.stdin.write('\n');
+    child.stdin.end();
+    const exit = await child.exited;
+    if (exit) throw new Error(`Win32 holder exited ${exit}: ${await stderr}`);
+  };
+}
+
+live('mounts one real WinFsp volume with independent shared roots and stable directory moves', async () => {
+  await withWorkspace(async (workspace, baseline) => {
+    const [a, same, b] = await Promise.all([
+      workspace.openView('group-a', 1), workspace.openView('group-a', 1), workspace.openView('group-b', 1),
+    ]);
+    expect(a).toEqual(same);
+    const status = await workspace.status();
+    expect(status.backend).toBe('winfsp');
+    expect(a.rootIdentity).not.toBe(b.rootIdentity);
+    expect(status.views['group-a'].rootIdentity).toBe(a.rootIdentity);
+    expect(readdirSync(status.mountRoot)).toEqual([]);
+    expect(existsSync(a.cwd)).toBe(true);
+    expect(existsSync(b.cwd)).toBe(true);
+    const ripgrep = Bun.which('rg');
+    if (ripgrep) {
+      const scan = Bun.spawnSync([ripgrep, '--hidden', '--no-ignore', 'needle-7397', '..'], { cwd: a.cwd, windowsHide: true });
+      expect(scan.exitCode).toBe(1);
+      expect(scan.stdout.toString()).toBe('');
+      expect(scan.stderr.toString()).toBe('');
+    }
+    await expectRefusal(workspace.openView('group-a', 2), 'STALE_GENERATION');
+    await expectRefusal(mountWorkspace(baseline, 2), 'WORKSPACE_ALREADY_MOUNTED');
+    expect(await Promise.all([childRead(a.cwd, 'shared.txt'), childRead(same.cwd, 'shared.txt')])).toEqual(['original', 'original']);
+    const search = await grep({ path: a.cwd, pattern: 'needle-7397', gitignore: false, hidden: true, followLinks: false });
+    expect(search.matches).toHaveLength(4);
+    expect(readdirSync(a.cwd).sort()).toEqual(['cold', 'hot', 'mapped.bin', 'nested', 'replace.txt', 'shared.txt']);
+
+    readFileSync(join(a.cwd, 'hot/input.txt'));
+    writeFileSync(join(a.cwd, 'nested/changed/input.txt'), 'group A');
+    mkdirSync(join(a.cwd, 'nested/new'));
+    writeFileSync(join(a.cwd, 'nested/new/file.txt'), 'new group A');
+    for (const from of ['cold', 'hot', 'nested/changed', 'nested/new']) {
+      renameSync(join(a.cwd, from), join(a.cwd, `${from}-moved`));
+      expect(existsSync(join(a.cwd, from))).toBe(false);
+    }
+    expect(await childRead(a.cwd, 'nested/changed-moved/input.txt')).toBe('group A');
+    expect(await childRead(b.cwd, 'nested/changed/input.txt')).toBe('baseline nested/changed needle-7397\n');
+    expect(readFileSync(join(a.cwd, 'nested/new-moved/file.txt'), 'utf8')).toBe('new group A');
+    expect(readFileSync(join(a.cwd, 'cold-moved/input.txt'), 'utf8')).toBe('baseline cold needle-7397\n');
+    expect(() => renameSync(join(a.cwd, 'nested'), join(a.cwd, 'nested/inside'))).toThrow();
+    expect(() => renameSync(join(a.cwd, 'shared.txt'), join(b.cwd, 'outside.txt'))).toThrow();
+    expect(existsSync(join(b.cwd, 'outside.txt'))).toBe(false);
+
+    const [baselineFile, alias, absent] = await workspace.inspect('group-a', ['shared.txt', 'SHARED.txt', 'no-file']);
+    expect(alias).toEqual(baselineFile);
+    expect(absent).toBeNull();
+    expect(baselineFile).toMatchObject({ size: 8, mode: 0o100644, revision: '0', basename: 'shared.txt' });
+    renameSync(join(a.cwd, 'shared.txt'), join(a.cwd, 'SHARED.TXT'));
+    const [recased] = await workspace.inspect('group-a', ['ShArEd.TxT']);
+    expect(recased).toMatchObject({ fileId: baselineFile!.fileId, basename: 'SHARED.TXT' });
+    expect(BigInt(recased!.revision)).toBeGreaterThan(BigInt(baselineFile!.revision));
+    const old = openSync(join(a.cwd, 'shared.txt'), 'r');
+    try {
+      renameSync(join(a.cwd, 'shared.txt'), join(a.cwd, 'replace.txt'));
+      writeFileSync(join(a.cwd, 'shared.txt'), 'new file identity');
+      expect(readFileSync(old, 'utf8')).toBe('original');
+      expect(readFileSync(join(a.cwd, 'replace.txt'), 'utf8')).toBe('original');
+      expect(readFileSync(join(b.cwd, 'replace.txt'), 'utf8')).toBe('old destination');
+    } finally { closeSync(old); }
+    const [recreated, renamed] = await workspace.inspect('group-a', ['shared.txt', 'replace.txt']);
+    expect(recreated?.fileId).not.toBe(baselineFile?.fileId);
+    expect(renamed?.fileId).toBe(baselineFile?.fileId);
+    expect(BigInt(renamed!.revision)).toBeGreaterThan(BigInt(baselineFile!.revision));
+    expect((await workspace.inspect('group-b', ['shared.txt']))[0]).toEqual(baselineFile);
+    await expectRefusal(workspace.inspect('group-a', ['../private.txt']), 'INVALID_PATH');
+
+    unlinkSync(join(a.cwd, 'replace.txt'));
+    expect(existsSync(join(a.cwd, 'replace.txt'))).toBe(false);
+    expect(existsSync(join(b.cwd, 'replace.txt'))).toBe(true);
+    const transient = join(a.cwd, 'transient.txt');
+    writeFileSync(transient, 'temporary overlay');
+    unlinkSync(transient);
+    const mapped = join(a.cwd, 'mapped.bin');
+    writeFileSync(mapped, Buffer.alloc(4096, 0x7a));
+    writeFileSync(mapped, Buffer.alloc(4096, 0x61));
+    const checkpoint = await workspace.checkpoint('group-a');
+    expect(checkpoint.changes.some(entry => entry.path === 'mapped.bin' || entry.path === 'transient.txt')).toBe(false);
+    for (const path of ['mapped.bin', 'transient.txt']) {
+      expect(checkpoint.revisions.find(revision => revision.path === path)?.revision).toMatch(/^[1-9]\d*$/);
+    }
+    expect(checkpoint.changes.find(entry => entry.path === 'replace.txt')).toMatchObject({ mode: 0, object: null });
+    const snapshot = await workspace.snapshot('candidate-a', checkpoint.changes);
+    expect(await workspace.snapshot('candidate-a', checkpoint.changes)).toBe(snapshot);
+    await expectRefusal(workspace.snapshot('candidate-a', []), 'SNAPSHOT_ID_REUSED');
+    expect(readFileSync(join(snapshot, 'shared.txt'), 'utf8')).toBe('new file identity');
+    expect(() => writeFileSync(join(snapshot, 'shared.txt'), 'forbidden')).toThrow();
+    expect(() => mkdirSync(join(snapshot, 'forbidden'))).toThrow();
+    await workspace.close();
+    expect(existsSync(status.mountRoot)).toBe(false);
+    const recovered = await mountWorkspace(baseline, 2);
+    try {
+      const resumed = await recovered.openView('group-a', 2, checkpoint.id);
+      expect(resumed.rootIdentity).not.toBe(a.rootIdentity);
+      expect(resumed.cwd).not.toBe(a.cwd);
+      expect(() => writeFileSync(join(a.cwd, 'shared.txt'), 'stale write')).toThrow();
+      expect(await childRead(resumed.cwd, 'shared.txt')).toBe('new file identity');
+    } finally { await recovered.close(); }
+  });
+}, 20_000);
+
+live('honors native exclusive shares and refuses checkpoint or unmount while retained mappings can write', async () => {
+  await withWorkspace(async workspace => {
+    const a = await workspace.openView('group-a', 1);
+    const b = await workspace.openView('group-b', 1);
+    const releaseExclusive = await holdingFile(a.cwd, 'shared.txt', false);
+    try {
+      expect(() => readFileSync(join(a.cwd, 'shared.txt'))).toThrow();
+      expect(() => unlinkSync(join(a.cwd, 'shared.txt'))).toThrow();
+      expect(await childRead(b.cwd, 'shared.txt')).toBe('original');
+      await expectRefusal(workspace.close(), 'VIEWS_BUSY');
+    } finally { await releaseExclusive(); }
+
+    const [baselineFile] = await workspace.inspect('group-a', ['mapped.bin']);
+    const releaseMapping = await holdingFile(a.cwd, 'mapped.bin', true);
+    try {
+      expect((await workspace.inspect('group-a', ['mapped.bin']))[0]).toEqual(baselineFile);
+      await expectRefusal(workspace.checkpoint('group-a'), 'WRITERS_PENDING');
+      await expectRefusal(workspace.close(), 'VIEWS_BUSY');
+    } finally { await releaseMapping(); }
+    expect(readFileSync(join(a.cwd, 'mapped.bin'))[7]).toBe(0x5a);
+    expect(readFileSync(join(b.cwd, 'mapped.bin'))[7]).toBe(0x61);
+    const [updatedFile] = await workspace.inspect('group-a', ['mapped.bin']);
+    expect(updatedFile?.fileId).toBe(baselineFile?.fileId);
+    expect(BigInt(updatedFile!.revision)).toBeGreaterThan(BigInt(baselineFile!.revision));
+    const checkpoint = await workspace.checkpoint('group-a');
+    expect(checkpoint.changes).toEqual([{
+      path: 'mapped.bin', size: 4096, mode: 0o100644, object: expect.stringMatching(/^[a-f\d]{64}$/),
+      fileId: expect.stringMatching(/^[1-9]\d*$/), revision: expect.stringMatching(/^[1-9]\d*$/),
+      baseFileId: expect.stringMatching(/^[1-9]\d*$/),
+    }]);
+  });
+}, 20_000);
+
+live('records an immutable read failure against only the affected branch and rejects later proof', async () => {
+  await withWorkspace(async (workspace, baseline) => {
+    const a = await workspace.openView('group-a', 1);
+    const b = await workspace.openView('group-b', 1);
+    const [before] = await workspace.inspect('group-a', ['shared.txt']);
+    const source = baseline.entries.find(entry => entry.path === 'shared.txt')!;
+    unlinkSync(join(baseline.root, '.omp', 'conductor', 'objects', source.object!));
+
+    const incomplete = await grep({ path: a.cwd, pattern: 'needle-7397|original', gitignore: false, hidden: true, followLinks: false });
+    expect(incomplete.matches).toHaveLength(4);
+    expect(incomplete.matches.some(match => match.path === 'shared.txt')).toBe(false);
+    const status = await workspace.status();
+    const fault = status.views['group-a'].ioFault;
+    expect(fault).toMatchObject({ operation: 'read', fileId: before!.fileId, offset: '0' });
+    expect(fault!.seq).toBeGreaterThan(0);
+    expect(fault!.length).toBeGreaterThan(0);
+    expect(status.views['group-b'].ioFault).toBeUndefined();
+    await expectRefusal(workspace.inspect('group-a', ['hot/input.txt']), 'WORKSPACE_IO_FAULT');
+    await expectRefusal(workspace.checkpoint('group-a'), 'WORKSPACE_IO_FAULT');
+    expect(await childRead(b.cwd, 'hot/input.txt')).toContain('needle-7397');
+  });
+}, 20_000);
+
+live('rejects a stale Win32 delete disposition and preserves legacy delete through another handle cleanup', async () => {
+  await withWorkspace(async workspace => {
+    const a = await workspace.openView('group-a', 1);
+    const b = await workspace.openView('group-b', 1);
+    const file = join(a.cwd, 'shared.txt');
+    const kernel = dlopen('kernel32.dll', {
+      CreateFileW: { args: ['ptr', 'u32', 'u32', 'ptr', 'u32', 'u32', 'ptr'], returns: 'u64' },
+      SetFileInformationByHandle: { args: ['u64', 'u32', 'ptr', 'u32'], returns: 'bool' },
+      WriteFile: { args: ['u64', 'ptr', 'u32', 'ptr', 'ptr'], returns: 'bool' },
+      FlushFileBuffers: { args: ['u64'], returns: 'bool' },
+      CloseHandle: { args: ['u64'], returns: 'bool' },
+    });
+    const openForDelete = (path: string, deleteOnClose = false) => {
+      const handle = kernel.symbols.CreateFileW(ptr(Buffer.from(`${path}\0`, 'utf16le')), deleteOnClose ? 0x40010000 : 0x10000,
+        7, null, 3, deleteOnClose ? 0x04000000 : 0, null);
+      if (handle === 0xffffffffffffffffn) throw new Error('CreateFileW could not acquire the shared DELETE handle.');
+      return handle;
+    };
+    const disposition = (handle: bigint, remove: boolean) =>
+      kernel.symbols.SetFileInformationByHandle(handle, 4, ptr(Buffer.from([Number(remove), 0, 0, 0])), 4);
+    try {
+      const stale = openForDelete(file);
+      try {
+        writeFileSync(file, 'new revision');
+        expect(disposition(stale, true)).toBe(false);
+      } finally { kernel.symbols.CloseHandle(stale); }
+      expect(readFileSync(file, 'utf8')).toBe('new revision');
+
+      const cancel = openForDelete(file);
+      try {
+        expect(disposition(cancel, true)).toBe(true);
+        expect(disposition(cancel, false)).toBe(true);
+      } finally { kernel.symbols.CloseHandle(cancel); }
+      expect(readFileSync(file, 'utf8')).toBe('new revision');
+
+      const reader = openSync(file, 'r');
+      try {
+        const accepted = openForDelete(file);
+        try { expect(disposition(accepted, true)).toBe(true); }
+        finally { kernel.symbols.CloseHandle(accepted); }
+        expect(readFileSync(reader, 'utf8')).toBe('new revision');
+      } finally { closeSync(reader); }
+      expect(existsSync(file)).toBe(false);
+
+      const onClose = join(a.cwd, 'replace.txt');
+      const temporary = openForDelete(onClose, true);
+      try {
+        const bytes = Buffer.from('temporary contents');
+        const written = Buffer.alloc(4);
+        expect(kernel.symbols.WriteFile(temporary, ptr(bytes), bytes.length, ptr(written), null)).toBe(true);
+        expect(written.readUInt32LE()).toBe(bytes.length);
+        expect(kernel.symbols.FlushFileBuffers(temporary)).toBe(true);
+      } finally { kernel.symbols.CloseHandle(temporary); }
+      expect(existsSync(onClose)).toBe(false);
+      const status = await workspace.status();
+      expect(status.views['group-a'].ioFault).toBeUndefined();
+      expect(await childRead(b.cwd, 'shared.txt')).toBe('original');
+    } finally { kernel.close(); }
+  });
+}, 20_000);
+
+live('rejects an incompatible control header before touching a project', async () => {
+  const exe = join(import.meta.dir, '..', 'native', 'workspace', 'build', 'omp-workspace.exe');
+  const input = Buffer.alloc(21);
+  input.writeUInt32LE(17, 0);
+  input.writeUInt32LE(0xffffffff, 4);
+  input.writeUInt32LE(1, 8);
+  input.writeBigUInt64LE(1n, 12);
+  input.writeUInt8(1, 20);
+  const child = Bun.spawn([exe], { stdin: input, stdout: 'pipe', stderr: 'pipe', windowsHide: true });
+  const [exit, frame] = await Promise.all([child.exited, new Response(child.stdout).arrayBuffer()]);
+  expect(exit).toBe(2);
+  const reply = Buffer.from(frame);
+  expect(reply.readUInt8(20)).toBe(1);
+  expect(reply.toString('utf8', 25, 25 + reply.readUInt32LE(21))).toBe('WORKSPACE_PROTOCOL');
+});
+
+live('does not reuse cached control success after the owning WinFsp provider dies', async () => {
+  const baseline = fixture();
+  try {
+    const workspace = await mountWorkspace(baseline, 1);
+    const view = await workspace.openView('group-a', 1);
+    const status = await workspace.status();
+    expect(await childRead(view.cwd, 'shared.txt')).toBe('original');
+    process.kill(status.pid);
+    await expectRefusal(workspace.status(), 'PROVIDER_LOST');
+    await expectRefusal(workspace.openView('group-a', 1), 'PROVIDER_LOST');
+    expect(existsSync(status.mountRoot)).toBe(false);
+  } finally { rmSync(baseline.root, { recursive: true, force: true }); }
+});

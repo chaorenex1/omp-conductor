@@ -1,0 +1,171 @@
+import { createHash } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import { lstatSync, readFileSync, realpathSync, type BigIntStats } from 'node:fs';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+
+const utf8 = new TextDecoder('utf8', { fatal: true, ignoreBOM: true });
+export const decode = (bytes: Buffer) => utf8.decode(bytes);
+export const digest = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex');
+export const nul = (paths: string[]) => paths.length ? `${paths.join('\0')}\0` : '';
+export const records = (bytes: Buffer) => bytes.length ? decode(bytes).slice(0, -1).split('\0') : [];
+export const fold = (path: string) => process.platform === 'win32' ? path.toLowerCase() : path;
+export const order = (a: { path: string }, b: { path: string }) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
+export const relativePosix = (root: string, path: string) => relative(root, path).split(sep).join('/');
+export const controlPath = (root: string) => join(root, '.omp', 'conductor');
+
+export function stat(path: string) {
+  try { return lstatSync(path, { bigint: true }); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+}
+
+export function identity(info: BigIntStats) {
+  return `${info.dev}:${info.ino}:${info.birthtimeNs}`;
+}
+
+export function directoryIdentity(path: string) {
+  const info = stat(path);
+  if (!info?.isDirectory() || info.ino === 0n) throw new Error(`Cannot establish directory identity: ${path}`);
+  return identity(info);
+}
+
+export function optionalFile(path: string) {
+  const info = stat(path);
+  if (!info) return;
+  if (!info.isFile()) throw new Error(`Not a regular file: ${path}`);
+  return readFileSync(path);
+}
+
+export function gitEnv(index?: string) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^GIT_/i.test(name)));
+  return { ...env, ...(index ? { GIT_INDEX_FILE: index } : {}), GIT_NO_LAZY_FETCH: '1', GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' };
+}
+
+export function git(cwd: string, args: string[], options: { dir?: string; index?: string; input?: string | Buffer; literal?: boolean } = {}) {
+  const result = spawnSync('git', [
+    '--no-optional-locks', '--no-replace-objects', ...(options.literal ? ['--literal-pathspecs'] : []), '-c', 'user.useConfigOnly=true',
+    ...(options.dir ? [`--git-dir=${options.dir}`, `--work-tree=${cwd}`] : []), ...args,
+  ], {
+    cwd, env: gitEnv(options.index), input: options.input,
+    windowsHide: true, maxBuffer: 96 * 1024 * 1024,
+  });
+  if (result.error) throw new Error(`Cannot run Git (${args[0]}): ${result.error.message}`);
+  const out = result.stdout;
+  const detail = result.stderr.toString().trim();
+  return { code: result.status, detail, out, check() {
+    if (result.status !== 0) throw new Error(`Git ${args[0]} failed (${result.status ?? result.signal}): ${detail || 'no diagnostic'}`);
+    return out;
+  }, text() { return decode(this.check()).trimEnd(); } };
+}
+
+export type GitRepository = {
+  worktree: string;
+  gitDir: string;
+  commonDir: string;
+  scope: string;
+  objectFormat: 'sha1' | 'sha256';
+  worktreeIdentity: string;
+  gitIdentity: string;
+  commonIdentity: string;
+  indexPath: string;
+};
+
+export type RepositoryState = {
+  kind: 'existing' | 'unborn' | 'unmanaged';
+  root: string;
+  rootIdentity: string;
+  targetRef: string;
+  head: string | null;
+  repository?: GitRepository;
+};
+
+export function inspectRepository(path: string): RepositoryState {
+  const root = realpathSync(path);
+  const rootIdentity = directoryIdentity(root);
+  const probe = git(root, ['rev-parse', '--absolute-git-dir']);
+  if (probe.code !== 0) {
+    if (probe.code !== 128 || !/^fatal: not a git repository \(or any of the parent directories\): \.git\s*$/.test(probe.detail)) probe.check();
+    // Git can silently climb past an invalid .git, including one in an ancestor.
+    for (let dir = root;; dir = dirname(dir)) {
+      if (stat(join(dir, '.git')) || (stat(join(dir, 'HEAD')) && stat(join(dir, 'objects')) && stat(join(dir, 'refs')))) {
+        throw new Error(`Unrecognized or damaged Git repository at ${dir}; will not initialize`);
+      }
+      if (dirname(dir) === dir) break;
+    }
+    const config = git(root, ['config', '--get', 'init.defaultBranch']);
+    const targetRef = `refs/heads/${config.code === 1 ? 'master' : config.text()}`;
+    git(root, ['check-ref-format', targetRef]).check();
+    return { kind: 'unmanaged', root, rootIdentity, head: null, targetRef };
+  }
+  if (git(root, ['rev-parse', '--is-inside-work-tree']).text() !== 'true') throw new Error('A non-bare Git working tree is required');
+  const worktree = realpathSync(git(root, ['rev-parse', '--show-toplevel']).text());
+  const scope = relativePosix(worktree, root);
+  if (scope === '..' || scope.startsWith('../') || isAbsolute(scope)) throw new Error('The project is outside the Git working tree');
+  for (let dir = root; fold(dir) !== fold(worktree); dir = dirname(dir)) {
+    if (stat(join(dir, '.git'))) throw new Error(`Invalid nested Git metadata at ${dir}`);
+  }
+  const gitDir = realpathSync(probe.text());
+  const commonDir = realpathSync(git(root, ['rev-parse', '--path-format=absolute', '--git-common-dir']).text());
+  const objectFormat = git(root, ['rev-parse', '--show-object-format']).text();
+  if (objectFormat !== 'sha1' && objectFormat !== 'sha256') throw new Error(`Unsupported Git object format: ${objectFormat}`);
+  const indexPath = resolve(git(root, ['rev-parse', '--path-format=absolute', '--git-path', 'index']).text());
+  const repository: GitRepository = { worktree, scope, gitDir, commonDir, objectFormat, indexPath,
+    worktreeIdentity: directoryIdentity(worktree), gitIdentity: directoryIdentity(gitDir), commonIdentity: directoryIdentity(commonDir) };
+  const symbol = git(root, ['symbolic-ref', '--quiet', 'HEAD']);
+  if (symbol.code === 1) throw new Error('Git HEAD is detached; select the authorized local branch');
+  const targetRef = symbol.text();
+  const headSymbol = git(root, ['symbolic-ref', '--quiet', '--no-recurse', 'HEAD']).text();
+  if (!targetRef.startsWith('refs/heads/') || targetRef !== headSymbol) throw new Error('Git HEAD does not directly name a local branch');
+  const state = { root, rootIdentity, targetRef, repository };
+  for (const name of ['MERGE_HEAD', 'AUTO_MERGE', 'REBASE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-apply', 'rebase-merge', 'sequencer', 'BISECT_START']) {
+    if (stat(join(gitDir, name))) throw new Error(`Git operation in progress (${name}); resolve it before preparing a baseline`);
+  }
+  if (git(worktree, ['ls-files', '--unmerged', '-z']).check().length) throw new Error('Git index contains unresolved conflicts');
+  const ref = git(root, ['show-ref', '--exists', targetRef]);
+  if (ref.code === 2) {
+    if (scope || git(root, ['for-each-ref', '--count=1', '--format=%(refname)']).check().length ||
+      stat(join(gitDir, 'logs', 'HEAD'))?.size) {
+      throw new Error('Unborn HEAD in a subproject or repository with existing history; will not create a root commit');
+    }
+    return { ...state, kind: 'unborn', head: null };
+  }
+  ref.check();
+  const head = git(root, ['rev-parse', '--verify', 'HEAD^{commit}']).text();
+  if (head !== git(root, ['rev-parse', '--verify', targetRef]).text()) throw new Error('Git HEAD does not directly reference a commit');
+  return { ...state, kind: 'existing', head };
+}
+
+export function projectPath(scope: string, path: string) {
+  if (!scope) return path;
+  return fold(path).startsWith(`${fold(scope)}/`) ? path.slice(scope.length + 1) : undefined;
+}
+
+export function checkPath(path: string) {
+  if (path.split('/').some(part => !part || part === '.' || part === '..' || /^\.git$/i.test(part) ||
+    /[\\<>:"|?*\x00-\x1f]|[. ]$/.test(part) ||
+    /^(?:con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(part))) {
+    throw new Error(`Unsupported portable workspace path: ${JSON.stringify(path)}`);
+  }
+}
+
+export const isControl = (path: string) => /^\.omp\/conductor(?:\/|$)/i.test(path);
+
+export type GitEntry = { path: string; oid: string; mode: number; flag?: string; stage?: number };
+
+export function indexEntries(cwd: string, scope: string, index?: string): GitEntry[] {
+  const entries = records(git(cwd, ['ls-files', '-v', '--stage', '-z'], { index }).check());
+  return entries.flatMap(line => {
+    const tab = line.indexOf('\t');
+    const [flag, mode, oid, stage] = line.slice(0, tab).split(' ');
+    const path = projectPath(scope, line.slice(tab + 1));
+    return path === undefined || isControl(path) ? [] : [{ path, oid, mode: parseInt(mode, 8), flag, stage: Number(stage) }];
+  }).sort(order);
+}
+
+export function headEntries(repository: GitRepository, tree: string): GitEntry[] {
+  return records(git(repository.worktree, ['ls-tree', '-r', '-z', tree]).check()).flatMap(line => {
+    const tab = line.indexOf('\t');
+    const [mode, , oid] = line.slice(0, tab).split(' ');
+    const path = projectPath(repository.scope, line.slice(tab + 1));
+    return path === undefined || isControl(path) ? [] : [{ path, oid, mode: parseInt(mode, 8) }];
+  }).sort(order);
+}

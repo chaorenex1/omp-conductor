@@ -1,0 +1,482 @@
+import { afterEach, expect, test } from 'bun:test';
+import { Database } from 'bun:sqlite';
+import type { ExtensionAPI, ExtensionContext, ToolDefinition } from '@oh-my-pi/pi-coding-agent';
+import * as zod from '@oh-my-pi/omptype/zod';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { prepareBaseline } from '../src/baseline.ts';
+import { directoryIdentity } from '../src/baseline-git.ts';
+import type { Board, Spec } from '../src/model.ts';
+import {
+  assertPlanFinishable, bindAttempt, cancelPlanTicket, closeAttempt, createPlanGroup, createPlanTicket,
+  pausePlanGroup, planCoverage, planWaits, readyPlan, recordPlanArtifact, requireActiveAttempt, reservePlan, reviseGoalPlan,
+  revisePlanGroup, revisePlanTicket, startAttempt,
+} from '../src/plan.ts';
+import { registerPlanTools } from '../src/plan-tools.ts';
+import { registerHandoff, SharedExpert } from '../src/shared-expert.ts';
+import { openWorkspaceStore } from '../src/workspace-store.ts';
+import type { Workspace } from '../src/workspace.ts';
+
+const roles = { builder: 'Host builder' };
+const lead = 'coordinator-session';
+const head = 'a'.repeat(64);
+const roots: string[] = [];
+const closers: (() => void)[] = [];
+afterEach(() => {
+  for (const close of closers.splice(0)) close();
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+function fixture(mode: 'local' | 'isolated' = 'isolated') {
+  const board: Board = { goal: 'Ship pagination', paused: false, closed: false, tickets: [], decisions: [],
+    workspace: { goalId: 'pagination', root: 'project', rootIdentity: 'device:inode', mode, protocol: 1, runEpoch: 1, goalRev: 0,
+      coordinator: { session: lead, pid: process.pid }, baselineId: head, head } };
+  const db = new Database(':memory:');
+  closers.push(() => db.close());
+  db.exec('CREATE TABLE member_counts (base TEXT PRIMARY KEY COLLATE NOCASE, count INTEGER NOT NULL)');
+  return { board, reserve: (...ids: string[]) => db.transaction(() => reservePlan(board, db, ids, lead, roles, 'Main.Task-Coordinate')).immediate(), db };
+}
+function spec(group = 'backend', patch: Partial<Spec> = {}): Spec {
+  return { group, title: 'Implement pagination', taskSummary: 'ImplementPage', reviewSummary: 'ReviewPage',
+    brief: 'Work on the declared duty and report exact evidence.', role: 'builder', reviewer: '', access: 'produce',
+    criteria: ['Two pages have no duplicate records.'], resources: ['src/page.ts'], depends: [], ...patch };
+}
+const inspect: Partial<Spec> = { access: 'inspect', resources: [], taskSummary: 'InspectPage' };
+
+for (const mode of ['local', 'isolated'] as const) test(`${mode}: empty groups pin the same published head without sharing identities or histories`, () => {
+  const { board, reserve } = fixture(mode);
+  const backend = createPlanGroup(board, 'backend', { purpose: 'Paging query' });
+  const frontend = createPlanGroup(board, 'frontend');
+  expect(backend).toMatchObject({ groupId: 'backend', head, source: { branch: 'main', head }, members: [] });
+  expect(frontend).toMatchObject({ groupId: 'frontend', head, members: [] });
+  const a = createPlanTicket(board, spec(), roles);
+  const b = createPlanTicket(board, spec('frontend'), roles);
+  const [first, other] = reserve(a.id, b.id);
+  expect(first!.group).toBe('backend');
+  expect(other!.group).toBe('frontend');
+  expect(first!.member).not.toBe(other!.member);
+  const active = bindAttempt(board, startAttempt(board, first!, 'backend-view', 'backend-root'), 'backend-session');
+  expect(() => revisePlanTicket(board, a.id, a.version, spec('frontend'), roles)).toThrow(/active authority/);
+  closeAttempt(board, active, 'blocked', 'Need query decision');
+  revisePlanGroup(board, 'backend', backend.planRev, { purpose: 'Paging and compatibility' }, 'paging');
+  expect(backend).toMatchObject({ groupId: 'backend', name: 'paging', head, members: [{ member: first!.member, leftSeq: expect.any(Number) }] });
+  expect(() => revisePlanTicket(board, a.id, a.version, spec('frontend'), roles)).toThrow(/cannot move groups/);
+  const successor = createPlanTicket(board, spec('frontend', { successorOf: a.id, taskSummary: 'ContinuePage' }), roles);
+  const [replacement] = reserve(successor.id);
+  expect(backend.members[0]).toMatchObject({ attemptId: first!.attemptId, successors: [{ ticketId: successor.id, member: replacement!.member }] });
+  expect(frontend.members.map(m => m.member)).toEqual([other!.member, replacement!.member]);
+});
+
+test('a dispatch batch is all-or-nothing; each reservation binds once to its own verified generation and parent', () => {
+  const { board, db, reserve } = fixture();
+  createPlanGroup(board, 'backend');
+  const a = createPlanTicket(board, spec(), roles);
+  const b = createPlanTicket(board, spec('backend', { depends: [a.id], taskSummary: 'Consumer' }), roles);
+  expect(() => reserve(a.id, b.id)).toThrow(/blocked/);
+  expect(a.active).toBeUndefined();
+  expect(() => reservePlan(board, db, [a.id], 'not-coordinator', roles)).toThrow(/current coordinator/);
+  const [reservation] = reserve(a.id);
+  expect(reservation!.member).toBe('Main.Task-Coordinate.Builder-ImplementPage');
+  expect(() => reserve(a.id)).toThrow(/not dispatchable/);
+  expect(() => startAttempt(board, { ...reservation!, parentSid: 'wrong-parent' }, 'view', 'root')).toThrow(/stale/);
+  const starting = startAttempt(board, reservation!, 'view', 'root');
+  expect(() => startAttempt(board, reservation!, 'view', 'root')).toThrow(/unused, unexpired reservation/);
+  expect(() => bindAttempt(board, { ...starting, rootIdentity: 'other-root' }, 'session')).toThrow(/not claimable/);
+  const bound = bindAttempt(board, starting, 'session');
+  expect(() => bindAttempt(board, starting, 'imposter')).toThrow(/not claimable/);
+  expect(() => requireActiveAttempt(board, bound, 'another-session', true)).toThrow(/bound session/);
+  closeAttempt(board, bound, 'submit', 'Pagination patch shaped', ['query-check.txt']);
+  expect(readyPlan(board, roles).map(t => t.id)).toContain(b.id);
+  expect(() => requireActiveAttempt(board, bound, 'session', true)).toThrow(/stale/);
+  const [child] = reserve(b.id);
+  expect(() => startAttempt(board, child!, 'second-view', 'wrong-root')).toThrow(/different workspace root/);
+  const childStarting = startAttempt(board, child!, 'view', 'root');
+  expect(() => bindAttempt(board, childStarting, 'session')).toThrow(/not claimable/);
+});
+
+test('explicit milestone dependencies wait for acceptance; legacy depends can use a same-group submission', () => {
+  const { board, reserve } = fixture();
+  createPlanGroup(board, 'backend');
+  const evidence = createPlanTicket(board, spec('backend', inspect), roles);
+  const upstream = createPlanTicket(board, spec('backend', { ...inspect, edges: [{ kind: 'accept', ticketId: evidence.id }] }), roles);
+  const downstream = createPlanTicket(board, spec('backend', { ...inspect, edges: [{ kind: 'accept', ticketId: upstream.id }] }), roles);
+  const explicitStart = createPlanTicket(board, spec('backend', { ...inspect, edges: [{ kind: 'start', ticketId: upstream.id }] }), roles);
+  const legacy = createPlanTicket(board, spec('backend', { ...inspect, depends: [upstream.id] }), roles);
+  const submit = (id: string) => {
+    const [attempt] = reserve(id);
+    const active = bindAttempt(board, startAttempt(board, attempt!, 'backend-view', 'backend-root'), `session-${id}`);
+    return closeAttempt(board, active, 'submit', 'Inspection completed.', ['inspection.txt']);
+  };
+  expect(submit(upstream.id).status).toBe('submitted');
+  expect(submit(downstream.id).status).toBe('submitted');
+  const ready = readyPlan(board, roles).map(t => t.id);
+  expect(ready).toContain(legacy.id);
+  expect(ready).not.toContain(explicitStart.id);
+  submit(evidence.id);
+  expect(upstream.status).toBe('done');
+  expect(downstream.status).toBe('done');
+  expect(readyPlan(board, roles).map(t => t.id)).toContain(explicitStart.id);
+});
+
+test('cancelling a named-output integrator cannot strand live collaborators', () => {
+  const { board } = fixture();
+  createPlanGroup(board, 'backend');
+  const outputs = [{ name: 'contract', paths: ['src/page.ts'] }];
+  const integrator = createPlanTicket(board, spec('backend', { outputs }), roles);
+  const collaborator = createPlanTicket(board, spec('backend', { outputs, integrator: integrator.id }), roles);
+  expect(() => cancelPlanTicket(board, integrator.id, integrator.version, 'Remove the duty.')).toThrow(/integrator/i);
+  expect(integrator.status).toBe('ready');
+  cancelPlanTicket(board, collaborator.id, collaborator.version, 'Remove the collaboration.');
+  expect(cancelPlanTicket(board, integrator.id, integrator.version, 'Remove the duty.').status).toBe('cancelled');
+});
+
+test('named-output collaborators must point directly at an actual integrator, regardless of ticket order', () => {
+  const { board } = fixture();
+  createPlanGroup(board, 'backend');
+  const outputs = [{ name: 'contract', paths: ['src/page.ts'] }];
+  const earlier = createPlanTicket(board, spec(), roles);
+  const integrator = createPlanTicket(board, spec('backend', { outputs }), roles);
+  const collaborator = revisePlanTicket(board, earlier.id, earlier.version, spec('backend', { outputs, integrator: integrator.id }), roles);
+  expect(() => revisePlanTicket(board, integrator.id, integrator.version, spec('backend', { outputs, integrator: collaborator.id }), roles)).toThrow(/integrator/i);
+  recordPlanArtifact(board, { ticketId: integrator.id, output: 'contract' },
+    { sourceHead: head, generation: 1, availableTo: ['backend'], state: 'available' });
+  expect(board.tickets.find(t => t.id === integrator.id)?.planArtifacts?.contract).toMatchObject({ state: 'available' });
+});
+
+test('a completed successor covers the revised condition without rewriting its predecessor evidence', () => {
+  const { board, reserve } = fixture();
+  const unchanged = { id: 'Layout', text: 'Keep the layout.' };
+  reviseGoalPlan(board, 0, { text: board.goal, conditions: [{ id: 'Compat', text: 'Recognize blank input.' }, unchanged] });
+  createPlanGroup(board, 'backend', { covers: ['Compat', 'Layout'] });
+  const prior = createPlanTicket(board, spec('backend', { ...inspect, covers: ['Compat', 'Layout'] }), roles);
+  const submit = (id: string) => {
+    const [attempt] = reserve(id);
+    const active = bindAttempt(board, startAttempt(board, attempt!, 'backend-view', 'backend-root'), `session-${id}`);
+    closeAttempt(board, active, 'submit', 'Verified inputs.', [`evidence-${id}.txt`]);
+  };
+  submit(prior.id);
+  reviseGoalPlan(board, 1, { text: board.goal, conditions: [{ id: 'Compat', text: 'Null input is now supported.' }, unchanged] });
+  expect(planCoverage(board)).toMatchObject([{ state: 'planned' }, { state: 'complete' }]);
+  const successor = createPlanTicket(board, spec('backend', { ...inspect, covers: ['Compat'], successorOf: prior.id }), roles);
+  submit(successor.id);
+  expect(planCoverage(board)).toMatchObject([
+    { state: 'complete', tickets: [{ id: prior.id, status: 'done', responsible: false }, { id: successor.id, status: 'done', responsible: true }] },
+    { state: 'complete', tickets: [{ id: prior.id, status: 'done', responsible: true }] },
+  ]);
+  expect(prior.history[0]).toMatchObject({ conditionRevisions: { Compat: 1, Layout: 1 } });
+  expect(successor.history[0]).toMatchObject({ conditionRevisions: { Compat: 2 } });
+});
+
+test('review and verification duties remain pending without a pinned candidate snapshot', () => {
+  const { board, reserve } = fixture();
+  createPlanGroup(board, 'backend');
+  const review = createPlanTicket(board, spec('backend', { ...inspect, phase: 'review' }), roles);
+  const verify = createPlanTicket(board, spec('backend', { ...inspect, phase: 'verify' }), roles);
+  const work = createPlanTicket(board, spec('backend', inspect), roles);
+  expect(readyPlan(board, roles).map(t => t.id)).toEqual([work.id]);
+  expect(planWaits(board, roles)).toMatchObject([
+    { id: review.id, blockers: [{ reason: expect.stringMatching(/snapshot/i) }] },
+    { id: verify.id, blockers: [{ reason: expect.stringMatching(/snapshot/i) }] },
+  ]);
+  expect(() => reserve(work.id, verify.id)).toThrow(/blocked/);
+  expect(readyPlan(board, roles).map(t => t.id)).toEqual([work.id]);
+});
+
+test('blocking milestone cycles reject the entire revision and observation cycles are schedulable', () => {
+  const { board } = fixture();
+  createPlanGroup(board, 'backend');
+  const first = createPlanTicket(board, spec(), roles);
+  const second = createPlanTicket(board, spec('backend', { edges: [{ kind: 'observe', ticketId: first.id }] }), roles);
+  const observed = revisePlanTicket(board, first.id, first.version, spec('backend', { edges: [{ kind: 'observe', ticketId: second.id }] }), roles);
+  expect(readyPlan(board, roles).map(t => t.id)).toEqual([first.id, second.id]);
+  const waiting = revisePlanTicket(board, second.id, second.version, spec('backend', { edges: [{ kind: 'start', ticketId: first.id }] }), roles);
+  expect(() => revisePlanTicket(board, first.id, observed.version, spec('backend', { edges: [{ kind: 'accept', ticketId: second.id }] }), roles))
+    .toThrow(/Strong milestone cycle:.*\[accept\].*\[start\]/);
+  expect(board.tickets[0]).toBe(observed);
+  expect(board.tickets[1]).toBe(waiting);
+  expect(planWaits(board, roles)).toMatchObject([{ id: second.id, chain: [{ blockedBy: first.id, owner: 'backend' }] }]);
+});
+
+test('same-path collaboration allows independent outputs, not multiple undeclared owners', () => {
+  const { board, reserve } = fixture();
+  createPlanGroup(board, 'backend');
+  const page = { name: 'page', paths: ['src/page.ts'] };
+  const a = createPlanTicket(board, spec('backend', { outputs: [page], sharedResources: ['port:8000'],
+    edges: [{ kind: 'exclusive', resource: 'port:8000' }] }), roles);
+  const b = createPlanTicket(board, spec('backend', { outputs: [{ name: 'compatibility', paths: ['src/page.ts'] }], sharedResources: ['port:8000'] }), roles);
+  expect(() => createPlanTicket(board, spec('backend', { outputs: [page] }), roles)).toThrow(/Duplicate output page/);
+  const shared = createPlanTicket(board, spec('backend', { outputs: [page], integrator: a.id }), roles);
+  expect(reserve(a.id, b.id, shared.id).map(r => r.id)).toEqual([a.id, b.id, shared.id]);
+  expect(() => createPlanTicket(board, spec('backend', { resources: ['src'], outputs: [{ name: 'x', paths: ['src2/page.ts'] }] }), roles))
+    .toThrow(/outside declared write resources/);
+  expect(() => createPlanTicket(board, spec('backend', { ...inspect, resources: ['src/page.ts'] }), roles)).toThrow(/Read-only/);
+  expect(() => createPlanTicket(board, spec('backend', { resources: ['.git/config'] }), roles)).toThrow(/Git metadata/);
+});
+
+test('required coverage survives cancellation and disputes do not block independent investigation', () => {
+  const { board, reserve } = fixture();
+  reviseGoalPlan(board, 0, { text: board.goal, conditions: [{ id: 'Legacy', text: 'Keep legacy clients.' },
+    { id: 'New', text: 'Accept new inputs.', disputed: true }] });
+  createPlanGroup(board, 'backend', { covers: ['Legacy', 'New'] });
+  const legacy = createPlanTicket(board, spec('backend', { covers: ['Legacy'] }), roles);
+  const newClient = createPlanTicket(board, spec('backend', { covers: ['New'] }), roles);
+  const investigation = createPlanTicket(board, spec('backend', { ...inspect, covers: ['New'], role: 'task', roleSource: 'temporary', roleLabel: 'Researcher' }), roles);
+  cancelPlanTicket(board, legacy.id, legacy.version, 'Replace the implementation.');
+  expect(planCoverage(board)).toMatchObject([{ id: 'Legacy', state: 'uncovered' }, { id: 'New', state: 'disputed' }]);
+  expect(() => assertPlanFinishable(board)).toThrow(/cannot be closed/);
+  expect(() => reserve(newClient.id)).toThrow(/blocked/);
+  const [reserved] = reserve(investigation.id);
+  expect(reserved).toMatchObject({ role: 'task', roleSource: 'temporary', roleLabel: 'Researcher' });
+  const bound = bindAttempt(board, startAttempt(board, reserved!, 'view', 'root'), 'inspect-session');
+  expect(() => requireActiveAttempt(board, bound, 'inspect-session', true)).toThrow(/read-only/);
+  closeAttempt(board, bound, 'submit', 'Observed legacy input handling.', ['request.log']);
+  expect(investigation.status).toBe('done');
+  expect(() => createPlanTicket(board, spec('backend', { role: 'not-a-host-agent' }), roles)).toThrow(/unavailable/);
+});
+
+test('cross-group start waits on observed artifact generation; acceptance waits on completion', () => {
+  const { board, reserve } = fixture();
+  const group = createPlanGroup(board, 'backend');
+  createPlanGroup(board, 'frontend');
+  const a = createPlanTicket(board, spec('backend', { outputs: [{ name: 'contract', paths: ['src/page.ts'], allowedGroups: ['frontend'] }] }), roles);
+  const b = createPlanTicket(board, spec('frontend', { ...inspect, edges: [
+    { kind: 'start', ticketId: a.id, output: 'contract' }, { kind: 'accept', ticketId: a.id },
+  ] }), roles);
+  const [producer] = reserve(a.id);
+  const running = bindAttempt(board, startAttempt(board, producer!, 'backend-view', 'back'), 'producer');
+  const artifact = { generation: 1, sourceHead: 'published-k1', state: 'available' as const, availableTo: ['backend'] };
+  recordPlanArtifact(board, { ticketId: a.id, output: 'contract' }, artifact);
+  expect(readyPlan(board, roles)).toEqual([]);
+  recordPlanArtifact(board, { ticketId: a.id, output: 'contract' }, { ...artifact, availableTo: ['backend', 'frontend'] });
+  pausePlanGroup(board, 'backend', group.planRev, true);
+  const [consumer] = reserve(b.id);
+  const inspecting = bindAttempt(board, startAttempt(board, consumer!, 'frontend-view', 'front'), 'consumer');
+  recordPlanArtifact(board, { ticketId: a.id, output: 'contract' }, { ...artifact, state: 'withdrawn' });
+  recordPlanArtifact(board, { ticketId: a.id, output: 'contract' }, { ...artifact, generation: 2, availableTo: ['backend', 'frontend'] });
+  expect(() => closeAttempt(board, inspecting, 'submit', 'Inspected K1.', ['k1'])).toThrow(/cannot execute/);
+  closeAttempt(board, inspecting, 'blocked', 'Input generation replaced');
+  pausePlanGroup(board, 'backend', group.planRev, false);
+  closeAttempt(board, running, 'submit', 'Produced contract.', ['k2']);
+  expect(a.status).toBe('submitted');
+});
+
+test('equal-priority groups round robin while pause invalidates only its unlaunched reservations', () => {
+  const { board, reserve } = fixture();
+  const alpha = createPlanGroup(board, 'alpha');
+  createPlanGroup(board, 'beta');
+  const a1 = createPlanTicket(board, spec('alpha'), roles);
+  const a2 = createPlanTicket(board, spec('alpha'), roles);
+  const b1 = createPlanTicket(board, spec('beta'), roles);
+  expect(readyPlan(board, roles).map(t => t.id)).toEqual([a1.id, b1.id, a2.id]);
+  const [original] = reserve(a1.id);
+  expect(readyPlan(board, roles, 1).map(t => t.id)).toEqual([b1.id]);
+  pausePlanGroup(board, 'alpha', alpha.planRev, true);
+  expect(a1.active).toBeUndefined();
+  expect(readyPlan(board, roles).map(t => t.id)).toEqual([b1.id]);
+  expect(() => startAttempt(board, original!, 'view', 'root')).toThrow(/stale/);
+  pausePlanGroup(board, 'alpha', alpha.planRev, false);
+  const [retry] = reserve(a1.id);
+  expect(retry!.attemptId).not.toBe(original!.attemptId);
+  expect(retry!.authRev).toBe(original!.authRev + 1);
+});
+
+test('only an unlaunched reservation expires; unknown startup holds the duty until reconciled', () => {
+  const { board, reserve } = fixture();
+  createPlanGroup(board, 'backend');
+  const a = createPlanTicket(board, spec(), roles);
+  const [expired] = reserve(a.id);
+  a.active!.reservedUntil = Date.now() - 1;
+  expect(readyPlan(board, roles).map(t => t.id)).toEqual([a.id]);
+  expect(() => startAttempt(board, expired!, 'view', 'root')).toThrow(/unexpired/);
+  const [fresh] = reserve(a.id);
+  expect(a.history[0]).toMatchObject({ attemptId: expired!.attemptId, reason: 'Reservation expired before launch.' });
+  const starting = startAttempt(board, fresh!, 'view', 'root');
+  closeAttempt(board, starting, 'unknown');
+  a.active!.reservedUntil = Date.now() - 1;
+  expect(() => reserve(a.id)).toThrow(/unknown/);
+  expect(bindAttempt(board, starting, 'confirmed-session')).toMatchObject({ attemptId: fresh!.attemptId, sid: 'confirmed-session' });
+});
+
+function toolFixture() {
+  const root = mkdtempSync(join(tmpdir(), 'conductor-plan-'));
+  roots.push(root);
+  for (const args of [['init', '-q'], ['-c', 'user.name=Planning Test', '-c', 'user.email=plan@example.invalid', '-c', 'commit.gpgsign=false',
+    'commit', '-qm', 'Initial input', '--allow-empty']]) {
+    const result = Bun.spawnSync(['git', '-C', root, ...args]);
+    if (result.exitCode) throw new Error(result.stderr.toString());
+  }
+  const store = openWorkspaceStore(root, 'isolated');
+  closers.push(() => store.close());
+  store.start('Read one input');
+  const lease = store.claimCoordinator(lead);
+  store.setBaseline(prepareBaseline(root), lease);
+  type Tool = ToolDefinition<zod.ZodLikeSchema<unknown>>;
+  const tools = new Map<string, Tool>();
+  const pi = { zod, registerTool: (tool: Tool) => tools.set(tool.name, tool) } as unknown as ExtensionAPI;
+  registerPlanTools(pi, {
+    store: () => store, roles: () => roles, authorize: ctx => ({ actorSid: ctx.agent.id }),
+  });
+  async function execute(toolName: string, key: string, input: unknown, actorSid = lead) {
+    const tool = tools.get(toolName)!;
+    const ctx = { cwd: root, agent: { id: actorSid, name: 'task', kind: 'sub', depth: 1 } } as ExtensionContext;
+    return (await tool.execute(key, tool.parameters.parse(input), undefined, undefined, ctx)).details;
+  }
+  const diskIdentity = directoryIdentity(root);
+  let expert: SharedExpert;
+  registerHandoff(pi, () => expert);
+  async function handoff(id: string) {
+    const actorSid = `session-${id}`;
+    const attempt = store.mutate((board, db) => {
+      const [reserved] = reservePlan(board, db, [id], lead, roles);
+      return bindAttempt(board, startAttempt(board, reserved!, root, diskIdentity), actorSid);
+    }, lease);
+    const ctx = { cwd: root, agent: { id: attempt.member, name: attempt.role, kind: 'sub', depth: 2, parentId: 'coordinator' },
+      sessionManager: { getSessionId: () => actorSid }, getAsyncJobSnapshot: () => undefined } as unknown as ExtensionContext;
+    // Only provider health is substituted; the actual handoff, operation ledger, and control transaction run.
+    const provider = { status: async () => ({ backend: 'winfsp' as const, epoch: lease.runEpoch, instance: 'test-isolated',
+      pid: process.pid, mountRoot: root, rootIdentity: diskIdentity,
+      views: { [attempt.group]: { cwd: root, rootIdentity: diskIdentity, generation: attempt.generation!, seq: 0, writableHandles: 0 } } }) } satisfies Pick<Workspace, 'status'>;
+    expert = new SharedExpert(store, provider as Workspace, attempt, ctx, diskIdentity);
+    const tool = tools.get('handoff')!;
+    return (await tool.execute(`submit-${id}`, tool.parameters.parse({
+      outcome: 'submit', summary: 'Verified input.', evidence: [`inspection-${id}.txt`],
+    }), undefined, undefined, ctx)).details;
+  }
+  return { store, lease, execute, handoff };
+}
+
+test('registered handoff advances delayed acceptance transitively but does not promote stale submissions', async () => {
+  const { store, lease, execute, handoff } = toolFixture();
+  store.mutate(state => reviseGoalPlan(state, 0, { text: state.goal, conditions: [{ id: 'Compat', text: 'Accept lost input.' }] }), lease);
+  await execute('group', 'group', { action: 'create', name: 'backend', covers: ['Compat'] });
+  const create = (key: string, patch?: Partial<Spec>) =>
+    execute('ticket', key, { action: 'create', spec: spec('backend', { ...inspect, ...patch }) });
+  await create('downstream');
+  await create('middle');
+  await create('source');
+  await create('stale-acceptance', { covers: ['Compat'], edges: [{ kind: 'accept', ticketId: 'T3' }] });
+  await create('consumer', { edges: [{ kind: 'start', ticketId: 'T1' }] });
+  const revise = (id: string, provider: string) => execute('ticket', `patch-${id}`, {
+    action: 'revise', id, version: 1, spec: spec('backend', { ...inspect, edges: [{ kind: 'accept', ticketId: provider }] }),
+  });
+  await revise('T1', 'T2');
+  await revise('T2', 'T3');
+  for (const id of ['T1', 'T2', 'T4']) expect(await handoff(id)).toMatchObject({ state: 'succeeded' });
+  expect(await execute('board', 'pending', {})).toMatchObject({ ready: ['T3'] });
+  store.mutate(state => reviseGoalPlan(state, 1, { text: state.goal, conditions: [{ id: 'Compat', text: 'Accept null input.' }] }), lease);
+  expect(await handoff('T3')).toMatchObject({ state: 'succeeded' });
+  expect(await execute('board', 'after-source', {})).toMatchObject({
+    ready: ['T5'], blockers: [{ id: 'T4', blockers: [{ blockedBy: 'Compat' }] }], coverage: [{ id: 'Compat', state: 'planned' }],
+  });
+  expect(store.view().tickets.map(t => t.status)).toEqual(['done', 'done', 'done', 'submitted', 'ready']);
+  expect(store.view().tickets[3]!.history[0]).toMatchObject({ conditionRevisions: { Compat: 1 } });
+  await handoff('T5');
+  expect(() => assertPlanFinishable(store.view())).toThrow(/cannot be closed/);
+  expect(await create('current-compat', { covers: ['Compat'], successorOf: 'T4' })).toMatchObject({ id: 'T6' });
+  await handoff('T6');
+  assertPlanFinishable(store.view());
+  expect(store.view().tickets[3]!.status).toBe('submitted');
+});
+
+test('registered duties split a predecessor along disjoint conditions, not by erasing uncovered responsibilities', async () => {
+  const { store, lease, execute, handoff } = toolFixture();
+  const goal = (revision: number, compat: string, layout: string) => store.mutate(state =>
+    reviseGoalPlan(state, revision, { text: state.goal, conditions: [{ id: 'Compat', text: compat }, { id: 'Layout', text: layout }] }), lease);
+  goal(0, 'Accept blank inputs.', 'Keep the layout.');
+  await execute('group', 'group', { action: 'create', name: 'backend', covers: ['Compat', 'Layout'] });
+  const create = (key: string, covers: string[], successorOf?: string) =>
+    execute('ticket', key, { action: 'create', spec: spec('backend', { ...inspect, covers, successorOf }) });
+  expect(await create('original', ['Compat', 'Layout'])).toMatchObject({ id: 'T1' });
+  await handoff('T1');
+  goal(1, 'Accept null inputs.', 'Keep the layout.');
+  expect(await create('compat', ['Compat'], 'T1')).toMatchObject({ id: 'T2' });
+  await handoff('T2');
+  goal(2, 'Accept null inputs.', 'Keep the revised layout.');
+  expect(await create('duplicate', ['Compat', 'Layout'], 'T1')).toMatchObject({ state: 'blocked' });
+  expect(await execute('board', 'uncovered-layout', {})).toMatchObject({ coverage: [
+    { id: 'Compat', state: 'complete' }, { id: 'Layout', state: 'planned', tickets: [{ id: 'T1', responsible: true }] },
+  ] });
+  expect(await create('layout', ['Layout'], 'T1')).toMatchObject({ id: 'T3' });
+  await handoff('T3');
+  expect(await execute('board', 'split-covered', {})).toMatchObject({ coverage: [
+    { id: 'Compat', state: 'complete', tickets: [{ id: 'T1', responsible: false }, { id: 'T2', responsible: true }] },
+    { id: 'Layout', state: 'complete', tickets: [{ id: 'T1', responsible: false }, { id: 'T3', responsible: true }] },
+  ] });
+  const state = store.view();
+  expect(state.tickets[0]!.history[0]).toMatchObject({ conditionRevisions: { Compat: 1, Layout: 1 } });
+  expect(state.groups![0]!.members[0]).toMatchObject({ successors: [
+    { ticketId: 'T2', member: state.tickets[1]!.history[0]!.member },
+    { ticketId: 'T3', member: state.tickets[2]!.history[0]!.member },
+  ] });
+});
+
+test('planning tools show cross-group progress without exposing mounted paths', async () => {
+  const { store, lease, execute } = toolFixture();
+  await execute('group', 'own-group', { action: 'create', name: 'backend' });
+  await execute('group', 'other-group', { action: 'create', name: 'frontend' });
+  const otherView = 'hidden-frontend-mount';
+  store.mutate((board, db) => {
+    const self = createPlanTicket(board, spec('backend', inspect), roles);
+    const prior = createPlanTicket(board, spec('frontend', inspect), roles);
+    const current = createPlanTicket(board, spec('frontend', inspect), roles);
+    const [owner, old, active] = reservePlan(board, db, [self.id, prior.id, current.id], lead, roles);
+    bindAttempt(board, startAttempt(board, owner!, 'own-backend-mount', 'own-root'), 'backend-session');
+    const attempt = bindAttempt(board, startAttempt(board, old!, otherView, 'other-root'), 'frontend-prior');
+    closeAttempt(board, attempt, 'blocked', `Inspection could not read ${otherView}`);
+    bindAttempt(board, startAttempt(board, active!, otherView, 'other-root'), 'frontend-active');
+  }, lease);
+  const own = await execute('board', 'own-board', { groupId: 'backend' }, 'backend-session');
+  expect(own).toMatchObject({ groups: [{ cwd: 'own-backend-mount', active: [{ cwd: 'own-backend-mount' }] }] });
+  const coordinator = await execute('board', 'coordinator-board', { groupId: 'frontend' });
+  expect(coordinator).toMatchObject({ groups: [{ cwd: otherView, active: [{ cwd: otherView }] }],
+    tickets: [{ history: [{ cwd: otherView }] }, { active: { cwd: otherView } }] });
+  const crossBoard = await execute('board', 'cross-board', { groupId: 'frontend' }, 'backend-session');
+  expect(crossBoard).toMatchObject({ groups: [{ groupId: 'frontend', active: [{ id: 'T3' }] }],
+    tickets: [{ id: 'T2', status: 'blocked', history: [{ id: 'T2' }] }, { id: 'T3', active: { id: 'T3' } }] });
+  expect(JSON.stringify(crossBoard)).not.toContain(otherView);
+  const crossTodo = await execute('team_todo', 'cross-todo', { groupId: 'frontend' }, 'backend-session');
+  expect(crossTodo).toMatchObject({ groups: [{ groupId: 'frontend', active: [{ id: 'T3' }] }],
+    duties: [{ id: 'T2', status: 'blocked', history: [{ id: 'T2' }] }, { id: 'T3', active: { id: 'T3' } }] });
+  expect(JSON.stringify(crossTodo)).not.toContain(otherView);
+});
+
+test('registered planning tools enforce the coordinator lease, replay receipts, and do not publish session authorization', async () => {
+  const { store, lease, execute } = toolFixture();
+  await expect(execute('group', 'imposter', { action: 'create', name: 'backend' }, 'expert')).rejects.toThrow(/current coordinator/);
+  await execute('group', 'group-create', { action: 'create', name: 'backend' });
+  const input = { action: 'create', spec: { ...spec(), role: 'task', roleSource: 'temporary', roleLabel: 'Producer' } };
+  const created = await execute('ticket', 'ticket-create', input);
+  expect(await execute('ticket', 'ticket-create', input)).toEqual(created);
+  await expect(execute('ticket', 'ticket-create', { ...input, spec: { ...input.spec, title: 'Other request' } })).rejects.toThrow(/KEY_REUSED/);
+  expect(await execute('board', 'receipt-read', { action: 'receipt', attemptId: 'coordinator', key: 'ticket-create' })).toMatchObject({
+    receipt: { state: 'succeeded', result: { id: 'T1' } },
+  });
+  store.mutate((board, db) => {
+    board.workspace!.coordinatorMember = 'Task-Coordinate';
+    const [reserved] = reservePlan(board, db, ['T1'], lead, roles);
+    return bindAttempt(board, startAttempt(board, reserved!, 'test-view', 'test-root'), 'expert-binding');
+  }, lease);
+  const view = await execute('board', 'observer', {});
+  expect(view).toMatchObject({ workspace: { coordinatorMember: 'Task-Coordinate' },
+    groups: [{ groupId: 'backend', active: [{ cwd: 'test-view', state: 'active' }] }], tickets: [{ id: 'T1' }] });
+  expect(JSON.stringify(view)).not.toMatch(/expert-binding|coordinator-session|test-root|authRev|rootIdentity/);
+  await execute('group', 'second-group', { action: 'create', name: 'frontend', milestones: ['Integrate paging control'] });
+  await execute('group', 'promise', { action: 'revise', groupId: 'backend', planRev: 2, promises: [
+    { promiseId: 'PageContract', output: 'contract', consumerGroupIds: ['frontend'], contactDuty: 'T1/work',
+      neededAt: 'Start integration', acceptance: 'Stable request fields' },
+  ] });
+  const teammate = await execute('team_todo', 'default-group', {}, 'expert-binding');
+  expect(teammate).toMatchObject({ groups: [{ groupId: 'backend', promises: [{ outstanding: ['frontend'] }] }], duties: [{ id: 'T1' }] });
+  expect(await execute('team_todo', 'cross-group', { groupId: 'frontend' }, 'expert-binding')).toMatchObject({
+    groups: [{ groupId: 'frontend', milestones: ['Integrate paging control'], incoming: [{ providerGroupId: 'backend', promiseId: 'PageContract' }] }],
+  });
+  await expect(execute('board', 'unauthorized-receipt', { action: 'receipt', attemptId: 'coordinator', key: 'promise' }, 'expert-binding'))
+    .rejects.toThrow(/denied/);
+  const pending = await execute('ticket', 'verify-create', { action: 'create', spec: { ...spec('frontend', inspect), phase: 'verify' } });
+  expect(pending).toMatchObject({ id: 'T2' });
+  const blockedSnapshot = { id: 'T2', blockers: [{ reason: expect.stringMatching(/snapshot/i) }] };
+  expect(await execute('board', 'verify-board', {})).toMatchObject({ ready: [], blockers: [blockedSnapshot] });
+  expect(await execute('team_todo', 'verify-todo', { id: 'T2' })).toMatchObject({ coordinator: { ready: [] },
+    duties: [{ id: 'T2', wait: blockedSnapshot }] });
+});

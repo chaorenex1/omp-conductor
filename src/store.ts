@@ -9,10 +9,20 @@ interface Snapshot {
   board: Board;
 }
 
-interface Row {
+export interface ControlGoal {
   id: number;
   format: number;
   snapshot: string;
+}
+
+export function readControlBoard(row: ControlGoal): Board {
+  const snapshot = JSON.parse(row.snapshot) as Partial<Snapshot> | null;
+  const board = snapshot?.board;
+  if (!board || typeof board.goal !== 'string' || typeof board.closed !== 'boolean'
+    || typeof board.paused !== 'boolean' || !Array.isArray(board.decisions) || !Array.isArray(board.tickets)) {
+    throw new Error('Invalid conductor goal snapshot.');
+  }
+  return board;
 }
 
 const FORMAT = 1;
@@ -54,7 +64,7 @@ function canonicalRelative(root: string, path: string): string {
   return reldir.split(sep).join('/');
 }
 
-function relativeResource(path: string): string {
+export function relativeResource(path: string): string {
   const parts = path.split(/[\\/]+/).filter(part => part && part !== '.');
   if (!parts.length || path.trim() !== path || /^[\\/]/.test(path) || parts.some(part =>
     part === '..' || /[<>:"|?*\x00-\x1f]|[. ]$/.test(part) ||
@@ -79,7 +89,7 @@ function summary(value: string, field: string): string {
   return value;
 }
 
-function memberBase(role: string, task: string): string {
+export function memberBase(role: string, task: string): string {
   const prefix = role.replace(/(?:^|[^A-Za-z0-9]+)([A-Za-z0-9])/g, (_, c: string) => c.toUpperCase())
     .replace(/[^A-Za-z0-9]/g, '');
   const agent = /^[A-Za-z]/.test(prefix) ? prefix : `Agent${prefix}`;
@@ -295,39 +305,87 @@ function settle(board: Board, ticket: Ticket, entry: RecordEntry): void {
   }
 }
 
-export function openStore(cwd: string): Store {
+function legacyBoard(row: ControlGoal): Board {
+  if (row.format !== FORMAT) throw new Error(`不支持的协调器状态格式：${row.format}`);
+  const board = readControlBoard(row);
+  if (board.workspace !== undefined) throw new Error('不支持的协调器工作区协议。');
+  return board;
+}
+
+export function controlLocation(cwd: string) {
   const root = realpathSync.native(cwd);
   const directory = join(root, '.omp', 'conductor');
   if (pathKey(canonicalRelative(root, directory)) !== STATE_DIR) {
     throw new Error('协调器状态目录不能指向其他位置。');
   }
+  const file = join(directory, 'state.db');
+  for (const suffix of ['', '-wal', '-shm', '-journal']) {
+    const stat = lstatSync(file + suffix, { throwIfNoEntry: false });
+    if (stat && !stat.isFile()) throw new Error('协调器状态文件必须是普通文件。');
+  }
+  return { root, directory, file };
+}
+
+export function latestControlGoal(db: Database) {
+  return db.query<ControlGoal, []>('SELECT id, format, snapshot FROM goals ORDER BY id DESC LIMIT 1');
+}
+
+function inspectControl(db: Database, check: (row: ControlGoal) => void): void {
+  const schema = db.query<{ goals: number; nonempty: number }, []>(`
+    SELECT count(*) FILTER (WHERE type = 'table' AND name = 'goals') AS goals, count(*) AS nonempty
+    FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'
+  `).get()!;
+  if (!schema.goals) {
+    if (schema.nonempty) throw new Error('Unknown conductor control database schema.');
+    return;
+  }
+  const row = latestControlGoal(db).get();
+  if (row) check(row);
+}
+
+export function inspectControlFile(file: string, check: (row: ControlGoal) => void): void {
+  if (!lstatSync(file, { throwIfNoEntry: false })) return;
+  const db = new Database(file, { readonly: true, strict: true });
+  try {
+    db.exec('PRAGMA busy_timeout = 5000');
+    inspectControl(db, check);
+  } finally {
+    db.close();
+  }
+}
+
+export function openControlDb(cwd: string, check: (row: ControlGoal) => void) {
+  const { root, directory, file } = controlLocation(cwd);
+  inspectControlFile(file, check);
   if (mkdirSync(directory, { recursive: true })) {
     writeFileSync(join(directory, '.gitignore'), '*\n', { flag: 'wx' });
   }
-  const file = join(directory, 'state.db');
-  for (const suffix of ['', '-wal', '-shm', '-journal']) {
-    if (lstatSync(file + suffix, { throwIfNoEntry: false })?.isSymbolicLink()) {
-      throw new Error('协调器状态文件不能是符号链接。');
-    }
-  }
   const db = new Database(file, { create: true, strict: true });
   try {
-    db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;');
-    db.exec(`CREATE TABLE IF NOT EXISTS goals (
-      id INTEGER PRIMARY KEY,
-      format INTEGER NOT NULL,
-      snapshot TEXT NOT NULL
-    )`);
-    // OMP reserves handles case-insensitively, even after a goal is archived.
-    db.exec(`CREATE TABLE IF NOT EXISTS member_counts (
-      base TEXT PRIMARY KEY COLLATE NOCASE,
-      count INTEGER NOT NULL
-    )`);
+    db.exec('PRAGMA busy_timeout = 5000');
+    db.transaction(() => {
+      inspectControl(db, check);
+      db.exec(`CREATE TABLE IF NOT EXISTS goals (
+        id INTEGER PRIMARY KEY,
+        format INTEGER NOT NULL,
+        snapshot TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS member_counts (
+        base TEXT PRIMARY KEY COLLATE NOCASE,
+        count INTEGER NOT NULL
+      );`);
+    }).immediate();
+    db.exec('PRAGMA journal_mode = WAL');
+    return { root, file, db };
   } catch (error) {
     db.close();
     throw error;
   }
-  const latest = db.query<Row, []>('SELECT id, format, snapshot FROM goals ORDER BY id DESC LIMIT 1');
+}
+
+export function openStore(cwd: string): Store {
+  const { root, db } = openControlDb(cwd, legacyBoard);
+  const latest = latestControlGoal(db);
   // SQLite's data_version observes other connections only. Count our own writes as well.
   const version = db.query<{ data_version: number }, []>('PRAGMA data_version');
   const writes = db.query<{ n: number }, []>('SELECT total_changes() AS n');
@@ -338,9 +396,8 @@ export function openStore(cwd: string): Store {
     ON CONFLICT(base) DO UPDATE SET count = count + 1 RETURNING count
   `);
 
-  function decode(row: Row): Snapshot {
-    if (row.format !== FORMAT) throw new Error(`不支持的协调器状态格式：${row.format}`);
-    const snapshot = JSON.parse(row.snapshot) as Snapshot;
+  function decode(row: ControlGoal): Snapshot {
+    const snapshot = { board: legacyBoard(row) };
     if ('layer' in snapshot.board && !snapshot.board.closed) {
       throw new Error('当前未归档项目使用已移除的 LayerFS。请使用仍支持 LayerFS 的版本处理该项目；原有数据未改动。');
     }

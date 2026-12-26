@@ -1,3 +1,6 @@
+import type { AttemptState, GoalPlan, LogicalGroup, MilestoneRef, PlanArtifact, PlanEdge, PlanOutput } from './plan.ts';
+import type { WorkspaceState } from './workspace-store.ts';
+
 export type Status = 'pending' | 'ready' | 'running' | 'blocked' | 'submitted' | 'reviewing' | 'approved' | 'verifying' | 'rework' | 'escalated' | 'done' | 'cancelled';
 export interface NativeGoal {
   backend: 'native';
@@ -64,6 +67,21 @@ export interface Spec {
   criteria: string[];
   resources: string[];
   depends: string[];
+  roleSource?: 'catalog' | 'temporary';
+  roleLabel?: string;
+  covers?: string[];
+  inputs?: MilestoneRef[];
+  outputs?: PlanOutput[];
+  generated?: string[];
+  edges?: PlanEdge[];
+  sharedResources?: string[];
+  integrator?: string;
+  priority?: number;
+  required?: boolean;
+  decisionRefs?: string[];
+  blockedByDecisions?: string[];
+  phase?: Assignment['phase'];
+  successorOf?: string;
 }
 export interface Assignment {
   id: string; // ticket
@@ -80,6 +98,17 @@ export interface Assignment {
   isolation?: IsolationReceipt;
   generation?: number;
   version: number;
+  attemptId?: string;
+  authRev?: number;
+  runEpoch?: number;
+  parentSid?: string;
+  rootIdentity?: string;
+  state?: AttemptState;
+  roleSource?: Spec['roleSource'];
+  roleLabel?: string;
+  conditionRevisions?: Record<string, number>;
+  inputVersions?: MilestoneRef[];
+  reservedUntil?: number;
 }
 export interface Report {
   outcome: 'submit' | 'pass' | 'reject' | 'blocked';
@@ -98,6 +127,9 @@ export interface Ticket extends Spec {
   reason?: string;
   active?: Assignment;
   history: RecordEntry[];
+  groupId?: string;
+  readySeq?: number;
+  planArtifacts?: Record<string, PlanArtifact>;
 }
 export interface Coordinator {
   member: string;
@@ -144,6 +176,10 @@ export interface Board {
   messages?: TeamMessage[];
   reports?: TeamReport[];
   native?: NativeGoal;
+  groups?: LogicalGroup[];
+  goalPlan?: GoalPlan;
+  planSeq?: number;
+  workspace?: WorkspaceState;
   goal: string;
   paused: boolean;
   closed: boolean;
