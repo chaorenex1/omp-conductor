@@ -73,12 +73,15 @@ function install(staging: string, evidence: string): Install {
   copyFileSync(tarball, join(evidence, packed.filename));
   const members = new Set(packed.files.map(file => file.path));
   for (const file of [launcherPath, 'bin/bootstrap.ts', 'bin/shared-hooks.ts', 'src/host/extension.ts', 'src/resources/prompts.ts',
-    'prompts/main.md', 'prompts/actions.json', 'prompts/guidance.json', 'prompts/tools/handoff.md', `${dist}/manifest.json`, `${dist}/${filename}`]) {
+    'prompts/main.md', 'prompts/collaboration/names.md', 'prompts/expert.md', 'prompts/expert/inspection.md',
+    'prompts/expert/production.md', 'prompts/expert/pinned-check.md', 'prompts/actions.json', 'prompts/guidance.json',
+    'prompts/tools/handoff.md', `${dist}/manifest.json`, `${dist}/${filename}`]) {
     assert(members.has(file), `Missing ${file} in the npm tarball; run bun run build:workspace first`);
   }
   for (const file of ['src/index.ts', 'src/prompt-assets.mjs', 'prompts/main/legacy.md']) {
     assert(!members.has(file), `Obsolete launcher asset ${file} was packed`);
   }
+  assert(!packed.files.some(({ path }) => path.startsWith('prompts/templates/')), 'The tarball contains obsolete expert templates');
   assert(!packed.files.some(({ path }) => path.startsWith(`${native}/`) && !path.startsWith(`${native}/dist/`)),
     'The tarball contains native source or a developer build');
 

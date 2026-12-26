@@ -36,15 +36,15 @@ export async function contention(f: Fixture) {
   };
   const d: Driver = scripted(f, {
     async *Main() {
-      yield* native(call('task', { goal: 'Observe real candidate check contention and historical publication receipts.' }, 'contention-launch'));
+      yield* native(call('task', { name: 'ContentionLead', goal: 'Observe real candidate check contention and historical publication receipts.' }, 'contention-launch'));
       await finished(d, 'Coordinator');
     },
     async *Coordinator() {
       yield* run(project('prepare'));
       for (const name of ['hot', 'competing']) yield* run(group(name));
-      yield* run(ticket('A', 'hot', [x, outside], { submissionCheck: checkNames[0] }));
-      yield* run(ticket('B', 'hot', [y, x]));
-      yield* run(ticket('C', 'competing', [x, variant], { submissionCheck: checkNames[1] }));
+      yield* run(ticket('A', 'PublishCheckedRequest', 'hot', [x, outside], { submissionCheck: checkNames[0] }));
+      yield* run(ticket('B', 'DraftSharedResponse', 'hot', [y, x]));
+      yield* run(ticket('C', 'PublishCompetingRequest', 'competing', [x, variant], { submissionCheck: checkNames[1] }));
       yield* native(dispatch(d, 'dispatch-contention', 'A', 'B', 'C'));
       await arrived(d, 'A-outside-draft');
       await arrived(d, 'C-variant-draft');

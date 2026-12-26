@@ -51,16 +51,15 @@ test('registered handoff survives a released run without reacquiring native auth
     store.start('Inspect the verified file');
     const lease = store.claimCoordinator('coordinator');
     store.setBaseline(prepareBaseline(root), lease);
-    const roles = { builder: 'Builder' };
     const rootIdentity = directoryIdentity(root);
     const attempt = store.mutate((board, db) => {
       createPlanGroup(board, 'inspection');
-      const ticket = createPlanTicket(board, { group: 'inspection', title: 'Inspect file', brief: 'Read the input', role: 'builder', reviewer: '',
-        taskSummary: 'Input', reviewSummary: 'VerifyInput', depends: [], access: 'inspect', criteria: ['Read source'], resources: [] }, roles);
-      const [reserved] = reservePlan(board, db, [ticket.id], lease.session, roles);
+      const ticket = createPlanTicket(board, { group: 'inspection', title: 'Inspect file', name: 'InspectInput', brief: 'Read the input',
+        depends: [], access: 'inspect', criteria: ['Read source'], resources: [] });
+      const [reserved] = reservePlan(board, db, [ticket.id], lease.session, 'DeliveryLead');
       return bindAttempt(board, startAttempt(board, reserved!, root, rootIdentity), 'expert');
     }, lease);
-    const ctx = { cwd: root, agent: { id: attempt.member, kind: 'sub', depth: 2, name: attempt.role, parentId: 'Coordinator' },
+    const ctx = { cwd: root, agent: { id: attempt.member, kind: 'sub', depth: 2, name: attempt.role, parentId: 'DeliveryLead' },
       sessionManager: { getSessionId: () => 'expert' } } as unknown as ExtensionContext;
     let running = true;
     const workspace = { async status() {
@@ -93,15 +92,14 @@ test('the original pending key is replayed even when it appears during native ad
     const lease = store.claimCoordinator('coordinator');
     store.setBaseline(prepareBaseline(root), lease);
     const rootIdentity = directoryIdentity(root);
-    const roles = { builder: 'Builder' };
     const attempt = store.mutate((board, db) => {
       createPlanGroup(board, 'source');
-      const ticket = createPlanTicket(board, { group: 'source', title: 'Produce file', brief: 'Update source', role: 'builder', reviewer: '',
-        taskSummary: 'Input', reviewSummary: 'VerifyInput', depends: [], access: 'produce', criteria: ['Update source'], resources: ['source.txt'] }, roles);
-      const [reserved] = reservePlan(board, db, [ticket.id], lease.session, roles);
+      const ticket = createPlanTicket(board, { group: 'source', title: 'Produce file', name: 'UpdateSource', brief: 'Update source',
+        depends: [], access: 'produce', criteria: ['Update source'], resources: ['source.txt'] });
+      const [reserved] = reservePlan(board, db, [ticket.id], lease.session, 'DeliveryLead');
       return bindAttempt(board, startAttempt(board, reserved!, root, rootIdentity), 'expert');
     }, lease);
-    const ctx = { cwd: root, agent: { id: attempt.member, kind: 'sub', depth: 2, name: attempt.role, parentId: 'Coordinator' },
+    const ctx = { cwd: root, agent: { id: attempt.member, kind: 'sub', depth: 2, name: attempt.role, parentId: 'DeliveryLead' },
       sessionManager: { getSessionId: () => 'expert' } } as unknown as ExtensionContext;
     const opKey = 'pending-key';
     const payload = { outcome: 'submit', summary: 'Update source', evidence: ['source.txt'], paths: ['source.txt'] };
@@ -195,20 +193,18 @@ async function mountedWriters(run: (store: WorkspaceStore, workspace: Workspace,
       const lease = store.claimCoordinator('coordinator');
       const baseline = prepareBaseline(root);
       store.setBaseline(baseline, lease);
-      const roles = { builder: 'Builder' };
       const ids = store.mutate(board => {
         createPlanGroup(board, 'source');
-        return ['Left', 'Right'].map(side => createPlanTicket(board, { group: 'source', title: side, brief: `Save ${side}`,
-          role: 'builder', reviewer: '', taskSummary: side, reviewSummary: `Verify${side}`, depends: [], access: 'produce',
-          criteria: ['Save scoped bytes'], resources: [`${side.toLowerCase()}.txt`] }, roles).id);
+        return ['Left', 'Right'].map(side => createPlanTicket(board, { group: 'source', title: side, name: `Save${side}`, brief: `Save ${side}`,
+          depends: [], access: 'produce', criteria: ['Save scoped bytes'], resources: [`${side.toLowerCase()}.txt`] }).id);
       }, lease);
       workspace = await mountWorkspace(baseline, lease.runEpoch);
       const { cwd, rootIdentity } = await recoverGroup(store, workspace, 'source');
-      const attempts = store.mutate((board, db) => reservePlan(board, db, ids, lease.session, roles).map(attempt =>
+      const attempts = store.mutate((board, db) => reservePlan(board, db, ids, lease.session, 'DeliveryLead').map(attempt =>
         bindAttempt(board, startAttempt(board, attempt, cwd, rootIdentity), `expert-${attempt.id}`)), lease);
       const diskIdentity = directoryIdentity(cwd);
       const experts = attempts.map(attempt => {
-        const ctx = { cwd, agent: { id: attempt.member, kind: 'sub', depth: 2, name: attempt.role, parentId: 'Coordinator' },
+        const ctx = { cwd, agent: { id: attempt.member, kind: 'sub', depth: 2, name: attempt.role, parentId: 'DeliveryLead' },
           sessionManager: { getSessionId: () => attempt.sid } } as unknown as ExtensionContext;
         return new SharedExpert(store, workspace!, attempt, ctx, diskIdentity);
       });

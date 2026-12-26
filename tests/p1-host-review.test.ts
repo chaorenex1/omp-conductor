@@ -19,8 +19,7 @@ import { NativeJobAudit } from '../src/host/jobs.ts';
 import { openWorkspaceStore, type WorkspaceLease, type WorkspaceStore } from '../src/storage/workspace-store.ts';
 
 const native = test.skipIf(process.env.OMP_CONDUCTOR_LIVE !== '1');
-const roles = { builder: 'Builder' };
-const member = 'Coordinator';
+const member = 'DeliveryLead';
 
 async function fixture(run: (store: WorkspaceStore, lease: WorkspaceLease) => Promise<void>) {
   const root = mkdtempSync(join(tmpdir(), 'conductor-p1-host-review-'));
@@ -45,9 +44,9 @@ async function fixture(run: (store: WorkspaceStore, lease: WorkspaceLease) => Pr
 function duties(store: WorkspaceStore, lease: WorkspaceLease, ...titles: string[]) {
   return store.mutate(board => {
     createPlanGroup(board, 'source');
-    return titles.map((title, i) => createPlanTicket(board, { group: 'source', title, brief: title, role: 'builder', reviewer: '',
-      taskSummary: title, reviewSummary: title, depends: [], access: 'produce', criteria: ['Write only scoped input'],
-      priority: titles.length - i, resources: [`${title.toLowerCase()}.txt`] }, roles).id);
+    return titles.map((title, i) => createPlanTicket(board, { group: 'source', title, name: `Write${title}`, brief: title,
+      depends: [], access: 'produce', criteria: ['Write only scoped input'],
+      priority: titles.length - i, resources: [`${title.toLowerCase()}.txt`] }).id);
   }, lease);
 }
 
@@ -62,19 +61,21 @@ function coordinatorContext(invoke: (tasks: TaskItem[]) => Promise<TaskToolDetai
 native('a refused high-priority duty does not hide the next duty from one-slot refill', () => fixture(async (store, lease) => {
   duties(store, lease, 'First', 'Next');
   const owner = new WorkspaceOwner(store, store.baseline().root, lease, member, 'Main');
-  const invoked = new Array<string>();
+  const invoked: TaskItem[] = [];
   const refilled = Promise.withResolvers<void>();
   const ctx = coordinatorContext(async tasks => {
     expect(tasks).toHaveLength(1);
-    invoked.push(tasks[0]!.solutionSpace!);
-    if (tasks[0]!.solutionSpace === 'Next') refilled.resolve();
+    invoked.push(tasks[0]!);
+    if (tasks[0]!.name === 'WriteNext') refilled.resolve();
     return { results: [], projectAgentsDir: null, totalDurationMs: 0 };
   });
   try {
-    await owner.startScheduling(ctx, undefined, roles, () => 1, undefined);
+    await owner.startScheduling(ctx, undefined, () => 1, undefined);
     await refilled.promise;
   } finally { await owner.drain(ctx); }
-  expect(invoked).toEqual(['First', 'Next']);
+  expect(invoked.map(({ name, agent }) => ({ name, agent }))).toEqual([
+    { name: 'WriteFirst', agent: 'task' }, { name: 'WriteNext', agent: 'task' },
+  ]);
 }));
 
 native('stop requests cancellation of the proven transferred writer before awaiting its checkpoint', () => fixture(async (store, lease) => {
@@ -114,7 +115,7 @@ native('stop requests cancellation of the proven transferred writer before await
     return result;
   };
   try {
-    await owner.startScheduling(ctx, [ticketId!], roles, () => 1, undefined);
+    await owner.startScheduling(ctx, [ticketId!], () => 1, undefined);
     store.mutate(board => { receiveFeedback(board, { intent: 'stop', text: 'Stop the team' }); });
     owner.kick();
     await requested.promise;
@@ -140,9 +141,8 @@ native('the pinned native review assignment discloses the authorized owner by cr
   const criterion = 'Write only scoped input';
   const reviewer = store.mutate(board => {
     createPlanGroup(board, 'reviewers');
-    return createPlanTicket(board, { group: 'reviewers', title: 'Review', brief: 'Check the immutable candidate',
-      taskSummary: 'Review', reviewSummary: 'Inspect', role: 'builder', reviewer: '', access: 'inspect',
-      phase: 'review', criteria: [criterion], resources: [], depends: [] }, roles).id;
+    return createPlanTicket(board, { group: 'reviewers', title: 'Review', name: 'InspectCandidate', brief: 'Check the immutable candidate',
+      access: 'inspect', phase: 'review', criteria: [criterion], resources: [], depends: [] }).id;
   }, lease);
   const owner = new WorkspaceOwner(store, store.baseline().root, lease, member, 'Main');
   let assignment: TaskItem | undefined;
@@ -156,7 +156,7 @@ native('the pinned native review assignment discloses the authorized owner by cr
     const workspace = await owner.ensureProvider();
     const root = await recoverGroup(store, workspace, 'source');
     const producer = store.mutate((board, db) => {
-      const [reserved] = reservePlan(board, db, [producerId!], lease.session, roles);
+      const [reserved] = reservePlan(board, db, [producerId!], lease.session, member);
       return bindAttempt(board, startAttempt(board, reserved!, root.cwd, root.rootIdentity), 'producer');
     }, lease);
     await beginOperation(store, workspace, producer, 'author-save', ['first.txt']);
@@ -172,7 +172,8 @@ native('the pinned native review assignment discloses the authorized owner by cr
       groupId: 'source', planRev: logicalGroup(store.view(), 'source').planRev, ticketId: reviewer,
       producerTicketIds: [producerId!], criteria: [criterion], checks: [{ criterion, check: 'fixture' }],
     });
-    await owner.dispatch(ctx, [reviewer], roles, undefined, 1);
+    await owner.dispatch(ctx, [reviewer], undefined, 1);
+    expect(assignment).toMatchObject({ name: 'InspectCandidate', agent: 'task' });
     const packet = JSON.parse(assignment!.task!.split('\n').at(-1)!);
     expect(packet.review.proof).toEqual({ criteria: [criterion], checks: [{ criterion, check: 'fixture' }],
       repairOwners: { [criterion]: [producerId] } });

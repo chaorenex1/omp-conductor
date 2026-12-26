@@ -16,7 +16,6 @@ import { bindAttempt, closeAttempt, createPlanGroup, createPlanTicket, discardPl
   reservePlan, reviseGoalPlan, revisePlanTicket, startAttempt, type SharedAssignment } from '../src/planning/plan.ts';
 import { openWorkspaceStore } from '../src/storage/workspace-store.ts';
 
-const roles = { builder: 'Fixture builder' };
 const head = 'baseline';
 const lead = 'coordinator';
 function boardFixture(): Board {
@@ -24,17 +23,12 @@ function boardFixture(): Board {
     rootIdentity: 'repo', mode: 'isolated', protocol: 1, phase: 'P1', runEpoch: 1, goalRev: 0, coordinator: { session: lead, pid: process.pid },
     baselineId: head, head } };
 }
-function database() {
-  const db = new Database(':memory:');
-  db.exec('CREATE TABLE member_counts (base TEXT PRIMARY KEY COLLATE NOCASE, count INTEGER NOT NULL)');
-  return db;
-}
-function duty(board: Board, group: string, taskSummary: string, patch: Partial<Spec> = {}) {
-  return createPlanTicket(board, { group, title: taskSummary, taskSummary, reviewSummary: taskSummary, brief: 'Use the pinned fixture.',
-    role: 'builder', reviewer: '', access: 'produce', criteria: ['unit'], resources: [`${taskSummary}.txt`], depends: [], ...patch }, roles);
+function duty(board: Board, group: string, name: string, patch: Partial<Spec> = {}) {
+  return createPlanTicket(board, { group, title: name, name, brief: 'Use the pinned fixture.',
+    access: 'produce', criteria: ['unit'], resources: [`${name}.txt`], depends: [], ...patch });
 }
 function start(board: Board, db: Database, ticket: Ticket) {
-  const [claim] = reservePlan(board, db, [ticket.id], lead, roles);
+  const [claim] = reservePlan(board, db, [ticket.id], lead);
   const name = claim!.review ? `review-${claim!.review.snapshotId}` : claim!.group;
   return bindAttempt(board, startAttempt(board, claim!, `view-${name}`, `root-${name}`), `session-${claim!.attemptId}`);
 }
@@ -55,7 +49,7 @@ function stage(board: Board, db: Database, producer: SharedAssignment, output: s
 
 test('stage availability requires synchronized files; actual consumption stays distinct from pause and withdrawal', () => {
   const board = boardFixture();
-  using db = database();
+  using db = new Database(':memory:');
   const frontend = createPlanGroup(board, 'frontend');
   const backend = createPlanGroup(board, 'backend', { promises: [{ promiseId: 'pagination', output: 'K', consumerGroupIds: ['frontend'],
     contactDuty: 'backend', neededAt: 'before wiring', acceptance: 'schema available' }] });
@@ -68,7 +62,7 @@ test('stage availability requires synchronized files; actual consumption stays d
   expect(() => checkOutputs(board, author, ['K'], ['Contract.txt'], ['deleted'], { candidate: content([]) })).toThrow(/missing declared output content.*Contract/);
   expect(() => checkOutputs(board, author, ['K'], ['Layout.txt'], ['check'])).toThrow(/No newly published/);
   stage(board, db, author, 'K', ['Contract.txt'], 'r1');
-  expect(readyPlan(board, roles).map(t => t.id)).toEqual([layout.id]);
+  expect(readyPlan(board).map(t => t.id)).toEqual([layout.id]);
   expect(() => consumeOutput(board, db, undefined, ref)).toThrow(/actually synchronized/);
   frontend.head = frontend.syncedRev = 'r1';
   syncOutputs(board, 'frontend', db);
@@ -80,7 +74,7 @@ test('stage availability requires synchronized files; actual consumption stays d
   withdrawOutput(board, db, { providerTicketId: producer.id, output: 'K', generation: 1, reason: 'Incompatible client' });
   expect(frontend.syncedRev).toBe('r1');
   expect(groupsProjection(board).consumption).toHaveLength(1);
-  expect(readyPlan(board, roles).map(t => t.id)).toContain(layout.id);
+  expect(readyPlan(board).map(t => t.id)).toContain(layout.id);
   expect(() => consumeOutput(board, db, consumer, ref)).toThrow(/actually synchronized/);
   expect(() => withdrawOutput(board, db, { providerTicketId: producer.id, output: 'K', generation: 1, reason: 'duplicate' })).toThrow(/current/);
   pausePlanGroup(board, 'backend', backend.planRev, false);
@@ -94,7 +88,7 @@ test('stage availability requires synchronized files; actual consumption stays d
 
 test('explicit consumption in a bound session pins its later outputs and write admission', () => {
   const board = boardFixture();
-  using db = database();
+  using db = new Database(':memory:');
   const frontend = createPlanGroup(board, 'frontend');
   createPlanGroup(board, 'backend');
   const producer = duty(board, 'backend', 'Contract', { outputs: [{ name: 'K', paths: ['Contract.txt'], allowedGroups: ['frontend'] }] });
@@ -122,7 +116,7 @@ test('explicit consumption in a bound session pins its later outputs and write a
 
 test('a proposed public decision needs the coordinator and an offline question follows its replacement', () => {
   const board = boardFixture();
-  using db = database();
+  using db = new Database(':memory:');
   createPlanGroup(board, 'frontend');
   const backend = createPlanGroup(board, 'backend', { integrationOwner: 'T1' });
   const a = duty(board, backend.groupId, 'Decide', { outputs: [{ name: 'K', paths: ['Decide.txt'], allowedGroups: ['frontend'] }] });
@@ -145,7 +139,7 @@ test('a proposed public decision needs the coordinator and an offline question f
 
 test('transferring an unfulfilled commitment preserves the source and unblocks a floating consumer only after the successor publishes', () => {
   const board = boardFixture();
-  using db = database();
+  using db = new Database(':memory:');
   const frontend = createPlanGroup(board, 'frontend');
   createPlanGroup(board, 'replacement');
   const backend = createPlanGroup(board, 'backend', { promises: [{ promiseId: 'impl', output: 'I', consumerGroupIds: ['frontend'],
@@ -159,14 +153,14 @@ test('transferring an unfulfilled commitment preserves the source and unblocks a
     outputs: [{ name: 'I2', paths: ['Replace.txt'], allowedGroups: ['frontend'] }] });
   expect(() => transferCommitment(board, db, { groupId: 'backend', promiseId: 'impl', planRev: backend.planRev,
     successorTicketId: successor.id, reason: 'would wait on itself' })).toThrow(/Strong milestone cycle/);
-  successor = revisePlanTicket(board, successor.id, successor.version, { ...successor, inputs: [] }, roles);
+  successor = revisePlanTicket(board, successor.id, successor.version, { ...successor, inputs: [] });
   transferCommitment(board, db, { groupId: 'backend', promiseId: 'impl', planRev: backend.planRev, successorTicketId: successor.id, reason: 'New owner' });
-  expect(readyPlan(board, roles).map(t => t.id)).not.toContain(wiring.id);
+  expect(readyPlan(board).map(t => t.id)).not.toContain(wiring.id);
   const replacement = start(board, db, successor);
   stage(board, db, replacement, 'I2', ['Replace.txt'], 'r1');
   frontend.head = frontend.syncedRev = 'r1';
   syncOutputs(board, frontend.groupId, db);
-  expect(readyPlan(board, roles).map(t => t.id)).toContain(wiring.id);
+  expect(readyPlan(board).map(t => t.id)).toContain(wiring.id);
   expect(original.history.at(-1)?.attemptId).toBe(author.attemptId);
   expect(groupsProjection(board).groups.find(group => group.groupId === 'backend')?.commitments).toMatchObject([
     { promiseId: 'impl', providerGroupId: 'replacement', providerTicketId: successor.id, artifact: { generation: 1, sourceHead: 'r1' } },
@@ -238,11 +232,11 @@ test('individual checks do not prove composition; a pinned verified rejection on
       const failed = store.view();
       expect(groupReviewContext(failed, candidate.snapshotId)).toBeUndefined();
       expect(failed.workspace!.head).toBe(candidate.tree);
-      expect(failed.tickets.map(ticket => [ticket.id, ticket.failures, ticket.status])).toEqual([[a.id, 1, 'ready'], [b.id, 0, 'done'], [inspect.id, 0, 'blocked']]);
+      expect(failed.tickets.map(ticket => [ticket.id, ticket.failures, ticket.status])).toEqual([[a.id, 1, 'pending'], [b.id, 0, 'done'], [inspect.id, 0, 'blocked']]);
       expect(() => assertGroupsComplete(failed)).toThrow(/Required group results/);
       const repaired = store.mutate((board, db) => {
         const ticket = board.tickets.find(t => t.id === a.id)!;
-        const next = start(board, db, ticket);
+        const next = start(board, db, revisePlanTicket(board, ticket.id, ticket.version, { ...ticket, name: 'RepairQuery' }));
         expect(next.attemptId).not.toBe(ticket.history.at(-1)?.attemptId);
         const tree = overlayTree(baseline.entries, []);
         const data = Buffer.from('query without repeated cursor\n');
@@ -258,6 +252,8 @@ test('individual checks do not prove composition; a pinned verified rejection on
         recordOutputs(board, next, [], ['query.txt'], ['unit log'], { db, batchId, tree: treeHash(tree),
           checks: [{ name: 'query-unit', candidateTree: treeHash(tree), outcome: 'passed' }] });
         acceptSettledProduction(board, closeAttempt(board, next, 'submit', 'Repair sealed', ['unit proof']));
+        const reviewer = board.tickets.find(t => t.id === inspect.id)!;
+        revisePlanTicket(board, reviewer.id, reviewer.version, { ...reviewer, name: 'VerifyRepairedPages' });
         return source.planRev;
       }, lease);
       const retry = requestGroupReview(store, actor, 'pin-new-composition', { groupId: group.groupId, planRev: repaired, ticketId: inspect.id,

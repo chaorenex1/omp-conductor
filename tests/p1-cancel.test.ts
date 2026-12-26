@@ -31,17 +31,16 @@ for (const dependent of [false, true]) live(dependent ? 'a dependent draft block
     store.start('Produce a page');
     const lease = store.claimCoordinator('lead');
     store.setBaseline(baseline, lease);
-    const roles = { builder: 'Fixture builder' };
     const [first, second] = store.mutate(board => {
       reviseGoalPlan(board, 0, { text: board.goal, conditions: [{ id: 'FirstLine', text: 'Refine the first line' }] });
       createPlanGroup(board, 'workers', { covers: ['FirstLine'] });
-      return ['First', 'Second'].map(task => createPlanTicket(board, { group: 'workers', title: task, taskSummary: task,
-        reviewSummary: 'Review', brief: 'Only edit the selected line', role: 'builder', reviewer: '', access: 'produce',
-        depends: [], covers: task === 'First' ? ['FirstLine'] : [], criteria: ['Read the line'], resources: ['page.txt'] }, roles));
+      return ['EditFirstLine', 'EditSecondLine'].map(name => createPlanTicket(board, { group: 'workers', title: name, name,
+        brief: 'Only edit the selected line', access: 'produce',
+        depends: [], covers: name === 'EditFirstLine' ? ['FirstLine'] : [], criteria: ['Read the line'], resources: ['page.txt'] }));
     }, lease);
     const provider = workspace = await mountWorkspace(baseline, lease.runEpoch);
     const { cwd, rootIdentity } = await recoverGroup(store, provider, 'workers');
-    const [a, b] = store.mutate((board, db) => reservePlan(board, db, [first!.id, second!.id], lease.session, roles)
+    const [a, b] = store.mutate((board, db) => reservePlan(board, db, [first!.id, second!.id], lease.session)
       .map((attempt, i) => bindAttempt(board, startAttempt(board, attempt, cwd, rootIdentity), `worker-${i}`)), lease);
     const path = join(cwd, 'page.txt');
     await beginOperation(store, provider, a!, 'write-a', ['page.txt']);

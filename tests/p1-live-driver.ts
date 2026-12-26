@@ -63,9 +63,8 @@ export const finished = (driver: Driver, actor: string) => driver.until(`${actor
   actor === 'Coordinator' ? 60_000 : undefined);
 export const project = (action: string, fields: Json = {}, label = action) => call('project', { action, ...fields }, label);
 export const group = (name: string, fields: Json = {}) => call('group', { action: 'create', name, purpose: 'Disposable publication fixture', ...fields }, `group-${name}`);
-export const ticket = (actor: string, groupId: string, resources: string[], fields: Json = {}) => call('ticket', {
-  action: 'create', spec: { groupId, title: `Fixture ${actor}`, brief: `P0Actor_${actor}: perform only the scripted fixture steps.`,
-    taskSummary: `Fixture${actor}`, role: 'task', roleSource: 'temporary', roleLabel: 'Fixture expert',
+export const ticket = (actor: string, name: string, groupId: string, resources: string[], fields: Json = {}) => call('ticket', {
+  action: 'create', spec: { groupId, name, title: `Fixture ${actor}`, brief: `P0Actor_${actor}: perform only the scripted fixture steps.`,
     access: 'produce', criteria: ['Verify the scoped fixture files.'], resources, ...fields },
 }, `ticket-${actor}`);
 export const board = (label: string, fields: Json = {}) =>

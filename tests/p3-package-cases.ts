@@ -140,7 +140,7 @@ async function legacyArchive(root: string, mode: Evidence['mode'], launcher: str
     const prompts = join(dirname(launcher), '..', 'prompts');
     const packaged = (path: string) => readFileSync(join(prompts, path), 'utf8').trim().replaceAll('\r\n', '\n');
     const main = packaged('main.md').split(/^@\.\//m)[0]!.trim();
-    const sections = [main, ...['initialization', 'publication', 'delivery'].map(key => packaged(`collaboration/${key}.md`))];
+    const sections = [main, ...['names', 'initialization', 'publication', 'delivery'].map(key => packaged(`collaboration/${key}.md`))];
     const driver = new Driver(f, ({ actor, index, wire }) => {
       assert.equal(actor, 'Main');
       assert.equal(index, 0);

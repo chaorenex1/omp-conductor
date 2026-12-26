@@ -8,6 +8,7 @@ import { discardGitDelivery, executeGitDelivery, recoverGitDelivery, type Delive
 import { assertDeliveryFreeze, finishWorkspace, freezeStatus, gitFreezeBindingFor, teamProof, type FreezeRequest } from './freeze.ts';
 import { gitFreezeBinding, readGitFreezeInput } from './freeze-git.ts';
 import type { Board } from '../planning/model.ts';
+import { needsCorrection } from '../supervision/reports.ts';
 import { inspectDisk, protectDisk } from '../publication/protected-disk.ts';
 import { assertWorktreePublicationClear, existingWorktreePublication, guardWorktreePublication, resumeWorktreePublication,
   type WorktreeMarker, type WorktreePublicationGuard } from '../publication/publication-input.ts';
@@ -59,6 +60,10 @@ export function approveStagedOverlap(store: WorkspaceStore, userSession: string,
     }
     board.stagedApproval = { digest, mainRev: ws.head, goalRev: board.goalPlan?.revision ?? 0, epoch: ws.runEpoch, userSession };
   });
+}
+
+function requireResolvedFeedback(board: Board) {
+  if (needsCorrection(board)) throw new Error('Resolve the requested correction and obtain Main’s recheck before delivery.');
 }
 
 function pending(board: Board, op: Operation) {
@@ -142,6 +147,7 @@ async function transact(store: WorkspaceStore, lease: WorkspaceLease, op: Operat
       if (entries.length) {
         store.mutate((board, db) => {
           assertDeliveryFreeze(board, db, op.freezeId);
+          requireResolvedFeedback(board);
           if (board.delivery) throw new Error('A Git delivery already owns the worktree.');
           board.delivery = { ...op, state: 'pending' };
         }, lease);
@@ -170,6 +176,7 @@ async function transact(store: WorkspaceStore, lease: WorkspaceLease, op: Operat
         const { author, committer, path, policy, indexAfter, postHookExit } = journal;
         git = { author, committer, path, policy, indexAfter, postHookExit };
       } else if (board.delivery || commit !== binding.parent) throw new Error('Unexpected Git outcome for a no-change candidate.');
+      if (!changed) requireResolvedFeedback(board);
       guard?.assertHeld();
       disk.verify();
       board.delivery = { ...op, git, state: changed ? 'committed' : 'no_change', startingCommit: baseline.head,
@@ -207,6 +214,7 @@ export async function deliverProject(store: WorkspaceStore, workspace: Workspace
     if (current.key === key && !isDeepStrictEqual(input, current.input)) throw new Error('KEY_REUSED: Operation key has different content.');
     return deliveryStatus(board);
   }
+  requireResolvedFeedback(board);
   const grant = board.stagedApproval;
   const approval = grant && grant.epoch === ws.runEpoch && grant.userSession === board.hostMainSid && grant.mainRev === ws.head &&
     grant.goalRev === (board.goalPlan?.revision ?? 0) ? grant.digest : undefined;

@@ -33,16 +33,16 @@ export async function crossGroupSync(f: Fixture) {
     assertFiles(f, label, f.cwd, { [x]: xx, [y]: yy, [outside]: o, [variant]: v });
   const d: Driver = scripted(f, {
     async *Main() {
-      yield* native(call('task', { goal: 'Verify automatic cross-group sync and scoped conflict resolution.' }, 'launch'));
+      yield* native(call('task', { name: 'BranchSyncLead', goal: 'Verify automatic cross-group sync and scoped conflict resolution.' }, 'launch'));
       await finished(d, 'Coordinator');
     },
     async *Coordinator() {
       yield* run(project('prepare'));
       for (const name of ['source', 'consumer', 'other']) yield* run(group(name));
-      yield* run(ticket('A', 'source', [x, outside]));
-      yield* run(ticket('B', 'consumer', [x, y]));
-      yield* run(ticket('C', 'consumer', [y]));
-      yield* run(ticket('D', 'other', [variant]));
+      yield* run(ticket('A', 'PublishUpstreamRequest', 'source', [x, outside]));
+      yield* run(ticket('B', 'ResolveConsumerDrift', 'consumer', [x, y]));
+      yield* run(ticket('C', 'PublishConsumerResponse', 'consumer', [y]));
+      yield* run(ticket('D', 'PublishIndependentVariant', 'other', [variant]));
       yield* native(dispatch(d, 'dispatch-three-groups', 'A', 'B', 'C', 'D'));
       await arrived(d, 'D-draft');
       await arrived(d, 'cross-group-risk');

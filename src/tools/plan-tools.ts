@@ -18,7 +18,7 @@ import { commitment } from '../planning/group-checks.ts';
 import type { Assignment, Board, Ticket } from '../planning/model.ts';
 import {
   createPlanGroup, createPlanTicket, discardPlanGroup, logicalGroup, pausePlanGroup, PlanError,
-  planCoverage, planWaits, readyPlan, revisePlanGroup, revisePlanTicket, unblockPlanTicket,
+  planCoverage, planWaits, readyPlan, revisePlanGroup, revisePlanTicket, teamMemberName, unblockPlanTicket,
   type LogicalGroup, type PlanBlocker, type SharedAssignment,
 } from '../planning/plan.ts';
 import { prompt } from '../resources/prompts.ts';
@@ -29,16 +29,13 @@ import type { Workspace } from '../workspace/workspace.ts';
 import type { WorkspaceLease, WorkspaceStore } from '../storage/workspace-store.ts';
 
 type Zod = ExtensionAPI['zod'];
-type PlanRoles = Readonly<Record<string, unknown>> | undefined;
 interface PlanActor { actorSid: string; member?: string; groupId?: string; attempt?: SharedAssignment }
 interface PlanTools {
   store(ctx: ExtensionContext): WorkspaceStore;
   authorize(ctx: ExtensionContext, access: 'read' | 'write', board: Board): PlanActor;
-  roles(): PlanRoles;
   workspace?(ctx: ExtensionContext): Workspace | undefined;
   lease?(ctx: ExtensionContext): WorkspaceLease;
 }
-const summary = /^[A-Z][A-Za-z0-9]{0,23}$/;
 
 export function goalPlanSchema(z: Zod) {
   return z.object({ text: z.string(), constraints: z.array(z.string()).optional(), exclusions: z.array(z.string()).optional(),
@@ -47,8 +44,12 @@ export function goalPlanSchema(z: Zod) {
 }
 
 function publicAttempt(attempt: Assignment) {
-  const { id, member, group, role, roleLabel, roleSource, phase, cwd, state, attemptId, version, generation } = attempt;
-  return { id, member, group, role, roleLabel, roleSource, phase, cwd, state, attemptId, version, generation };
+  const { id, member, group, cwd, state, attemptId, version, generation } = attempt;
+  return { id, member: teamMemberName(member), group, cwd, state, attemptId, version, generation };
+}
+function publicTicketSummary(ticket: Ticket) {
+  return { id: ticket.id, groupId: ticket.groupId, status: ticket.status,
+    member: ticket.active && teamMemberName(ticket.active.member) };
 }
 function publicGroup(group: LogicalGroup, board: Board) {
   const { groupId, name, purpose, covers, required, integrationOwner, criteria, milestones, promises, state, charterRev, planRev,
@@ -57,7 +58,11 @@ function publicGroup(group: LogicalGroup, board: Board) {
   const view = group.view;
   const cwd = view && view.epoch === board.workspace?.runEpoch && view.generation === mountGeneration ? view.cwd : undefined;
   return { groupId, name, purpose, covers, required, integrationOwner, criteria, milestones, state, charterRev, planRev,
-    source, syncedRev, head, mountGeneration, workRev, checkpointId, cwd, members, reason,
+    source, syncedRev, head, mountGeneration, workRev, checkpointId, cwd, reason,
+    members: members.map(({ dutyId, ticketId, attemptId, member, joinedSeq, leftSeq, successors }) => ({
+      dutyId, ticketId, attemptId, member: teamMemberName(member), joinedSeq, leftSeq,
+      successors: successors?.map(entry => ({ ticketId: entry.ticketId, member: teamMemberName(entry.member) })),
+    })),
     ticketIds: tickets.map(t => t.id), active: tickets.flatMap(t => t.active ? [publicAttempt(t.active)] : []),
     promises: (promises ?? []).map(promise => commitment(board, group, promise)),
     incoming: (board.groups ?? []).flatMap(g => (g.promises ?? []).filter(p => p.consumerGroupIds.includes(groupId))
@@ -65,10 +70,11 @@ function publicGroup(group: LogicalGroup, board: Board) {
     decisions: group.decisions, openIssues: group.openIssues, exclusions: group.exclusions };
 }
 function publicTicket(ticket: Ticket) {
-  const { id, title, groupId, status, version, reason, role, roleSource, roleLabel, reviewer, access, phase, priority, required,
+  const { id, name, title, groupId, status, version, reason, access, phase, priority, required,
     covers, depends, edges, outputs, criteria, active, history, successorOf, planArtifacts, submissionCheck } = ticket;
-  return { id, title, group: groupId, groupId, status, version, reason, role, roleSource, roleLabel, reviewer: reviewer || undefined,
-    access, phase, priority, required, covers, depends, edges, outputs, criteria, successorOf, planArtifacts, submissionCheck,
+  return { id, name, title, group: groupId, groupId, status, version, reason,
+    access, awaitSnapshot: phase === 'review' || phase === 'verify', priority, required,
+    covers, depends, edges, outputs, criteria, successorOf, planArtifacts, submissionCheck,
     active: active && publicAttempt(active), history: history.map(entry => ({ ...publicAttempt(entry), reason: entry.reason, report: entry.report })),
     brief: ticket.brief, resources: ticket.resources, inputs: ticket.inputs, generated: ticket.generated, sharedResources: ticket.sharedResources };
 }
@@ -77,8 +83,8 @@ function actorGroup(board: Board, actor: PlanActor) {
     ticket.history.some(entry => entry.sid === actor.actorSid))?.groupId;
 }
 
-function publicWaits(board: Board, roles: PlanRoles, ownGroup: string | undefined) {
-  const waits = planWaits(board, roles);
+function publicWaits(board: Board, ownGroup: string | undefined) {
+  const waits = planWaits(board);
   if (!ownGroup) return waits;
   // Expert-provided blocker summaries can contain paths, including inside another duty's wait chain.
   const redact = (items: PlanBlocker[]) => items.map(item => item.reasonGroup && item.reasonGroup !== ownGroup
@@ -98,6 +104,10 @@ export function planToolBlocker(error: unknown) {
   if (error instanceof ContributionError) return { ...response({ state: 'blocked', code: error.code, message: error.message,
     evidence: error.evidence }), isError: true };
   throw error;
+}
+
+function issueReceipt(board: Board, issueId: string, ownGroup?: string) {
+  return { issue: agreementProjection(board, ownGroup).issues.find(row => row.issueId === issueId) };
 }
 
 function scopedGroups(board: Board, ownGroup?: string, groupId?: string) {
@@ -176,19 +186,19 @@ export function registerPlanTools(pi: ExtensionAPI, options: PlanTools) {
     resolution: z.enum(['designate', 'propose', 'confirm', 'apply']).optional(),
     conflictId: z.string().optional(), attemptId: z.string().optional(), decisionId: z.string().optional(), choice: choice.optional(), replacement,
   }).strict();
-  const spec = z.object({ group: z.string().optional(), groupId, title: z.string(), brief: z.string(), role: z.string(), reviewer: z.string().optional(),
-    taskSummary: z.string().regex(summary), reviewSummary: z.string().regex(summary).optional(), access: z.enum(['inspect', 'produce']),
-    criteria: z.array(z.string()), resources: z.array(z.string()), depends: z.array(z.string()).optional(),
-    roleSource: z.enum(['catalog', 'temporary']).optional(), roleLabel: z.string().optional(), covers: decisionList,
-    inputs: z.array(z.object(link)).optional(), generated: decisionList, sharedResources: decisionList,
-    edges: z.array(z.union([z.object({ ...link, kind: z.enum(['start', 'accept', 'observe']) }),
-      z.object({ kind: z.literal('exclusive'), resource: z.string() })])).optional(),
-    outputs: z.array(z.object({ name: z.string(), paths: z.array(z.string()), prerequisites: z.array(z.object(link)).optional(),
-      criteria: decisionList, allowedGroups: decisionList })).optional(),
+  const milestoneRef = z.object(link).strict();
+  const spec = z.object({ name: z.string(), group: z.string().optional(), groupId, title: z.string(), brief: z.string(),
+    access: z.enum(['inspect', 'produce']), awaitSnapshot: z.boolean().optional(),
+    criteria: strings, resources: strings, depends: decisionList, covers: decisionList,
+    inputs: z.array(milestoneRef).optional(), generated: decisionList, sharedResources: decisionList,
+    edges: z.array(z.union([z.object({ ...link, kind: z.enum(['start', 'accept', 'observe']) }).strict(),
+      z.object({ kind: z.literal('exclusive'), resource: z.string() }).strict()])).optional(),
+    outputs: z.array(z.object({ name: z.string(), paths: strings, prerequisites: z.array(milestoneRef).optional(),
+      criteria: decisionList, allowedGroups: decisionList }).strict()).optional(),
     integrator: z.string().optional(), priority: z.number().int().optional(), required: z.boolean().optional(),
-    decisionRefs: decisionList, blockedByDecisions: decisionList, phase: z.enum(['work', 'review', 'verify']).optional(), successorOf: z.string().optional(),
+    decisionRefs: decisionList, blockedByDecisions: decisionList, successorOf: z.string().optional(),
     submissionCheck: z.string().optional(),
-  });
+  }).strict();
   const ticket = z.object({ action: z.enum(['create', 'revise', 'unblock', 'cancel', 'diagnose']),
     id: z.string().optional(), version: revision.optional(), spec: spec.optional(), reason: z.string().nullable().optional() }).strict();
   // Keep continuation fields off the startup schema, even for providers that fill every optional property.
@@ -266,7 +276,8 @@ export function registerPlanTools(pi: ExtensionAPI, options: PlanTools) {
             case 'withdraw':
               return mutate(ctx, call, 'group', input, (state, db) => ({ output: withdrawOutput(state, db, input) }));
             case 'reassign':
-              return mutate(ctx, call, 'group', input, (state, db) => ({ issue: reassignAgreement(state, db, input) }));
+              return mutate(ctx, call, 'group', input, (state, db) =>
+                issueReceipt(state, reassignAgreement(state, db, input).issueId));
             case 'resolve':
               if (input.resolution === 'designate') {
                 designateSyncResolver(store, lease(ctx, store, before), input.conflictId, input.attemptId);
@@ -277,16 +288,16 @@ export function registerPlanTools(pi: ExtensionAPI, options: PlanTools) {
           const actor = options.authorize(ctx, 'read', before);
           switch (input.action) {
             case 'confirm':
-              if (!actor.attempt) return mutate(ctx, call, 'group', input, (state, db) => ({ issue: confirmAgreement(state, db, undefined, input) }));
-              return expertMutation(store, before, actor, call, input, (state, db, attempt) => ({ issue: confirmAgreement(state, db, attempt, input) }));
+              if (!actor.attempt) return mutate(ctx, call, 'group', input, (state, db) =>
+                issueReceipt(state, confirmAgreement(state, db, undefined, input).issueId));
+              return expertMutation(store, before, actor, call, input, (state, db, attempt) =>
+                issueReceipt(state, confirmAgreement(state, db, attempt, input).issueId, attempt.group));
             case 'consume':
               if (!actor.attempt) return mutate(ctx, call, 'group', input, (state, db) => ({ input: consumeOutput(state, db, undefined, input) }));
               return expertMutation(store, before, actor, call, input, (state, db, attempt) => ({ input: consumeOutput(state, db, attempt, input) }));
             case 'propose':
-              return expertMutation(store, before, actor, call, input, (state, db, attempt) => {
-                const issue = proposeAgreement(state, db, attempt, input);
-                return { issue: agreementProjection(state, attempt.group).issues.find(row => row.issueId === issue.issueId) };
-              });
+              return expertMutation(store, before, actor, call, input, (state, db, attempt) =>
+                issueReceipt(state, proposeAgreement(state, db, attempt, input).issueId, attempt.group));
             case 'confirmChanges':
               return expertMutation(store, before, actor, call, input, (state, db, attempt) => ({
                 confirmation: confirmContributionSelection(state, db, attempt, input.selectionId, input.changeIds),
@@ -339,25 +350,25 @@ export function registerPlanTools(pi: ExtensionAPI, options: PlanTools) {
             { opKey: call, ticketId: input.id, version: input.version, reason: input.reason }, signal));
         } catch (error) { return planToolBlocker(error); }
       }
-      const roles = options.roles();
       return mutate(ctx, call, 'ticket', input, state => {
         const { action, id, version, spec, reason } = input;
         if (action !== 'create' && !id) throw new PlanError(guidance.ticketId);
-        if (action === 'unblock') return { ticket: publicTicket(unblockPlanTicket(state, id!, version, reason ?? '', roles)) };
+        if (action === 'unblock') return { ticket: publicTicket(unblockPlanTicket(state, id!, version, reason ?? '')) };
         if (!spec) throw new PlanError(guidance.ticketSpec);
-        if (spec.group && spec.groupId && spec.group !== spec.groupId) throw new PlanError('Ticket group and groupId disagree.');
-        const normalized = { ...spec, group: spec.groupId ?? spec.group, reviewer: spec.reviewer ?? '',
-          reviewSummary: spec.reviewSummary ?? spec.taskSummary, depends: spec.depends ?? [] };
+        const { groupId, awaitSnapshot, ...definition } = spec;
+        if (definition.group && groupId && definition.group !== groupId) throw new PlanError('Ticket group and groupId disagree.');
+        if (awaitSnapshot && definition.access !== 'inspect') throw new PlanError('Only read-only (inspect) tickets may set awaitSnapshot.');
+        const normalized = { ...definition, group: groupId ?? definition.group, depends: definition.depends ?? [],
+          phase: awaitSnapshot ? 'review' as const : undefined };
         if (action === 'diagnose') {
-          if (version === undefined || spec.access !== 'inspect' || spec.phase && spec.phase !== 'work') {
-            throw new PlanError(guidance.diagnosisSpec);
-          }
-          const diagnostic = createPlanTicket(state, normalized, roles);
+          if (version === undefined || definition.access !== 'inspect') throw new PlanError(guidance.diagnosisSpec);
+          if (awaitSnapshot) throw new PlanError('Diagnosis is an independent inspection; omit awaitSnapshot.');
+          const diagnostic = createPlanTicket(state, normalized);
           const diagnosis = assignDiagnosis(state, { ticketId: id!, version, diagnosticTicketId: diagnostic.id });
           return { id: diagnostic.id, ticket: publicTicket(diagnostic), diagnosis };
         }
-        const result = action === 'create' ? createPlanTicket(state, normalized, roles)
-          : revisePlanTicket(state, id!, version, normalized, roles);
+        const result = action === 'create' ? createPlanTicket(state, normalized)
+          : revisePlanTicket(state, id!, version, normalized);
         return { id: result.id, ticket: publicTicket(result) };
       });
     },
@@ -378,11 +389,12 @@ export function registerPlanTools(pi: ExtensionAPI, options: PlanTools) {
         publishedRevision: receipt.publishedRevision } } : { receipt: null };
       return boardResponse(result, detail);
     }
-    const roles = options.roles();
     const project = (state: Board, db?: Database) => {
       const actor = options.authorize(ctx, 'read', state);
       const assignedGroup = actorGroup(state, actor);
       const canRead = (scope: string | undefined) => !assignedGroup || assignedGroup === scope;
+      const canSupervise = !assignedGroup && !actor.attempt && (actor.actorSid === state.workspace?.coordinator?.session ||
+        ctx.agent.kind === 'main' && ctx.agent.depth === 0);
       if (groupId) logicalGroup(state, groupId);
       const actionView = action !== 'view' ? action : undefined;
       if (view && actionView && view !== actionView) throw new Error('Board action and view disagree.');
@@ -392,14 +404,14 @@ export function registerPlanTools(pi: ExtensionAPI, options: PlanTools) {
       const scope = groupId ?? assignedGroup;
       const selected = state.tickets.filter(ticket => (!id || ticket.id === id) && (!scope || ticket.groupId === scope) &&
         (id || groupId || state.closed || ticket.status !== 'done' && ticket.status !== 'cancelled'));
-      const waits = publicWaits(state, roles, assignedGroup);
-      return boardResponse({ goal: state.goal, paused: state.paused, closed: state.closed, workspace: publicWorkspace(state), roles,
+      const waits = publicWaits(state, assignedGroup);
+      return boardResponse({ goal: state.goal, paused: state.paused, closed: state.closed, workspace: publicWorkspace(state),
+        ...(canSupervise ? { supervision: state.supervision } : {}),
         goalPlan: assignedGroup ? undefined : state.goalPlan, decisions: assignedGroup ? undefined : state.control?.decisions ?? state.decisions,
         groups: (state.groups ?? []).filter(group => !scope || group.groupId === scope).map(group => canRead(group.groupId)
           ? publicGroup(group, state) : { groupId: group.groupId, name: group.name, state: group.state }),
-        tickets: selected.map(ticket => canRead(ticket.groupId) ? publicTicket(ticket)
-          : { id: ticket.id, groupId: ticket.groupId, status: ticket.status, member: ticket.active?.member }),
-        ready: readyPlan(state, roles).filter(ticket => !scope || ticket.groupId === scope).map(ticket => ticket.id),
+        tickets: selected.map(ticket => canRead(ticket.groupId) ? publicTicket(ticket) : publicTicketSummary(ticket)),
+        ready: readyPlan(state).filter(ticket => !scope || ticket.groupId === scope).map(ticket => ticket.id),
         coverage: planCoverage(state), blockers: waits.filter(wait => selected.some(ticket => ticket.id === wait.id)),
         collaboration: groupId && !canRead(groupId) ? undefined : collaborationPage(state, db, page),
         groupProgress: scopedGroups(state, assignedGroup, groupId), controlMode: state.control?.mode,
@@ -432,18 +444,17 @@ export function registerPlanTools(pi: ExtensionAPI, options: PlanTools) {
       const ownGroup = actorGroup(state, actor);
       const groupId = input.groupId ?? input.group ?? (input.member ? undefined : ownGroup);
       const id = input.id ?? input.ticket;
-      const roles = options.roles();
-      const waits = publicWaits(state, roles, ownGroup);
+      const waits = publicWaits(state, ownGroup);
+      const matchesMember = (member: string) => teamMemberName(member) === input.member;
       const scoped = (state.groups ?? []).filter(g => (!groupId || g.groupId === groupId) &&
-        (!input.member || g.members.some(member => member.member === input.member)));
+        (!input.member || g.members.some(member => matchesMember(member.member))));
       const tickets = state.tickets.filter(t => scoped.some(g => g.groupId === t.groupId) && (!id || t.id === id) &&
-        (!input.member || t.active?.member === input.member || t.history.some(h => h.member === input.member)));
-      return response({ coordinator: ownGroup ? undefined : { ready: readyPlan(state, roles).map(t => t.id), coverage: planCoverage(state) },
+        (!input.member || t.active && matchesMember(t.active.member) || t.history.some(h => matchesMember(h.member))));
+      return response({ coordinator: ownGroup ? undefined : { ready: readyPlan(state).map(t => t.id), coverage: planCoverage(state) },
         groups: scoped.map(g => ownGroup && ownGroup !== g.groupId
           ? { groupId: g.groupId, name: g.name, state: g.state } : publicGroup(g, state)),
         duties: tickets.map(t => ownGroup && ownGroup !== t.groupId
-          ? { id: t.id, groupId: t.groupId, status: t.status, member: t.active?.member }
-          : { ...publicTicket(t), wait: waits.find(w => w.id === t.id) }) });
+          ? publicTicketSummary(t) : { ...publicTicket(t), wait: waits.find(w => w.id === t.id) }) });
     },
   });
 }

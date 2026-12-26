@@ -7,7 +7,7 @@ import { coversPath, describeDelta, pathKey, type ContributionObjects, type File
 import { mainlineSteps, type ExternalInput } from '../publication/external-input.ts';
 import type { MergeConflict } from './merge.ts';
 import type { Assignment, Board } from '../planning/model.ts';
-import { requireActiveAttempt, type SharedAssignment } from '../planning/plan.ts';
+import { requireActiveAttempt, teamMemberName, type SharedAssignment } from '../planning/plan.ts';
 import type { Publication } from '../publication/publication-state.ts';
 import type { WorkspaceStore } from '../storage/workspace-store.ts';
 
@@ -123,6 +123,20 @@ function notice(row: EventRow, localCall = false): ChangeNotice {
   const result = JSON.parse(row.payload) as Notice;
   if (result.dispute && row.status) result.dispute.status = row.status;
   return { ...result, seq: row.seq, eventId: row.event_id, ...(localCall && row.call_id ? { callId: row.call_id } : {}) };
+}
+
+function displayNotice(row: EventRow, localCall = false): ChangeNotice {
+  const result = notice(row, localCall);
+  const display = (source: Source) => {
+    source.member = teamMemberName(source.member);
+    if (source.contact) source.contact = teamMemberName(source.contact);
+  };
+  result.contributors?.forEach(display);
+  if (result.dispute) {
+    result.dispute.contributors.forEach(display);
+    if (result.dispute.owner) result.dispute.owner = teamMemberName(result.dispute.owner);
+  }
+  return result;
 }
 
 function foldNotices(rows: ChangeNotice[]): ChangeNotice[] {
@@ -992,7 +1006,7 @@ export function saveCollaboration(store: WorkspaceStore, claim: SharedAssignment
     }
     if (!exists(db)) return [];
     return db.query<EventRow, [string, string, string, string]>(`${selectEvents} WHERE e.goal_id=? AND e.actor_id=? AND e.call_id=?
-      AND e.group_id=? ORDER BY e.seq`).all(goal, attempt.attemptId, callId, attempt.group).map(row => notice(row, true));
+      AND e.group_id=? ORDER BY e.seq`).all(goal, attempt.attemptId, callId, attempt.group).map(row => displayNotice(row, true));
   });
 }
 
@@ -1034,7 +1048,7 @@ export function collaborationPage(board: Board, db: Database | undefined, query:
     .all(...values, after, limit);
   const unread = attempt ? db.query<{ count: number }, (string | number)[]>(`SELECT COUNT(*) AS count FROM workspace_collab_events e
     WHERE ${scope} AND e.seq>?`).get(...values, position)!.count : 0;
-  const items = rows.map(row => notice(row));
+  const items = rows.map(row => displayNotice(row));
   return { items: query.view || query.cursor !== undefined ? items : foldNotices(items),
     nextCursor: rows.at(-1)?.seq ?? after, readCursor: position, unread };
 }
@@ -1090,6 +1104,6 @@ export function toolInbox(store: WorkspaceStore, claim: SharedAssignment, callId
     db.run(`INSERT INTO workspace_collab_cursors VALUES (?,?,?,?) ON CONFLICT(goal_id,attempt_id)
       DO UPDATE SET delivered_seq=excluded.delivered_seq`, [goal, attempt.attemptId, current.read_seq, page.at(-1)!.seq]);
     return foldNotices(page.filter(row => row.actor_id !== attempt.attemptId || callId === undefined || row.call_id !== callId)
-      .map(row => notice(row)));
+      .map(row => displayNotice(row)));
   });
 }

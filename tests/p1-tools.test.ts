@@ -19,11 +19,17 @@ import { registerProjectTool } from '../src/tools/project.ts';
 import { WorkspaceOwner } from '../src/host/dispatch.ts';
 import type { Workspace } from '../src/workspace/workspace.ts';
 import { openWorkspaceStore, type WorkspaceLease, type WorkspaceStore } from '../src/storage/workspace-store.ts';
+import { issueReport } from '../src/supervision/reports.ts';
 
 const lead = 'tools-coordinator';
-const roles = { builder: 'Fixture builder' };
+const main = 'tools-main';
 const fixturePaths = ['first.txt', 'second.txt', 'carry.txt'];
 type Tool = ToolDefinition<zod.ZodLikeSchema<unknown>>;
+
+function ticketSpec(groupId: string, name: string, access: 'inspect' | 'produce' = 'inspect') {
+  return { groupId, name, title: name, brief: `Private duty context: ${name}`, access,
+    criteria: ['Evidence exists'], resources: access === 'produce' ? fixturePaths : [] };
+}
 
 async function fixture(run: (input: ReturnType<typeof registerFixture>) => Promise<void>, native = false) {
   const root = mkdtempSync(join(tmpdir(), 'conductor-workspace-tools-'));
@@ -39,8 +45,9 @@ async function fixture(run: (input: ReturnType<typeof registerFixture>) => Promi
     const lease = store.claimCoordinator(lead);
     const baseline = prepareBaseline(root);
     store.setBaseline(baseline, lease);
+    store.mutate(board => { board.workspace!.coordinatorMember = 'PlanLead'; }, lease);
     if (native) {
-      workspace = await new WorkspaceOwner(store, root, lease, 'Coordinator', 'Main').ensureProvider();
+      workspace = await new WorkspaceOwner(store, root, lease, 'PlanLead', 'Main').ensureProvider();
     }
     await run(registerFixture(root, store, lease, workspace));
   } finally {
@@ -55,7 +62,7 @@ function registerFixture(root: string, store: WorkspaceStore, lease: WorkspaceLe
   const actors = new Map<string, SharedAssignment>();
   let nextRead: (() => void) | undefined;
   registerPlanTools(pi, {
-    store: () => store, roles: () => roles, lease: () => lease, workspace: () => workspace,
+    store: () => store, lease: () => lease, workspace: () => workspace,
     authorize(ctx, access) {
       const actorSid = ctx.agent.id;
       if (access === 'read' && nextRead) {
@@ -68,7 +75,7 @@ function registerFixture(root: string, store: WorkspaceStore, lease: WorkspaceLe
     },
   });
   registerProjectTool(pi, () => ({ root, store, lease, provider: workspace }));
-  for (const name of ['group', 'project']) {
+  for (const name of ['group', 'project', 'ticket']) {
     const schema = tools.get(name)!.parameters.toJsonSchema();
     expect(schema).toMatchObject({ type: 'object' });
     expect(schema).not.toHaveProperty('anyOf');
@@ -76,20 +83,21 @@ function registerFixture(root: string, store: WorkspaceStore, lease: WorkspaceLe
   }
   function run(name: string, call: string, input: unknown, actor = lead) {
     const tool = tools.get(name)!;
-    return tool.execute(call, tool.parameters.parse(input), undefined, undefined,
-      { agent: { id: actor }, cwd: root } as ExtensionContext);
+    return tool.execute(call, tool.parameters.parse(input), undefined, undefined, { cwd: root,
+      agent: { id: actor, kind: actor === main ? 'main' : 'sub', depth: actor === main ? 0 : actor === lead ? 1 : 2 },
+    } as ExtensionContext);
   }
   async function execute(name: string, call: string, input: unknown, actor = lead) {
     return (await run(name, call, input, actor)).details;
   }
-  async function create(groupId: string, taskSummary: string, access: 'inspect' | 'produce' = 'inspect', phase: 'work' | 'review' = 'work') {
-    const result = await execute('ticket', `create-${taskSummary}`, { action: 'create', spec: { groupId, title: taskSummary,
-      brief: `Private duty context: ${taskSummary}`, role: 'builder', taskSummary, access, phase,
-      criteria: ['Evidence exists'], resources: access === 'produce' ? fixturePaths : [] } });
+  async function create(groupId: string, name: string, access: 'inspect' | 'produce' = 'inspect', awaitSnapshot?: boolean) {
+    const result = await execute('ticket', `create-${name}`, {
+      action: 'create', spec: { ...ticketSpec(groupId, name, access), awaitSnapshot },
+    });
     return zod.object({ id: zod.string() }).parse(result).id;
   }
   function start(ids: string[], cwd = root, rootIdentity = directoryIdentity(root)) {
-    return store.mutate((board, db) => reservePlan(board, db, ids, lease.session, roles).map(reservation => {
+    return store.mutate((board, db) => reservePlan(board, db, ids, lease.session).map(reservation => {
       const sid = `session-${reservation.attemptId}`;
       const attempt = bindAttempt(board, startAttempt(board, reservation, cwd, rootIdentity), sid);
       actors.set(sid, attempt);
@@ -106,13 +114,17 @@ test('registered board pages only the authenticated inbox and acknowledges it ex
   const beta = await create('beta', 'BetaPrivate');
   const [reader, peer] = start([alpha, beta]);
   const view = await execute('board', 'view', {}, reader!.sid);
-  expect(view).toMatchObject({ tickets: [{ id: alpha }], groups: [{ groupId: 'alpha' }] });
+  expect(view).toMatchObject({
+    tickets: [{ id: alpha, name: 'AlphaRead', awaitSnapshot: false, active: { member: 'AlphaRead' } }],
+    groups: [{ groupId: 'alpha', members: [{ member: 'AlphaRead', attemptId: reader!.attemptId }] }],
+  });
+  expect(JSON.stringify(view)).not.toContain('PlanLead.AlphaRead');
   expect(JSON.stringify(view)).not.toContain('BetaPrivate');
   expect(await execute('board', 'filled-view', { action: 'view', id: '', groupId: '' }, reader!.sid)).toEqual(view);
   expect(await execute('board_query', 'own-detail', { groupId: '', detailPath: ['tickets'] }, reader!.sid))
     .toMatchObject({ value: [{ id: alpha }] });
-  const team = await execute('team_todo', 'other', { groupId: 'beta' }, reader!.sid);
-  expect(team).toMatchObject({ duties: [{ id: beta, member: peer!.member }] });
+  const team = await execute('team_todo', 'other', { groupId: 'beta', member: 'BetaPrivate' }, reader!.sid);
+  expect(team).toMatchObject({ duties: [{ id: beta, member: 'BetaPrivate' }] });
   expect(JSON.stringify(team)).not.toContain('Private duty context: BetaPrivate');
   store.mutate((board, db) => {
     for (const groupId of ['alpha', 'beta']) for (let i = 1; i <= 2; i++) recordCollaborationInput(board, db, {
@@ -131,8 +143,67 @@ test('registered board pages only the authenticated inbox and acknowledges it ex
     .toMatchObject({ items: [{ summary: 'alpha input 2' }], readCursor: page.nextCursor, unread: 1 });
 }));
 
-test('registered decisions and cancellation enforce revision, role, and replay', () => fixture(async ({ execute, create, start, store, lease }) => {
-  await execute('group', 'alpha-group', { action: 'create', name: 'alpha' });
+test('ticket schema requires a unique dynamic name and rejects retired or unknown fields', () => fixture(async ({ execute, store }) => {
+  await execute('group', 'create-alpha', { action: 'create', name: 'alpha' });
+  const spec = ticketSpec('alpha', 'ReadContract');
+  const legacy = { role: 'task', reviewer: 'task', roleLabel: 'Builder', roleSource: 'temporary',
+    taskSummary: 'Read', reviewSummary: 'Review', phase: 'review' };
+  for (const [field, value] of Object.entries(legacy)) {
+    await expect(execute('ticket', `obsolete-${field}`, { action: 'create', spec: { ...spec, [field]: value } })).rejects.toThrow();
+  }
+  const invalidSpecs = [
+    { name: undefined }, { awaitSnapshot: 'true' }, { inputs: [{ ticketId: 'T1', typoo: true }] },
+    { edges: [{ kind: 'start', ticketId: 'T1', typoo: true }] }, { edges: [{ kind: 'exclusive', resource: 'shared', typoo: true }] },
+    { outputs: [{ name: 'report', paths: ['first.txt'], typoo: true }] },
+    { outputs: [{ name: 'report', paths: ['first.txt'], prerequisites: [{ ticketId: 'T1', typoo: true }] }] },
+  ];
+  for (const [i, overrides] of invalidSpecs.entries()) {
+    await expect(execute('ticket', `invalid-${i}`, { action: 'create', spec: { ...spec, ...overrides } })).rejects.toThrow();
+  }
+  for (const name of ['Bad-Name', '1Review', 'Main', 'ALPHA', 'A'.repeat(33)]) {
+    expect(await execute('ticket', `name-${name}`, { action: 'create', spec: { ...spec, name } }))
+      .toMatchObject({ state: 'blocked', message: expect.stringMatching(/name/i) });
+  }
+  expect(await execute('ticket', 'produce-awaiting', { action: 'create', spec: {
+    ...ticketSpec('alpha', 'BuildReport', 'produce'), awaitSnapshot: true,
+  } })).toMatchObject({ state: 'blocked', message: expect.stringMatching(/awaitSnapshot/) });
+  expect(store.view().tickets).toHaveLength(0);
+
+  const name = 'R'.repeat(32);
+  const accepted = await execute('ticket', 'named', { action: 'create', spec: { ...spec, name, awaitSnapshot: false } });
+  expect(accepted).toMatchObject({ ticket: { name, awaitSnapshot: false } });
+  const ticket = zod.object({ ticket: zod.record(zod.string(), zod.unknown()) }).parse(accepted).ticket;
+  for (const field of Object.keys(legacy)) expect(ticket).not.toHaveProperty(field);
+  expect(await execute('ticket', 'case-collision', { action: 'create', spec: { ...spec, name: name.toLowerCase() } }))
+    .toMatchObject({ state: 'blocked', message: expect.stringMatching(/name/i) });
+  expect(await execute('board', 'catalog-free', {})).not.toHaveProperty('roles');
+}));
+
+test('ticket membership changes before launch and requires an explicit successor after history', () => fixture(async ({ execute, start, store, lease }) => {
+  for (const name of ['alpha', 'beta']) await execute('group', `group-${name}`, { action: 'create', name });
+  const spec = ticketSpec('alpha', 'InspectInput');
+  const { id } = zod.object({ id: zod.string() }).parse(await execute('ticket', 'create', { action: 'create', spec }));
+  const successor = { action: 'create', spec: { ...ticketSpec('alpha', 'ContinueInspection'), successorOf: id } };
+  expect(await execute('ticket', 'premature-successor', successor)).toMatchObject({ state: 'blocked' });
+  expect(await execute('ticket', 'conflicting-group', { action: 'revise', id, version: 1, spec: { ...spec, group: 'beta' } }))
+    .toMatchObject({ state: 'blocked', message: expect.stringMatching(/group and groupId disagree/) });
+  expect(await execute('ticket', 'move-before-start', { action: 'revise', id, version: 1, spec: { ...spec, groupId: 'beta' } }))
+    .toMatchObject({ ticket: { id, name: 'InspectInput', groupId: 'beta', version: 2, history: [] } });
+  const [inspector] = start([id]);
+  expect(await execute('ticket', 'active-successor', successor)).toMatchObject({ state: 'blocked' });
+  store.mutate(board => closeAttempt(board, inspector!, 'blocked', 'Inspection must move.', ['first.txt:1']), lease);
+  expect(await execute('ticket', 'move-after-start', { action: 'revise', id, version: 2, spec }))
+    .toMatchObject({ state: 'blocked', message: expect.stringMatching(/successorOf/) });
+  expect(await execute('ticket', 'explicit-successor', successor))
+    .toMatchObject({ ticket: { name: 'ContinueInspection', groupId: 'alpha', successorOf: id, history: [] } });
+  expect(await execute('board', 'retained-history', { id })).toMatchObject({ tickets: [{
+    id, groupId: 'beta', version: 2, history: [{ member: 'InspectInput', attemptId: inspector!.attemptId,
+      report: { outcome: 'blocked', evidence: ['first.txt:1'] } }],
+  }] });
+}));
+
+test('registered decisions and cancellation enforce revision, authority, and replay', () => fixture(async ({ execute, create, start, store, lease }) => {
+  await execute('group', 'alpha-group', { action: 'create', name: 'alpha', integrationOwner: 'InspectAlpha' });
   await execute('group', 'beta-group', { action: 'create', name: 'beta' });
   const expertId = await create('alpha', 'InspectAlpha');
   const abandoned = await create('beta', 'Abandoned');
@@ -142,9 +213,17 @@ test('registered decisions and cancellation enforce revision, role, and replay',
   expect(await execute('group', 'question', proposal, expert!.sid)).toEqual(opened);
   const confirm = { action: 'confirm', issueId: opened.issue.issueId, expectedVersion: 1, decision: 'accept', reason: 'Beta owns it.' };
   expect(await execute('group', 'expert-confirms', confirm, expert!.sid)).toMatchObject({ state: 'blocked', message: expect.stringMatching(/coordinator/) });
-  expect(await execute('group', 'decide', confirm)).toMatchObject({ issue: { version: 2, decision: { verdict: 'accept' } } });
+  expect(await execute('group', 'reassign', { action: 'reassign', issueId: opened.issue.issueId, expectedVersion: 1, ticketId: expertId }))
+    .toMatchObject({ issue: { version: 2, contact: 'InspectAlpha', proposals: [{ participant: 'InspectAlpha' }] } });
+  expect(await execute('group', 'decide', { ...confirm, expectedVersion: 2 })).toMatchObject({ issue: {
+    version: 3, openedBy: 'InspectAlpha', proposals: [{ participant: 'InspectAlpha' }], decision: { verdict: 'accept' },
+  } });
   expect(await execute('board_query', 'receipt', { action: 'receipt', attemptId: expert!.attemptId, key: 'question' }, expert!.sid))
     .toMatchObject({ receipt: { state: 'succeeded', result: { issue: { issueId: opened.issue.issueId, version: 1 } } } });
+  const local = zod.object({ issue: zod.object({ issueId: zod.string() }) }).parse(await execute('group', 'local-question',
+    { action: 'propose', proposal: 'Use the local fixture.' }, expert!.sid));
+  expect(await execute('group', 'local-decision', { ...confirm, issueId: local.issue.issueId }, expert!.sid))
+    .toMatchObject({ issue: { openedBy: 'InspectAlpha', decision: { verdict: 'accept', by: 'InspectAlpha' } } });
   store.mutate(board => receiveFeedback(board, { text: 'Preserve the current inspection.' }), lease);
   const decision = { action: 'decide', feedbackIds: [1], expectedGoalRev: 0, disposition: 'decline', reason: 'Already in scope.' };
   expect(await execute('project', 'stale-feedback', { ...decision, expectedGoalRev: 1 })).toMatchObject({ state: 'blocked' });
@@ -165,7 +244,10 @@ test('registered group review pins an immutable root and launcher-configured che
   try {
     await execute('group', 'reviewed', { action: 'create', name: 'reviewed', criteria: ['Evidence exists'] });
     await execute('group', 'independent', { action: 'create', name: 'independent' });
-    const review = await create('independent', 'IndependentReview', 'inspect', 'review');
+    const review = await create('independent', 'IndependentReview', 'inspect', true);
+    const beforePin = await execute('board', 'pending-review', { id: review });
+    expect(beforePin).toMatchObject({ tickets: [{ id: review, name: 'IndependentReview', awaitSnapshot: true }] });
+    expect(beforePin).toMatchObject({ ready: [] });
     const request = { action: 'review', groupId: 'reviewed', planRev: 1, ticketId: review,
       criteria: ['Evidence exists'], producerTicketIds: [], checks: [{ criterion: 'Evidence exists', check: 'candidate' }] };
     await expect(execute('group', 'invalid', { ...request, snapshotId: 'model-selected-tree' })).rejects.toThrow();
@@ -193,7 +275,7 @@ test('board and team duty projections agree when a promise moves to a published 
     promiseId: 'implementation', output: 'I', consumerGroupIds: ['client'], contactDuty: 'T1',
     neededAt: 'Before client wiring', acceptance: 'Implementation published',
   }] });
-  const spec = { title: 'Implement', brief: 'Publish the promised implementation.', role: 'builder', taskSummary: 'Implement',
+  const spec = { name: 'Implement', title: 'Implement', brief: 'Publish the promised implementation.',
     access: 'produce', criteria: ['Evidence exists'], resources: ['first.txt'] };
   const original = await execute('ticket', 'create-original', { action: 'create', spec: {
     ...spec, groupId: 'backend', outputs: [{ name: 'I', paths: ['first.txt'], allowedGroups: ['client'] }],
@@ -202,7 +284,7 @@ test('board and team duty projections agree when a promise moves to a published 
   const [previous] = start([originalId]);
   store.mutate(board => closeAttempt(board, previous!, 'interrupt', 'Reassign the unfinished promise.'), lease);
   const successor = await execute('ticket', 'create-successor', { action: 'create', spec: {
-    ...spec, groupId: 'replacement', taskSummary: 'Replace', successorOf: originalId,
+    ...spec, groupId: 'replacement', name: 'Replace', successorOf: originalId,
     outputs: [{ name: 'I2', paths: ['first.txt'], allowedGroups: ['client'] }],
   } });
   const successorId = zod.object({ id: zod.string() }).parse(successor).id;
@@ -266,9 +348,18 @@ test('oversized board JSON remains parseable while scoped detail pages recover e
   const ticketId = await create('consumer', 'ConsumerRead');
   const privateId = await create('source', 'PrivateSource');
   const [consumer] = start([ticketId]);
+  const statement = { summary: 'Checked consumer evidence', evidence: ['consumer evidence receipt'], next: 'Review the report' };
+  const { id: reportId } = store.mutate(board => issueReport(board, 'manual', statement), lease);
+  const reportOutline = { id: reportId, status: 'pending' };
+  const report = { ...reportOutline, ...statement };
   const small = await execute('board', 'small', { groupId: 'consumer', id: ticketId });
-  expect(small).toMatchObject({ tickets: [{ id: ticketId, brief: 'Private duty context: ConsumerRead' }] });
+  expect(small).toMatchObject({ tickets: [{ id: ticketId, brief: 'Private duty context: ConsumerRead' }],
+    supervision: { current: report } });
   expect(small).not.toHaveProperty('continuation');
+  expect(await execute('board', 'main-view', {}, main)).toMatchObject({ supervision: { current: report } });
+  expect(await execute('board', 'expert-view', {}, consumer!.sid)).not.toHaveProperty('supervision');
+  await expect(execute('board_query', 'private-supervision', { detailPath: ['supervision'] }, consumer!.sid))
+    .rejects.toThrow(/No public board detail/);
   const summary = '证据"\\\n😀'.repeat(5000);
   const head = store.view().workspace!.head!;
   store.mutate((board, db) => recordCollaborationInput(board, db, {
@@ -285,13 +376,17 @@ test('oversized board JSON remains parseable while scoped detail pages recover e
   }
   const compact = await boardJson('large');
   expect(compact).toMatchObject({ workspace: { head }, groups: [{ groupId: 'source', syncedRev: head }, { groupId: 'consumer', syncedRev: head }],
-    tickets: expect.arrayContaining([expect.objectContaining({ id: privateId }), expect.objectContaining({ id: ticketId })]),
-    continuation: { fields: expect.arrayContaining(['collaboration']) } });
+    tickets: expect.arrayContaining([expect.objectContaining({ id: privateId }),
+      expect.objectContaining({ id: ticketId, name: 'ConsumerRead', awaitSnapshot: false })]),
+    supervision: { current: reportOutline },
+    continuation: { fields: expect.arrayContaining(['collaboration', 'supervision']) } });
   const { continuation: { next: { detailVersion } } } = zod.object({
     continuation: zod.object({ next: zod.object({ detailVersion: zod.string() }) }),
   }).parse(compact);
   expect(await boardJson('structured-detail', { detailPath: ['groups', 1, 'syncedRev'], detailVersion }))
     .toMatchObject({ value: head, next: null });
+  expect(await boardJson('supervision-detail', { detailPath: ['supervision', 'current'], detailVersion }))
+    .toMatchObject({ value: report, next: null });
   const eventPage = await boardJson('large-event-page', { view: 'inputs', groupId: 'consumer', limit: 5 });
   expect(eventPage).toMatchObject({ items: [{ kind: 'ready', targetRev: head }], nextCursor: expect.any(Number),
     continuation: { fields: expect.arrayContaining(['items']) } });
@@ -331,14 +426,25 @@ test('ticket diagnose creates and pins an inspection atomically under the curren
     store.mutate((board, db) => recordQualityFailure(board, { ticketId: ticket, attemptId: producer!.attemptId,
       receiptId: `verified-failure-${i}`, criterion: 'Evidence exists', evidence: [`factual-check-${i}`],
     }, db), lease);
+    if (i === 1) {
+      const waiting = await execute('board', 'spent-producer-name', { id: ticket });
+      expect(waiting).toMatchObject({ ready: [], blockers: [{ id: ticket, blockers: expect.arrayContaining([
+        expect.objectContaining({ reason: expect.stringMatching(/name/i) }),
+      ]) }] });
+      expect(await execute('ticket', 'rename-producer', { action: 'revise', id: ticket, version: 1,
+        spec: ticketSpec('team', 'RepairProduction', 'produce') }))
+        .toMatchObject({ ticket: { id: ticket, name: 'RepairProduction', version: 2 } });
+    }
   }
-  const spec = { groupId: 'team', title: 'Diagnose failure', brief: 'Investigate the repeated failure independently.',
-    role: 'builder', taskSummary: 'Diagnose', access: 'inspect', criteria: ['Identify root cause'], resources: [] };
+  const spec = { groupId: 'team', name: 'Diagnose', title: 'Diagnose failure', brief: 'Investigate the repeated failure independently.',
+    access: 'inspect', criteria: ['Identify root cause'], resources: [] };
   const count = store.view().tickets.length;
-  expect(await execute('ticket', 'stale-diagnosis', { action: 'diagnose', id: ticket, version: 2, spec }))
+  expect(await execute('ticket', 'stale-diagnosis', { action: 'diagnose', id: ticket, version: 1, spec }))
     .toMatchObject({ state: 'blocked' });
+  expect(await execute('ticket', 'snapshot-diagnosis', { action: 'diagnose', id: ticket, version: 2,
+    spec: { ...spec, awaitSnapshot: true } })).toMatchObject({ state: 'blocked', message: expect.stringMatching(/awaitSnapshot/) });
   expect(store.view().tickets).toHaveLength(count);
-  const body = { action: 'diagnose', id: ticket, version: 1, spec };
+  const body = { action: 'diagnose', id: ticket, version: 2, spec };
   const created = await execute('ticket', 'diagnosis', body);
   const diagnosticId = zod.object({ id: zod.string() }).parse(created).id;
   expect(created).toMatchObject({ diagnosis: { failure: 'verified-failure-2', diagnosticTicketId: diagnosticId, diagnosticVersion: 1 } });
@@ -347,7 +453,7 @@ test('ticket diagnose creates and pins an inspection atomically under the curren
     spec: { ...spec, access: 'produce', resources: ['first.txt'] } })).toMatchObject({ state: 'blocked' });
   const [diagnostic] = start([diagnosticId]);
   store.mutate(board => closeAttempt(board, diagnostic!, 'submit', 'Root cause isolated.', ['independent-fixture-report']), lease);
-  expect(await execute('project', 'repair-plan', { action: 'rework', ticketId: ticket, version: 1,
+  expect(await execute('project', 'repair-plan', { action: 'rework', ticketId: ticket, version: 2,
     plan: 'Address the verified cause', changes: 'Remove the invalid path', verification: 'Re-run the configured check' }))
     .toMatchObject({ state: 'accepted', diagnosis: { diagnosticTicketId: diagnosticId, resolution: { attemptId: diagnostic!.attemptId } } });
 }));
@@ -444,6 +550,10 @@ native('registered failed-draft retirement restores only the failed author’s d
   expect(readFileSync(join(cwd, 'first.txt'), 'utf8')).toBe('first.txt\n');
   expect(readFileSync(join(cwd, 'second.txt'), 'utf8')).toBe('Retain the peer edit');
   expect(readFileSync(join(root, 'second.txt'), 'utf8')).toBe('second.txt\n');
-  expect(await execute('board', 'runnable', { id })).toMatchObject({ ready: expect.arrayContaining([id]),
-    tickets: [{ id, history: [{ attemptId: producer.attemptId, state: 'interrupted' }] }] });
+  const retiredBoard = await execute('board', 'retired-draft', { id });
+  expect(retiredBoard).toMatchObject({ ready: [], tickets: [{ id, history: [{ attemptId: producer.attemptId, state: 'interrupted' }] }],
+    blockers: [{ id, blockers: expect.arrayContaining([expect.objectContaining({ reason: expect.stringMatching(/name/i) })]) }] });
+  expect(await execute('ticket', 'rename-after-retirement', { action: 'revise', id, version: 1,
+    spec: ticketSpec('workers', 'RecoverProduction', 'produce') })).toMatchObject({ state: 'accepted' });
+  expect(await execute('board', 'runnable', { id })).toMatchObject({ ready: expect.arrayContaining([id]) });
 }, true), 10_000);

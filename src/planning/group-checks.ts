@@ -9,7 +9,7 @@ import { fragmentHistory, ledgerTransaction, unfinished } from '../workspace/che
 import { coversPath, treeHash } from '../collaboration/contribution-replay.ts';
 import { excludedAlternative, hasVerifiedQualitySuccessors, recordQualityFailure } from './control.ts';
 import type { Board, Ticket } from './model.ts';
-import { acceptProductionEvidence, logicalGroup, pinPlanReview, planTicket, PlanError, requireActiveAttempt, settlePlanReview,
+import { acceptProductionEvidence, logicalGroup, pinPlanReview, planTicket, PlanError, requireActiveAttempt, settlePlanReview, teamMemberName,
   type GroupPromise, type LogicalGroup, type MilestoneRef, type PlanBlocker, type SharedAssignment } from './plan.ts';
 import { submissionCheckDefinition } from '../collaboration/submission-check.ts';
 import type { WorkspaceActor, WorkspaceStore } from '../storage/workspace-store.ts';
@@ -110,7 +110,8 @@ function groupInputs(board: Board, tickets: readonly Ticket[], reviewTicketId: s
 }
 function candidateCurrent(board: Board, candidate: ReviewCandidate) {
   const group = logicalGroup(board, candidate.groupId);
-  return board.workspace?.head === candidate.mainRev && group.charterRev === candidate.charterRev &&
+  return planTicket(board, candidate.ticketId).version === candidate.ticketVersion &&
+    board.workspace?.head === candidate.mainRev && group.charterRev === candidate.charterRev &&
     Object.values(candidate.commands).every(check => submissionCheckDefinition(check.name)?.digest === check.digest) &&
     Object.entries(candidate.conditions).every(([id, revision]) => board.goalPlan?.conditions.some(condition => condition.id === id && condition.revision === revision)) &&
     candidate.inputs.every(input => inputStage(board, input.groupId, input.ref)) &&
@@ -132,7 +133,9 @@ export function requestGroupReview(store: WorkspaceStore, actor: WorkspaceActor,
     const group = editable(board, request.groupId, request.planRev);
     const reviewer = planTicket(board, request.ticketId);
     const previous = board.groupChecks?.candidates.findLast(row => row.ticketId === reviewer.id);
-    if (previous && !previous.result && candidateCurrent(board, previous)) throw new PlanError('A current review is already requested for that duty.');
+    if (previous && !previous.result && candidateCurrent(board, previous)) {
+      throw new PlanError('A current review is already requested for that duty.');
+    }
     const producers = [...new Set(request.producerTicketIds)].map(id => planTicket(board, id));
     const allowedCriteria = expectedCriteria(group, producers);
     const criteria = [...new Set(request.criteria.map(item => nonblank(item, 'Review criterion')))];
@@ -350,7 +353,8 @@ export function commitment(board: Board, group: LogicalGroup, promise: GroupProm
   const consumers = stage ? (board.groupAgreements?.consumption ?? []).filter(row => row.providerTicketId === stage.ticketId &&
     row.output === stage.output && row.generation === stage.generation).map(row => row.groupId) : [];
   return { ...promise, providerGroupId: ticket?.groupId ?? group.groupId, providerTicketId: ticket?.id, output: provider?.output ?? promise.output,
-    contact: assignee?.active?.member ?? assignee?.id ?? promise.contactDuty, outstanding, consumers: [...new Set(consumers)],
+    contact: assignee?.active ? teamMemberName(assignee.active.member) : assignee?.id ?? promise.contactDuty,
+    outstanding, consumers: [...new Set(consumers)],
     artifact: stage && { generation: stage.generation, sourceHead: stage.mainRev } };
 }
 function obligations(board: Board, group: LogicalGroup) {
@@ -368,13 +372,14 @@ function groupBlockers(board: Board, group: LogicalGroup, db?: Database, freezeR
   const finalDuty = freezeReviewTicketId && board.tickets.find(ticket => ticket.id === freezeReviewTicketId && ticket.groupId === group.groupId);
   for (const ticket of tickets) {
     if (ticket.status !== 'done') blockers.push(blocker(group, `Required duty is ${ticket.status}.`, ticket.id,
-      actions.verifyInputs, 'ticket settled', ticket.active?.member ?? ticket.id));
+      actions.verifyInputs, 'ticket settled', ticket.active ? teamMemberName(ticket.active.member) : ticket.id));
     else for (const criterion of staleProductionCriteria(board, ticket)) blockers.push(blocker(group,
       `Required production evidence for ${criterion} is no longer current.`, ticket.id,
       actions.reviewSealed, 'group evidence recorded', ticket.id));
   }
   for (const ticket of board.tickets) if (ticket.groupId === group.groupId && ticket.active && ticket.id !== freezeReviewTicketId && !tickets.includes(ticket)) {
-    blockers.push(blocker(group, 'An optional or superseded duty is still active.', ticket.id, actions.drainAttempt, 'attempt settled', ticket.active.member));
+    blockers.push(blocker(group, 'An optional or superseded duty is still active.', ticket.id, actions.drainAttempt, 'attempt settled',
+      teamMemberName(ticket.active.member)));
   }
   for (const criterion of groupCriteria(board, group, tickets)) if (!finalDuty || !finalDuty.criteria.includes(criterion)) {
     blockers.push(blocker(group, 'Current combination evidence is missing.', criterion,
@@ -578,7 +583,8 @@ export function groupsProjection(board: Board, ownGroup?: string) {
       blockers: ownGroup && ownGroup !== group.groupId ? blockers.map(({ reason, owner }) => ({ reason, owner })) : blockers,
       submitted: completion, commitments: (group.promises ?? []).map(promise => commitment(board, group, promise)),
       reviews: candidates.map(candidate => ({ snapshotId: candidate.id, mainRev: candidate.mainRev, tree: candidate.tree, ticketId: candidate.ticketId,
-        criteria: candidate.criteria, current: candidateCurrent(board, candidate), verdict: candidate.result?.outcome, evaluator: candidate.result?.evaluator,
+        criteria: candidate.criteria, current: candidateCurrent(board, candidate), verdict: candidate.result?.outcome,
+        evaluator: candidate.result && teamMemberName(candidate.result.evaluator),
         ...(!ownGroup || ownGroup === group.groupId ? { evidence: candidate.result?.proofRefs } : {}) })) };
   });
   return { groups, ...agreements };

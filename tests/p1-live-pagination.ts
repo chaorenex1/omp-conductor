@@ -9,8 +9,14 @@ import {
   payload, publication, rejected, result, rows, run, scripted, sessionEnd, snapshot, string, ticket, unchangedGit, wait, winfsp,
   workspaceProvider,
 } from './p1-live-driver.ts';
-import { assertWireRole, reviewAssignment } from './p1-live-wire.ts';
+import { assertWireAccess, reviewAssignment, type ReviewAssignment } from './p1-live-wire.ts';
 import { assertCommitted, worktreeTokens } from './p2-live-git.ts';
+
+function renameAttempt(d: Driver, overview: Json, actor: string, name: string) {
+  const current = duty(overview, ids(d, actor)[0]!);
+  const spec = object(d.need(`ticket-${actor}`).args.spec);
+  return call('ticket', { action: 'revise', id: current.id, version: current.version, spec: { ...spec, name } }, `rename-${actor}`);
+}
 
 const contract = 'src/page-contract.cjs', query = 'src/page-query.cjs', frontend = 'src/page-client.cjs';
 const contract0 = 'exports.offset = ({ offset }) => offset ?? 0;\n';
@@ -117,7 +123,11 @@ export async function pagination(f: Fixture) {
     return { checkEvidence: string(data.evidenceRef), root: rootIdentity(string(observed.cwd)) };
   };
   let originalDuringFreeze: Json;
-  let admittedReview: { snapshotId: string; tree: string; check: string; owners: string[] };
+  let admittedReview: ReviewAssignment;
+  const coordinatorName = 'PaginationDelivery';
+  const initialReviewer = 'VerifyPageTokenTraversal';
+  const finalReviewer = 'VerifyRepairedTraversal';
+  const repairExpert = 'RepairPageTokenOffset';
   const finishRequest = (d: Driver, label: string) => project('finish', { message,
     reviewTicketId: ids(d, 'V')[0], reviewChecks: [{ criterion, check }] }, label);
   const submitGroup = (id: string, plan: Json, label: string) => call('group', { action: 'submit', groupId: id,
@@ -139,7 +149,7 @@ export async function pagination(f: Fixture) {
   }
   const d: Driver = scripted(f, {
     async *Main() {
-      yield* native(call('task', { goal: 'Verify and deliver pageToken pagination to the real local branch.' }, 'launch'));
+      yield* native(call('task', { name: coordinatorName, goal: 'Verify and deliver pageToken pagination to the real local branch.' }, 'launch'));
       await finished(d, 'Coordinator');
       const end = yield* snapshot(f, board('main-verified-candidate'));
       assert.equal(object(end.freeze).state, 'verified');
@@ -152,9 +162,9 @@ export async function pagination(f: Fixture) {
       ] } }));
       yield* run(group('backend', { covers: ['Backend'] }));
       yield* run(group('frontend', { covers: ['Client'] }));
-      yield* run(ticket('A', 'backend', [contract, query], { criteria: ['units'], covers: ['Backend'], submissionCheck: 'units' }));
-      yield* run(ticket('B', 'frontend', [frontend], { criteria: ['units'], covers: ['Client'], submissionCheck: 'units' }));
-      yield* run(ticket('V', 'backend', [], { access: 'inspect', phase: 'verify', required: false, criteria: [criterion] }));
+      yield* run(ticket('A', 'BuildPageTokenQuery', 'backend', [contract, query], { criteria: ['units'], covers: ['Backend'], submissionCheck: 'units' }));
+      yield* run(ticket('B', 'WirePageTokenClient', 'frontend', [frontend], { criteria: ['units'], covers: ['Client'], submissionCheck: 'units' }));
+      yield* run(ticket('V', initialReviewer, 'backend', [], { access: 'inspect', awaitSnapshot: true, required: false, criteria: [criterion] }));
       yield* native(dispatch(d, 'dispatch-publishers', 'A', 'B'));
       workspaceProvider(yield* snapshot(f, project('status', {}, 'pagination-provider')));
       await finished(d, 'A');
@@ -179,20 +189,27 @@ export async function pagination(f: Fixture) {
       assertFiles(f, 'failed-review-does-not-roll-back', f.cwd, expected(queryBad));
       assert.equal(result(d, 'V-reject').reviewState, 'blocked');
       unchangedGit(f, 'negative-candidate-no-commit', originalDuringFreeze);
-      // The existing native scheduling loop must dispatch the same affected duty, not a new ticket.
+      // The same ticket must refill only after an explicit revision gives it a new native name.
+      const failed = yield* snapshot(f, board('failed-candidate-awaits-repair-name'));
+      assert(!(failed.ready as string[]).includes(ids(d, 'A')[0]!));
+      assert.equal(d.get('A-rework-admission'), undefined);
+      yield* run(renameAttempt(d, failed, 'A', repairExpert));
       await arrived(d, 'A-rework-admission');
       const retry = yield* snapshot(f, board('affected-production-retry', { groupId: 'backend' }));
       const producer = duty(retry, ids(d, 'A')[0]!);
+      assert.equal(object(producer.active).member, repairExpert);
       assert.notEqual(string(object(producer.active).attemptId), initialA.attemptId);
-      assert(rows(producer.history).some(entry => entry.attemptId === initialA.attemptId));
+      assert(rows(producer.history).some(entry => entry.attemptId === initialA.attemptId && entry.member === 'BuildPageTokenQuery'));
       await arrived(d, 'I-corrected-submit');
       await finished(d, 'A');
       await finished(d, 'V');
       yield* native(wait('rework-terminal'));
+      const reviewFailed = yield* run(board('repaired-candidate-awaits-review-name'));
+      d.reopen('V');
+      yield* run(renameAttempt(d, reviewFailed, 'V', finalReviewer));
       const repaired = yield* settledPlan('production-repaired');
       assert.equal((yield* snapshot(f, submitGroup('backend', repaired, 'backend-repair-complete'))).state, 'done');
       assertFiles(f, 'real-corrected-result', f.cwd, expected(queryFixed));
-      d.reopen('V');
       const freeze2 = yield* snapshot(f, finishRequest(d, 'pin-repaired-candidate'));
       assert.equal(freeze2.state, 'verifying', JSON.stringify(freeze2));
       const finalBinding = object(freeze2.binding);
@@ -275,6 +292,8 @@ export async function pagination(f: Fixture) {
       const f1 = await arrived(d, 'pin-first-candidate');
       const first = payload(f1);
       const firstAdmission = admittedReview;
+      assert.equal(firstAdmission.name, initialReviewer);
+      assert.equal(firstAdmission.member, `${coordinatorName}.${initialReviewer}`);
       assert.equal(firstAdmission.snapshotId, object(first.review).snapshotId);
       assert.equal(firstAdmission.tree, object(first.binding).tree);
       rejected(yield marked(write(query, queryFixed), 'V-production-write-denied'), /inspect|read.only|authoriz|write/i);
@@ -291,6 +310,8 @@ export async function pagination(f: Fixture) {
       yield sessionEnd;
       const f2 = await arrived(d, 'pin-repaired-candidate');
       const second = payload(f2);
+      assert.equal(admittedReview.name, finalReviewer);
+      assert.equal(admittedReview.member, `${coordinatorName}.${finalReviewer}`);
       assert.equal(admittedReview.snapshotId, object(second.review).snapshotId);
       assert.equal(admittedReview.tree, object(second.binding).tree);
       const good = yield* run(call('review_check', { check: admittedReview.check }, 'V-good-real-node'));
@@ -301,11 +322,11 @@ export async function pagination(f: Fixture) {
       yield* snapshot(f, verdict(true, goodRun.checkEvidence));
     },
   }, turn => {
-    if (turn.index === 0) assertWireRole(f, turn);
+    if (turn.index === 0) assertWireAccess(f, turn, coordinatorName);
     if (turn.actor === 'V') {
       if (!admittedReview) f.evidence.note('review-first-wire-message', { text: turn.text });
       const received = reviewAssignment(turn, criterion, check);
-      if (admittedReview?.snapshotId !== received.snapshotId) f.evidence.note('review-repair-scope-received', received);
+      if (admittedReview?.snapshotId !== received.snapshotId) f.evidence.note('review-repair-scope-received', { ...received });
       admittedReview = received;
     }
   });
@@ -329,17 +350,17 @@ export async function paginationWithdrawal(f: Fixture) {
     .find(item => item.output === output && item.generation === generation));
   const d: Driver = scripted(f, {
     async *Main() {
-      yield* native(call('task', { goal: 'Retire the cursor contract and observe the actual dependent pageToken generation.' }, 'launch'));
+      yield* native(call('task', { name: 'ReplaceCursorContract', goal: 'Retire the cursor contract and observe the actual dependent pageToken generation.' }, 'launch'));
       await finished(d, 'Coordinator');
     },
     async *Coordinator() {
       yield* run(project('prepare'));
       yield* run(group('backend'));
       yield* run(group('frontend'));
-      yield* run(ticket('A', 'backend', [contract, query], { criteria: ['units'], submissionCheck: 'units',
+      yield* run(ticket('A', 'PublishPaginationContract', 'backend', [contract, query], { criteria: ['units'], submissionCheck: 'units',
         outputs: [{ name: 'K', paths: [contract], allowedGroups: ['frontend'] }] }));
-      yield* run(ticket('B', 'frontend', [frontend], { criteria: ['units'], submissionCheck: 'units', inputs: [{ ticketId: ids(d, 'A')[0], output: 'K' }],
-        outputs: [{ name: 'Client', paths: [frontend] }] }));
+      yield* run(ticket('B', 'BuildCursorClient', 'frontend', [frontend], { criteria: ['units'], submissionCheck: 'units',
+        inputs: [{ ticketId: ids(d, 'A')[0], output: 'K' }], outputs: [{ name: 'Client', paths: [frontend] }] }));
       const before = yield* snapshot(f, board('client-waits-for-first-K', { groupId: 'frontend' }));
       assert(!(before.ready as string[]).includes(ids(d, 'B')[0]!));
       yield* native(dispatch(d, 'dispatch-K-and-refill', 'A'));
@@ -370,6 +391,7 @@ export async function paginationWithdrawal(f: Fixture) {
       assertFiles(f, 'withdrawal-does-not-revert-original', f.cwd, { [contract]: k1, [frontend]: c1, [query]: query0 });
       assert.equal(object(invalidated.workspace).head, object(first.workspace).head);
       d.reopen('B');
+      yield* run(renameAttempt(d, invalidated, 'B', 'MigratePageTokenClient'));
       replace.resolve();
       await finished(d, 'B');
       await finished(d, 'A');
@@ -379,6 +401,10 @@ export async function paginationWithdrawal(f: Fixture) {
       assert.equal(stage(end, 'K', 2).mainRev, result(d, 'K-generation-2').publishedRev);
       assert.deepEqual(secondClient.inputs, [{ ticketId: ids(d, 'A')[0], output: 'K', generation: 2 }]);
       assert.notEqual(secondClient.attemptId, firstConsumer);
+      const consumerId = ids(d, 'B')[0]!;
+      const consumer = duty(yield* snapshot(f, board('client-attribution-after-replacement', { id: consumerId })), consumerId);
+      assert(rows(consumer.history).some(entry => entry.member === 'BuildCursorClient' && entry.attemptId === firstConsumer));
+      assert(rows(consumer.history).some(entry => entry.member === 'MigratePageTokenClient' && entry.attemptId === secondClient.attemptId));
       const consumed = rows(object(end.groupProgress).consumption).filter(item => item.output === 'K');
       assert(consumed.some(item => item.generation === 1 && item.consumerAttemptId === firstConsumer));
       assert(consumed.some(item => item.generation === 2 && item.consumerAttemptId === secondClient.attemptId));
@@ -401,7 +427,7 @@ export async function paginationWithdrawal(f: Fixture) {
       const oldK = yield* native(marked(read(contract), 'expert-reads-actual-K1'));
       assert.match(oldK, /Number\(cursor\)/);
       rejected(yield groupAction('withdraw', 'expert-withdraw-denied', { providerTicketId: ids(d, 'A')[0], output: 'K',
-        generation: 1, reason: 'Producer/consumer roles cannot withdraw a stage.' }), /only.*coordinator/i);
+        generation: 1, reason: 'Experts cannot withdraw a stage.' }), /only.*coordinator/i);
       const consumed1 = yield* snapshot(f, consume(1));
       assert.equal(object(consumed1.input).generation, 1);
       yield* native(marked(read(frontend), 'B-reads-initial-client'));

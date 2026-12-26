@@ -243,6 +243,11 @@ type Chat = {
 };
 type Entry = { actor: string; index: number; step: Step };
 
+export function expertAssignment(payload: string): Json | undefined {
+  const line = payload.split(/\r?\n/).findLast(row => row.trimStart().startsWith('{"ticket":'));
+  return line ? json(line.trim()) : undefined;
+}
+
 function completion(id: string, step: Step | undefined, assistantText: string) {
   const chunk = (delta: object, finish_reason: string | null = null) => `data: ${JSON.stringify({ id: `chat_${id}`, model: 'driver',
     object: 'chat.completion.chunk', created: Math.floor(Date.now() / 1000), choices: [{ index: 0, delta, finish_reason }] })}\n\n`;
@@ -310,7 +315,7 @@ export class Driver {
     finally { clearTimeout(timer); this.#advance.removeEventListener('advance', advance); }
   }
   get(label: string) { return this.results.get(label); }
-  // A quality retry invokes a new native session for the same scripted role.
+  // A replacement expert invokes a new native session for the same fixture script.
   // Keep call IDs monotone across both sessions; only reopen its script.
   reopen(actor: string) {
     assert(this.completed.delete(actor), `Cannot reopen ${actor} before its model script ended`);
@@ -340,8 +345,9 @@ export class Driver {
       ...(message.tool_calls ?? []).flatMap(call => call.id ?? []),
     ]);
     const owner = callIds.map(id => this.calls.get(id)?.actor).findLast(value => value !== undefined);
-    let actor = [...payload.matchAll(/P0Actor_(\w+)/g)].at(-1)?.[1];
-    if (!actor && tools.includes('project')) actor = 'Coordinator';
+    const assignment = expertAssignment(payload);
+    let actor = tools.includes('project') ? 'Coordinator' :
+      (typeof assignment?.brief === 'string' ? /^P0Actor_(\w+):/.exec(assignment.brief)?.[1] : undefined);
     if (!actor && payload.includes('P0-fixture-command')) actor = 'Main';
     actor ??= owner;
     if (!actor) {
@@ -352,7 +358,7 @@ export class Driver {
         });
         throw Error(`Unattributed provider request with tools: ${tools.join(', ')}`);
       }
-      return completion('catalog', undefined, 'P0 auxiliary response');
+      return completion('auxiliary', undefined, 'P0 auxiliary response');
     }
     let previous: ToolResult | undefined;
     for (const message of messages) {

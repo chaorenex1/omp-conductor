@@ -24,11 +24,11 @@ if (parallel) writeFileSync(join(cwd, 'second.txt'), second);
 git('add', '--', 'input.txt', ...(parallel ? ['second.txt'] : []));
 git('commit', '-qm', 'Input');
 const start = git('rev-parse', 'HEAD');
-const goal = parallel ? `Run a read-only team trial. Use one investigation group with two independent inspect tickets.
+const goal = parallel ? `Run a read-only team trial. Choose a name for the coordinator, one investigation branch, and two independent inspect experts.
 Dispatch both together: one reads input.txt, the other reads second.txt. Each expert must include the exact file content in handoff evidence.
 Compare their evidence, submit the group, finish the unchanged project and report both values. No edits, Shell, external services or new commits.`
-  : `Use one group to copy input.txt byte for byte into result.txt. Scope the production ticket to result.txt only.
-Use one criterion named copy, a configured executable check. Require a separate inspect ticket with phase review to run copy on the pinned group candidate after production. Submit the group and finish with a local commit. Do not use Shell or access external services.`;
+  : `Choose names for the coordinator, a logical branch, and two experts. Copy input.txt byte for byte into result.txt. Scope the production ticket to result.txt only.
+Use one criterion named copy, a configured executable check. Require a separate inspect ticket with awaitSnapshot:true to run copy on the pinned group candidate after production. Submit the group and finish with a local commit. Do not use Shell or access external services.`;
 console.log(`Live omp workspace: ${cwd}`);
 const proc = Bun.spawn(['node', launcher, '--no-title', '--no-session', '--no-context-files', '--max-time', '180', '-p', goal], {
   cwd, stdin: 'ignore', stdout: 'inherit', stderr: 'inherit',
@@ -55,6 +55,12 @@ assert.equal(code, 0);
 {
   using db = new Database(database, { readonly: true });
   const board = readControlBoard(latestControlGoal(db).get()!);
+  const coordinator = board.workspace?.coordinatorNames?.at(-1);
+  assert(coordinator);
+  const names = [coordinator, ...(board.groups ?? []).map(group => group.name), ...board.tickets.map(ticket => ticket.name)];
+  assert.equal(new Set(names.map(name => name.toLowerCase())).size, names.length);
+  for (const name of names) assert.match(name, /^[A-Za-z][A-Za-z0-9]{0,31}$/);
+  for (const ticket of board.tickets) assert.equal(ticket.history.at(-1)?.member, `${coordinator}.${ticket.name}`);
   if (parallel) {
     assert(board.closed && board.delivery?.state === 'no_change', 'Team did not verify and close the unchanged goal');
     assert.equal(git('rev-parse', 'HEAD'), start);

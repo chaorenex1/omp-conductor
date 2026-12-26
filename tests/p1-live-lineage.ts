@@ -76,22 +76,22 @@ export async function lineage(f: Fixture) {
   const dependency = (actor: string, name: string) => ({ inputs: [{ ticketId: ids(d, actor)[0], output: name }] });
   const d: Driver = scripted(f, {
     async *Main() {
-      yield* native(call('task', { goal: 'Verify author-chain equivalence and scope of same-identity moves.' }, 'launch'));
+      yield* native(call('task', { name: 'TraceDraftLineage', goal: 'Verify author-chain equivalence and scope of same-identity moves.' }, 'launch'));
       await finished(d, 'Coordinator');
     },
     async *Coordinator() {
       yield* run(project('prepare'));
       yield* run(group('source'));
       yield* run(group('consumer'));
-      yield* run(ticket('A', 'consumer', [x]));
-      yield* run(ticket('B', 'consumer', [x, y], { outputs: [output('Y', y, 'source')] }));
-      yield* run(ticket('S1', 'source', [x], { outputs: [output('Equivalent', x, 'consumer')] }));
-      yield* run(ticket('EqReader', 'consumer', [], { access: 'inspect', ...dependency('S1', 'Equivalent') }));
-      yield* run(ticket('P', 'consumer', [allowed, allowedTo, y], { outputs: [output('Relocated', allowedTo, 'source')] }));
-      yield* run(ticket('S2', 'source', [allowed, allowedTo], { ...dependency('B', 'Y'), outputs: [output('Move', allowedTo, 'consumer')] }));
-      yield* run(ticket('MoveReader', 'consumer', [], { access: 'inspect', ...dependency('S2', 'Move') }));
-      yield* run(ticket('N', 'consumer', [x, y], dependency('P', 'Relocated')));
-      yield* run(ticket('S3', 'source', [x, refusedTo], dependency('P', 'Relocated')));
+      yield* run(ticket('A', 'DraftConsumerRequest', 'consumer', [x]));
+      yield* run(ticket('B', 'PublishSharedResponse', 'consumer', [x, y], { outputs: [output('Y', y, 'source')] }));
+      yield* run(ticket('S1', 'PublishEquivalentChange', 'source', [x], { outputs: [output('Equivalent', x, 'consumer')] }));
+      yield* run(ticket('EqReader', 'ReadEquivalentChange', 'consumer', [], { access: 'inspect', ...dependency('S1', 'Equivalent') }));
+      yield* run(ticket('P', 'PublishScopedRelocation', 'consumer', [allowed, allowedTo, y], { outputs: [output('Relocated', allowedTo, 'source')] }));
+      yield* run(ticket('S2', 'MoveSourceFile', 'source', [allowed, allowedTo], { ...dependency('B', 'Y'), outputs: [output('Move', allowedTo, 'consumer')] }));
+      yield* run(ticket('MoveReader', 'CheckMoveLineage', 'consumer', [], { access: 'inspect', ...dependency('S2', 'Move') }));
+      yield* run(ticket('N', 'DraftAfterRelocation', 'consumer', [x, y], dependency('P', 'Relocated')));
+      yield* run(ticket('S3', 'TryOutOfScopeMove', 'source', [x, refusedTo], dependency('P', 'Relocated')));
       yield* native(dispatch(d, 'dispatch-equivalence', 'A', 'B', 'S1', 'P'));
       await arrived(d, 'B-y');
       const status = winfsp(yield* snapshot(f, project('status', {}, 'lineage-provider')));

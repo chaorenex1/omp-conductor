@@ -26,9 +26,9 @@ const source = 'first=0\nunchanged northern line\nsecond=0\nunchanged southern l
 
 test('an unrelated same-label check does not get rejection authority over a declared API input', () => {
   const produce = (id: string, groupId: string, criteria: string[]): Ticket => ({
-    id, groupId, criteria, title: id, taskSummary: 'ProduceResult', reviewSummary: 'VerifyResult', brief: 'Produce a result',
-    role: 'builder', reviewer: '', access: 'produce', resources: ['source.txt'], depends: [], version: 1, failures: 0, status: 'done',
-    history: [{ id, member: `${id}-builder`, role: 'builder', session: 'coordinator', phase: 'work', group: groupId,
+    id, groupId, criteria, title: id, name: id, brief: 'Produce a result',
+    access: 'produce', resources: ['source.txt'], depends: [], version: 1, failures: 0, status: 'done',
+    history: [{ id, member: id, role: 'task', session: 'coordinator', phase: 'work', group: groupId,
       version: 1, attemptId: `${id}-sealed`, state: 'sealed' }],
   });
   const api = produce('api', 'backend', ['units']);
@@ -346,25 +346,24 @@ test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_LIVE !== '
       control.start('Verify the actual Git tree');
       const lease = control.claimCoordinator('fixture');
       control.setBaseline(baseline, lease);
-      const provider = workspace = await new WorkspaceOwner(control, root, lease, 'Coordinator', 'Main').ensureProvider();
-      const roles = { writer: 'Fixture writer', verifier: 'Independent verifier' };
+      const provider = workspace = await new WorkspaceOwner(control, root, lease, 'DeliveryLead', 'Main').ensureProvider();
       const [ticketId, reviewId] = control.mutate(board => {
         reviseGoalPlan(board, 0, { text: 'Verify the actual Git tree', conditions: [{ id: 'Result', text: 'Published result verified' }] });
         createPlanGroup(board, 'team', { covers: ['Result'], criteria: ['fixture'] });
         createPlanGroup(board, 'verification', { required: false });
-        const producer = createPlanTicket(board, { group: 'team', title: 'Publish result', taskSummary: 'PublishResult', reviewSummary: 'CheckResult',
-          brief: 'Change only the third value.', reviewer: '', role: 'writer', access: 'produce', criteria: ['fixture'],
+        const producer = createPlanTicket(board, { group: 'team', title: 'Publish result', name: 'PublishResult',
+          brief: 'Change only the third value.', access: 'produce', criteria: ['fixture'],
           covers: ['Result'], resources: ['source.txt'], depends: [], submissionCheck: 'fixture',
-          outputs: [{ name: 'Result', paths: ['source.txt'], allowedGroups: ['verification'] }] }, roles);
-        const reviewer = createPlanTicket(board, { group: 'verification', title: 'Verify clean result', taskSummary: 'VerifyClean', reviewSummary: 'CheckClean',
-          brief: 'Verify the actual Git tree in its clean native root.', reviewer: '', role: 'verifier', access: 'inspect', phase: 'verify',
+          outputs: [{ name: 'Result', paths: ['source.txt'], allowedGroups: ['verification'] }] });
+        const reviewer = createPlanTicket(board, { group: 'verification', title: 'Verify clean result', name: 'VerifyClean',
+          brief: 'Verify the actual Git tree in its clean native root.', access: 'inspect', phase: 'verify',
           criteria: ['No user files'], resources: [], depends: [producer.id], required: false,
-          inputs: [{ ticketId: producer.id, output: 'Result' }] }, roles);
+          inputs: [{ ticketId: producer.id, output: 'Result' }] });
         return [producer.id, reviewer.id] as const;
       }, lease);
       const view = await recoverGroup(control, provider, 'team');
       const attempt = control.mutate((board, db) => {
-        const [reservation] = reservePlan(board, db, [ticketId], lease.session, roles);
+        const [reservation] = reservePlan(board, db, [ticketId], lease.session, 'DeliveryLead');
         return bindAttempt(board, startAttempt(board, reservation!, view.cwd, view.rootIdentity), 'fixture-writer');
       }, lease);
       const saveId = crypto.randomUUID();
@@ -390,7 +389,7 @@ test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_LIVE !== '
       const snapshotId = pending.review.snapshotId;
       expect(freezeReviewSnapshot(control, snapshotId)?.tree).toBe(pending.binding?.tree);
       const snap = await provider.snapshotStatus!(snapshotId);
-      const [slot] = control.mutate((board, db) => reservePlan(board, db, [reviewId], lease.session, roles), lease);
+      const [slot] = control.mutate((board, db) => reservePlan(board, db, [reviewId], lease.session, 'DeliveryLead'), lease);
       expect(freezeReviewSnapshot(control, snapshotId)?.tree).toBe(pending.binding?.tree);
       const reviewer = control.mutate(board =>
         bindAttempt(board, startAttempt(board, slot!, snap.cwd, snap.rootIdentity), 'fixture-verifier'), lease);
@@ -478,22 +477,21 @@ test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_LIVE !== '
       const lease = control.claimCoordinator('fixture');
       const actor = { goalId: lease.goalId, runEpoch: lease.runEpoch, actorSid: lease.session };
       control.setBaseline(baseline, lease);
-      const provider = workspace = await new WorkspaceOwner(control, root, lease, 'Coordinator', 'Main').ensureProvider();
-      const roles = { writer: 'Fixture writer', verifier: 'Independent verifier' };
+      const provider = workspace = await new WorkspaceOwner(control, root, lease, 'DeliveryLead', 'Main').ensureProvider();
       const [producerId, reviewId] = control.mutate(board => {
         reviseGoalPlan(board, 0, { text: board.goal, conditions: [{ id: 'Result', text: 'The composition compiles' }] });
         createPlanGroup(board, 'team', { covers: ['Result'], criteria: ['Composition compiles'] });
-        const producer = createPlanTicket(board, { group: 'team', title: 'Publish result', taskSummary: 'PublishResult', reviewSummary: 'CheckResult',
-          brief: 'Publish the candidate rather than copying user-owned prerequisites.', reviewer: '', role: 'writer', access: 'produce',
-          criteria: ['units'], covers: ['Result'], resources: ['source.txt'], depends: [], submissionCheck: 'units' }, roles);
-        const review = createPlanTicket(board, { group: 'team', title: 'Verify composition', taskSummary: 'VerifyComposition', reviewSummary: 'CheckComposition',
-          brief: 'Verify composition on the published tree.', reviewer: '', role: 'verifier', access: 'inspect', phase: 'verify',
-          criteria: ['Composition compiles'], resources: [], depends: [], required: false }, roles);
+        const producer = createPlanTicket(board, { group: 'team', title: 'Publish result', name: 'PublishResult',
+          brief: 'Publish the candidate rather than copying user-owned prerequisites.', access: 'produce',
+          criteria: ['units'], covers: ['Result'], resources: ['source.txt'], depends: [], submissionCheck: 'units' });
+        const review = createPlanTicket(board, { group: 'team', title: 'Verify composition', name: 'VerifyComposition',
+          brief: 'Verify composition on the published tree.', access: 'inspect', phase: 'verify',
+          criteria: ['Composition compiles'], resources: [], depends: [], required: false });
         return [producer.id, review.id] as const;
       }, lease);
       const view = await recoverGroup(control, provider, 'team');
       const start = (ticketId: string, cwd: string, rootIdentity: string) => control.mutate((board, db) => {
-        const [slot] = reservePlan(board, db, [ticketId], lease.session, roles);
+        const [slot] = reservePlan(board, db, [ticketId], lease.session, 'DeliveryLead');
         return bindAttempt(board, startAttempt(board, slot!, cwd, rootIdentity), `fixture-${ticketId}`);
       }, lease);
       const producer = start(producerId, view.cwd, view.rootIdentity);

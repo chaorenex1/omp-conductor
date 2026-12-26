@@ -30,7 +30,7 @@ export async function finishNet(f: Fixture, variant: 'clean' | 'no-change' | 'ov
   const finish = (label: string) => project('finish', { message }, label);
   const d: Driver = scripted(f, {
     async *Main() {
-      yield* native(call('task', { goal: 'Publish two real batches and deliver only the net team effect.' }, 'launch'));
+      yield* native(call('task', { name: 'NetDeliveryLead', goal: 'Publish two real batches and deliver only the net team effect.' }, 'launch'));
       await finished(d, 'Coordinator');
       const report = yield* snapshot(f, board('main-observes-net-delivery'));
       assert.equal(report.closed, true);
@@ -42,7 +42,7 @@ export async function finishNet(f: Fixture, variant: 'clean' | 'no-change' | 'ov
         { id: 'Net', text: 'Only the intended net contribution remains' },
       ] } }));
       yield* run(group('delivery', { covers: ['Net'] }));
-      yield* run(ticket('A', 'delivery', [x, y], { covers: ['Net'], criteria: ['net'], submissionCheck: 'net' }));
+      yield* run(ticket('A', 'PublishNetChange', 'delivery', [x, y], { covers: ['Net'], criteria: ['net'], submissionCheck: 'net' }));
       yield* native(dispatch(d, 'dispatch-net-team', 'A'));
       workspaceProvider(yield* snapshot(f, project('status', {}, 'net-provider')));
       await finished(d, 'A');

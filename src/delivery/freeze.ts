@@ -19,7 +19,7 @@ import { freezeControlFingerprint, freezeVerificationCurrent } from './freeze-bi
 import { buildGitCandidate, gitFreezeBinding, readGitFreezeInput, type GitCandidate, type GitFreezeInput } from './freeze-git.ts';
 import { requiredGroupCandidateChecks } from '../planning/group-checks.ts';
 import type { Board, Ticket } from '../planning/model.ts';
-import { assertPlanFinishable, closeAttempt, pinPlanReview, planTicket, PlanError, refreshPlan, requireActiveAttempt, settlePlanReview,
+import { assertPlanFinishable, closeAttempt, pinPlanReview, planTicket, PlanError, refreshPlan, requireActiveAttempt, settlePlanReview, teamMemberName,
   type MilestoneRef, type PlanBlocker, type SharedAssignment } from '../planning/plan.ts';
 import { assertNoPendingPublication, assertWorktreePublicationClear, type Publication } from '../publication/publication.ts';
 import { assertPublicationRepairsComplete, verifyRecoveryPublication } from '../publication/publication-recovery.ts';
@@ -96,7 +96,7 @@ export function freezeStatus(board: Board) {
     } : failure, commitId: delivered ? delivery.commit : null,
     ...(state === 'verified' && summary ? { disposition: summary.paths.length ? 'candidate_verified' : 'no_change' } : {}),
     review: review && { ticketId: review.ticketId, snapshotId: review.snapshotId, criteria: review.criteria, checks: review.commands,
-      result: reviewMatches(review, binding) ? review.result : undefined },
+      result: reviewMatches(review, binding) && review.result ? { ...review.result, evaluator: teamMemberName(review.result.evaluator) } : undefined },
     delivered };
 }
 

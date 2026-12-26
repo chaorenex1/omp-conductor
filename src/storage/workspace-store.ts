@@ -8,6 +8,7 @@ import { directoryIdentity, identity, inspectRepository } from '../baseline/base
 import type { GitRepository } from '../baseline/baseline-git.ts';
 import type { Baseline } from '../baseline/baseline.ts';
 import type { Board } from '../planning/model.ts';
+import { finalReport } from '../supervision/reports.ts';
 import { ContributionError } from '../workspace/checkpoints.ts';
 import { assertNoPendingPublication } from '../publication/publication-state.ts';
 import { processIdentity, processStopped } from './process-identity.ts';
@@ -36,6 +37,7 @@ export interface WorkspaceState {
   rootIdentity: string;
   coordinator?: Coordinator;
   coordinatorMember?: string;
+  coordinatorNames?: string[];
   provider?: Provider;
   recovery?: { owner?: RecoveryOwner };
   recoveries?: { epoch: number; coordinator: Coordinator; provider?: Provider }[];
@@ -79,6 +81,7 @@ export interface WorkspaceReceipt extends WorkspaceIntent {
 
 export interface WorkspaceStore {
   view(): Board;
+  watchExternalChanges(notify: (board: Board) => void): () => void;
   read<T>(query: (board: Board, db: Database) => T): T;
   close(): void;
   start(goal: string): void;
@@ -97,6 +100,7 @@ export interface WorkspaceStore {
   baseline(): Baseline;
   pendingInitialization(actor: WorkspaceActor): WorkspaceReceipt | null;
   mutate<T>(change: (board: Board, db: Database) => T, lease?: WorkspaceLease, options?: Mutation): T;
+  updateSupervision<T>(actor: string | WorkspaceLease, change: (board: Board) => T): T;
   receipt(actor: WorkspaceActor, attemptId: string, key: string): WorkspaceReceipt | null;
   applyPlan<T>(actor: WorkspaceActor, key: string, payload: unknown, change: (board: Board, db: Database) => T,
     project?: (value: T, publishedRevision: number) => T, options?: Mutation): T;
@@ -348,6 +352,7 @@ export function openWorkspaceStore(cwd: string, mode: Mode): WorkspaceStore {
     }).immediate();
     const insert = db.query('INSERT INTO goals (format, snapshot) VALUES (?, ?)');
     const save = db.query('UPDATE goals SET snapshot = ? WHERE id = ?');
+    const saveReports = db.query("UPDATE goals SET snapshot = json_set(snapshot, '$.board.supervision', json(?)) WHERE id = ?");
     const readBaseline = db.query<{ payload: string }, [string]>('SELECT payload FROM workspace_baselines WHERE goal_id = ?');
     const writeBaseline = db.query('INSERT INTO workspace_baselines (goal_id, payload) VALUES (?, ?)');
     const readReceipt = db.query<{ payload: string }, [string, string, string]>(
@@ -543,6 +548,18 @@ export function openWorkspaceStore(cwd: string, mode: Mode): WorkspaceStore {
         }
         return board ?? emptyBoard();
       },
+      watchExternalChanges(notify) {
+        // The coordinator uses a separate SQLite connection. Don't reparse the
+        // full goal snapshot on every Main tick when it has written nothing.
+        const version = db.query<{ data_version: number }, []>('PRAGMA data_version');
+        let last: number | undefined;
+        return () => {
+          const currentVersion = version.get()!.data_version;
+          if (last === currentVersion) return;
+          notify(this.view());
+          last = currentVersion;
+        };
+      },
       read<T>(query: (board: Board, db: Database) => T): T {
         return db.transaction(() => {
           const { board, workspace } = current();
@@ -554,6 +571,24 @@ export function openWorkspaceStore(cwd: string, mode: Mode): WorkspaceStore {
           requireSynchronous(value);
           return value;
         }).deferred();
+      },
+      // Only write the supervision subtree. Reporting cannot invalidate an in-flight
+      // publication's expectedRevision, or grant authority over production state.
+      updateSupervision<T>(actor: string | WorkspaceLease, change: (board: Board) => T) {
+        return db.transaction(() => {
+          const { row, board, workspace } = current();
+          if (workspace.goalId !== bound?.goalId || workspace.runEpoch !== bound.runEpoch ||
+              !workspace.coordinator || workspace.recovery || board.closed || board.delivery?.state === 'pending') {
+            throw new Error('Supervision requires the current open coordinator run.');
+          }
+          if (typeof actor === 'string') {
+            if (actor !== board.hostMainSid) throw new Error('Only the current Main session can give feedback.');
+          } else assertLeaseAccess(workspace, actor);
+          const result = change(board);
+          requireSynchronous(result);
+          if (board.supervision) saveReports.run(JSON.stringify(board.supervision), row.id);
+          return result;
+        }).immediate();
       },
       close() { db.close(); },
       start(goal) {
@@ -584,6 +619,7 @@ export function openWorkspaceStore(cwd: string, mode: Mode): WorkspaceStore {
           if (unresolved(board, workspace)) throw new Error(guidance.pendingGit);
           if (board.tickets.some(ticket => ticket.active)) throw new Error(guidance.releaseAttempts);
           if (workspace.provider) throw new Error(guidance.providerShutdown);
+          finalReport(board);
           delete workspace.coordinatorMember;
           delete workspace.coordinator;
         }, true);

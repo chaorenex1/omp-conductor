@@ -22,6 +22,7 @@ export function sharedCoordinatorPrompt(main: string): string {
   return [
     prompt('coordinator/workspace', { main, initialization: prompt('collaboration/initialization') }),
     prompt('coordinator/assignments'),
+    prompt('collaboration/names'),
     prompt('collaboration/checkpoints'),
     prompt('collaboration/evidence'),
     prompt('coordinator/publication', { main }),
@@ -31,12 +32,10 @@ export function sharedCoordinatorPrompt(main: string): string {
 }
 
 export function sharedExpertPrompt(access: 'inspect' | 'produce', review: boolean): string {
-  const sections: string[] = [];
-  if (review) sections.push(prompt('templates/pinned-review'));
-  else {
-    const production = access === 'produce';
-    sections.push(prompt(production ? 'templates/workspace-production' : 'templates/investigation'), prompt(`templates/${access}`));
-    if (production) sections.push(prompt('collaboration/publication'), prompt('templates/publication'));
+  const sections = [prompt('expert'), prompt(review ? 'expert/pinned-check' :
+    access === 'produce' ? 'expert/production' : 'expert/inspection')];
+  if (!review) {
+    if (access === 'produce') sections.push(prompt('collaboration/publication'));
     sections.push(prompt('collaboration/agreements'));
   }
   sections.push(prompt('collaboration/messages'), prompt('collaboration/checkpoints'),

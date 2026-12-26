@@ -25,7 +25,6 @@ const fixture = { 'dead.txt': 'retire this\n', 'independent.txt': 'still indepen
 const userY = (value: string) => fixture['y.txt'].replace('y=0', `y=${value}`);
 const resources = [...Object.keys(fixture), 'added.txt', 'renamed.txt'];
 const payload: PublicationPayload = { outcome: 'ready', summary: 'Publication recovery fixture', evidence: ['fixture inputs reviewed'] };
-const roles = { writer: 'Fixture writer' };
 const { CONDUCTOR_PUBLICATION_CRASH: crashArgs } = process.env;
 const mode = process.env.OMP_CONDUCTOR_TEST_MODE === 'local' ? 'local' : 'isolated';
 const enabled = process.env.OMP_CONDUCTOR_LIVE === '1' && !crashArgs;
@@ -59,10 +58,10 @@ async function crashExecutor(root: string, point: string, simple: boolean) {
   const ids = store.mutate(board => {
     createPlanGroup(board, 'source');
     createPlanGroup(board, 'consumer');
-    return ['primary', 'teammate'].map((name, i) => createPlanTicket(board, { group: 'source', title: name,
-      taskSummary: `Write${i}`, reviewSummary: `Review${i}`, brief: 'Edit within the fixture scope.', reviewer: '',
-      role: 'writer', access: 'produce', criteria: ['Keep unrelated edits.'], resources: i ? ['z.txt'] : resources.filter(path => path !== 'z.txt'), depends: [],
-    }, roles).id);
+    return ['PrimaryWriter', 'TeammateWriter'].map((name, i) => createPlanTicket(board, { group: 'source', title: name, name,
+      brief: 'Edit within the fixture scope.', access: 'produce', criteria: ['Keep unrelated edits.'],
+      resources: i ? ['z.txt'] : resources.filter(path => path !== 'z.txt'), depends: [],
+    }).id);
   }, lease);
   const instance = crypto.randomUUID();
   store.mutate(board => { board.workspace!.provider = { state: 'starting', instance }; }, lease);
@@ -76,7 +75,7 @@ async function crashExecutor(root: string, point: string, simple: boolean) {
       board.workspace!.provider = { state: 'mounted', instance, pid: provider.pid!, identity: provider.identity, mountRoot, rootIdentity };
     }, lease);
     const mounted = await recoverGroup(store, workspace, 'source');
-    const [a, b] = store.mutate((board, db) => reservePlan(board, db, ids, lease.session, roles).map(attempt =>
+    const [a, b] = store.mutate((board, db) => reservePlan(board, db, ids, lease.session, 'PublicationLead').map(attempt =>
       bindAttempt(board, startAttempt(board, attempt, mounted.cwd, mounted.rootIdentity), `fixture-${attempt.id}`)), lease);
     if (!a || !b) throw new Error('Fixture attempts were not bound.');
     await save(store, workspace, b, ['z.txt'], () => writeFileSync(join(mounted.cwd, 'z.txt'), 'teammate draft\n'));
@@ -304,10 +303,11 @@ windowsLive('T-A120: third-value confirmation binds the exact scene and reconstr
       expect(readFileSync(join(restored.cwd, 'z.txt'), 'utf8')).toBe('teammate draft\n');
       const fresh = store.mutate((board, db) => {
         const ticket = board.tickets.find(row => row.history.some(attempt => attempt.attemptId === original.attemptId))!;
-        unblockPlanTicket(board, ticket.id, ticket.version, 'The previous publication is sealed and the repaired source is available.', roles);
-        const [attempt] = reservePlan(board, db, [ticket.id], next.session, roles);
+        unblockPlanTicket(board, ticket.id, ticket.version, 'The previous publication is sealed and the repaired source is available.');
+        const [attempt] = reservePlan(board, db, [ticket.id], next.session, 'RecoveryLead');
         return bindAttempt(board, startAttempt(board, attempt!, restored.cwd, restored.rootIdentity), 'repair-author');
       }, next);
+      expect(fresh.member).toBe('RecoveryLead.PrimaryWriter');
       await save(store, provider, fresh, ['independent.txt'], () => writeFileSync(join(restored.cwd, 'independent.txt'), 'independent landed\n'));
       const unrelated = await publishContribution(store, provider, fresh, intentFor(store, fresh, 'unrelated'), payload);
       expect(unrelated).toMatchObject({ state: 'succeeded', result: { paths: ['independent.txt'] } });

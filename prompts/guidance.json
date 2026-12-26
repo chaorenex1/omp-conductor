@@ -27,7 +27,7 @@
   "configureGit": "Configure Git author and committer identity before initialization",
   "confirmDrift": "The approved situation drifted. Confirm the newly observed scope.",
   "confirmFragments": "Confirm the exact fragment list for the joint selection.",
-  "coordinatorGoal": "Specify a goal, or only resume:true for an existing goal.",
+  "coordinatorGoal": "Specify a coordinator name and either a goal or resume:true.",
   "currentAgreement": "Use the current revision of an unresolved agreement or question.",
   "decideFeedback": "Record the decision for feedback #{{feedbackId}} before reporting progress.",
   "declareInputs": "Declare candidate inputs as starting prerequisites before pinning them.",

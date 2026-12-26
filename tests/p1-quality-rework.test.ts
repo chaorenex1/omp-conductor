@@ -8,13 +8,12 @@ import { retireFailedAttemptDrafts } from '../src/collaboration/cancel-drafts.ts
 import { fragmentHistory, ledger, recoverGroup, workspaceSaves } from '../src/workspace/checkpoints.ts';
 import { beginOperation, endOperation } from '../src/collaboration/contributions.ts';
 import { dispatchPlan } from '../src/planning/control.ts';
-import { bindAttempt, createPlanGroup, createPlanTicket, planTicket, reservePlan, startAttempt, type SharedAssignment } from '../src/planning/plan.ts';
+import { bindAttempt, createPlanGroup, createPlanTicket, planTicket, reservePlan, revisePlanTicket, startAttempt, type SharedAssignment } from '../src/planning/plan.ts';
 import { publishContribution } from '../src/publication/publication.ts';
 import { mountWorkspace, type Workspace } from '../src/workspace/workspace.ts';
 import { openWorkspaceStore, type WorkspaceIntent } from '../src/storage/workspace-store.ts';
 
 const live = test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_LIVE !== '1');
-const roles = { builder: 'Fixture builder' };
 const check = 'feature-check';
 const command = `const {existsSync,readFileSync}=require('node:fs'); const feature=readFileSync('feature.txt','utf8');
   if (feature==='invalid' || feature==='needs helper' && !existsSync('helper.txt')) process.exit(7);`;
@@ -37,15 +36,15 @@ for (const needsHelper of [false, true]) live(needsHelper ? 'P1 omitted draft ch
     store.setBaseline(baseline, lease);
     const [feature, helper] = store.mutate(board => {
       createPlanGroup(board, 'writers');
-      return ['Feature', 'Helper'].map(task => createPlanTicket(board, { group: 'writers', title: task, taskSummary: task,
-        reviewSummary: 'Check', role: 'builder', reviewer: '', brief: 'Edit only the named file.', access: 'produce',
+      return ['Feature', 'Helper'].map(task => createPlanTicket(board, { group: 'writers', title: task, name: `Write${task}`,
+        brief: 'Edit only the named file.', access: 'produce',
         criteria: ['The feature passes on the selected tree.'], resources: [`${task.toLowerCase()}.txt`], depends: [],
-        submissionCheck: task === 'Feature' ? check : undefined }, roles));
+        submissionCheck: task === 'Feature' ? check : undefined }));
     }, lease);
     const provider = workspace = await mountWorkspace(baseline, lease.runEpoch);
     const { cwd, rootIdentity } = await recoverGroup(store, provider, 'writers');
     const start = (id: string) => store.mutate((board, db) => {
-      const reservation = reservePlan(board, db, [id], lease.session, roles)[0]!;
+      const reservation = reservePlan(board, db, [id], lease.session)[0]!;
       return bindAttempt(board, startAttempt(board, reservation, cwd, rootIdentity), `session-${reservation.attemptId}`);
     }, lease);
     const a = start(feature!.id);
@@ -76,7 +75,7 @@ for (const needsHelper of [false, true]) live(needsHelper ? 'P1 omitted draft ch
       expect(readFileSync(join(root, 'feature.txt'), 'utf8')).toBe('needs helper');
     } else {
       expect(rejected).toMatchObject({ result: { qualityFailures: [{ attemptId: a.attemptId, count: 1, pendingDrafts: [authored.id] }] } });
-      expect(dispatchPlan(store.view(), roles, 2).ids).not.toContain(a.id);
+      expect(dispatchPlan(store.view(), 2).ids).not.toContain(a.id);
       const other = await save(b, 'helper.txt', 'unrelated work');
       const retire = { opKey: 'retire-bad-feature', ticketId: a.id, version: a.version, reason: 'Start over after inspecting the failed snapshot' };
       expect(await retireFailedAttemptDrafts(store, provider, lease, { ...retire, attemptId: b.attemptId }).catch(error => error))
@@ -88,8 +87,14 @@ for (const needsHelper of [false, true]) live(needsHelper ? 'P1 omitted draft ch
       expect(ledger(store, b.group, tx => fragmentHistory(tx).map(f => [f.id, f.attemptId]), lease)).toEqual([[other.id, b.attemptId]]);
       expect(ledger(store, a.group, tx => workspaceSaves(tx.db, lease.goalId, 0).flatMap(save => save.fragments.map(f => f.id)), lease))
         .toContain(authored.id);
+      expect(dispatchPlan(store.view(), 2).ids).not.toContain(a.id);
+      store.mutate(board => {
+        const ticket = planTicket(board, a.id);
+        revisePlanTicket(board, ticket.id, ticket.version, { ...ticket, name: 'RepairFeature' });
+      }, lease);
       const repaired = start(a.id);
       expect(repaired.attemptId).not.toBe(a.attemptId);
+      expect(repaired.member).toBe('RepairFeature');
       await save(repaired, 'feature.txt', 'fixed');
       expect(await publish(repaired, 'feature-repair')).toMatchObject({ state: 'succeeded' });
       expect(readFileSync(join(root, 'feature.txt'), 'utf8')).toBe('fixed');

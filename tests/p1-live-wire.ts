@@ -1,11 +1,20 @@
 import { strict as assert } from 'node:assert';
-import { json, type Fixture, type Turn } from './p0-driver.ts';
+import { expertAssignment, type Fixture, type Turn } from './p0-driver.ts';
 import { object, rows, string } from './p1-live-driver.ts';
 
-export function reviewAssignment(turn: Turn, criterion: string, expectedCheck: string) {
-  const line = turn.text.split(/\r?\n/).find(item => item.trimStart().startsWith('{"ticket":') && item.includes('P0Actor_V:'));
-  assert(line, 'The actual reviewer assignment did not contain its scheduled duty packet');
-  const assignment = json(line.trim());
+export interface ReviewAssignment {
+  snapshotId: string;
+  tree: string;
+  check: string;
+  owners: string[];
+  name: string;
+  member: string;
+}
+
+export function reviewAssignment(turn: Turn, criterion: string, expectedCheck: string): ReviewAssignment {
+  const assignment = expertAssignment(turn.text);
+  assert(assignment && typeof assignment.brief === 'string' && assignment.brief.startsWith('P0Actor_V:'),
+    'The actual reviewer assignment did not contain its scheduled duty packet');
   assert.equal(assignment.access, 'inspect');
   assert.deepEqual(assignment.resources, []);
   assert.deepEqual(assignment.criteria, [criterion]);
@@ -18,30 +27,40 @@ export function reviewAssignment(turn: Turn, criterion: string, expectedCheck: s
   assert.deepEqual(Object.keys(authorized), [criterion]);
   const owners = authorized[criterion];
   assert(Array.isArray(owners) && owners.length === 1, 'Fixture criterion must identify exactly one repair owner');
-  return { snapshotId: string(review.snapshotId), tree: string(review.tree), check: string(checks[0]?.check), owners: owners.map(string) };
+  return { snapshotId: string(review.snapshotId), tree: string(review.tree), check: string(checks[0]?.check),
+    owners: owners.map(string), name: string(assignment.name), member: string(assignment.member) };
 }
 
-export function assertWireRole(f: Fixture, turn: Turn) {
+export function assertWireAccess(f: Fixture, turn: Turn, coordinatorName: string) {
   const { actor, tools, wire, text } = turn;
+  const management = actor === 'Main' || actor === 'Coordinator';
   const binding = actor === 'Main' ? {
-    allow: ['task', 'board'], deny: ['project', 'ticket', 'group', 'handoff', 'edit', 'review_check'],
+    allow: ['task', 'board', 'supervise'], deny: ['project', 'ticket', 'group', 'handoff', 'edit', 'review_check'],
     instructions: [/you do not implement tickets/i, /(?:not (?:delivery|a git commit)|verified .*delivery)/i],
   } : actor === 'Coordinator' ? {
-    allow: ['task', 'board', 'project', 'ticket', 'group'], deny: ['handoff', 'edit', 'bash', 'review_check'],
+    allow: ['task', 'board', 'project', 'ticket', 'group', 'supervise'], deny: ['handoff', 'edit', 'bash', 'review_check'],
     instructions: [/coordinate the shared.workspace goal/i, /do not repair, stage or commit the real repository/i],
   } : actor === 'V' ? {
-    allow: ['board', 'read', 'group', 'handoff', 'review_check'], deny: ['project', 'ticket', 'task', 'edit', 'ast_edit', 'bash'],
-    instructions: [/independent review duty/i, /never repair the candidate/i, /retain the returned .*evidenceRef/i],
+    allow: ['board', 'read', 'group', 'handoff', 'review_check'], deny: ['project', 'ticket', 'task', 'supervise', 'edit', 'ast_edit', 'bash'],
+    instructions: [/pinned independent checks/i, /never repair the candidate/i, /retain the returned .*evidenceRef/i],
   } : {
-    allow: ['board', 'read', 'write', 'group', 'handoff'], deny: ['project', 'ticket', 'task', 'review_check'],
-    instructions: [/scoped production duty/i, /never write directly to the original worktree/i, /at most one selection/i],
+    allow: ['board', 'read', 'write', 'group', 'handoff'], deny: ['project', 'ticket', 'task', 'supervise', 'review_check'],
+    instructions: [/scoped write access/i, /never write directly to the original worktree/i, /at most one selection/i],
   };
+  const obsolete = ['role', 'reviewer', 'roleLabel', 'roleSource', 'taskSummary', 'reviewSummary', 'phase'];
+  if (!management) {
+    const assignment = object(expertAssignment(text));
+    const name = string(assignment.name);
+    assert.match(name, /^[A-Za-z][A-Za-z0-9]{0,31}$/);
+    assert.equal(assignment.member, `${coordinatorName}.${name}`);
+    for (const key of obsolete) assert(!Object.hasOwn(assignment, key), `Expert assignment exposes ${key}`);
+  }
   for (const name of binding.allow) assert(tools.includes(name), `${actor} wire omits ${name}: ${tools}`);
   for (const name of binding.deny) assert(!tools.includes(name), `${actor} wire exposes unauthorized ${name}: ${tools}`);
   const instructionText = [...wire.instructions, text].join('\n');
   const matched = binding.instructions.map(pattern => {
     const match = instructionText.match(pattern);
-    assert(match, `${actor} wire omits role instruction ${pattern}`);
+    assert(match, `${actor} wire omits capability instruction ${pattern}`);
     return match[0];
   });
   const recorded: Turn['wire']['functions'] = [];
@@ -64,10 +83,12 @@ export function assertWireRole(f: Fixture, turn: Turn) {
   assert.equal(object(board.limit).maximum, 50);
   assert.equal(object(board.attemptId).type, 'string');
   assert.equal(object(board.key).type, 'string');
-  if (actor === 'Main' || actor === 'Coordinator') {
+  if (management) {
     const task = schema('task').props;
+    assert.equal(object(task.name).type, 'string');
     assert.equal(object(task.auto).const, true);
     assert.equal(object(task.goal).type, 'string');
+    assert.equal(object(task.resume).type, 'boolean');
     assert.equal(object(object(task.ids).items).type, 'string');
   }
   if (actor === 'Coordinator') {
@@ -80,9 +101,13 @@ export function assertWireRole(f: Fixture, turn: Turn) {
     const ticket = schema('ticket').props;
     assert((object(ticket.action).enum as unknown[]).includes('diagnose'));
     assert.equal(object(ticket.version).type, 'integer');
-    const spec = object(object(ticket.spec).properties);
+    const specSchema = object(ticket.spec);
+    const spec = object(specSchema.properties);
+    assert.equal(object(spec.name).type, 'string');
+    assert(Array.isArray(specSchema.required) && specSchema.required.includes('name'));
     assert.deepEqual(object(spec.access).enum, ['inspect', 'produce']);
-    assert.deepEqual(object(spec.roleSource).enum, ['catalog', 'temporary']);
+    assert.equal(object(spec.awaitSnapshot).type, 'boolean');
+    for (const key of obsolete) assert(!Object.hasOwn(spec, key), `Ticket spec exposes ${key}`);
   }
   if (actor !== 'Main') {
     const group = schema('group').props;
@@ -90,7 +115,7 @@ export function assertWireRole(f: Fixture, turn: Turn) {
     assert.deepEqual(object(group.resolution).enum, ['designate', 'propose', 'confirm', 'apply']);
     assert.equal(object(group.generation).type, 'integer');
   }
-  if (actor !== 'Main' && actor !== 'Coordinator') {
+  if (!management) {
     const handoff = schema('handoff').props;
     assert.deepEqual(object(handoff.outcome).enum, ['ready', 'submit', 'blocked', 'pass', 'reject']);
     for (const key of ['paths', 'changeIds', 'outputs']) assert.equal(object(object(handoff[key]).items).type, 'string');

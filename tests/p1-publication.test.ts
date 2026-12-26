@@ -43,19 +43,18 @@ async function mounted(groups: readonly [string, string], run: (fixture: Fixture
     store.start('Protected publication fixture');
     const lease = store.claimCoordinator('fixture');
     store.setBaseline(baseline, lease);
-    const roles = { writer: 'Fixture writer' };
     const ids = store.mutate(board => {
       for (const group of new Set(groups)) createPlanGroup(board, group);
       return groups.map((group, i) => createPlanTicket(board, {
-        group, title: `Fixture ${i}`, taskSummary: `Work${i}`, reviewSummary: `Review${i}`, brief: 'Edit within the fixture scope.',
-        reviewer: '', role: 'writer', access: 'produce', criteria: ['Keep unrelated edits.'], resources: tracked, depends: [],
+        group, title: `Fixture ${i}`, name: i === 0 ? 'PrimaryEdit' : 'ParallelEdit', brief: 'Edit within the fixture scope.',
+        access: 'produce', criteria: ['Keep unrelated edits.'], resources: tracked, depends: [],
         ...(i === 0 && submissionCheck ? { submissionCheck } : {}),
-      }, roles).id);
+      }).id);
     }, lease);
     workspace = await mountWorkspace(baseline, lease.runEpoch);
     const roots = new Map<string, { cwd: string; rootIdentity: string }>();
     for (const group of new Set(groups)) roots.set(group, await recoverGroup(store, workspace, group));
-    const [a, b] = store.mutate((board, db) => reservePlan(board, db, ids, lease.session, roles).map(attempt => {
+    const [a, b] = store.mutate((board, db) => reservePlan(board, db, ids, lease.session).map(attempt => {
       const root = roots.get(attempt.group)!;
       return bindAttempt(board, startAttempt(board, attempt, root.cwd, root.rootIdentity), `fixture-${attempt.id}`);
     }), lease);

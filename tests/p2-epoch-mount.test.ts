@@ -35,7 +35,7 @@ live.each(['local', 'isolated'] as const)('stopped %s mount requires exact appro
       store.mutate(board => { board.groups = [{ groupId: 'team', name: 'Team', head: base.tree, workRev: 0,
         mountGeneration: 1, charterRev: 1, planRev: 1, source: { branch: 'main', head: base.tree }, syncedRev: base.tree,
         state: 'active', members: [], lastScheduled: 0 }]; }, lease);
-      const owner = new WorkspaceOwner(store, root, lease, 'Coordinator', 'Main');
+      const owner = new WorkspaceOwner(store, root, lease, 'DraftLead', 'Main');
       const provider = await owner.ensureProvider();
       try {
         const view = await recoverGroup(store, provider, 'team');
@@ -57,7 +57,7 @@ live.each(['local', 'isolated'] as const)('stopped %s mount requires exact appro
       expect(recovery.view().workspace?.runEpoch).toBe(before.runEpoch);
       await expect(reconcileEpoch(recovery, async () => null, before.discardApproval)).resolves.toMatchObject({ state: 'rotated' });
       const next = recovery.claimCoordinator('successor');
-      owner = new WorkspaceOwner(recovery, root, next, 'Coordinator', 'Main');
+      owner = new WorkspaceOwner(recovery, root, next, 'RecoveryLead', 'Main');
       const mounted = await recoverGroup(recovery, await owner.ensureProvider(), 'team');
       expect(mounted.rootIdentity).not.toBe(view.rootIdentity);
       expect(recovery.view().groups?.[0]?.mountGeneration).toBe(view.generation + 1);

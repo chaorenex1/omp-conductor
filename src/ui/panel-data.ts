@@ -11,7 +11,7 @@ import { feedbackStatus, planProgress } from '../planning/control.ts';
 import type { FileDelta, Fragment, Span } from '../collaboration/contribution-replay.ts';
 import { freezeStatus } from '../delivery/freeze.ts';
 import type { Assignment, Board, Ticket } from '../planning/model.ts';
-import type { LogicalGroup, MilestoneRef, PlanBlocker } from '../planning/plan.ts';
+import { teamMemberName, type LogicalGroup, type MilestoneRef, type PlanBlocker } from '../planning/plan.ts';
 import type { PanelLink, PanelPage, PanelRow, Tone } from './types.ts';
 import { publicationProgress, readPublicationPlan, type Publication, type PublicationPlan } from '../publication/publication-state.ts';
 
@@ -28,7 +28,7 @@ const input = (item: MilestoneRef) => `${item.ticketId}${item.output ? `/${item.
 const links = (items: readonly PanelLink[]) => [...new Map(items.map(item => [id(item.tab, item.key), item])).values()];
 const groupLink = (groupId: string): PanelLink => ({ tab: views.group, key: groupId, label: `Group ${groupId}` });
 const ticketLink = (ticketId: string): PanelLink => ({ tab: views.ticket, key: ticketId, label: `Ticket ${ticketId}` });
-const memberLink = (attemptId: string, member: string): PanelLink => ({ tab: views.member, key: attemptId, label: `Member ${member}` });
+const memberLink = (attemptId: string, member: string): PanelLink => ({ tab: views.member, key: attemptId, label: `Member ${teamMemberName(member)}` });
 const changeLink = (key: string, label: string): PanelLink => ({ tab: views.change, key, label });
 const evidenceLink = (key: string, label: string): PanelLink => ({ tab: views.evidence, key, label });
 const outputLink = (ticketId: string, name: string, generation?: number): PanelLink => ({ tab: views.output,
@@ -156,14 +156,14 @@ function allEvents(board: Board, db: Database) {
   }
 }
 
-export function createSharedPanelData(board: Board, db?: Database, startingCommit?: string, roles?: Readonly<Record<string, string>>) {
+export function createSharedPanelData(board: Board, db?: Database, startingCommit?: string) {
   const pages: PanelPage[] = sharedPanelTabs.map(() => ({ rows: [], empty: 'No evidence recorded for this view.' }));
   if (!board.workspace || !db) {
     pages[0].rows.push(row('uninitialized', 'No shared workspace goal', undefined, () => [guidance.startGoal]));
     return (tab: number) => pages[tab];
   }
   const ws = board.workspace;
-  const progress = planProgress(board, roles);
+  const progress = planProgress(board);
   const agreements = groupsProjection(board);
   const delivery = sharedDelivery(board, startingCommit);
   const events = allEvents(board, db).reverse();
@@ -216,8 +216,8 @@ export function createSharedPanelData(board: Board, db?: Database, startingCommi
       const history = ticket.history.find(entry => entry === attempt);
       const groupId = attempt.group ?? ticket.groupId;
       const duty = groupId && registered.get(groupId)?.members.find(member => member.attemptId === attempt.attemptId);
-      add(views.member, row(key, attempt.member, `${ticket.id} · ${live ? attempt.state ?? 'registered' : 'historical'}`, () => [
-        `Duty: ${ticket.id} · ${attempt.role} / ${attempt.phase} · v${attempt.version}`, `Group: ${groupId ?? unknown}`,
+      add(views.member, row(key, teamMemberName(attempt.member), `${ticket.id} · ${live ? attempt.state ?? 'registered' : 'historical'}`, () => [
+        `Assignment: ${ticket.id} · v${attempt.version} · ${attempt.member}`, `Group: ${groupId ?? unknown}`,
         `Attempt: ${attempt.attemptId ?? unknown} · ${live ? attempt.state ?? 'registered' : 'historical (not live)'}`,
         ...(duty ? [`Joined at ${duty.joinedSeq}${duty.leftSeq === undefined ? '' : ` · Left at ${duty.leftSeq}`}`,
           ...(duty.successors?.map(item => `Successor: ${item.member} · ${item.ticketId}`) ?? [])] : []),
@@ -229,17 +229,17 @@ export function createSharedPanelData(board: Board, db?: Database, startingCommi
       const report = history?.report;
       if (report) {
         const proofKey = id('handoff', key);
-        add(views.evidence, row(proofKey, `Handoff ${ticket.id} · ${attempt.member}`, report.outcome, () => [
+        add(views.evidence, row(proofKey, `Handoff ${ticket.id} · ${teamMemberName(attempt.member)}`, report.outcome, () => [
           `Recorded report: ${report.outcome} · ${ticket.id} v${attempt.version}`, `Attempt: ${attempt.attemptId ?? unknown}`,
           `Pinned inputs: ${list(attempt.inputVersions?.map(input))}`, `Evidence: ${list(report.evidence, unknown)}`,
         ], () => [ticketLink(ticket.id), memberLink(key, attempt.member)]));
-        associate(evidenceLink(proofKey, `Handoff ${ticket.id} · ${attempt.member}`), groupId, ticket.id);
+        associate(evidenceLink(proofKey, `Handoff ${ticket.id} · ${teamMemberName(attempt.member)}`), groupId, ticket.id);
       }
     }
-    add(views.ticket, row(ticket.id, `${ticket.id} ${ticket.title}`, `${statusLabel[ticket.status]} · ${ticket.active?.member ?? 'No active assignee'}`, () => [
+    add(views.ticket, row(ticket.id, `${ticket.id} ${ticket.title}`, `${statusLabel[ticket.status]} · ${ticket.name}`, () => [
       `Status: ${ticket.status} · Version: ${ticket.version}${ticket.reason ? ` · ${ticket.reason}` : ''}`,
       ...(ticket.pendingCancellation ? [`Cancellation pending: ${ticket.pendingCancellation}`] : []),
-      `Responsible group: ${ticket.groupId ?? unknown} · Role: ${ticket.role}`, `Current step: ${ticket.active?.state ?? 'No active attempt'}`,
+      `Group: ${ticket.groupId ?? unknown} · Expert: ${ticket.name} · ${ticket.access}`, `Current step: ${ticket.active?.state ?? 'No active attempt'}`,
       `Conditions: ${list(ticket.covers)}`, `Criteria: ${list(ticket.criteria)}`, `Declared inputs: ${list(ticket.inputs?.map(input))}`,
       `Actual pinned inputs: ${list(ticket.active?.inputVersions?.map(input))}`, ...blocks(waits.get(ticket.id) ?? []),
       ...ticket.history.toReversed().flatMap(entry => [`${entry.member} v${entry.version} · ${entry.report?.outcome ?? entry.state ?? unknown}`,
@@ -444,6 +444,30 @@ export function createSharedPanelData(board: Board, db?: Database, startingCommi
       ...(pending.state === 'recovery_required' ? ['Recovery baseline: Not established', guidance.recoverJournal]
         : [guidance.waitWorktree]),
     ], () => registered.has(pending.sourceGroup) ? [groupLink(pending.sourceGroup)] : [], 'warning'));
+  }
+  const supervision = board.supervision;
+  const ended = supervision?.final;
+  if (ended) add(views.overview, row('final-report', `Run ended · ${ended.summary}`, ended.coordinator,
+    () => [new Date(ended.at).toISOString(), ended.commit ?? 'No delivery recorded for this run.']));
+  if (supervision?.current) {
+    const { current, history } = supervision;
+    for (const report of [current, ...history.toReversed()]) {
+      const key = id('report', report.id);
+      const title = `Report #${report.id} · ${report.status}`;
+      const subtitle = `${new Date(report.at).toLocaleTimeString()} · ${report.coordinator}`;
+      const feedback = report.feedback;
+      const detail = () => [
+        `${report.reason} · r${report.revision} · ${new Date(report.at).toISOString()}`,
+        ...(report.replyTo ? [`Response to #${report.replyTo}`] : []),
+        report.summary, ...report.evidence, `Next: ${report.next}`,
+        ...(feedback ? [`Main · ${feedback.decision} · inspected r${feedback.inspectedRevision}`, feedback.summary, ...feedback.evidence]
+          : [board.closed ? 'Unreviewed at closure' : 'Awaiting independent inspection by Main']),
+      ];
+      const tone = report.status === 'adjust' ? 'warning' : report.status === 'confirmed' ? 'success' : 'accent';
+      add(views.decision, row(key, title, subtitle, detail, undefined, tone));
+      if (report === current) pages[views.overview].rows.splice(1, 0, row(key, title, subtitle, detail,
+        () => [{ tab: views.decision, key, label: 'Report history' }], tone));
+    }
   }
   for (const item of feedbackStatus(board)) {
     const decision = item.decisions.at(-1);

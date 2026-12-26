@@ -74,18 +74,17 @@ async function mountedFixture({ submissionCheck, mode = 'isolated', source }: Fi
     store.start('P1 ledger evidence');
     const lease = store.claimCoordinator('ledger');
     store.setBaseline(baseline, lease);
-    const roles = { builder: 'Fixture expert' };
     const ids = store.mutate(board => {
       createPlanGroup(board, 'workers');
       return ['First', 'Second'].map(title => createPlanTicket(board, {
-        group: 'workers', title, taskSummary: `${title}Draft`, reviewSummary: `${title}Review`, brief: 'Keep author attribution.',
-        reviewer: '', role: 'builder', access: 'produce', criteria: ['Own changes only.'], resources: files, depends: [],
+        group: 'workers', title, name: `${title}Draft`, brief: 'Keep author attribution.',
+        access: 'produce', criteria: ['Own changes only.'], resources: files, depends: [],
         submissionCheck: title === 'First' ? submissionCheck : undefined,
-      }, roles).id);
+      }).id);
     }, lease);
     const provider = workspace = await mountWorkspace(baseline, lease.runEpoch);
     const { cwd, rootIdentity } = await recoverGroup(store, provider, 'workers');
-    const [a, b] = store.mutate((board, db) => reservePlan(board, db, ids, lease.session, roles).map((attempt, i) =>
+    const [a, b] = store.mutate((board, db) => reservePlan(board, db, ids, lease.session).map((attempt, i) =>
       bindAttempt(board, startAttempt(board, attempt, cwd, rootIdentity), `ledger-expert-${i}`)), lease);
     async function save(attempt: SharedAssignment, key: string, path: string, bytes: string) {
       await beginOperation(store, provider, attempt, key, [path]);

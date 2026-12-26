@@ -18,7 +18,7 @@ export async function automaticPublication(f: Fixture) {
   let branchRoot: string;
   const d: Driver = scripted(f, {
     async *Main() {
-      yield* native(call('task', { goal: 'Publish verified batches while preserving isolated drafts and both user Git layers.' }, 'launch'));
+      yield* native(call('task', { name: 'PublicationLead', goal: 'Publish verified batches while preserving isolated drafts and both user Git layers.' }, 'launch'));
       await finished(d, 'Coordinator');
       yield* snapshot(f, board('main-final'));
     },
@@ -26,8 +26,8 @@ export async function automaticPublication(f: Fixture) {
       yield* run(project('analyze'));
       yield* run(project('prepare'));
       yield* run(group('production'));
-      yield* run(ticket('A', 'production', [x, outside]));
-      yield* run(ticket('B', 'production', [x, y]));
+      yield* run(ticket('A', 'PublishOwnedRequest', 'production', [x, outside]));
+      yield* run(ticket('B', 'PublishRemainingResponse', 'production', [x, y]));
       yield* native(dispatch(d, 'dispatch-pair', 'A', 'B'));
       await arrived(d, 'B-draft');
       await arrived(d, 'A-draft-outside');

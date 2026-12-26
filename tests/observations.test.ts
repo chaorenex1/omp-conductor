@@ -37,19 +37,18 @@ async function withView(run: (fixture: {
     store.start('Stable read evidence');
     const lease = store.claimCoordinator('coordinator');
     store.setBaseline(baseline, lease);
-    const roles = { builder: 'Fixture builder' };
     const tickets = store.mutate(board => {
       createPlanGroup(board, 'workers');
-      return ['FirstWriter', 'SecondWriter'].map(taskSummary => createPlanTicket(board, {
-        group: 'workers', title: taskSummary, taskSummary, reviewSummary: 'InspectResult', brief: 'Edit the assigned file.',
-        reviewer: '', role: 'builder', access: 'produce', criteria: ['Preserve independent changes.'],
+      return ['WriteTop', 'WriteBottom'].map(name => createPlanTicket(board, {
+        group: 'workers', title: name, name, brief: 'Edit the assigned file.',
+        access: 'produce', criteria: ['Preserve independent changes.'],
         resources: [source, 'peer.txt', 'fresh.txt'], depends: [],
-      }, roles).id);
+      }).id);
     }, lease);
     workspace = await mountWorkspace(baseline, lease.runEpoch);
     const mounted = await recoverGroup(store, workspace, 'workers');
     const { cwd, rootIdentity } = mounted;
-    const [a, b] = store.mutate((board, db) => reservePlan(board, db, tickets, lease.session, roles).map((reservation, index) =>
+    const [a, b] = store.mutate((board, db) => reservePlan(board, db, tickets, lease.session).map((reservation, index) =>
       bindAttempt(board, startAttempt(board, reservation, cwd, rootIdentity), `session-${index}`)), lease);
     const session: ToolSession = { cwd, settings: Settings.isolated(), hasUI: false, getSessionFile: () => null, getSessionSpawns: () => '*' };
     await run({ store, workspace, cwd, a: a!, b: b!, reader: new ReadTool(session), grep: new GrepTool(session) });

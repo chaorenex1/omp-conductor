@@ -92,7 +92,7 @@ export function grantSpawn(ctx: ExtensionContext, event: { invocationKind: strin
   if (event.invocationKind !== 'task' || !route || !event.parentToolCallId || pending.has(route.member) ||
       route.parent !== ctx.agent.id || route.parentSid !== ctx.sessionManager.getSessionId() || route.parentCwd !== ctx.cwd ||
       route.role !== event.agent) {
-    return { block: true, reason: 'No matching one-time workspace task authorization.' };
+    return { block: true, reason: 'No matching one-time workspace task authorization. If the host renamed a duplicate, choose a fresh descriptive name.' };
   }
   delegated.delete(route.member);
   try { grant?.revalidate?.(); }
@@ -104,7 +104,7 @@ function checkOptions(options: Options, route: Route, anchored: boolean) {
   if (options.id !== route.member || options.parentAgentId !== route.parent || options.agent.name.toLowerCase() !== route.role ||
       options.taskDepth !== (route.kind === 'coordinator' ? 0 : 1) || options.worktree !== undefined ||
       options.cwd !== (anchored ? route.cwd : route.parentCwd) || options.additionalDirectories?.length ||
-      ((route.kind === 'coordinator' || route.attempt.roleSource === 'temporary') && options.agent.source !== 'bundled')) {
+      options.agent.source !== 'bundled') {
     throw new Error('Native child identity, role, or workspace route did not match the authorization.');
   }
 }

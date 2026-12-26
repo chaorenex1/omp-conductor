@@ -156,7 +156,7 @@ export async function external(f: Fixture) {
     assertFiles(f, label, f.cwd, { [source]: bytes, [outside]: docs, [y]: peer, [localFile]: personal });
   const d: Driver = scripted(f, {
     async *Main() {
-      yield* native(call('task', { goal: 'Deliver only team changes while preserving both layers of user edits.' }, 'launch'));
+      yield* native(call('task', { name: 'PreserveUserChanges', goal: 'Deliver only team changes while preserving both layers of user edits.' }, 'launch'));
       await finished(d, 'Coordinator');
       const report = yield* snapshot(f, board('external-final-main'));
       assert.equal(object(report.freeze).state, 'verified');
@@ -169,9 +169,9 @@ export async function external(f: Fixture) {
       ] } }));
       yield* run(group('backend', { covers: ['Feature'] }));
       yield* run(group('frontend', { covers: ['Consumer'] }));
-      yield* run(ticket('A', 'backend', [source, outside], { criteria: ['merged'], covers: ['Feature'], submissionCheck: 'merged' }));
-      yield* run(ticket('B', 'frontend', [y], { criteria: ['peerproof'], covers: ['Consumer'], submissionCheck: 'peerproof' }));
-      yield* run(ticket('V', 'backend', [], { access: 'inspect', phase: 'verify', required: false, criteria: [isolatedCriterion] }));
+      yield* run(ticket('A', 'PublishFeatureOnly', 'backend', [source, outside], { criteria: ['merged'], covers: ['Feature'], submissionCheck: 'merged' }));
+      yield* run(ticket('B', 'PublishConsumerProof', 'frontend', [y], { criteria: ['peerproof'], covers: ['Consumer'], submissionCheck: 'peerproof' }));
+      yield* run(ticket('V', 'VerifyCleanTeamTree', 'backend', [], { access: 'inspect', awaitSnapshot: true, required: false, criteria: [isolatedCriterion] }));
       yield* native(dispatch(d, 'external-dispatch', 'A', 'B'));
       const provider = workspaceProvider(yield* snapshot(f, project('status', {}, 'external-provider')));
       const views = object(provider.views);
@@ -370,13 +370,13 @@ export async function externalControls(f: Fixture) {
     ...Object.fromEntries(safe.map(path => [path, initial])) };
   const d: Driver = scripted(f, {
     async *Main() {
-      yield* native(call('task', { goal: 'Reject whole batches on overlapping, occupied, and canceling user layers.' }, 'negative-launch'));
+      yield* native(call('task', { name: 'ProtectUserLayers', goal: 'Reject whole batches on overlapping, occupied, and canceling user layers.' }, 'negative-launch'));
       await finished(d, 'Coordinator');
     },
     async *Coordinator() {
       yield* run(project('prepare'));
       yield* run(group('conflicts'));
-      yield* run(ticket('A', 'conflicts', [...target, ...safe], { criteria: ['beforeWrite'], submissionCheck: 'beforeWrite' }));
+      yield* run(ticket('A', 'TestConflictingBatches', 'conflicts', [...target, ...safe], { criteria: ['beforeWrite'], submissionCheck: 'beforeWrite' }));
       yield* native(dispatch(d, 'external-conflict-dispatch', 'A'));
       const provider = winfsp(yield* snapshot(f, project('status', {}, 'external-conflict-winfsp')));
       sourceRoot = string(object(object(provider.views).conflicts).cwd);

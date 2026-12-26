@@ -48,20 +48,19 @@ function fixture() {
   const baseline = prepareBaseline(root);
   const objects = contributionObjects(root);
   store.setBaseline(baseline, lease);
-  const roles = { builder: 'Fixture builder' };
   const assignments = store.mutate((board, db) => {
     const duties = [
       { name: 'Author', group: 'source', paths: ['api.txt', 'private-branch.txt'] },
       { name: 'Teammate', group: 'source', paths: ['api.txt', 'private-branch.txt'] },
-      { name: 'Consumer', group: 'consumer', paths: ['api.txt'] },
-      { name: 'Reader', group: 'reader', paths: ['unrelated.txt'] },
-      { name: 'Other', group: 'other', paths: ['unrelated.txt'] },
+      { name: 'ConsumeApi', group: 'consumer', paths: ['api.txt'] },
+      { name: 'ReadNotes', group: 'reader', paths: ['unrelated.txt'] },
+      { name: 'UpdateNotes', group: 'other', paths: ['unrelated.txt'] },
     ];
     for (const group of new Set(duties.map(duty => duty.group))) createPlanGroup(board, group);
     return duties.map(({ name, group, paths }) => {
-      const ticket = createPlanTicket(board, { group, title: name, taskSummary: name, reviewSummary: `Review${name}`, brief: 'Scoped work',
-        reviewer: '', role: 'builder', access: 'produce', criteria: ['Inspect outcomes'], resources: paths, depends: [], sharedResources: paths }, roles);
-      const [reservation] = reservePlan(board, db, [ticket.id], lease.session, roles);
+      const ticket = createPlanTicket(board, { group, title: name, name, brief: 'Scoped work',
+        access: 'produce', criteria: ['Inspect outcomes'], resources: paths, depends: [], sharedResources: paths });
+      const [reservation] = reservePlan(board, db, [ticket.id], lease.session);
       return bindAttempt(board, startAttempt(board, reservation!, root, baseline.rootIdentity), `session-${name}`);
     });
   }, lease);

@@ -55,20 +55,19 @@ async function withSnapshotAttempt(run: (input: {
   store.start('Verified snapshot');
   const lease = store.claimCoordinator('coordinator');
   store.setBaseline(baseline, lease);
-  const roles = { builder: 'Fixture builder' };
   const ticketId = store.mutate(board => {
     createPlanGroup(board, 'workers');
-    return createPlanTicket(board, { group: 'workers', title: 'Build candidate', taskSummary: 'BuildCandidate',
-      reviewSummary: 'InspectResult', brief: 'Produce a verified snapshot.', reviewer: '', role: 'builder',
+    return createPlanTicket(board, { group: 'workers', title: 'Build candidate', name: 'BuildCandidate',
+      brief: 'Produce a verified snapshot.',
       access: 'produce', criteria: ['The candidate matches the selected tree.'],
       resources: ['d', 'temporary-sub', 'temporary-parent', 'note.txt'], sharedResources, depends: [],
-    }, roles).id;
+    }).id;
   }, lease);
   const workspace = await mountWorkspace(baseline, lease.runEpoch);
   try {
     const { cwd, rootIdentity } = await recoverGroup(store, workspace, 'workers');
     const attempt = store.mutate((board, db) => {
-      const [reservation] = reservePlan(board, db, [ticketId], lease.session, roles);
+      const [reservation] = reservePlan(board, db, [ticketId], lease.session);
       return bindAttempt(board, startAttempt(board, reservation!, cwd, rootIdentity), 'fixture-session');
     }, lease);
     await run({ baseline, store, workspace, lease, attempt, cwd });
@@ -218,10 +217,11 @@ test('SQLite checkpoint preserves separate disjoint authors, failed writes and u
   const next = checkpoint('b', 4, [entry('a.txt', 'first expert\n', '1', '2', '2'),
     entry('b.txt', 'failed expert\n', '2', '3', '3'), entry('outside.txt', 'unknown writer\n', '4', '4', '4')]);
   const key = { goalId: lease.goalId, groupId: 'workers' };
-  const calls = ['a.txt', 'b.txt'].map((path, index): OperationRecord => ({ callId: `call-${index}`, paths: [path], resources: [path],
+  const calls = ([['a.txt', 'SaveDraft'], ['b.txt', 'RejectedSave']] as const).map(([path, name], index): OperationRecord => ({
+    callId: `call-${index}`, paths: [path], resources: [path],
     generated: [], start: { id: first.id, seq: 0 }, phase: 'terminal', terminalSeq: index + 1, success: !index,
-    attempt: { id: `T${index}`, member: `expert-${index}`,
-      role: 'developer', session: 'coordinator', phase: 'work', group: 'workers', attemptId: `writer-${index}`, version: 1, runEpoch: lease.runEpoch } }));
+    attempt: { id: `T${index}`, member: name,
+      role: 'task', session: 'coordinator', phase: 'work', group: 'workers', attemptId: `writer-${index}`, version: 1, runEpoch: lease.runEpoch } }));
   const a = calls[0]!, b = calls[1]!;
   const onlyA = checkpoint('b', 4, [next.changes[0]!]);
   const overlapping = prepareWindows(key, baseline, first, [], onlyA, [a, { ...b, paths: ['a.txt'] }]);
@@ -286,7 +286,7 @@ test('an exclusive command cannot select only a safe-looking part of an unauthor
   const output = checkpoint('b', 2, [
     entry('source.txt', 'updated\n', '1', '3', '3'), entry('private.output', 'generated\n', '2', '4'),
   ]);
-  const call: OperationRecord = { callId: 'shell', attempt: { id: 'T1', role: 'developer', member: 'A', session: 'coord',
+  const call: OperationRecord = { callId: 'shell', attempt: { id: 'T1', role: 'task', member: 'A', session: 'coord',
     attemptId: 'writer', group: 'workers', version: 1, phase: 'work' }, paths: null,
   resources: ['source.txt', 'private.output'], generated: [], start: { id: prior.id, seq: 0 }, phase: 'terminal', terminalSeq: 2, success: true };
   const blocked = prepareWindows(key, baseline, prior, [], output, [call]);
@@ -326,11 +326,12 @@ test('a redacted baseline exclusion blocks recreated files and descendants witho
     { path: nestedPath, mode: 0o040000, object: null, size: 0, revision: '2', fileId: '4' },
     entry(child, 'new descendant\n', '3', '5'), entry(sibling, 'independent work\n', '4', '6'),
   ]);
-  const calls = [config, nestedPath, sibling].map((path, index): OperationRecord => ({
+  const paths = [[config, 'ReplaceConfig'], [nestedPath, 'GenerateTree'], [sibling, 'WriteNotes']] as const;
+  const calls = paths.map(([path, name], index): OperationRecord => ({
     callId: `call-${index}`, paths: [path], resources: [path], generated: index === 1 ? [path] : [],
     start: { id: prior.id, seq: 0 }, phase: 'terminal', terminalSeq: index + 2, success: true,
-    attempt: { id: `T${index}`, member: `expert-${index}`,
-      role: 'developer', session: 'coordinator', phase: 'work', group: 'workers', attemptId: `writer-${index}`, version: 1 },
+    attempt: { id: `T${index}`, member: name,
+      role: 'task', session: 'coordinator', phase: 'work', group: 'workers', attemptId: `writer-${index}`, version: 1 },
   }));
   const result = prepareWindows({ goalId: 'goal', groupId: 'workers' }, baseline, prior, [], output, calls);
   expect(result.results.get(calls[0]!)?.changes.map(change => change.status)).toEqual(['unauthorized']);
@@ -471,18 +472,17 @@ test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_LIVE !== '
 test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_LIVE !== '1')(
   'WinFsp coordinator drains an idle holder before another group claims a shared resource',
   () => withSnapshotAttempt(async ({ store, workspace, lease, attempt, cwd }) => {
-    const roles = { builder: 'Fixture builder' };
     const otherId = store.mutate(board => {
       createPlanGroup(board, 'other');
-      return createPlanTicket(board, { group: 'other', title: 'Wait for port', taskSummary: 'WaitForPort',
-        reviewSummary: 'InspectResult', brief: 'Use the shared port.', reviewer: '', role: 'builder',
+      return createPlanTicket(board, { group: 'other', title: 'Wait for port', name: 'WaitForPort',
+        brief: 'Use the shared port.',
         access: 'produce', criteria: ['Both groups preserve their own changes.'], resources: ['note.txt'],
         sharedResources: ['port:4200'], depends: [],
-      }, roles).id;
+      }).id;
     }, lease);
     const otherView = await recoverGroup(store, workspace, 'other');
     const other = store.mutate((board, db) => {
-      const [reserved] = reservePlan(board, db, [otherId], lease.session, roles);
+      const [reserved] = reservePlan(board, db, [otherId], lease.session);
       return bindAttempt(board, startAttempt(board, reserved!, otherView.cwd, otherView.rootIdentity), 'other-session');
     }, lease);
     const relay = serveProvider(workspace, 'other', () => store.assertLease(lease));
@@ -534,19 +534,18 @@ test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_LIVE !== '
     store.start('Author snapshots');
     const lease = store.claimCoordinator('coordinator');
     store.setBaseline(baseline, lease);
-    const roles = { builder: 'Fixture builder' };
     const tickets = store.mutate(board => {
       createPlanGroup(board, 'workers');
-      return ['WriteTop', 'WriteBottom'].map(taskSummary => createPlanTicket(board, {
-        group: 'workers', title: taskSummary, taskSummary, reviewSummary: 'InspectResult', brief: 'Edit the assigned file.',
-        reviewer: '', role: 'builder', access: 'produce', criteria: ['Selected snapshot isolates this author.'],
+      return ['WriteTop', 'WriteBottom'].map(name => createPlanTicket(board, {
+        group: 'workers', title: name, name, brief: 'Edit the assigned file.',
+        access: 'produce', criteria: ['Selected snapshot isolates this author.'],
         resources: ['shared.txt', 'peer.txt', 'draft-only.txt'], depends: [],
-      }, roles).id);
+      }).id);
     }, lease);
     const provider = await mountWorkspace(baseline, lease.runEpoch);
     try {
       const mounted = await recoverGroup(store, provider, 'workers');
-      const [a, b] = store.mutate((board, db) => reservePlan(board, db, tickets, lease.session, roles).map((reservation, index) =>
+      const [a, b] = store.mutate((board, db) => reservePlan(board, db, tickets, lease.session).map((reservation, index) =>
         bindAttempt(board, startAttempt(board, reservation, mounted.cwd, mounted.rootIdentity), `session-${index}`)), lease);
       const shared = join(mounted.cwd, 'shared.txt'), peer = join(mounted.cwd, 'peer.txt');
       await beginOperation(store, provider, a!, 'write-a', ['shared.txt']);

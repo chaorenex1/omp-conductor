@@ -30,7 +30,6 @@ const x = 'src/x.txt', moved = 'vendor/x.txt';
 const initial = 'decision: 0\nkeep this distinct middle line\nother: a\n';
 const update = (n: number) => initial.replace('0', String(n));
 const original = 'initial\n';
-const roles = { builder: 'P1 synchronization expert' };
 
 async function fixture(resources = scope, stageOutputs?: { source: PlanOutput[]; other: PlanOutput[] }, observeSource = false) {
   const root = mkdtempSync(join(tmpdir(), 'conductor-p1-sync-'));
@@ -54,16 +53,17 @@ async function fixture(resources = scope, stageOutputs?: { source: PlanOutput[];
     const provider = workspace = await mountWorkspace(baseline, lease.runEpoch);
     const ids = control.mutate(board => {
       for (const name of ['source', 'consumer', 'other', 'offline']) createPlanGroup(board, name);
-      const experts: [string, string[], PlanOutput[]?][] = [['source', scope, stageOutputs?.source],
-        ['consumer', resources], ['consumer', ['rest.txt', x]], ['other', ['rest.txt'], stageOutputs?.other]];
-      if (observeSource) experts.push(['source', [x]]);
-      return experts.map(([group, grants, outputs], i) => createPlanTicket(board, { group, title: `Expert ${i}`,
-        taskSummary: `Expert${i}`, reviewSummary: `Review${i}`, brief: 'Record an authored operation.', role: 'builder', reviewer: '',
-        access: 'produce', criteria: ['Preserve authorship.'], resources: grants, depends: [], outputs }, roles).id);
+      const experts: [string, string, string[], PlanOutput[]?][] = [['PublishSource', 'source', scope, stageOutputs?.source],
+        ['ConsumeSource', 'consumer', resources], ['EditRemainder', 'consumer', ['rest.txt', x]],
+        ['PublishOther', 'other', ['rest.txt'], stageOutputs?.other]];
+      if (observeSource) experts.push(['ObserveSource', 'source', [x]]);
+      return experts.map(([name, group, grants, outputs]) => createPlanTicket(board, { group, title: name, name,
+        brief: 'Record an authored operation.', access: 'produce', criteria: ['Preserve authorship.'],
+        resources: grants, depends: [], outputs }).id);
     }, lease);
     const views = new Map<string, { cwd: string; rootIdentity: string }>();
     for (const groupId of ['source', 'consumer', 'other']) views.set(groupId, await recoverGroup(control, provider, groupId));
-    const [source, a, b, other, sourceObserver] = control.mutate((board, db) => reservePlan(board, db, ids, lease.session, roles).map((claim, i) => {
+    const [source, a, b, other, sourceObserver] = control.mutate((board, db) => reservePlan(board, db, ids, lease.session).map((claim, i) => {
       const { cwd, rootIdentity } = views.get(claim.group)!;
       return bindAttempt(board, startAttempt(board, claim, cwd, rootIdentity), `sync-expert-${i}`);
     }), lease);

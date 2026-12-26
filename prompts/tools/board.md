@@ -1,1 +1,1 @@
-Start with `board({})` to read the workspace, groups, tickets, roles, coverage, ready ticket IDs and blockers. Filter by `groupId` or ticket `id` only when known. Use `board_query` for collaboration pages, receipts or details of a compact result.
+Start with `board({})` to read the workspace, groups, tickets, coverage, ready ticket IDs and blockers. Filter by `groupId` or ticket `id` only when known. Use `board_query` for collaboration pages, receipts or details of a compact result.

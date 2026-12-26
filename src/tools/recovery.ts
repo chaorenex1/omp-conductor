@@ -6,6 +6,7 @@ import { approveStagedOverlap, clearDeliveryGuard, deliveryStatus, reconcileDeli
 import { archivedGoals, exportDelivery } from '../delivery/delivery-archive.ts';
 import { epochRecoveryStatus, reconcileEpoch } from '../storage/epoch-recovery.ts';
 import { prompt } from '../resources/prompts.ts';
+import { clean } from '../ui/text.ts';
 import { reconcilePublication, type PublicationRecoveryResult } from '../publication/publication-recovery.ts';
 import { collectWorkspaceObjects } from '../storage/workspace-collection.ts';
 import type { WorkspaceStore } from '../storage/workspace-store.ts';
@@ -41,6 +42,33 @@ export async function reconcileWorkspace(store: WorkspaceStore, decision?: Decis
   }, decision?.kind === 'discard' ? decision.digest : undefined);
 }
 
+function recoverySummary(status: ReturnType<typeof epochRecoveryStatus>) {
+  if (!status) return '';
+  const gaps = status.branches.filter(branch => branch.gap);
+  return [
+    `第 ${status.runEpoch} 轮 · ${status.closed ? '已关闭' : status.recovering ? '恢复中' : '未关闭'} · ${status.branches.length} 组 · ${status.attempts.length} 个活动工单`,
+    ...[...status.blockers, ...status.restorationBlockers].map(reason => `阻塞：${clean(reason)}`),
+    ...(gaps.length ? [`待核实分组：${gaps.map(branch => clean(branch.groupId)).join('、')}`] : []),
+    status.initialization && `初始化：${status.initialization.state}`,
+    status.publication && `工作树批次：${status.publication.batchId} · ${status.publication.state}`,
+    status.delivery && `Git：${status.delivery.state} · ${clean(status.delivery.target ?? '')} · ${status.delivery.commit ?? status.delivery.stage ?? ''}`,
+    status.discardApproval && `放弃未确认尾部需核对范围：/reconcile discard ${status.discardApproval}`,
+  ].filter(Boolean).join('\n');
+}
+
+function recoveryOutcome(value: unknown) {
+  const { state, runEpoch, result, epoch } = value as {
+    state: string; runEpoch?: number; epoch?: ReturnType<typeof epochRecoveryStatus>;
+    result?: { state?: string; reason?: string; batchId?: string; approval?: string; commit?: string };
+  };
+  return [
+    `恢复：${state}${runEpoch ? ` · 第 ${runEpoch} 轮` : ''}`,
+    result && [result.state, result.batchId, result.commit, result.reason && clean(result.reason)].filter(Boolean).join(' · '),
+    result?.approval && `终止批次前需核对范围：/reconcile abort ${result.approval}`,
+    recoverySummary(epoch),
+  ].filter(Boolean).join('\n');
+}
+
 export function registerRecoveryCommands(pi: ExtensionAPI, main: (ctx: ExtensionContext) => WorkspaceStore) {
   let proposal: PublicationRecoveryResult | undefined;
   pi.registerCommand('collect-team', {
@@ -50,11 +78,15 @@ export function registerRecoveryCommands(pi: ExtensionAPI, main: (ctx: Extension
         if (args.trim()) throw new Error(guidance.collectUsage);
         const store = main(ctx);
         const preview = collectWorkspaceObjects(store);
-        if (!preview.candidates || !ctx.hasUI) { ctx.ui.notify(JSON.stringify(preview), 'info'); return; }
+        if (!preview.candidates || !ctx.hasUI) {
+          ctx.ui.notify(`可清理对象：${preview.candidates} 个 · ${preview.bytes} 字节`, 'info');
+          return;
+        }
         if (await ctx.ui.confirm(guidance.collectObjects,
             prompt('commands/collect-confirmation', { count: String(preview.candidates), bytes: String(preview.bytes) })) !== true) return;
         if (main(ctx) !== store) throw new Error('The workspace changed while awaiting confirmation.');
-        ctx.ui.notify(JSON.stringify(collectWorkspaceObjects(store, preview.approval)), 'info');
+        const result = collectWorkspaceObjects(store, preview.approval);
+        ctx.ui.notify(`已清理 ${result.collected} 个对象`, 'info');
       } catch (error) { ctx.ui.notify(`Collection refused: ${String(error)}`, 'warning'); }
     },
   });
@@ -69,15 +101,18 @@ export function registerRecoveryCommands(pi: ExtensionAPI, main: (ctx: Extension
         const choice = /^(stage|abort|discard) ([a-f0-9]{64})$/.exec(command);
         if (command && command !== 'status' && !choice) throw new Error(guidance.reconcileUsage);
         const status = epochRecoveryStatus(store);
-        const context = { epoch: status, delivery: deliveryStatus(board), publication: board.publicationPending,
-          overlap: board.freeze?.failure?.approval && { digest: board.freeze.failure.approval, ranges: board.freeze.failure.ranges } };
-        if (command === 'status') { ctx.ui.notify(`Workspace recovery status\n${JSON.stringify(context, null, 2)}`, 'info'); return; }
+        const overlap = board.freeze?.failure?.approval && { digest: board.freeze.failure.approval, ranges: board.freeze.failure.ranges };
+        if (command === 'status') {
+          const stage = overlap ? `\n暂存区重叠 · ${overlap.ranges?.length ?? 0} 处，核对范围：/reconcile stage ${overlap.digest}` : '';
+          ctx.ui.notify(`Workspace recovery status\n${recoverySummary(status)}${stage}`, 'info');
+          return;
+        }
         const kind = choice?.[1];
         const digest = choice?.[2];
         if (kind === 'stage' && digest) {
-          if (context.overlap && context.overlap.digest === digest && ctx.hasUI &&
+          if (overlap && overlap.digest === digest && ctx.hasUI &&
               await ctx.ui.confirm(guidance.includeStage,
-                `${board.workspace.targetRef}\n${JSON.stringify(context.overlap, null, 2)}`) === true) {
+                `${board.workspace.targetRef}\n${JSON.stringify(overlap, null, 2)}`) === true) {
             approveStagedOverlap(main(ctx), ctx.sessionManager.getSessionId(), digest);
             ctx.ui.notify(guidance.verifyApproved, 'info');
           } else ctx.ui.notify('No staged changes were authorized.', 'warning');
@@ -96,11 +131,11 @@ export function registerRecoveryCommands(pi: ExtensionAPI, main: (ctx: Extension
         const result = await reconcileWorkspace(store, decision);
         const resolved = (result as { result?: PublicationRecoveryResult }).result;
         proposal = resolved?.state === 'approval_required' ? resolved : undefined;
-        ctx.ui.notify(JSON.stringify(result, null, 2), 'info');
+        ctx.ui.notify(recoveryOutcome(result), 'info');
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
         const scope = error instanceof ContributionError && error.code === 'UNCONFIRMED_TAIL'
-          ? `\n${JSON.stringify(error.evidence, null, 2)}` : '';
+          ? `\n${recoverySummary(error.evidence as ReturnType<typeof epochRecoveryStatus>)}` : '';
         ctx.ui.notify(`Reconciliation:\n${detail}${scope}`, 'warning');
       }
     },

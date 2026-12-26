@@ -2,7 +2,7 @@ import type { Database } from 'bun:sqlite';
 import { digest } from '../baseline/baseline-git.ts';
 import { ContributionError, readLedger, unfinished } from '../workspace/checkpoints.ts';
 import type { Board } from '../planning/model.ts';
-import { closeAttempt } from '../planning/plan.ts';
+import { closeAttempt, teamMemberName } from '../planning/plan.ts';
 import { processStopped } from './process-identity.ts';
 import { prompt } from '../resources/prompts.ts';
 import { stoppedWorkspaceTail, WorkspaceError, type WorkspaceTail } from '../workspace/workspace.ts';
@@ -21,7 +21,7 @@ function inspect(board: Board, db: Database, includeNative = true) {
       const { job } = call;
       if (job ? !job.ids.length || job.ids.some(id => job.generations?.[id] === undefined || !job.terminal?.some(row => row.id === id))
         : call.phase === 'held' || call.phase === 'running' && call.paths === null) {
-        blockers.push(`Cannot prove job termination for ${call.attempt.member}/${call.callId}.`);
+        blockers.push(`Cannot prove job termination for ${teamMemberName(call.attempt.member)}/${call.callId}.`);
       }
       return { attemptId: call.attempt.attemptId, ticketId: call.attempt.id, member: call.attempt.member,
         phase: call.phase, callId: call.callId, paths: call.paths, job, start: call.start, terminalSeq: call.terminalSeq };
@@ -48,6 +48,11 @@ function inspect(board: Board, db: Database, includeNative = true) {
   const gaps = choices.filter(choice => choice.gap);
   const discardApproval = coordinator && !restorationBlockers.length && includeNative && gaps.length
     ? digest(JSON.stringify({ goalId, runEpoch, coordinator, provider, gaps })) : undefined;
+  // Bind approval to original evidence but show names, not routing IDs, in the recovery report.
+  for (const attempt of attempts) attempt.member = teamMemberName(attempt.member);
+  for (const branch of choices) for (const operation of branch.operations) {
+    operation.member = teamMemberName(operation.member);
+  }
   const initialization = db.query<{ key: string; state: 'pending'; digest: string }, [string]>(`SELECT key,
     json_extract(payload, '$.state') state, json_extract(payload, '$.payload.digest') digest FROM workspace_receipts
     WHERE goal_id=? AND attempt_id='coordinator' AND json_extract(payload,'$.kind')='initialization'

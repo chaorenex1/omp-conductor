@@ -17,10 +17,14 @@ export async function panelNavigation(f: Fixture) {
   const publishInPanel = Promise.withResolvers<void>();
   const panelClosed = Promise.withResolvers<void>();
   const sealAfterPanel = Promise.withResolvers<void>();
-  const boardScope = { groupId: 'terminalteam' };
+  const coordinatorName = 'TerminalNavigator';
+  const expertName = 'PublishTerminalPatch';
+  const ticketTitle = 'Publish terminal draft';
+  const waitingForCoordinator = `Waiting for background job ${coordinatorName}`;
+  const boardScope = { groupId: 'TerminalFlow' };
   const d: Driver = scripted(f, {
     async *Main() {
-      yield* native(call('task', { goal: 'Observe an active expert publishing through the narrow, read-only team panel.' }, 'launch'));
+      yield* native(call('task', { name: coordinatorName, goal: 'Observe an active expert publishing through the narrow, read-only team panel.' }, 'launch'));
       await arrived(d, 'terminal-read');
       yield* snapshot(f, board('pty-live-author-before-panel', boardScope));
       yield sessionEnd;
@@ -28,12 +32,14 @@ export async function panelNavigation(f: Fixture) {
     },
     async *Coordinator() {
       yield* run(project('prepare'));
-      yield* run(group('terminalteam'));
-      yield* run(ticket('A', 'terminalteam', [x]));
+      yield* run(group(boardScope.groupId));
+      yield* run(ticket('A', expertName, boardScope.groupId, [x], { title: ticketTitle }));
       yield* native(dispatch(d, 'terminal-dispatch', 'A'));
       workspaceProvider(yield* snapshot(f, project('status', {}, 'pty-provider')));
       await arrived(d, 'terminal-physical-batch');
       const stable = yield* snapshot(f, board('pty-before-reopen', boardScope));
+      const todo = yield* snapshot(f, call('team_todo', boardScope, 'pty-team-todo'));
+      assert(Array.isArray(todo.duties) && todo.duties.some(row => row.title === ticketTitle && row.status === 'running'));
       await panelClosed.promise;
       const after = yield* snapshot(f, board('pty-after-reopen', boardScope));
       assert.deepEqual(after, stable, 'Panel navigation modified the public Board while no expert wrote');
@@ -66,14 +72,14 @@ export async function panelNavigation(f: Fixture) {
       await capture('async launch is not completion', '后台运行', false);
       await capture('scoped board header', '团队看板', false);
       await capture('active ticket in compact summary', '执行中', false);
-      await capture('ticket name in compact summary', 'Fixture A', false);
+      await capture('ticket title in compact summary', ticketTitle, false);
       assert(!d.completed.has('A') && !d.get('terminal-draft'));
       assertFiles(f, 'pty-real-before-live-publication', f.cwd, { [x]: 'request=old\nresponse=old\n' });
       send('/team\r');
       await capture('narrow team command opens overview', '团队面板  /  Overview');
       send('2');
       await capture('narrow groups list', '团队面板  /  Groups');
-      await capture('group fixture', 'terminalteam');
+      await capture('group fixture preserves its chosen case', boardScope.groupId);
       send('\r');
       await capture('Enter opens the single-column group detail', '▸ 详情');
       await capture('group detail content', 'Goal: Disposable publication fixture');
@@ -82,6 +88,7 @@ export async function panelNavigation(f: Fixture) {
       send('\r');
       await capture('member linked from group', '团队面板  /  Members');
       await capture('member currently active', '· active');
+      await capture('member uses the chosen expert name', expertName);
       send('\x7f');
       await capture('back to original group', '团队面板  /  Groups');
       send('l');
@@ -108,12 +115,21 @@ export async function panelNavigation(f: Fixture) {
       send('\r');
       await capture('delivery has not created a verified Git commit', 'Final Git commit: Not verified');
       send('\x1b');
-      await capture('Escape returns to the live background job view', 'Waiting for background job Coordinator-');
+      await capture('Escape returns to the live background job view', waitingForCoordinator);
       await arrived(d, 'pty-before-reopen');
+      await arrived(d, 'pty-team-todo');
+      send('/hub\r');
+      await capture('agent activity opens with the coordinator waiting', 'Activity');
+      send('\r');
+      await capture('detached coordinator transcript renders the to-do card', '团队待办');
+      await capture('detached result shows the active ticket', ticketTitle);
+      send('\x13');
+      await capture('closing the transcript returns to the running session', waitingForCoordinator);
       observedGit = unchangedGit(f, 'immediately-before-team-reopen', before);
       assert(!d.completed.has('A') && !d.completed.has('Coordinator'));
       send('/reconcile status\r');
       await capture('Main reads recovery status while the owner is live', 'Workspace recovery status');
+      await capture('recovery summary explains the blocker without a raw epoch dump', '阻塞：');
       send('/reconcile\r');
       await capture('Main receives reconciliation refusal while the owner is live', 'Reconciliation:');
       await capture('recovery is blocked by the live owner', 'previous coordinator may still be active.');
@@ -126,7 +142,7 @@ export async function panelNavigation(f: Fixture) {
       send('\r');
       await capture('reopened batch has its physical receipt', 'Disk operation receipts: 1');
       send('\x1b');
-      await capture('reopened panel closes without stopping the active expert', 'Waiting for background job Coordinator-');
+      await capture('reopened panel closes without stopping the active expert', waitingForCoordinator);
       assert(!d.completed.has('A'));
       panelClosed.resolve();
       await arrived(d, 'pty-after-reopen');

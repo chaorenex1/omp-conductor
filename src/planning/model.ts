@@ -2,6 +2,7 @@ import type { PinnedInput } from './agreements.ts';
 import type { TeamControl } from './control.ts';
 import type { AttemptState, GoalPlan, LogicalGroup, MilestoneRef, PlanArtifact, PlanEdge, PlanOutput, PlanReview } from './plan.ts';
 import type { WorkspaceState } from '../storage/workspace-store.ts';
+import type { SupervisionState } from '../supervision/reports.ts';
 
 export type Status = 'pending' | 'ready' | 'running' | 'blocked' | 'submitted' | 'reviewing' | 'approved' | 'verifying' | 'rework' | 'escalated' | 'done' | 'cancelled';
 // Only the fields needed to export a completed format-1 goal.
@@ -14,18 +15,13 @@ export interface NativeGoal {
 }
 export interface Spec {
   group?: string;
+  name: string;
   title: string;
-  taskSummary: string;
-  reviewSummary: string;
   brief: string;
-  role: string;
-  reviewer: string;
   access: 'inspect' | 'produce';
   criteria: string[];
   resources: string[];
   depends: string[];
-  roleSource?: 'catalog' | 'temporary';
-  roleLabel?: string;
   covers?: string[];
   inputs?: MilestoneRef[];
   outputs?: PlanOutput[];
@@ -58,8 +54,6 @@ export interface Assignment {
   parentSid?: string;
   rootIdentity?: string;
   state?: AttemptState;
-  roleSource?: Spec['roleSource'];
-  roleLabel?: string;
   conditionRevisions?: Record<string, number>;
   inputVersions?: PinnedInput[];
   controlRevision?: number;
@@ -121,6 +115,7 @@ export interface Board {
   goalPlan?: GoalPlan;
   planSeq?: number;
   control?: TeamControl;
+  supervision?: SupervisionState;
   workspace?: WorkspaceState;
   goal: string;
   paused: boolean;

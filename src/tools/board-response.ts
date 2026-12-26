@@ -77,11 +77,16 @@ export function boardResponse(projection: Record<string, unknown>, query: BoardD
     remaining -= bytes;
     summary[key] = value;
   };
-  for (const key of ['workspace', 'paused', 'closed', 'controlMode', 'nextCursor', 'readCursor', 'unread', 'goal']) add(key, projection[key]);
+  for (const key of ['workspace', 'paused', 'closed', 'controlMode', 'nextCursor', 'readCursor', 'unread']) add(key, projection[key]);
+  if (projection.supervision && typeof projection.supervision === 'object') {
+    const current = outlineRow(Reflect.get(projection.supervision, 'current'), ['id', 'status']);
+    if (current) add('supervision', { current });
+  }
+  add('goal', projection.goal);
   add('freeze', outlineRow(projection.freeze, ['id', 'state', 'disposition', 'delivered', 'startingCommit', 'targetRef']));
   add('delivery', outlineRow(projection.delivery, ['state', 'stage', 'targetRef', 'parent', 'tree', 'commit', 'candidateCommit', 'closed']));
   add('groups', outlineRows(projection.groups, ['groupId', 'name', 'state', 'head', 'syncedRev', 'workRev', 'planRev']));
-  add('tickets', outlineRows(projection.tickets, ['id', 'groupId', 'title', 'status', 'version']));
+  add('tickets', outlineRows(projection.tickets, ['id', 'name', 'groupId', 'title', 'status', 'version', 'awaitSnapshot']));
   add('items', outlineRows(projection.items, ['seq', 'eventId', 'kind', 'batchId', 'targetRev']));
   if (Array.isArray(projection.ready)) add('ready', projection.ready.slice(0, previewRows));
   return wire(summary, JSON.stringify(summary));

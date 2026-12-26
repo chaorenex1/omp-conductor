@@ -24,7 +24,6 @@ export function readControlBoard(row: ControlGoal): Board {
 }
 
 const STATE_DIR = '.omp/conductor';
-// Hyphenated entries from OMP's RESERVED_AGENT_IDS. The runtime only requires omp on PATH.
 function pathKey(path: string): string {
   return process.platform === 'win32' ? path.toLowerCase() : path;
 }
@@ -55,13 +54,6 @@ export function relativeResource(path: string): string {
   const relativePath = parts.join('/');
   if (overlaps(pathKey(relativePath), STATE_DIR)) throw new Error(`不可占用协调器目录：${path}`);
   return relativePath;
-}
-
-export function memberBase(role: string, task: string): string {
-  const prefix = role.replace(/(?:^|[^A-Za-z0-9]+)([A-Za-z0-9])/g, (_, c: string) => c.toUpperCase())
-    .replace(/[^A-Za-z0-9]/g, '');
-  const agent = /^[A-Za-z]/.test(prefix) ? prefix : `Agent${prefix}`;
-  return `${agent.slice(0, 31 - task.length)}-${task}`;
 }
 
 export function controlLocation(cwd: string) {
@@ -121,10 +113,6 @@ export function openControlDb(cwd: string, check: (row: ControlGoal) => void) {
         id INTEGER PRIMARY KEY,
         format INTEGER NOT NULL,
         snapshot TEXT NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS member_counts (
-        base TEXT PRIMARY KEY COLLATE NOCASE,
-        count INTEGER NOT NULL
       );`);
     }).immediate();
     db.exec('PRAGMA journal_mode = WAL');

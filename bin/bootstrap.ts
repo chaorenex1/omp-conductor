@@ -8,9 +8,17 @@ import { worktreeCapabilities } from '../src/publication/worktree-capabilities.t
 // Keep OMP's CLI in charge of profile selection, argument parsing and the TUI.
 // Load the settings SDK only after profile bootstrap, at the launch command boundary.
 const main = import.meta.resolveSync('@oh-my-pi/pi-coding-agent/main');
+const toolViews = import.meta.resolveSync('@oh-my-pi/pi-coding-agent/ui/tools/index');
+const teamViews = import.meta.resolveSync('../src/ui/tool-presenters.ts');
 plugin({
   name: 'conductor-global-settings',
   setup(build) {
+    // Detached transcripts have no extension instance. Install their views in
+    // the host's own registry after OMP registers its built-ins, only in the UI.
+    build.module(toolViews, () => ({ loader: 'js', contents: `
+      import ${JSON.stringify(`${toolViews}?conductor-original`)};
+      import ${JSON.stringify(teamViews)};
+    ` }));
     build.module(main, async () => {
       // Loading the unwrapped module under the registered URL would recurse.
       const original: typeof MainModule = await import(`${main}?conductor-original`);

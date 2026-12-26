@@ -7,7 +7,7 @@ import { assertAttemptDrained, assertSelectionSnapshot, flushOperations, reconci
 import { attemptContext, attemptSuperseded, confirmControlStopped, controlEntryBlockers, dispatchPlan, type FeedbackRecord } from '../planning/control.ts';
 import { response } from '../tools/response.ts';
 import type { Assignment, Board, Ticket } from '../planning/model.ts';
-import { closeAttempt, logicalGroup, planTicket, readyPlan, requireActiveAttempt, reservePlan, startAttempt, type SharedAssignment } from '../planning/plan.ts';
+import { assertTeamName, closeAttempt, logicalGroup, planTicket, readyPlan, requireActiveAttempt, reservePlan, startAttempt, type SharedAssignment } from '../planning/plan.ts';
 import { prompt, sharedCoordinatorPrompt, sharedExpertPrompt } from '../resources/prompts.ts';
 import { reconcileBashJobs, type NativeJobAudit } from './jobs.ts';
 import { assertHealthyView, serveProvider, serveReviewProvider } from '../workspace/provider.ts';
@@ -20,7 +20,6 @@ import type { WorkspaceLease, WorkspaceStore } from '../storage/workspace-store.
 
 type Invoke = NonNullable<ExtensionContext['invokeTool']>;
 type InvocationOptions = Parameters<Invoke>[1];
-type Roles = Record<string, string> | undefined;
 
 interface DispatchedChild {
   attempt: SharedAssignment;
@@ -46,10 +45,10 @@ export function refusedDispatchMembers(details: Pick<TaskToolDetails, 'results' 
   return (details.progress ?? []).filter(row => row.status === 'failed' && members.includes(row.id)).map(row => row.id);
 }
 
-export function launchCoordinator(ctx: ExtensionContext, store: WorkspaceStore, root: string, input: { goal?: string; resume?: boolean }, options: InvocationOptions) {
+export function launchCoordinator(ctx: ExtensionContext, store: WorkspaceStore, root: string, input: { name: string; goal?: string; resume?: boolean }, options: InvocationOptions) {
   const invoke = ctx.invokeTool;
   if (!invoke || ctx.agent.kind !== 'main') throw new Error('The main session needs the native task implementation.');
-  const { goal, resume } = input;
+  const { name, goal, resume } = input;
   const before = store.view();
   if (input.resume ? goal !== undefined : !goal?.trim()) throw new Error(guidance.coordinatorGoal);
   if (resume ? !before.workspace || before.closed : before.workspace && !before.closed) {
@@ -62,13 +61,14 @@ export function launchCoordinator(ctx: ExtensionContext, store: WorkspaceStore, 
     store.assertCoordinatorAdmission(previous);
     if (before.workspace?.baselineId) store.assertTarget();
   }
+  assertTeamName(resume ? before : { goal: goal!, closed: false, paused: false, tickets: [], decisions: [] }, name);
   options?.signal?.throwIfAborted();
   if (!resume) {
     store.start(goal!);
     store.assertCoordinatorAdmission();
   }
   const ws = resume ? before.workspace! : store.view().workspace!;
-  const route: CoordinatorRoute = { kind: 'coordinator', member: `Coordinator-${crypto.randomUUID().slice(0, 8)}`,
+  const route: CoordinatorRoute = { kind: 'coordinator', member: name,
     parent: ctx.agent.id, parentSid: ctx.sessionManager.getSessionId(), parentCwd: root, role: 'task', cwd: root, approval: initializationApproval(),
     goalId: ws.goalId, expectedEpoch: ws.runEpoch, resume: resume === true, jobMode: getExpertJobMode() };
   const revoke = delegateRoutes([route], undefined, () => {
@@ -96,7 +96,8 @@ export class WorkspaceOwner {
   private readonly views = new Map<string, Promise<{ cwd: string; rootIdentity: string }>>();
   private readonly children = new Map<string, DispatchedChild>();
   private closing = false;
-  private watch?: { ctx: ExtensionContext; timer: ReturnType<ExtensionContext['setInterval']>; feedback?: (record: FeedbackRecord) => void };
+  private watch?: { ctx: ExtensionContext; timer: ReturnType<ExtensionContext['setInterval']>;
+    feedback?: (record: FeedbackRecord) => void; monitor?: (board: Board) => void };
   private feedbackCursor = 0;
   private reconciling?: Promise<void>;
   private pulse?: Promise<void>;
@@ -104,7 +105,7 @@ export class WorkspaceOwner {
   private unwatchJobs?: () => void;
   private syncCursor?: string;
   private readonly syncWakes = new Map<string, number>();
-  private scheduling?: { ctx: ExtensionContext; roles: Roles; capacity: () => number; previous?: string; observed?: string };
+  private scheduling?: { ctx: ExtensionContext; capacity: () => number; previous?: string; observed?: string };
   private dispatching = 0;
   private readonly refused = new Map<string, number>();
 
@@ -150,11 +151,11 @@ export class WorkspaceOwner {
     return this.mounting;
   }
 
-  observe(ctx: ExtensionContext, feedback?: (record: FeedbackRecord) => void) {
+  observe(ctx: ExtensionContext, feedback?: (record: FeedbackRecord) => void, monitor?: (board: Board) => void) {
     if (this.watch) return;
     this.watch = { ctx, timer: ctx.setInterval(() => {
       if (!this.pulse) this.kick();
-    }, 150), feedback };
+    }, 150), feedback, monitor };
     this.unwatchJobs = this.jobs?.manager.onJobsChanged(() => this.kick());
     this.kick();
   }
@@ -181,6 +182,7 @@ export class WorkspaceOwner {
     await this.reconcile();
     const board = this.store.view();
     if (this.closing || board.closed || board.delivery?.state === 'pending') return;
+    this.watch?.monitor?.(board);
     const notify = this.watch?.feedback;
     if (notify) for (const record of board.control?.feedback ?? []) {
       if (record.feedbackId <= this.feedbackCursor) continue;
@@ -205,7 +207,7 @@ export class WorkspaceOwner {
     const observed = `${current.workspace?.goalRev}/${capacity}`;
     if (observed === scheduling.observed) return;
     scheduling.observed = observed;
-    const { ids, occupied } = dispatchPlan(current, scheduling.roles, capacity, ticket => this.refused.get(ticket.id) !== ticket.version);
+    const { ids, occupied } = dispatchPlan(current, capacity, ticket => this.refused.get(ticket.id) !== ticket.version);
     const key = JSON.stringify([ids.map(id => {
       const ticket = planTicket(current, id);
       const group = logicalGroup(current, ticket.groupId!);
@@ -213,7 +215,7 @@ export class WorkspaceOwner {
     }), occupied, current.control?.revision]);
     if (!ids.length || scheduling.previous === key) return;
     scheduling.previous = key;
-    await this.dispatch(scheduling.ctx, ids, scheduling.roles, { signal: new AbortController().signal, onUpdate: () => {} }, capacity);
+    await this.dispatch(scheduling.ctx, ids, { signal: new AbortController().signal, onUpdate: () => {} }, capacity);
   }
 
   private cancelTransferred(ctx: ExtensionContext, attempt: Assignment, transferred: ReadonlySet<string>) {
@@ -278,24 +280,24 @@ export class WorkspaceOwner {
     this.store.mutate(state => { confirmControlStopped(state); }, this.lease);
   }
 
-  async startScheduling(ctx: ExtensionContext, ids: string[] | undefined, roles: Roles, capacity: () => number, options: InvocationOptions) {
+  async startScheduling(ctx: ExtensionContext, ids: string[] | undefined, capacity: () => number, options: InvocationOptions) {
     if (!ctx.invokeTool || this.closing) throw new Error('The coordinator cannot dispatch new duties.');
     this.store.assertProduction(this.lease);
     const board = this.store.view();
     if (!board.workspace?.baselineId) throw new Error(guidance.prepareDispatch);
     const slots = capacity();
-    const plan = dispatchPlan(board, roles, slots, ids ? undefined : ticket => this.refused.get(ticket.id) !== ticket.version);
+    const plan = dispatchPlan(board, slots, ids ? undefined : ticket => this.refused.get(ticket.id) !== ticket.version);
     if (ids) {
-      const ready = new Set(readyPlan(board, roles).map(ticket => ticket.id));
+      const ready = new Set(readyPlan(board).map(ticket => ticket.id));
       if (!ids.length || new Set(ids).size !== ids.length || ids.length > plan.available || ids.some(id => !ready.has(id))) {
         throw new Error('Dispatch distinct ready ticket IDs within the free native capacity.');
       }
     }
     for (const id of ids ?? []) this.refused.delete(id);
-    this.scheduling = { ctx, roles, capacity };
+    this.scheduling = { ctx, capacity };
     const next = ids ?? plan.ids;
     if (!next.length) return response({ ...plan, ids: next });
-    const result = await this.dispatch(ctx, next, roles, options, slots);
+    const result = await this.dispatch(ctx, next, options, slots);
     this.kick();
     return result;
   }
@@ -419,20 +421,20 @@ export class WorkspaceOwner {
     }
   }
 
-  async dispatch(ctx: ExtensionContext, ids: string[], roles: Roles, options: InvocationOptions, capacity?: number) {
+  async dispatch(ctx: ExtensionContext, ids: string[], options: InvocationOptions, capacity?: number) {
     this.dispatching++;
-    try { return await this.dispatchBatch(ctx, ids, roles, options, capacity); }
+    try { return await this.dispatchBatch(ctx, ids, options, capacity); }
     finally { this.dispatching--; }
   }
 
-  private async dispatchBatch(ctx: ExtensionContext, ids: string[], roles: Roles, options: InvocationOptions, capacity?: number) {
+  private async dispatchBatch(ctx: ExtensionContext, ids: string[], options: InvocationOptions, capacity?: number) {
     const invoke = ctx.invokeTool;
     if (!invoke || this.closing) throw new Error('The coordinator cannot dispatch new duties.');
     await this.reconcile();
     this.store.assertProduction(this.lease);
     const current = this.store.view();
     if (!current.workspace?.baselineId) throw new Error(guidance.prepareDispatch);
-    const ready = new Set(readyPlan(current, roles).map(ticket => ticket.id));
+    const ready = new Set(readyPlan(current).map(ticket => ticket.id));
     if (!ids.length || new Set(ids).size !== ids.length || ids.some(id => !ready.has(id))) {
       throw new Error('Dispatch distinct ready ticket IDs; check board for planning blockers.');
     }
@@ -453,7 +455,7 @@ export class WorkspaceOwner {
       for (const group of groups) assertHealthyView(status, group);
       this.store.assertTarget(this.lease);
       options?.signal?.throwIfAborted();
-      reserved = this.store.mutate((board, db) => reservePlan(board, db, ids, this.lease.session, roles, this.member, capacity), this.lease);
+      reserved = this.store.mutate((board, db) => reservePlan(board, db, ids, this.lease.session, this.member, capacity), this.lease);
       for (const reservation of reserved) {
         const validate = () => {
           this.store.assertLease(this.lease);
@@ -495,7 +497,7 @@ export class WorkspaceOwner {
         const relay = pinned || serveProvider(provider, group, validate, departed,
           () => this.kick(), (id, changes) => assertSelectionSnapshot(this.store, group, id, changes), notification);
         const route: ExpertRoute = { kind: 'expert', member: attempt.member, parent: this.member, parentSid: this.lease.session, parentCwd: this.root,
-          role: attempt.role.toLowerCase(), cwd: view.cwd, attempt, provider: relay.capability, jobMode: this.jobMode };
+          role: 'task', cwd: view.cwd, attempt, provider: relay.capability, jobMode: this.jobMode };
         routes.push(route);
         this.children.set(route.member, { attempt, relay });
       }
@@ -520,10 +522,10 @@ export class WorkspaceOwner {
         if (attempt.review && !pin) throw new Error('The pinned review bindings changed before dispatch.');
         const review = attempt.review && pin && { snapshotId: attempt.review.snapshotId, tree: attempt.review.tree,
           proof: { criteria: pin.criteria, checks: pin.checks.map(({ criterion, check }) => ({ criterion, check })), repairOwners: pin.repairOwners } };
-        return { name: member.slice(member.lastIndexOf('.') + 1), agent: role, isolated: false, solutionSpace: ticket.title,
+        return { name: ticket.name, agent: role, isolated: false, solutionSpace: ticket.title,
           task: `${instructions}\n${JSON.stringify({ ticket: ticket.id, title: ticket.title, group: attempt.group, member,
-            role: attempt.roleLabel ?? role, brief: ticket.brief, criteria: ticket.criteria, resources: ticket.resources,
-            access: ticket.access, phase: attempt.phase, inputs: ticket.inputs, outputs: ticket.outputs,
+            name: ticket.name, brief: ticket.brief, criteria: ticket.criteria, resources: ticket.resources,
+            access: ticket.access, inputs: ticket.inputs, outputs: ticket.outputs,
             review, continuation })}` };
       });
       invoked = true;

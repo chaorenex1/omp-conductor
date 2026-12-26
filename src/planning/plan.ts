@@ -2,13 +2,14 @@ import guidance from '../../prompts/guidance.json';
 import { interpolate } from '../resources/prompts.ts';
 import actions from '../../prompts/actions.json';
 import type { Database } from 'bun:sqlite';
+import { isDeepStrictEqual } from 'node:util';
 import { inputStage, recordAttemptConsumption, resolveStageRef, type PinnedInput } from './agreements.ts';
 import { assertGroupDiscardable, hasVerifiedSuccessor, invalidateStaleGroupEvidence } from './group-checks.ts';
 import { assertControlFinishable, assertDiagnosticRevisionEditable, attemptSuperseded, controlEntryBlockers, excludedAlternative, hasCurrentDecision,
   hasVerifiedQualitySuccessors, occupiedDispatchSlots,
 } from './control.ts';
 import type { Assignment, Board, Report, Spec, Ticket } from './model.ts';
-import { memberBase, relativeResource } from '../storage/control-db.ts';
+import { relativeResource } from '../storage/control-db.ts';
 import { submissionCheckDefinition } from '../collaboration/submission-check.ts';
 
 export interface MilestoneRef { ticketId: string; output?: string; generation?: number }
@@ -79,7 +80,6 @@ export interface MemberDuty {
   ticketId: string;
   attemptId: string;
   member: string;
-  role: string;
   phase: Assignment['phase'];
   joinedSeq: number;
   leftSeq?: number;
@@ -114,13 +114,75 @@ export interface PlanBlocker {
 export class PlanError extends Error {
   constructor(message: string, readonly blockers: PlanBlocker[] = []) { super(message); }
 }
-type HostRoles = Readonly<Record<string, unknown>> | undefined;
-const slug = /^[a-z][a-z0-9-]{0,30}$/;
 const key = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/;
 const resourceKey = /^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$/;
-const short = /^[A-Z][A-Za-z0-9]{0,23}$/;
-const reservedHandles: Record<string, true> = { 'btw-history': true, 'annotation-drafts': true, 'url-search': true };
+// Conductor control names and OMP's alphanumeric session-artifact names.
+const reservedNames = { main: true, integration: true, coordinator: true, task: true, local: true, blobs: true, changes: true, mcp: true };
+const windowsDevice = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$/;
+const generatedName = /[a-f0-9]{8,}$|\d$/i;
 const reservationMs = 120_000;
+
+export function teamMemberName(member: string): string {
+  return member.slice(member.lastIndexOf('.') + 1);
+}
+
+type NameOwner = LogicalGroup | Ticket;
+// null is a coordinator name or a collision; neither can be excluded by a revision.
+type TeamNames = Map<string, NameOwner | null>;
+export function assertTeamName(board: Board, name: string, except?: NameOwner): void {
+  const issue = teamNameIssue(name, teamNames(board), except);
+  if (issue) throw new PlanError(issue);
+}
+
+function teamNameIssue(name: string, names: TeamNames, except?: NameOwner) {
+  if (typeof name !== 'string' || name.length > 32 || !/^[A-Za-z]/.test(name) || /[^A-Za-z0-9]/.test(name)) {
+    return 'A team name must start with an ASCII letter and contain at most 32 ASCII letters or digits.';
+  }
+  const lower = name.toLowerCase();
+  if (Object.hasOwn(reservedNames, lower) || windowsDevice.test(lower)) return `Reserved team name: ${name}.`;
+  if (generatedName.test(lower)) return `Choose a meaningful team name without a random identifier or counter: ${name}.`;
+  const occupant = names.get(lower);
+  if (occupant !== undefined && occupant !== except) return `Team name is already occupied: ${name}.`;
+}
+
+function teamNames(board: Board): TeamNames {
+  const names: TeamNames = new Map();
+  const add = (name: string, owner: NameOwner | null) => {
+    const key = name.toLowerCase();
+    const existing = names.get(key);
+    names.set(key, existing === undefined || existing === owner ? owner : null);
+  };
+  const coordinator = coordinatorMember(board);
+  if (coordinator) add(teamMemberName(coordinator), null);
+  for (const name of board.workspace?.coordinatorNames ?? []) add(teamMemberName(name), null);
+  for (const group of board.groups ?? []) {
+    add(group.name, group);
+    if (group.groupId !== group.name) add(group.groupId, group);
+  }
+  for (const ticket of board.tickets) {
+    if (ticket.name) add(ticket.name, ticket);
+    if (ticket.active) add(teamMemberName(ticket.active.member), ticket);
+    for (const entry of ticket.history) if (reachedStartup(entry)) add(teamMemberName(entry.member), ticket);
+  }
+  return names;
+}
+
+function coordinatorMember(board: Board) {
+  return board.workspace?.coordinatorMember ?? board.coordinator?.member;
+}
+function attemptMember(name: string, parent?: string) {
+  return parent ? `${parent}.${name}` : name;
+}
+function reachedStartup(attempt: Assignment) {
+  return !!(attempt.sid || attempt.cwd || attempt.state === 'sealed');
+}
+function retiredAddress(board: Board, ticket: Ticket, name: string, parent = coordinatorMember(board)) {
+  const member = attemptMember(name, parent).toLowerCase();
+  const sid = board.workspace?.coordinator?.session;
+  const local = name.toLowerCase();
+  return ticket.history.some(entry => reachedStartup(entry) && (entry.member.toLowerCase() === member ||
+    (sid && entry.parentSid === sid && teamMemberName(entry.member).toLowerCase() === local)));
+}
 
 function text(input: string, label: string) {
   if (!input.trim()) throw new PlanError(`${label} cannot be empty.`);
@@ -176,8 +238,7 @@ function groupDefinition(board: Board, id: string, definition: GroupDefinition):
 }
 export function createPlanGroup(board: Board, name: string, definition: GroupDefinition = {}, from?: string, at?: string): LogicalGroup {
   const state = editablePlan(board);
-  if (!slug.test(name) || name === 'main' || name === 'integration') throw new PlanError(`Invalid or reserved group name: ${name}`);
-  if (board.groups?.some(g => g.groupId === name || g.name === name)) throw new PlanError(`Group already exists: ${name}`);
+  assertTeamName(board, name);
   const source = from && from !== 'main' && from !== 'integration' ? logicalGroup(board, from) : undefined;
   // A draft checkpoint is not a published version.
   const head = at ?? source?.syncedRev ?? state.head!;
@@ -192,8 +253,7 @@ export function createPlanGroup(board: Board, name: string, definition: GroupDef
 }
 export function revisePlanGroup(board: Board, id: string, expectedRev: number | undefined, patch: GroupDefinition, name?: string) {
   const group = editableGroup(board, id, expectedRev);
-  if (name !== undefined && (!slug.test(name) || name === 'main' || name === 'integration' ||
-    board.groups?.some(g => g !== group && (g.name === name || g.groupId === name)))) throw new PlanError(`Invalid or occupied name: ${name}`);
+  if (name !== undefined) assertTeamName(board, name, group);
   const definition: GroupDefinition = {
     purpose: group.purpose, exclusions: group.exclusions, covers: group.covers, required: group.required,
     integrationOwner: group.integrationOwner, criteria: group.criteria, milestones: group.milestones,
@@ -276,23 +336,29 @@ function planPaths(paths: string[]) {
     return [pathKey(normalized), normalized] as const;
   })).values()];
 }
-function roleFor(spec: Pick<Spec, 'roleSource' | 'role' | 'roleLabel'>, roles: HostRoles) {
-  if (spec.roleSource === 'temporary') {
-    if (spec.role !== 'task' || !spec.roleLabel?.trim()) throw new PlanError('Temporary duties require role task and a roleLabel.');
-  } else if (!roles || !Object.hasOwn(roles, spec.role)) throw new PlanError(`Host role ${spec.role} is unavailable; consult board.`);
-  return spec.role;
+function ticketDefinition(spec: Spec): Spec {
+  const { group, name, title, brief, access, criteria, resources, depends, covers, inputs, outputs, generated, edges, sharedResources,
+    integrator, priority, required, decisionRefs, blockedByDecisions, phase, successorOf, submissionCheck } = spec;
+  return { group, name, title, brief, access, criteria, resources, depends, covers, inputs, outputs, generated, edges, sharedResources,
+    integrator, priority, required, decisionRefs, blockedByDecisions, phase, successorOf, submissionCheck };
 }
-function normalizeTicket(board: Board, spec: Spec, roles: HostRoles, prior?: Ticket) {
+function normalizeTicket(board: Board, spec: Spec, prior?: Ticket) {
   const group = logicalGroup(board, spec.group ?? '');
   if (group.state === 'discarded') throw new PlanError(`Group ${group.groupId} was discarded.`);
-  roleFor(spec, roles);
-  if (spec.reviewer && (!roles || !Object.hasOwn(roles, spec.reviewer))) throw new PlanError(`Host reviewer ${spec.reviewer} is unavailable.`);
-  if (!short.test(spec.taskSummary) || !short.test(spec.reviewSummary)) throw new PlanError('Task summaries must be short PascalCase English phrases.');
+  if (prior && prior.groupId !== group.groupId && hasWorked(prior)) {
+    throw new PlanError(`Existing duty ${prior.id} cannot move groups; create a successorOf ticket.`);
+  }
+  assertTeamName(board, spec.name, prior);
+  if (prior && retiredAddress(board, prior, spec.name)) {
+    throw new PlanError(`Name ${spec.name} has already been used by this coordinator; revise the ticket with a new name.`);
+  }
   if (spec.access !== 'produce' && spec.access !== 'inspect') throw new PlanError(guidance.ticketAccess);
   const resources = planPaths(spec.resources);
   const generated = planPaths(spec.generated ?? []);
   const isProducer = spec.access === 'produce';
-  if (isProducer && (!resources.length || (spec.phase && spec.phase !== 'work'))) throw new PlanError('Production work requires explicit write resources and a work duty.');
+  const phase = spec.phase === 'work' ? undefined : spec.phase;
+  if (phase !== undefined && phase !== 'review' && phase !== 'verify') throw new PlanError('Invalid candidate evidence protocol.');
+  if (isProducer && (!resources.length || phase)) throw new PlanError('Production work requires explicit write resources and cannot await a review snapshot.');
   if (!isProducer && (resources.length || generated.length || spec.outputs?.length)) throw new PlanError('Read-only duties cannot declare production outputs or write resources.');
   const submissionCheck = spec.submissionCheck ?? prior?.submissionCheck;
   let submissionCheckDigest: string | undefined;
@@ -327,8 +393,7 @@ function normalizeTicket(board: Board, spec: Spec, roles: HostRoles, prior?: Tic
     throw new PlanError(`Exclusive edge requires a declared shared resource: ${edge.resource}.`);
   }
   return {
-    ...spec, group: group.groupId, groupId: group.groupId, roleSource: spec.roleSource ?? 'catalog' as const,
-    roleLabel: spec.roleSource === 'temporary' ? spec.roleLabel!.trim() : undefined,
+    ...ticketDefinition(spec), group: group.groupId, groupId: group.groupId, phase,
     title: text(spec.title, 'Ticket title'), brief: text(spec.brief, 'Duty brief'), criteria, resources, generated, outputs,
     depends: unique(spec.depends, 'legacy dependency'), submissionCheck, submissionCheckDigest,
   };
@@ -466,14 +531,18 @@ function updatePlans(board: Board, ...ids: (string | undefined)[]) {
   for (const id of new Set(ids)) if (id) logicalGroup(board, id).planRev++;
   refreshPlan(board);
 }
-export function createPlanTicket(board: Board, spec: Spec, roles?: HostRoles): Ticket {
+function hasWorked(ticket: Ticket) {
+  return ticket.history.some(entry => entry.sid || entry.state === 'sealed') ||
+    (ticket.planArtifacts !== undefined && Object.keys(ticket.planArtifacts).length > 0);
+}
+export function createPlanTicket(board: Board, spec: Spec): Ticket {
   editablePlan(board);
-  const normalized = normalizeTicket(board, spec, roles);
+  const normalized = normalizeTicket(board, spec);
   const ticket: Ticket = { ...normalized, id: `T${board.tickets.length + 1}`, version: 1, failures: 0, status: 'pending', history: [] };
   let predecessor: Ticket | undefined;
   if (spec.successorOf) {
     predecessor = planTicket(board, spec.successorOf);
-    if (predecessor.active || predecessor.pendingCancellation || !predecessor.history.length) {
+    if (predecessor.active || predecessor.pendingCancellation || !hasWorked(predecessor)) {
       throw new PlanError(interpolate(guidance.closePredecessor, { ticketId: String(predecessor.id) }));
     }
   }
@@ -490,17 +559,20 @@ function editableTicket(board: Board, id: string, expectedRev: number | undefine
   if (ticket.pendingCancellation) throw new PlanError(`Ticket ${id} has an unresolved draft cancellation.`);
   return ticket;
 }
-export function revisePlanTicket(board: Board, id: string, expectedRev: number | undefined, spec: Spec, roles?: HostRoles): Ticket {
+export function revisePlanTicket(board: Board, id: string, expectedRev: number | undefined, spec: Spec): Ticket {
   const prior = editableTicket(board, id, expectedRev);
   assertDiagnosticRevisionEditable(board, id);
-  const normalized = normalizeTicket(board, spec, roles, prior);
-  if (prior.history.length && prior.groupId !== normalized.groupId) throw new PlanError(`Existing duty ${id} cannot move groups; create a successor.`);
-  if (prior.status === 'done' || prior.status === 'submitted' || Object.values(prior.planArtifacts ?? {}).some(a => a.state === 'available')) {
+  const normalized = normalizeTicket(board, spec, prior);
+  const nameOnly = normalized.name !== prior.name && isDeepStrictEqual(ticketDefinition(normalized), {
+    ...ticketDefinition(prior), name: normalized.name, phase: prior.phase === 'work' ? undefined : prior.phase, generated: prior.generated ?? [],
+  });
+  if (prior.status === 'done' || prior.status === 'submitted' ||
+      (!nameOnly && Object.values(prior.planArtifacts ?? {}).some(a => a.state === 'available'))) {
     throw new PlanError(interpolate(guidance.preserveOutputs, { id: String(id) }));
   }
   if (prior.successorOf !== spec.successorOf) throw new PlanError(`A revision cannot transfer the history of ${id}.`);
   const next: Ticket = { ...normalized, id, history: prior.history, version: prior.version + 1, failures: prior.failures, status: 'pending',
-    planArtifacts: prior.planArtifacts, readySeq: prior.readySeq, review: normalized.phase === prior.phase ? prior.review : undefined };
+    planArtifacts: prior.planArtifacts, readySeq: prior.readySeq };
   validatePlan(board, board.tickets.map(t => t === prior ? next : t));
   board.tickets[board.tickets.indexOf(prior)] = next;
   updatePlans(board, prior.groupId, next.groupId);
@@ -530,11 +602,11 @@ export function cancelPlanTicket(board: Board, id: string, expectedRev: number |
   updatePlans(board, ticket.groupId);
   return ticket;
 }
-export function unblockPlanTicket(board: Board, id: string, expectedRev: number | undefined, reason: string, roles?: HostRoles) {
+export function unblockPlanTicket(board: Board, id: string, expectedRev: number | undefined, reason: string) {
   const ticket = editableTicket(board, id, expectedRev);
   assertDiagnosticRevisionEditable(board, id);
   if (ticket.status !== 'blocked') throw new PlanError(`Ticket ${id} is not blocked.`);
-  const blockers = startBlockers(board, ticket, roles, false);
+  const blockers = startBlockers(board, ticket, undefined, false);
   if (blockers.length) throw new PlanError(`Ticket ${id} is still blocked.`, blockers);
   board.decisions.push(`Unblock ${id}: ${text(reason, 'Evidence that the blocker was resolved')}`);
   delete ticket.reason;
@@ -557,7 +629,7 @@ function dependencyBlocker(board: Board, ticket: Ticket, ref: PinnedInput): Plan
   }
   const subject = [ref.ticketId, ref.output, ref.generation].filter(x => x !== undefined).join('/');
   return blocker(ref.output ? 'Required output is absent, withdrawn, or not synced to this group.' : 'Prerequisite ticket has not completed.',
-    subject, provider?.active?.member ?? provider?.groupId ?? 'coordinator',
+    subject, provider?.active ? teamMemberName(provider.active.member) : provider?.groupId ?? 'coordinator',
     ref.output ? actions.syncGeneration : actions.verifyPrerequisite,
     ref.output ? 'artifact available' : 'ticket settled');
 }
@@ -573,7 +645,8 @@ function pinInput(versions: PinnedInput[], pin: PinnedInput) {
   if (!versions.some(ref => ref.ticketId === pin.ticketId && ref.output === pin.output && ref.generation === pin.generation &&
     ref.ticketVersion === pin.ticketVersion && ref.producerAttemptId === pin.producerAttemptId)) versions.push(pin);
 }
-function startBlockers(board: Board, ticket: Ticket, roles?: HostRoles, checkManual = true, checkRoles = true): PlanBlocker[] {
+function startBlockers(board: Board, ticket: Ticket, names?: TeamNames, checkManual = true,
+  parent = coordinatorMember(board)): PlanBlocker[] {
   const blockers = controlEntryBlockers(board, ticket);
   const group = logicalGroup(board, ticket.groupId!);
   const stage = planStageBlocker(ticket);
@@ -595,9 +668,14 @@ function startBlockers(board: Board, ticket: Ticket, roles?: HostRoles, checkMan
       blockers.push(blocker('A declared decision is unresolved.', index, 'coordinator', actions.recordDecision, 'decision recorded'));
     }
   }
-  if (checkRoles) {
-    try { roleFor(ticket, roles); }
-    catch (error) { blockers.push(blocker((error as Error).message, ticket.role, 'coordinator', actions.refreshCatalog, 'host role available')); }
+  if (names) {
+    const issue = teamNameIssue(ticket.name, names, ticket) ??
+      (retiredAddress(board, ticket, ticket.name, parent) ? `Name ${ticket.name} has already been used by this coordinator.` : undefined);
+    if (issue) blockers.push(blocker(issue, ticket.id, 'coordinator', 'Revise this ticket with a new expert name.', 'ticket renamed'));
+    else if (ticket.history.length && hasVerifiedSuccessor(board, ticket)) {
+      blockers.push(blocker('A successor has verified this duty.', ticket.id, 'coordinator',
+        'Continue the verified successor instead of relaunching this duty.', 'successor evidence changed'));
+    }
   }
   for (const ticketId of ticket.depends) {
     const missing = dependencyBlocker(board, ticket, { ticketId });
@@ -633,7 +711,7 @@ function acceptBlockers(board: Board, ticket: Ticket) {
   });
 }
 function attemptBlockers(board: Board, ticket: Ticket, attempt: Assignment) {
-  return [...startBlockers(board, ticket, undefined, false, false), ...staleInputBlockers(board, ticket, attempt)];
+  return [...startBlockers(board, ticket, undefined, false), ...staleInputBlockers(board, ticket, attempt)];
 }
 function acceptanceBlockers(board: Board, ticket: Ticket) {
   const submission = ticket.history.at(-1);
@@ -687,6 +765,7 @@ export function refreshPlan(board: Board, now = Date.now()) {
     if (!changed) break;
   }
   settleInspections(board);
+  let names: TeamNames | undefined;
   for (const ticket of board.tickets) {
     if (ticket.active?.state === 'reserved' && (expiredReservation(ticket, now) || attemptBlockers(board, ticket, ticket.active).length)) {
       releaseAttempt(board, ticket, ticket.active as SharedAssignment, 'released',
@@ -694,7 +773,7 @@ export function refreshPlan(board: Board, now = Date.now()) {
       ticket.status = 'pending';
     }
     if (!isReadyCandidate(ticket, now)) continue;
-    const ready = !startBlockers(board, ticket, undefined, false, false).length;
+    const ready = !startBlockers(board, ticket, names ??= teamNames(board), false).length;
     if (ready) {
       ticket.status = 'ready';
       ticket.readySeq ??= seq(board);
@@ -724,7 +803,7 @@ function coverageProjection(board: Board, provisionalReviewTicketId?: string) {
     }
     const state = condition.disputed ? 'disputed' : !responsible.size ? 'uncovered' : complete ? 'complete' : 'planned';
     return { ...condition, state, groups: [...ids], tickets: tickets.map(t => ({ id: t.id, groupId: t.groupId,
-      version: t.version, role: t.role, reviewer: t.reviewer || undefined, criteria: t.criteria, status: t.status,
+      version: t.version, name: t.name, criteria: t.criteria, status: t.status,
       responsible: responsible.has(t.id), superseded: replaced.has(t.id) })) };
   });
 }
@@ -752,11 +831,12 @@ export function assertPlanFinishable(board: Board, provisionalReviewTicketId?: s
     // A retained read-only submission is history once verified successors cover its entire duty.
     if (!ticket.active && ticket.access === 'inspect' && ticket.status === 'submitted' && ticket.covers?.length &&
         ticket.covers.every(id => coverage.some(c => c.id === id && c.state === 'complete' && c.tickets.some(t => t.id === ticket.id && t.superseded)))) continue;
-    blockers.push(blocker(`Ticket is ${ticket.status}.`, ticket.id, ticket.active?.member ?? ticket.groupId!, actions.settleDuty, 'ticket settled'));
+    blockers.push(blocker(`Ticket is ${ticket.status}.`, ticket.id, ticket.active ? teamMemberName(ticket.active.member) : ticket.groupId!,
+      actions.settleDuty, 'ticket settled'));
   }
   if (blockers.length) throw new PlanError('The plan cannot be closed.', blockers);
 }
-export function readyPlan(board: Board, roles: HostRoles, limit = Infinity, eligible?: (ticket: Ticket) => boolean) {
+export function readyPlan(board: Board, limit = Infinity, eligible?: (ticket: Ticket) => boolean) {
   const byGroup = new Map((board.groups ?? []).map(g => [g.groupId, g.lastScheduled]));
   const requiredPrerequisites = new Set<string>();
   for (const ticket of board.tickets) {
@@ -776,7 +856,9 @@ export function readyPlan(board: Board, roles: HostRoles, limit = Infinity, elig
   const order = (a: Ticket, b: Ticket) => (a.readySeq ?? Infinity) - (b.readySeq ?? Infinity) ||
     Number(a.id.slice(1)) - Number(b.id.slice(1));
   const now = Date.now();
-  const ready = board.tickets.filter(t => isReadyCandidate(t, now) && (!eligible || eligible(t)) && !startBlockers(board, t, roles).length)
+  let names: TeamNames | undefined;
+  const ready = board.tickets.filter(t => isReadyCandidate(t, now) && (!eligible || eligible(t)) &&
+    !startBlockers(board, t, names ??= teamNames(board)).length)
     .map(t => ({ ticket: t, tier: tier(t), priority: priority(t) }));
   ready.sort((a, b) => a.tier - b.tier || b.priority - a.priority || order(a.ticket, b.ticket));
   const chosen: Ticket[] = [];
@@ -802,7 +884,7 @@ export function readyPlan(board: Board, roles: HostRoles, limit = Infinity, elig
 }
 
 export type CloseOutcome = 'submit' | 'blocked' | 'interrupt' | 'refused' | 'unknown' | 'missing-handoff';
-export function reservePlan(board: Board, db: Database, ids: string[], parentSid: string, roles?: HostRoles, parentMember?: string,
+export function reservePlan(board: Board, _db: Database, ids: string[], parentSid: string, parentMember?: string,
   capacity?: number): SharedAssignment[] {
   const state = workspace(board);
   if (!parentSid || state.coordinator?.session !== parentSid || !ids.length) {
@@ -814,25 +896,25 @@ export function reservePlan(board: Board, db: Database, ids: string[], parentSid
       (!Number.isSafeInteger(capacity) || ids.length > capacity - occupiedDispatchSlots(board, now))) {
     throw new PlanError('There are not enough free native dispatch slots for this batch.');
   }
+  const currentParent = coordinatorMember(board);
+  if (parentMember && currentParent && parentMember !== currentParent) {
+    throw new PlanError('The native parent is not the current coordinator.');
+  }
+  const parent = parentMember ?? currentParent;
   const tickets = ids.map(id => planTicket(board, id));
+  const names = teamNames(board);
   for (const ticket of tickets) {
     if (!isReadyCandidate(ticket, now)) throw new PlanError(`Ticket ${ticket.id} is not dispatchable (${ticket.active?.state ?? ticket.status}).`);
-    const blockers = startBlockers(board, ticket, roles);
+    const blockers = startBlockers(board, ticket, names, true, parent);
     if (blockers.length) throw new PlanError(`Ticket ${ticket.id} is blocked.`, blockers);
   }
-  const allocate = db.query<{ count: number }, [string]>(`INSERT INTO member_counts(base,count) VALUES (?,1)
-    ON CONFLICT(base) DO UPDATE SET count=count+1 RETURNING count`);
   return tickets.map(ticket => {
     if (expiredReservation(ticket, now)) {
       releaseAttempt(board, ticket, ticket.active as SharedAssignment, 'released', 'Reservation expired before launch.');
     }
     const group = logicalGroup(board, ticket.groupId!);
     const phase = ticket.phase ?? 'work';
-    const base = memberBase(ticket.roleLabel ?? ticket.role, phase === 'work' ? ticket.taskSummary : ticket.reviewSummary);
-    const count = allocate.get(base)!.count + (Object.hasOwn(reservedHandles, base.toLowerCase()) ? 1 : 0);
-    const local = count === 1 ? base : `${base}-${count}`;
-    const parent = parentMember ?? board.coordinator?.member;
-    const member = parent ? `${parent}.${local}` : local;
+    const member = attemptMember(ticket.name, parent);
     const generation = ticket.review ? 0 : group.mountGeneration;
     const conditionRevisions = Object.fromEntries((board.goalPlan?.conditions ?? []).filter(c => ticket.covers?.includes(c.id)).map(c => [c.id, c.revision]));
     const inputVersions: PinnedInput[] = [];
@@ -842,8 +924,8 @@ export function reservePlan(board: Board, db: Database, ids: string[], parentSid
     for (const ref of startingInputs(ticket)) {
       pinInput(inputVersions, inputStage(board, group.groupId, ref)!);
     }
-    const attempt: SharedAssignment = { id: ticket.id, member, group: group.groupId, generation, version: ticket.version, role: ticket.role,
-      roleSource: ticket.roleSource, roleLabel: ticket.roleLabel, parentSid, session: parentSid, phase, conditionRevisions, inputVersions,
+    const attempt: SharedAssignment = { id: ticket.id, member, group: group.groupId, generation, version: ticket.version, role: 'task',
+      parentSid, session: parentSid, phase, conditionRevisions, inputVersions,
       controlRevision: board.control?.revision ?? 0, review: ticket.review,
       attemptId: crypto.randomUUID(), authRev: ticket.history.length + 1, runEpoch: state.runEpoch, state: 'reserved', reservedUntil: now + reservationMs };
     ticket.active = attempt;
@@ -852,7 +934,7 @@ export function reservePlan(board: Board, db: Database, ids: string[], parentSid
     delete ticket.readySeq;
     if (group.state === 'planning') group.state = 'active';
     const joinedSeq = group.lastScheduled = seq(board);
-    const duty = { dutyId: `${ticket.id}/${phase}`, ticketId: ticket.id, attemptId: attempt.attemptId, member, role: ticket.roleLabel ?? ticket.role, phase, joinedSeq };
+    const duty = { dutyId: `${ticket.id}/${phase}`, ticketId: ticket.id, attemptId: attempt.attemptId, member, phase, joinedSeq };
     group.members.push(duty);
     const predecessor = ticket.history.at(-1) ?? (ticket.successorOf ? planTicket(board, ticket.successorOf).history.at(-1) : undefined);
     if (predecessor?.group) {
@@ -1054,6 +1136,13 @@ export function closeAttempt(board: Board, claim: Assignment, outcome: CloseOutc
     ticket.status = attemptSuperseded(board, ticket, attempt) ? 'rework' : blocked ? 'blocked' : 'pending';
     if (blocked) ticket.reason = summary;
     else delete ticket.reason;
+    const freeze = board.freeze;
+    // Release the freeze's editing barrier so a consumed reviewer name can be replaced and repinned.
+    if (reachedStartup(attempt) && freeze?.state === 'verifying' && freeze.review?.ticketId === ticket.id &&
+        freeze.review.snapshotId === attempt.review?.snapshotId) {
+      freeze.state = 'blocked';
+      freeze.failure = { code: 'CANDIDATE_CHECK_BLOCKED', reason: summary };
+    }
   }
   refreshPlan(board);
   return ticket;
@@ -1084,12 +1173,13 @@ export function recordPlanArtifact(board: Board, ref: MilestoneRef & { output: s
   (ticket.planArtifacts ??= Object.create(null))[ref.output] = artifact;
   refreshPlan(board);
 }
-export function planWaits(board: Board, roles: HostRoles) {
+export function planWaits(board: Board) {
   const waits = new Map<string, PlanBlocker[]>();
+  let names: TeamNames | undefined;
   for (const ticket of board.tickets) {
     if (ticket.status === 'cancelled' || ticket.status === 'done') continue;
     const blockers = ticket.active ? attemptBlockers(board, ticket, ticket.active)
-      : ticket.status === 'submitted' ? acceptanceBlockers(board, ticket) : startBlockers(board, ticket, roles);
+      : ticket.status === 'submitted' ? acceptanceBlockers(board, ticket) : startBlockers(board, ticket, names ??= teamNames(board));
     if (ticket.active?.state === 'unknown') blockers.push(blocker('Native start is not verified.', ticket.id,
       'coordinator', actions.verifyStartup, 'startup reconciled'));
     if (blockers.length) waits.set(ticket.id, blockers);

@@ -29,9 +29,9 @@ const marked = (step: Step, label: string): Step => ({ ...step, label });
 const board = (label: string) => call('board', {}, label);
 const project = (action: string, rest: Json = {}, label = action) => call('project', { action, ...rest }, label);
 const group = (name: string, fields: Json = {}) => call('group', { action: 'create', name, purpose: 'Disposable workspace fixture', ...fields }, `group-${name}`);
-const ticket = (actor: string, groupId: string, access: 'produce' | 'inspect', resources: string[], fields: Json = {}) => call('ticket', {
-  action: 'create', spec: { groupId, access, resources, title: `Fixture ${actor}`, taskSummary: `Fixture${actor}`,
-    brief: `${p0(actor)}: Follow the scripted fixture only.`, role: 'task', roleSource: 'temporary', roleLabel: 'Fixture expert',
+const ticket = (actor: string, name: string, groupId: string, access: 'produce' | 'inspect', resources: string[], fields: Json = {}) => call('ticket', {
+  action: 'create', spec: { name, groupId, access, resources, title: `Fixture ${actor}`,
+    brief: `${p0(actor)}: Follow the scripted fixture only.`,
     criteria: ['Verify only the prescribed fixture operations and paths.'], depends: [], ...fields },
 }, `ticket-${actor}`);
 const submit = (label: string, outcome: 'ready' | 'submit', paths?: string[]) => call('handoff', {
@@ -126,7 +126,9 @@ async function shared(fixture: Fixture, mode: 'shared' | 'fault' | 'workers' | '
   const e = fixture.evidence;
   const initial = fixture.gitState('before-entry');
   const fault = mode === 'fault', lsp = mode === 'lsp';
-  const workers = mode === 'workers' ? Array.from({ length: 13 }, (_, i) => `Worker${i + 1}`) : [];
+  const sampleNames = ['RequestSample', 'ResponseSample', 'CursorSample', 'OffsetSample', 'LimitSample', 'TokenSample', 'SchemaSample',
+    'ErrorSample', 'RetrySample', 'CacheSample', 'TimeoutSample', 'HeaderSample', 'QuerySample'];
+  const workers = mode === 'workers' ? sampleNames.map((_, i) => `Worker${i + 1}`) : [];
   const actors = ['A', 'B', 'C', ...workers];
   const frontendX = 'request=old\nresponse=frontend-p0\n';
   const variantBytes = (literal: string) => `export const branchValue = "${literal}";\n`;
@@ -152,13 +154,14 @@ async function shared(fixture: Fixture, mode: 'shared' | 'fault' | 'workers' | '
   const restoreActors = lsp ? ['Restore', 'RestoreFront'] : ['Restore'];
   const groupDetail = (groupId: string, label: string) => call('board_query', { groupId, detailPath: ['groups', 0] }, label);
   const prep = [project('analyze'), project('prepare'), group('backend'), group('frontend'),
-    ticket('A', 'backend', 'produce', [x, variant, parallel]), ticket('B', 'backend', 'produce', [x, y]),
-    ticket('C', 'frontend', 'produce', [x, frontendVariant, parallel]),
-    ...workers.map(actor => ticket(actor, 'frontend', 'produce', [`src/${actor}.txt`]))];
+    ticket('A', 'UpdateRequestContract', 'backend', 'produce', [x, variant, parallel]),
+    ticket('B', 'UpdateResponseDraft', 'backend', 'produce', [x, y]),
+    ticket('C', 'CheckFrontendIsolation', 'frontend', 'produce', [x, frontendVariant, parallel]),
+    ...workers.map((actor, i) => ticket(actor, sampleNames[i]!, 'frontend', 'produce', [`src/${actor}.txt`]))];
   fixture.usage('before-mount', { real: fixture.cwd });
   const d: Driver = scripted(fixture, {
     async *Main() {
-      yield* native(call('task', { goal }, 'launch'));
+      yield* native(call('task', { name: 'WorkspaceComparison', goal }, 'launch'));
       await finished(d, 'Coordinator');
       if (!fault) {
         yield* native(call('wait', {}, 'coordinator-drained'));
@@ -387,7 +390,7 @@ async function shared(fixture: Fixture, mode: 'shared' | 'fault' | 'workers' | '
   }
   const resume: Driver = scripted(fixture, {
     async *Main() {
-      const launched = yield call('task', { resume: true }, 'resume');
+      const launched = yield call('task', { name: 'RecoverWorkspace', resume: true }, 'resume');
       if (fault) {
         const explanation = launched.error === true ? launched.text : (yield call('wait', {}, 'resume-native-terminal')).text;
         assert.match(explanation, /provider|recover|reconcile|pending|unknown|lease|owner|active attempt|not.*stop|失联|接管|恢复|核实/i);
@@ -410,8 +413,8 @@ async function shared(fixture: Fixture, mode: 'shared' | 'fault' | 'workers' | '
       }
       verifyReceipt(yield* snapshot(fixture, recoverReceipt(attemptId, 'durable-receipt-after-reopen')), first);
       // Ready tickets are automatically scheduled. Create restore duties only on the new run.
-      yield* run(ticket('Restore', 'backend', lsp ? 'produce' : 'inspect', lsp ? [variant] : []));
-      if (lsp) yield* run(ticket('RestoreFront', 'frontend', 'produce', [frontendVariant]));
+      yield* run(ticket('Restore', 'ReadRestoredBackend', 'backend', lsp ? 'produce' : 'inspect', lsp ? [variant] : []));
+      if (lsp) yield* run(ticket('RestoreFront', 'CompileRestoredFrontend', 'frontend', 'produce', [frontendVariant]));
       yield* native(call('task', { ids: ids(resume, ...restoreActors) }, 'restore-dispatch'));
       yield* snapshot(fixture, project('status', {}, 'restore-status'));
       await waitCompleted(resume, ...restoreActors);
@@ -523,7 +526,7 @@ require(tsc);
   let sharedRoot: string;
   const d: Driver = scripted(fixture, {
     async *Main() {
-      yield* native(call('task', { goal }, 'check-launch'));
+      yield* native(call('task', { name: 'TypecheckDelivery', goal }, 'check-launch'));
       await finished(d, 'Coordinator');
       const final = yield* snapshot(fixture, board('check-final-main'));
       assert.equal(final.closed, true);
@@ -534,8 +537,9 @@ require(tsc);
       yield* run(project('prepare'));
       yield* run(project('revise', { revision: 0, goal: { text: message, conditions: [{ id: 'Typed', text: 'The result typechecks without a peer draft' }] } }));
       yield* run(group('backend', { covers: ['Typed'] }));
-      yield* run(ticket('A', 'backend', 'produce', [use], { submissionCheck: 'typecheck', criteria: ['typecheck'], covers: ['Typed'] }));
-      yield* run(ticket('B', 'backend', 'produce', [helper], { required: false }));
+      yield* run(ticket('A', 'FixCheckedConsumer', 'backend', 'produce', [use],
+        { submissionCheck: 'typecheck', criteria: ['typecheck'], covers: ['Typed'] }));
+      yield* run(ticket('B', 'DraftTypeHelper', 'backend', 'produce', [helper], { required: false }));
       yield* native(dispatch(d, 'A', 'B'));
       yield* snapshot(fixture, project('status', {}, 'check-provider'));
       await waitCompleted(d, 'A', 'B');
@@ -644,7 +648,7 @@ async function initialize(fixture: Fixture) {
   const e = fixture.evidence;
   const d = new Driver(fixture, ({ actor, index }) => {
     if (actor === 'Main') {
-      if (index === 0) return call('task', { goal }, 'start-uninitialized');
+      if (index === 0) return call('task', { name: 'ProposeInitialBaseline', goal }, 'start-uninitialized');
       output(d.need('start-uninitialized'));
       return;
     }
@@ -672,7 +676,7 @@ async function initialize(fixture: Fixture) {
   fixture.env.OMP_CONDUCTOR_P0_INIT_APPROVAL = approval;
   const approved: Driver = new Driver(fixture, ({ actor, index }): Step | undefined => {
     if (actor === 'Main') {
-      if (index === 0) return call('task', { resume: true }, 'resume-initialization');
+      if (index === 0) return call('task', { name: 'ApplyApprovedBaseline', resume: true }, 'resume-initialization');
       output(approved.need('resume-initialization'));
       return;
     }
@@ -743,7 +747,7 @@ async function ptyComparison(root: string, mode: Evidence['mode']) {
         return;
       }
       if (actor === 'Main') {
-        if (index === 0) return call('task', { goal });
+        if (index === 0) return call('task', { name: 'TerminalScopeLead', goal });
         if (index === 1) {
           await finished('Coordinator');
           return call('wait', {}, 'terminal-coordinator-stopped');
@@ -753,7 +757,7 @@ async function ptyComparison(root: string, mode: Evidence['mode']) {
       assert.equal(actor, 'Coordinator');
       if (index === 0) return project('prepare');
       if (index === 1) return group('backend');
-      if (index === 2) return ticket('A', 'backend', 'produce', [x, 'src/denied.txt']);
+      if (index === 2) return ticket('A', 'EditTerminalRequest', 'backend', 'produce', [x, 'src/denied.txt']);
       if (index === 3) return dispatch(d, 'A');
       if (index === 4) {
         await finished('A');

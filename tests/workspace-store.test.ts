@@ -49,11 +49,12 @@ function coordinatorIntent(store: WorkspaceStore, lease: WorkspaceLease, opKey: 
 }
 
 function ticketFixture(lease: WorkspaceLease, access: Ticket['access'], phase: Assignment['phase'], ordinal = 1) {
-  const attempt: Assignment = { id: `T${ordinal}`, member: `Developer-Write-${ordinal}`, role: 'developer', session: lease.session,
-    phase, version: 1, group: `group-${ordinal}`, sid: `expert-${ordinal}`, runEpoch: lease.runEpoch, attemptId: `attempt-${ordinal}`,
+  const name = ordinal === 1 ? 'WriteSource' : 'CheckSource';
+  const attempt: Assignment = { id: `T${ordinal}`, member: name, role: 'task', session: lease.session,
+    phase, version: 1, group: ordinal === 1 ? 'source' : 'checks', sid: `expert-${ordinal}`, runEpoch: lease.runEpoch, attemptId: `attempt-${ordinal}`,
     state: 'active', authRev: 2, generation: 3, rootIdentity: `view-${ordinal}` };
-  const ticket: Ticket = { id: attempt.id, title: 'Write', taskSummary: 'Write', reviewSummary: 'Check', brief: 'Write src/a',
-    role: attempt.role, reviewer: 'reviewer', access, criteria: [], resources: ['src/a'], depends: [],
+  const ticket: Ticket = { id: attempt.id, title: 'Write', name, brief: 'Write src/a',
+    access, criteria: [], resources: ['src/a'], depends: [],
     version: 1, failures: 0, group: attempt.group, status: 'running', active: attempt, history: [] };
   return { attempt, ticket };
 }
@@ -62,7 +63,7 @@ function expertTicket(store: WorkspaceStore, lease: WorkspaceLease, access: Tick
   const { attempt, ticket } = ticketFixture(lease, access, phase, ordinal);
   store.mutate(board => {
     board.tickets.push(ticket);
-    (board.groups ??= []).push({ groupId: attempt.group!, name: `Group ${ordinal}`, head: 'base', workRev: 0, mountGeneration: 3,
+    (board.groups ??= []).push({ groupId: attempt.group!, name: attempt.group!, head: 'base', workRev: 0, mountGeneration: 3,
       charterRev: 1, planRev: 1, source: { branch: 'main', head: 'base' }, syncedRev: 'base',
       state: 'active', members: [], lastScheduled: 0 });
   }, lease);
@@ -327,10 +328,10 @@ function exitedCoordinator(root: string, state: { provider?: { pid: number; iden
         attempt.runEpoch = lease.runEpoch;
         board.workspace.head = 'base';
         board.tickets.push(ticket);
-        board.groups = [{ groupId: attempt.group, name: 'Group', head: 'base', workRev: 0, mountGeneration: attempt.generation,
+        board.groups = [{ groupId: attempt.group, name: attempt.group, head: 'base', workRev: 0, mountGeneration: attempt.generation,
           charterRev: 1, planRev: 1, source: { branch: 'main', head: 'base' }, syncedRev: 'base', state: 'active', lastScheduled: 1,
           members: [{ dutyId: 'T1/work', ticketId: ticket.id, attemptId: attempt.attemptId, member: attempt.member,
-            role: attempt.role, phase: attempt.phase, joinedSeq: 1 }] }];
+            phase: attempt.phase, joinedSeq: 1 }] }];
       }
     }, lease);
     store.close();

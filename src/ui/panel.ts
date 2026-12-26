@@ -5,7 +5,7 @@ import { prompt } from '../resources/prompts.ts';
 import { createSharedPanelData, sharedPanelTabs } from './panel-data.ts';
 import type { WorkspaceStore } from '../storage/workspace-store.ts';
 
-export function sharedPanelSource(store: Pick<WorkspaceStore, 'view' | 'read' | 'baseline'>, roles?: Readonly<Record<string, string>>) {
+export function sharedPanelSource(store: Pick<WorkspaceStore, 'view' | 'read' | 'baseline'>) {
   let hasGoal = false;
   let lastStamp: string | undefined;
   let startingCommit: string | undefined;
@@ -26,13 +26,14 @@ export function sharedPanelSource(store: Pick<WorkspaceStore, 'view' | 'read' | 
         const ws = board.workspace!;
         // Board revisions alone do not reflect journal-only or inbox-cursor changes.
         const version = db.query<{ data_version: number }, []>('PRAGMA data_version').get()?.data_version;
-        const stamp = `${ws.goalId}:${ws.runEpoch}:${ws.goalRev}:${version}`;
+        const report = board.supervision?.current;
+        const stamp = `${ws.goalId}:${ws.runEpoch}:${ws.goalRev}:${version}:${report?.id}:${report?.status}`;
         if (stamp === lastStamp) return;
         if (ws.baselineId && !startingCommit) {
           try { startingCommit = store.baseline().head; }
           catch { /* The Git starting point is unverified when its immutable record is unavailable. */ }
         }
-        const data = createSharedPanelData(board, db, startingCommit, roles);
+        const data = createSharedPanelData(board, db, startingCommit);
         lastStamp = stamp;
         const members = !board.closed && ws.coordinator
           ? [...new Set([...(ws.coordinatorMember ? [ws.coordinatorMember] : []), ...board.tickets.flatMap(({ active }) =>
@@ -50,7 +51,6 @@ export function sharedPanelSource(store: Pick<WorkspaceStore, 'view' | 'read' | 
 export function registerSharedPanel(
   pi: Pick<ExtensionAPI, 'registerCommand'>,
   getStore: () => WorkspaceStore,
-  getRoles: () => Readonly<Record<string, string>> | undefined,
 ): void {
   pi.registerCommand('team', {
     description: prompt('commands/team'),
@@ -58,7 +58,7 @@ export function registerSharedPanel(
       if (!isMainThread || ctx.agent.kind !== 'main' || ctx.agent.depth !== 0 || ctx.mode !== 'tui' || !ctx.hasUI) return;
       if (args.trim()) { ctx.ui.notify('Usage: /team', 'warning'); return; }
       try {
-        const source = sharedPanelSource(getStore(), getRoles());
+        const source = sharedPanelSource(getStore());
         await ctx.ui.custom<void>((ui, theme, _keybindings, done) =>
           createPanelRenderer(source, ui, theme, () => done(), () => ctx.getAsyncJobSnapshot()), { overlay: true, fullscreen: true });
       } catch {

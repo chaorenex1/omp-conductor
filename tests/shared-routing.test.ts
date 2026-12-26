@@ -33,7 +33,7 @@ if (!Bun.isMainThread) {
   };
 } else {
   test('a native task grant binds exactly one actual child to its parent and call', async () => {
-    const route: CoordinatorRoute = { kind: 'coordinator', member: 'Coordinator-Test', parent: 'Main',
+    const route: CoordinatorRoute = { kind: 'coordinator', member: 'NativeAdmission', parent: 'Main',
       parentSid: 'owned-parent', parentCwd: 'verified-parent', role: 'task', cwd: 'assigned-root', goalId: 'goal', expectedEpoch: 0, resume: false, jobMode: 'block' };
     const parent = (sid: string) => ({ agent: { id: 'Main' }, cwd: route.parentCwd,
       sessionManager: { getSessionId: () => sid } } as ExtensionContext);
@@ -70,7 +70,7 @@ if (!Bun.isMainThread) {
       const parent = { agent: { id: 'Main' }, cwd: 'root', sessionManager: { getSessionId: () => 'parent' } };
       const detached = new AsyncResource('outside-route');
       for (const disposition of ['missing', 'rejected', 'admitted']) {
-        const member = 'Coordinator-' + disposition;
+        const member = { missing: 'AbsentAdmission', rejected: 'RejectedAdmission', admitted: 'TrustedAdmission' }[disposition];
         const route = { kind: 'coordinator', member, parent: 'Main', parentSid: 'parent', parentCwd: 'root', role: 'task',
           cwd: 'root', goalId: 'goal', expectedEpoch: 1, resume: false, jobMode: 'block' };
         const revoke = delegateRoutes([route]);
@@ -103,7 +103,7 @@ if (!Bun.isMainThread) {
   });
 
   test('a queued coordinator launch rechecks recovery authority before constructing a child', async () => {
-    const route: CoordinatorRoute = { kind: 'coordinator', member: 'Coordinator-Queued', parent: 'Main',
+    const route: CoordinatorRoute = { kind: 'coordinator', member: 'ReviewRecovery', parent: 'Main',
       parentSid: 'main-session', parentCwd: 'root', role: 'task', cwd: 'root', goalId: 'goal', expectedEpoch: 3, resume: true, jobMode: 'block' };
     const parent = { agent: { id: route.parent }, cwd: route.parentCwd, sessionManager: { getSessionId: () => route.parentSid } } as ExtensionContext;
     let drained = true;
@@ -134,8 +134,8 @@ if (!Bun.isMainThread) {
       await expect(nativeIntent('read', { path: '../x.txt' }, root, ticket)).rejects.toThrow('outside the assigned');
       await expect(nativeIntent('read', { path: 'src/x.txt;../outside.txt' }, root, ticket)).rejects.toThrow('outside the assigned');
       await expect(nativeIntent('grep', { pattern: 'x', path: '["src","../outside"]' }, root, ticket)).rejects.toThrow('outside the assigned');
-      await expect(nativeIntent('write', { path: 'agent://Coordinator-Test' }, root, ticket))
-        .resolves.toEqual({ kind: 'message', member: 'Coordinator-Test' });
+      await expect(nativeIntent('write', { path: 'agent://NativeAdmission' }, root, ticket))
+        .resolves.toEqual({ kind: 'message', member: 'NativeAdmission' });
       await expect(nativeIntent('write', { path: '[x.txt#C0DE]' }, root, { ...ticket, resources: ['[x.txt#C0DE]'] }))
         .rejects.toThrow('literal path');
       await expect(nativeIntent('bash', { command: 'node worker.cjs', name: 'writer-service' }, root, ticket))
@@ -189,7 +189,7 @@ if (!Bun.isMainThread) {
         agent: { kind: 'main', id: 'Main' },
         invokeTool: () => { throw new Error('Unexpected coordinator spawn'); },
       } as unknown as ExtensionContext;
-      expect(() => launchCoordinator(main, store!, root, { resume: true }, undefined)).toThrow(/reconcile.*previous coordinator/i);
+      expect(() => launchCoordinator(main, store!, root, { name: 'RecoverWorkspace', resume: true }, undefined)).toThrow(/reconcile.*previous coordinator/i);
       expect(store.view()).toEqual(before);
     } finally {
       store?.close();
@@ -212,15 +212,14 @@ if (!Bun.isMainThread) {
       store.setBaseline(prepareBaseline(root), lease);
       const id = store.mutate(board => {
         createPlanGroup(board, 'backend');
-        return createPlanTicket(board, { group: 'backend', title: 'Update x', brief: 'Change x only.',
-          taskSummary: 'Write', reviewSummary: 'Review', roleSource: 'temporary', role: 'task', roleLabel: 'Writer', reviewer: '',
+        return createPlanTicket(board, { group: 'backend', title: 'Update x', name: 'EditSource', brief: 'Change x only.',
           access: 'produce', criteria: ['x is updated'], resources: ['x.txt'], depends: [] }).id;
       }, lease);
       const before = store.view();
       git('switch', '-qc', 'other');
-      const owner = new WorkspaceOwner(store, root, lease, 'Coordinator', 'Main');
+      const owner = new WorkspaceOwner(store, root, lease, 'DeliveryLead', 'Main');
       const ctx = { invokeTool: () => { throw new Error('Unexpected native dispatch'); } } as unknown as ExtensionContext;
-      await expect(owner.dispatch(ctx, [id], undefined, undefined)).rejects.toThrow('Git target branch changed');
+      await expect(owner.dispatch(ctx, [id], undefined)).rejects.toThrow('Git target branch changed');
       expect(owner.provider).toBeUndefined();
       expect(store.view().workspace?.provider).toBeUndefined();
       expect(store.view().groups).toEqual(before.groups);
@@ -245,12 +244,10 @@ if (!Bun.isMainThread) {
       const [backend, frontend, busy] = store.mutate((board, db) => {
         createPlanGroup(board, 'backend');
         createPlanGroup(board, 'frontend');
-        const tickets = ['backend', 'frontend', 'backend'].map((group, i) => createPlanTicket(board, {
-          group, title: `Duty ${i}`, brief: 'Report progress.', taskSummary: `Duty${i}`, reviewSummary: 'Review',
-          roleSource: 'temporary', role: 'task', roleLabel: 'Writer', reviewer: '', access: 'produce',
-          criteria: ['Progress is reported'], resources: [`work${i}.txt`], depends: [],
-        }).id);
-        return reservePlan(board, db, tickets, lease.session).map((row, i) =>
+        const tickets = ([['backend', 'ReportBackend'], ['frontend', 'ReportFrontend'], ['backend', 'WriteBackend']] as const).map(([group, name], i) =>
+          createPlanTicket(board, { group, title: name, name, brief: 'Report progress.', access: 'produce',
+            criteria: ['Progress is reported'], resources: [`work${i}.txt`], depends: [] }).id);
+        return reservePlan(board, db, tickets, lease.session, 'DeliveryLead').map((row, i) =>
           bindAttempt(board, startAttempt(board, row, join(root, row.group), `${row.group}-view`), `expert-${i}`));
       }, lease);
       const expectedRevision = store.view().workspace!.goalRev;
@@ -286,7 +283,7 @@ if (!Bun.isMainThread) {
   test('native job facts survive recent-row eviction and keep exact transfer ownership', async () => {
     const manager = new AsyncJobManager({});
     const expert = new NativeJobAudit(manager, 'Expert');
-    const parent = new NativeJobAudit(manager, 'Coordinator');
+    const parent = new NativeJobAudit(manager, 'DeliveryLead');
     try {
       const completed = Array.from({ length: 6 }, (_, i) =>
         manager.publishCompleted('bash', `writer ${i}`, { text: 'done' }, { ownerId: 'Expert' }));
@@ -295,13 +292,13 @@ if (!Bun.isMainThread) {
       const pending = manager.getJob(live)!;
       const before = expert.bashEvidence('opaque', { ids: [...completed, live], owner: 'Expert', foregroundSuccess: true });
       expect(before.terminal?.length).toBe(6);
-      expect(manager.transferJobs('Expert', 'Coordinator').map(job => job.id)).toEqual([live]);
+      expect(manager.transferJobs('Expert', 'DeliveryLead').map(job => job.id)).toEqual([live]);
       manager.evictCompletedJobs({ ownerId: 'Expert' });
       finish.resolve('done');
       await pending.promise;
       const after = parent.bashEvidence('opaque', before, { transferred: new Set([live]) });
       expect(after.terminal?.filter(fact => fact.owner === 'Expert')).toHaveLength(6);
-      expect(after.terminal?.find(fact => fact.id === live)).toMatchObject({ owner: 'Coordinator', status: 'completed' });
+      expect(after.terminal?.find(fact => fact.id === live)).toMatchObject({ owner: 'DeliveryLead', status: 'completed' });
       expect(after.generations?.[live]).toBe(pending.generation);
     } finally {
       expert.close();
@@ -314,7 +311,7 @@ if (!Bun.isMainThread) {
     const manager = new AsyncJobManager({});
     const left = new NativeJobAudit(manager, 'BackendExpert');
     const right = new NativeJobAudit(manager, 'FrontendExpert');
-    const coordinator = new NativeJobAudit(manager, 'Coordinator');
+    const coordinator = new NativeJobAudit(manager, 'DeliveryLead');
     const pending = Promise.withResolvers<string>();
     const callId = 'same-session-local-id';
     try {
@@ -327,8 +324,8 @@ if (!Bun.isMainThread) {
       const b = root('FrontendExpert');
       const remembered = left.bashEvidence(callId, { ids: [a.id], foregroundSuccess: true });
       const other = right.bashEvidence(callId, { ids: [b.id], foregroundSuccess: true });
-      expect(manager.transferJobs('BackendExpert', 'Coordinator').map(job => job.id)).toEqual([a.id]);
-      expect(manager.transferJobs('FrontendExpert', 'Coordinator').map(job => job.id)).toEqual([b.id]);
+      expect(manager.transferJobs('BackendExpert', 'DeliveryLead').map(job => job.id)).toEqual([a.id]);
+      expect(manager.transferJobs('FrontendExpert', 'DeliveryLead').map(job => job.id)).toEqual([b.id]);
       const fork = (parentJob: typeof a) => {
         const id = manager.register('bash', `child of ${parentJob.id}`, () => pending.promise,
           bindNativeShellParent(manager, 'bash', { origin: 'shellChild', parentJob }));
@@ -338,7 +335,7 @@ if (!Bun.isMainThread) {
       const aaa = fork(aa);
       const bb = fork(b);
       const stale = manager.register('bash', 'stale parent generation', () => pending.promise, {
-        ownerId: 'Coordinator', origin: 'shellChild', toolCallId: shellJobKey(a.id, b.generation),
+        ownerId: 'DeliveryLead', origin: 'shellChild', toolCallId: shellJobKey(a.id, b.generation),
       });
       const backend = coordinator.bashEvidence(callId, remembered, { transferred: new Set([a.id]) });
       const frontend = coordinator.bashEvidence(callId, other, { transferred: new Set([b.id]) });

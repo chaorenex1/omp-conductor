@@ -8,7 +8,7 @@ import { recordCollaborationInput } from '../collaboration/collaboration.ts';
 import { freezeVerificationCurrent } from '../delivery/freeze-binding.ts';
 import type { Assignment, Board, Ticket } from './model.ts';
 import {
-  closeAttempt, logicalGroup, planCoverage, planTicket, planWaits, readyPlan, recordPlanArtifact, refreshPlan,
+  closeAttempt, logicalGroup, planCoverage, planTicket, planWaits, readyPlan, recordPlanArtifact, refreshPlan, teamMemberName,
   PlanError, type MilestoneRef, type PlanBlocker,
 } from './plan.ts';
 
@@ -87,7 +87,6 @@ export interface TeamControl {
   supersededAttempts: { ticketId: string; revision: number; reason: string }[];
 }
 
-type Roles = Readonly<Record<string, unknown>> | undefined;
 const goalRevision = (board: Board) => board.goalPlan?.revision ?? 0;
 const currentDecision = (feedback: FeedbackRecord) => feedback.decisions.at(-1);
 const isRequired = (ticket: Ticket) => ticket.required !== false && ticket.status !== 'cancelled';
@@ -676,23 +675,26 @@ export function occupiedDispatchSlots(board: Board, now = Date.now()) {
   return occupied;
 }
 
-export function dispatchPlan(board: Board, roles: Roles, capacity: number, eligible?: (ticket: Ticket) => boolean) {
+export function dispatchPlan(board: Board, capacity: number, eligible?: (ticket: Ticket) => boolean) {
   if (!Number.isSafeInteger(capacity) || capacity < 0) throw new PlanError(guidance.dispatchCapacity);
   const occupied = occupiedDispatchSlots(board);
   const available = Math.max(0, capacity - occupied);
-  const ready = available ? readyPlan(board, roles, available, eligible) : [];
+  const ready = available ? readyPlan(board, available, eligible) : [];
   return { available, occupied, ids: ready.map(ticket => ticket.id),
     state: ready.length ? 'dispatch' as const : occupied ? 'wait' as const : 'blocked' as const,
-    blockers: ready.length ? [] : planWaits(board, roles) };
+    blockers: ready.length ? [] : planWaits(board) };
 }
 
-export function planProgress(board: Board, roles?: Roles) {
-  const waits = new Map(planWaits(board, roles).map(item => [item.id, item.blockers]));
+export function planProgress(board: Board) {
+  const waits = new Map(planWaits(board).map(item => [item.id, item.blockers]));
   return { coverage: planCoverage(board), mode: board.control?.mode ?? (board.paused ? 'paused' : 'running'),
     groups: (board.groups ?? []).map(group => ({ groupId: group.groupId, head: group.head, workRev: group.workRev,
       state: group.state, excluded: excludedAlternative(board, group.groupId), tickets: board.tickets.filter(ticket => ticket.groupId === group.groupId)
-        .map(ticket => ({ id: ticket.id, status: ticket.status, member: ticket.active?.member ?? ticket.history.at(-1)?.member,
-          duty: ticket.active?.state, reason: ticket.reason, blockers: waits.get(ticket.id) ?? [], failures: ticket.failures })) })) };
+        .map(ticket => {
+          const member = ticket.active?.member ?? ticket.history.at(-1)?.member;
+          return { id: ticket.id, name: ticket.name, status: ticket.status, member: member && teamMemberName(member),
+            duty: ticket.active?.state, reason: ticket.reason, blockers: waits.get(ticket.id) ?? [], failures: ticket.failures };
+        }) })) };
 }
 
 export function attemptContext(board: Board, ticketId: string) {
@@ -710,7 +712,8 @@ export function attemptContext(board: Board, ticketId: string) {
     namedDecisions: [...new Set([...(ticket.decisionRefs ?? []), ...(ticket.blockedByDecisions ?? [])])]
       .flatMap(id => board.control?.decisions.findLast(item => item.id === id) ?? []),
     inputVersions: ticket.active?.inputVersions ?? [], head: group.head, checkpointId: group.checkpointId,
-    previous: last ? { member: last.member, outcome: last.report?.outcome ?? last.state, reason: last.reason, evidence: last.report?.evidence } : undefined,
+    previous: last ? { member: teamMemberName(last.member), outcome: last.report?.outcome ?? last.state, reason: last.reason,
+      evidence: last.report?.evidence } : undefined,
     failure, diagnosis: failure ? board.control?.diagnoses.find(item => item.failure === failure.receiptId)?.resolution : undefined,
     nextAction: qualityBlocker(board, ticket)?.nextAction ?? actions.reportEvidence };
 }

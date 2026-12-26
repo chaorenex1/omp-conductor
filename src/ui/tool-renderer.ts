@@ -1,4 +1,4 @@
-import type { AgentToolResult } from '@oh-my-pi/pi-agent-core';
+import type { ToolResult } from '@oh-my-pi/pi-coding-agent/ui/tools/contract';
 import type { ExtensionRows, ExtensionTheme } from '@oh-my-pi/pi-coding-agent';
 import { truncate, wrap } from '@oh-my-pi/pi-tui/text/width';
 import { clean, safeText, statusLabel } from './text.ts';
@@ -7,8 +7,10 @@ const tools = {
   board: ['icon.list', '团队看板'], board_query: ['icon.search', '看板查询'], team_todo: ['tool.todo', '团队待办'],
   task: ['tool.task', '团队调度'], project: ['tool.goal', '项目'], group: ['icon.branch', '分组'],
   ticket: ['icon.tag', '工单'], handoff: ['cmd.handoff', '交接'], review_check: ['tool.review', '验收检查'],
+  supervise: ['tool.review', '进度监督'],
 } as const;
 type Tool = keyof typeof tools;
+export const teamToolNames = Object.keys(tools) as Tool[];
 type Theme = Pick<ExtensionTheme, 'style' | 'symbols'>;
 type Options = { expanded: boolean; isPartial: boolean; cancelled?: boolean };
 type Fields = Record<string, unknown>;
@@ -42,14 +44,16 @@ function label(table: Record<string, string>, key: string) { return Object.hasOw
 function callParts(name: Tool, a: Fields) {
   const action = label(actions, text(a.action));
   switch (name) {
-    case 'task': return a.resume ? ['恢复协调者'] : a.auto ? ['自动派工'] : Array.isArray(a.ids)
-      ? ['派发', a.ids.map(text).join(', ')] : ['启动协调者', text(a.goal)];
+    case 'task': return a.resume ? ['恢复协调者', text(a.name)] : a.auto ? ['自动派工'] : Array.isArray(a.ids)
+      ? ['派发', a.ids.map(text).join(', ')] : ['启动协调者', text(a.name), text(a.goal)];
+    case 'supervise': return [label({ inspect: '调查', feedback: '反馈', resolve: '回复纠偏', report: '报告' }, text(a.action)),
+      a.reportId ? `#${text(a.reportId)}` : '', text(a.summary)];
     case 'board': case 'team_todo': return [text(a.groupId ?? a.group), text(a.id ?? a.ticket), text(a.member)];
     case 'board_query': return [a.view ? label(actions, text(a.view)) : action, text(a.groupId), text(a.id), text(a.key),
       Array.isArray(a.detailPath) ? a.detailPath.map(text).join('.') || '完整详情' : '', a.cursor !== undefined ? `#${text(a.cursor)}` : ''];
     case 'project': return [action, text(a.ticketId ?? a.id ?? a.message ?? fields(a.goal).text)];
     case 'group': return [action, text(a.groupId ?? a.name), text(a.ticketId ?? a.issueId ?? a.conflictId)];
-    case 'ticket': return [action, text(a.id ?? fields(a.spec).groupId), text(fields(a.spec).title)];
+    case 'ticket': return [action, text(a.id ?? fields(a.spec).groupId), text(fields(a.spec).name), text(fields(a.spec).title)];
     case 'handoff': return [label(actions, text(a.outcome)), text(a.summary)];
     case 'review_check': return [text(a.check)];
   }
@@ -63,13 +67,18 @@ function preview(items: unknown[], describe: (item: Fields) => string) {
   return rows;
 }
 
+function reportLabel(report: Fields) {
+  const status = label({ pending: '待调查', adjust: '待纠偏', confirmed: '已确认', answered: '已回复' }, text(report.status));
+  return `报告 #${text(report.id)} ${status}`;
+}
+
 function overview(data: Fields, join: (...parts: string[]) => string): Summary {
   const workspace = fields(data.workspace);
   const tickets = list(data.tickets ?? data.duties);
   const ready = list(data.ready ?? fields(data.coordinator).ready);
   const groups = list(data.groups);
   const delivery = fields(data.delivery);
-  const blocked = list(data.blockers).length;
+  const blocked = Array.isArray(data.blockers) ? data.blockers.length : tickets.filter(row => fields(row).wait).length;
   if (data.goal === '' && !data.workspace) return { tone: 'info', title: '尚未启动团队' };
   const paused = data.paused || data.controlMode === 'paused';
   const headline = data.closed ? label(states, text(delivery.state)) || '已关闭' : paused ? '已暂停'
@@ -78,6 +87,8 @@ function overview(data: Fields, join: (...parts: string[]) => string): Summary {
     Array.isArray(data.ready ?? fields(data.coordinator).ready) ? `${ready.length} 可派发` : ''];
   const unread = fields(data.collaboration).unread;
   if (unread) meta.push(`${text(unread)} 未读`);
+  const report = fields(fields(data.supervision).current);
+  if (report.id) meta.push(reportLabel(report));
   if (workspace.mode) meta.push(workspace.mode === 'isolated' ? '隔离' : '本地');
   const lines = preview(tickets, ticket => join(text(ticket.id), label(states, text(ticket.status)),
     text(ticket.reason || ticket.title), text(fields(ticket.active).member ?? ticket.member)));
@@ -110,6 +121,14 @@ function summarize(name: Tool, data: Fields, options: Options, error: boolean, m
   }
   if (options.isPartial) return { tone: 'running', title: '执行中', meta: [message] };
   if (name === 'board' || name === 'team_todo') return overview(data, join);
+  if (name === 'supervise') {
+    const report = fields(data.report);
+    const feedback = fields(report.feedback);
+    return { title: reportLabel(report), tone: report.status === 'adjust' ? 'warning' : report.status === 'confirmed' ? 'success' : 'info',
+      meta: [text(report.coordinator), data.totalTickets !== undefined ? `已完成 ${text(data.done)}/${text(data.totalTickets)}` : '',
+        data.changedSinceReport ? '报告后有变更' : ''],
+      lines: [text(feedback.summary ?? report.summary), feedback.summary ? '' : text(report.next)].filter(Boolean) };
+  }
   if (name === 'board_query') {
     if ('receipt' in data) {
       const receipt = fields(data.receipt);
@@ -119,6 +138,7 @@ function summarize(name: Tool, data: Fields, options: Options, error: boolean, m
     }
     if ('value' in data || data.format === 'json') return { tone: 'info', title: data.next ? '详情分块' : '详情已读取',
       meta: [data.next ? `下一偏移 ${text(fields(data.next).detailOffset)}` : text(data.value), text(data.version).slice(0, 10)] };
+    if ('tickets' in data || 'goal' in data) return overview(data, join);
     if (data.continuation) return { tone: 'info', title: '精简概览', meta: ['详情需分页读取'] };
     const items = list(data.items);
     return { tone: 'info', title: `${items.length} 条记录`, meta: [`${text(data.unread)} 未读`, `游标 ${text(data.nextCursor)}`],
@@ -129,8 +149,8 @@ function summarize(name: Tool, data: Fields, options: Options, error: boolean, m
     lines: data.exitCode !== 0 && data.output ? [text(data.output)] : [] };
   const ticket = fields(data.ticket), group = fields(data.group), workspace = fields(data.workspace);
   const meta: string[] = [];
-  if (name === 'ticket') meta.push(text(data.id ?? data.ticketId), label(states, text(ticket.status)), text(ticket.roleLabel ?? ticket.role));
-  if (name === 'group') meta.push(text(group.groupId ?? data.groupId), text(data.ticketId ?? fields(data.issue).issueId));
+  if (name === 'ticket') meta.push(text(data.id ?? data.ticketId), label(states, text(ticket.status)), text(ticket.name));
+  if (name === 'group') meta.push(text(group.groupId ?? data.groupId), label(states, text(group.state)), text(data.ticketId ?? fields(data.issue).issueId));
   if (name === 'project') meta.push(text(data.targetRef ?? workspace.targetRef).replace(/^refs\/heads\//, ''),
     text(data.commit ?? data.head ?? data.mainRev).slice(0, 10), text(fields(data.provider).state));
   if (name === 'handoff') meta.push(data.sealed && state !== 'sealed' ? '已封存' : '', Array.isArray(data.paths) ? `${data.paths.length} 个文件` : '');
@@ -172,11 +192,16 @@ export function toolDisplay(name: Tool) {
         return rows;
       } };
     },
-    renderResult(result: AgentToolResult<unknown>, options: Options, theme: Theme): ExtensionRows {
-      const data = fields(result.details);
+    renderResult(result: ToolResult, options: Options, theme: Theme): ExtensionRows {
       const join = (...parts: string[]) => parts.filter(Boolean).join(theme.symbols.symbol('sep.dot'));
       const content = result.content.find(block => block.type === 'text')?.text ?? '';
-      const message = result.isError || !result.details || name === 'task' || options.isPartial ? clean(content.slice(0, 1024)) : '';
+      let data = fields(result.details);
+      // Older replay entries may retain only the public text block.
+      if (!Object.keys(data).length && content.startsWith('{')) {
+        try { data = fields(JSON.parse(content)); } catch { /* An incomplete stream is still text. */ }
+      }
+      const structured = Object.keys(data).length > 0 && (name !== 'task' || Array.isArray(data.ids));
+      const message = !structured || result.isError || options.isPartial ? clean(content.slice(0, 1024)) : '';
       const summary = summarize(name, data, options, !!result.isError, message, join);
       const tone = summary.tone === 'info' || summary.tone === 'running' ? 'accent' : summary.tone === 'pending' ? 'muted' : summary.tone;
       const status = theme.style(tone, `${theme.symbols.symbol(`status.${summary.tone}`)} ${summary.title}`);
@@ -188,8 +213,8 @@ export function toolDisplay(name: Tool) {
       return { render(width) {
         const rows = [truncate(meta ? `${status}  ${theme.style('muted', meta)}` : status, width)];
         if (options.expanded) {
-          if (name === 'task' || !result.details || !Object.keys(data).length) {
-            for (const block of result.content) if (block.type === 'text') {
+          if (!structured) {
+            for (const block of result.content) if (block.type === 'text' && block.text) {
               for (const line of wrap(safeText(block.text), Math.max(2, width))) rows.push(truncate(line, width));
             }
           } else detailRows(data, theme, width, rows);

@@ -104,12 +104,12 @@ windows('pending initialization retains the original epoch and only the restrict
 
 windows('a sealed handoff can only replay its original receipt and a successor can read it without reacquiring authority', async () => {
   const { root } = fixture();
-  const prior = departed(root, `const attempt = { id: 'T1', member: 'Developer', role: 'developer', session: lease.session,
+  const prior = departed(root, `const attempt = { id: 'T1', member: 'UpdateSource', role: 'task', session: lease.session,
     phase: 'work', version: 1, group: 'team', sid: 'originating-expert', runEpoch: lease.runEpoch,
     attemptId: 'attempt-1', state: 'active', authRev: 1, generation: 1, rootIdentity: 'original-view' };
     store.mutate(board => {
-      board.tickets = [{ id: 'T1', title: 'Work', taskSummary: 'Work', reviewSummary: 'Review', brief: 'Work',
-        role: 'developer', reviewer: 'reviewer', access: 'produce', criteria: [], resources: [], depends: [],
+      board.tickets = [{ id: 'T1', title: 'Work', name: 'UpdateSource', brief: 'Work',
+        access: 'produce', criteria: [], resources: [], depends: [],
         version: 1, failures: 0, status: 'running', active: attempt, history: [] }];
       board.groups = [{ groupId: 'team', name: 'Team', head: 'base', workRev: 0, mountGeneration: 1,
         charterRev: 1, planRev: 1, source: { branch: 'main', head: 'base' }, syncedRev: 'base',

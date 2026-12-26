@@ -5,6 +5,9 @@ import { ThemeSymbols } from '@oh-my-pi/pi-tui/theme/symbols';
 import { visibleWidth } from '@oh-my-pi/pi-tui/text/width';
 import { toolDisplay } from '../src/ui/tool-renderer.ts';
 import { response } from '../src/tools/response.ts';
+import { toolPresenter } from '@oh-my-pi/pi-coding-agent/ui/tools/registry';
+import { isUiNode } from '@oh-my-pi/pi-tui/node';
+import '../src/ui/tool-presenters.ts';
 
 const compact = { expanded: false, isPartial: false };
 const expanded = { ...compact, expanded: true };
@@ -39,10 +42,41 @@ test('a narrow board keeps scope, active work and safe expandable evidence acros
   expect(result).toEqual(before);
 });
 
+test('detached transcripts render compact receipts and expand text-only replay without dumping wire JSON', () => {
+  const state = { ...compact, argsComplete: true, executionStarted: true };
+  const ticket = { id: 'T7', title: 'Check changes', status: 'running', evidence: ['detail-proof'] };
+  const projection = { groups: [{ groupId: 'api' }], tickets: [ticket], goal: 'long goal '.repeat(1200) };
+  for (const [name, data, expected] of [
+    ['board', projection, 'T7'], ['board_query', projection, 'Check changes'],
+    ['team_todo', { duties: [ticket], groups: projection.groups }, '执行中'],
+    ['project', { state: 'prepared' }, '基线已就绪'], ['group', { group: projection.groups[0] }, 'api'],
+    ['ticket', { ticket, id: ticket.id }, 'T7'], ['handoff', { sealed: true }, '已封存'],
+    ['review_check', { exitCode: 1, output: 'Missing header' }, 'Missing header'],
+    ['task', { ids: [] }, '暂无可派发工单'],
+    ['supervise', { report: { id: 8, coordinator: 'SearchLead', status: 'adjust', feedback: { summary: '补查边界' } } }, '待纠偏'],
+  ] as const) {
+    const presenter = toolPresenter(name)!;
+    const result = response({ ...data, evidence: 'detail-proof' });
+    const original = structuredClone(result);
+    const paint = (expanded: boolean) => {
+      const view = presenter.result!(expanded ? { content: result.content } : result, { ...state, expanded }, {})!;
+      const body = view.body;
+      if (!isUiNode(body) || body.kind !== 'canvas') throw Error(`No transcript card for ${name}`);
+      const { paint } = body.props() as { paint(width: number): string[] };
+      return plain(paint(52));
+    };
+    const summary = paint(false);
+    expect(summary).toContain(expected);
+    expect(summary).not.toMatch(/detail-proof|\{"|long goal/);
+    expect(paint(true)).toContain('detail-proof');
+    expect(result).toEqual(original);
+  }
+});
+
 test('failed operations, native dispatch and historical receipts are not reported as delivery', () => {
-  const job = toolDisplay('task').renderResult(response({ async: { state: 'running', jobId: 'Coordinator-7' },
-    progress: [{ status: 'pending', id: 'Coordinator-7' }] }), compact, theme);
-  expect(plain(job.render(60))).toMatch(/后台运行[\s\S]*Coordinator-7/);
+  const job = toolDisplay('task').renderResult(response({ async: { state: 'running', jobId: 'SearchLead' },
+    progress: [{ status: 'pending', id: 'SearchLead' }] }), compact, theme);
+  expect(plain(job.render(60))).toMatch(/后台运行[\s\S]*SearchLead/);
   const blocked = toolDisplay('handoff').renderResult(response({ state: 'succeeded', disposition: 'blocked',
     reason: 'Needs a decision', nextActions: ['Resolve conflict'] }), compact, theme);
   expect(plain(blocked.render(60))).toMatch(/阻塞[\s\S]*Needs a decision[\s\S]*Resolve conflict/);

@@ -38,20 +38,19 @@ export async function interrupt(root: string, mode: string, boundary: string) {
   }
   const baseline = prepareBaseline(root);
   store.setBaseline(baseline, lease);
-  const roles = { writer: 'Fixture writer' };
-  const owner = new WorkspaceOwner(store, root, lease, 'Coordinator', 'Main');
+  const owner = new WorkspaceOwner(store, root, lease, 'DeliveryLead', 'Main');
   const provider = await owner.ensureProvider();
   const ticket = store.mutate(board => {
     board.hostMainSid = 'Main';
     reviseGoalPlan(board, 0, { text: board.goal, conditions: [{ id: 'South', text: 'Southern value verified' }] });
     createPlanGroup(board, 'values', { covers: ['South'], criteria: ['south'] });
-    return createPlanTicket(board, { group: 'values', title: 'Update south', taskSummary: 'UpdateSouth', reviewSummary: 'VerifySouth',
-      brief: board.goal, reviewer: '', role: 'writer', access: 'produce', criteria: ['south'], submissionCheck: 'south',
-      covers: ['South'], resources: ['source.txt'], depends: [] }, roles).id;
+    return createPlanTicket(board, { group: 'values', title: 'Update south', name: 'UpdateSouth',
+      brief: board.goal, access: 'produce', criteria: ['south'], submissionCheck: 'south',
+      covers: ['South'], resources: ['source.txt'], depends: [] }).id;
   }, lease);
   const view = await recoverGroup(store, provider, 'values');
   const author = store.mutate((board, db) => {
-    const [slot] = reservePlan(board, db, [ticket], lease.session, roles);
+    const [slot] = reservePlan(board, db, [ticket], lease.session, 'DeliveryLead');
     return bindAttempt(board, startAttempt(board, slot!, view.cwd, view.rootIdentity), 'writer-session');
   }, lease);
   await beginOperation(store, provider, author, 'edit', ['source.txt']);

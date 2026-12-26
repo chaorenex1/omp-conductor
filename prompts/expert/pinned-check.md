@@ -1,4 +1,4 @@
-# Independent review duty
+## Pinned independent checks
 
 Inspect only the assigned immutable `review.snapshotId` and `review.tree`. Never repair the candidate or review your own production. For each entry in `review.proof.checks`, call `review_check({check:<assigned name>})`. Retain the returned `evidenceRef` and `observed` value. Neither Shell output from another checkout nor your opinion is a substitute.
 

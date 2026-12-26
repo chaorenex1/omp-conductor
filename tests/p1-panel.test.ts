@@ -42,12 +42,12 @@ function fixture(check: (state: { writer: WorkspaceStore; reader: WorkspaceStore
   }
 }
 
-function terminal(store: WorkspaceStore, roles?: Readonly<Record<string, string>>) {
+function terminal(store: WorkspaceStore) {
   let refresh: (now: number) => void = () => {};
   let stopped = false;
   let closed = false;
   const size = { columns: 130, rows: 24 };
-  const view = createPanelRenderer(sharedPanelSource(store, roles), { size: () => size, requestRender() {} },
+  const view = createPanelRenderer(sharedPanelSource(store), { size: () => size, requestRender() {} },
     { style: (_style, text) => text }, () => { closed = true; }, () => null,
     callback => { refresh = callback; return () => { stopped = true; }; });
   return { size, key: (raw: string) => view.handleInput!(raw), screen: () => view.render(size.columns).join('\n'),
@@ -59,14 +59,13 @@ test('keyboard drills through logged group, member, ticket and output consumer w
     reviseGoalPlan(board, 0, { text: board.goal, conditions: [{ id: 'Paging', text: 'Pagination result' }] });
     createPlanGroup(board, 'backend', { purpose: 'Provide the pagination contract', covers: ['Paging'], integrationOwner: 'Integrator' });
     createPlanGroup(board, 'frontend', { purpose: 'Consume the actual pagination contract' });
-    const roles = { builder: 'Fixture builder' };
-    const provider = createPlanTicket(board, { group: 'backend', title: 'Provide result', taskSummary: 'ProvideResult', reviewSummary: 'ReviewResult',
-      brief: 'Provide the pagination result.', reviewer: '', role: 'builder', access: 'produce', criteria: ['Page boundary'],
-      resources: ['result.txt'], depends: [], covers: ['Paging'], outputs: [{ name: 'K', paths: ['result.txt'], allowedGroups: ['frontend'] }] }, roles);
-    createPlanTicket(board, { group: 'frontend', title: 'Consume result', taskSummary: 'ConsumeResult', reviewSummary: 'ReviewConsumer',
-      brief: 'Use synchronized pagination.', reviewer: '', role: 'builder', access: 'inspect', criteria: ['Page boundary'], resources: [],
-      depends: [], inputs: [{ ticketId: provider.id, output: 'K' }] }, roles);
-    const [reservation] = reservePlan(board, db, [provider.id], board.workspace!.coordinator!.session, roles);
+    const provider = createPlanTicket(board, { group: 'backend', title: 'Provide result', name: 'ProvideResult',
+      brief: 'Provide the pagination result.', access: 'produce', criteria: ['Page boundary'],
+      resources: ['result.txt'], depends: [], covers: ['Paging'], outputs: [{ name: 'K', paths: ['result.txt'], allowedGroups: ['frontend'] }] });
+    createPlanTicket(board, { group: 'frontend', title: 'Consume result', name: 'ConsumeResult',
+      brief: 'Use synchronized pagination.', access: 'inspect', criteria: ['Page boundary'], resources: [],
+      depends: [], inputs: [{ ticketId: provider.id, output: 'K' }] });
+    const [reservation] = reservePlan(board, db, [provider.id], board.workspace!.coordinator!.session, 'DeliveryLead');
     const attempt = bindAttempt(board, startAttempt(board, reservation!, board.workspace!.root, board.workspace!.rootIdentity), 'author-session');
     for (let i = 0; i < 53; i++) recordCollaborationInput(board, db, { kind: 'blocked', groupId: 'backend', key: `blocked-${i}`,
       summary: `Awaiting evidence ${i}` });
@@ -79,7 +78,7 @@ test('keyboard drills through logged group, member, ticket and output consumer w
     term.key('2');
     expect(term.screen()).toContain('Provide the pagination contract');
     term.key('l');
-    expect(term.screen()).toContain(`Member ${actor.member}`);
+    expect(term.screen()).toContain('Member ProvideResult');
     // A live, journal-only update must not drop a selected related item or acknowledge events.
     writer.mutate((board, db) => recordCollaborationInput(board, db, { kind: 'blocked', groupId: 'backend', key: 'more', summary: 'New evidence request' }));
     term.refresh();
@@ -151,65 +150,58 @@ test('external change details identify the worktree without creating a source-gr
   } finally { term.dispose(); }
 }));
 
-test('panel uses catalog eligibility and does not verify an outcome on ticket coverage alone', () => fixture(({ writer, reader }) => {
-  const roles = { builder: 'Fixture builder' };
+test('panel does not verify an outcome on ticket coverage alone', () => fixture(({ writer, reader }) => {
   writer.mutate((board, db) => {
     reviseGoalPlan(board, 0, { text: board.goal, conditions: [{ id: 'Paging', text: 'Pagination result' }] });
     const group = createPlanGroup(board, 'backend', { covers: ['Paging'], criteria: ['Combined checkout passes'] });
-    const completed = createPlanTicket(board, { group: group.groupId, title: 'Provide result', taskSummary: 'ProvideResult', reviewSummary: 'ReviewResult',
-      brief: 'Provide the pagination result.', reviewer: '', role: 'builder', access: 'produce', criteria: ['Page boundary'],
-      resources: ['result.txt'], depends: [], covers: ['Paging'] }, roles);
-    const [reservation] = reservePlan(board, db, [completed.id], board.workspace!.coordinator!.session, roles);
+    const completed = createPlanTicket(board, { group: group.groupId, title: 'Provide result', name: 'ProvideResult',
+      brief: 'Provide the pagination result.', access: 'produce', criteria: ['Page boundary'],
+      resources: ['result.txt'], depends: [], covers: ['Paging'] });
+    const [reservation] = reservePlan(board, db, [completed.id], board.workspace!.coordinator!.session);
     const attempt = bindAttempt(board, startAttempt(board, reservation!, board.workspace!.root, board.workspace!.rootIdentity), 'author-session');
     closeAttempt(board, attempt, 'submit', 'Verified ticket result', ['result.txt']);
     acceptProductionEvidence(board, completed.id);
-    createPlanTicket(board, { group: group.groupId, title: 'Optional investigation', taskSummary: 'Investigate', reviewSummary: 'ReviewInvestigation',
-      brief: 'Investigate without modifying the project.', reviewer: '', role: 'builder', access: 'inspect', criteria: ['Notes found'],
-      resources: [], depends: [], required: false }, roles);
+    createPlanTicket(board, { group: group.groupId, title: 'Optional investigation', name: 'Investigate',
+      brief: 'Investigate without modifying the project.', access: 'inspect', criteria: ['Notes found'],
+      resources: [], depends: [], required: false });
     expect(submitGroup(board, db, { groupId: group.groupId, planRev: group.planRev }).state).toBe('blocked');
   });
-  const term = terminal(reader, roles);
-  const missingRole = terminal(reader, {});
+  const term = terminal(reader);
   try {
     term.key('\x1b[F');
     expect(term.screen()).toContain('Coverage complete; pending group verification');
     expect(term.screen()).toContain('Current combination evidence is missing.');
     expect(term.screen()).not.toContain('Paging · Verified');
-    for (const view of [term, missingRole]) {
-      view.key('4');
-      view.key('\x1b[F');
-      expect(view.screen()).toContain('Optional investigation');
-    }
+    term.key('4');
+    term.key('\x1b[F');
+    expect(term.screen()).toContain('Optional investigation');
     expect(term.screen()).toContain('Status: ready');
-    expect(term.screen()).not.toContain('Host role builder is unavailable');
-    expect(missingRole.screen()).toContain('Host role builder is unavailable');
-  } finally { term.dispose(); missingRole.dispose(); }
+  } finally { term.dispose(); }
 }));
 
 test('a mandatory covering group can block outcome verification even when its reviewer is optional', () => fixture(({ writer, reader }) => {
-  const roles = { builder: 'Fixture builder', verifier: 'Fixture verifier' };
   writer.mutate((board, db) => {
     reviseGoalPlan(board, 0, { text: board.goal, conditions: [{ id: 'Paging', text: 'Pagination result' }] });
     const production = createPlanGroup(board, 'backend', { covers: ['Paging'] });
     createPlanGroup(board, 'advisory', { covers: ['Paging'], required: false, criteria: ['Advisory benchmark'] });
-    const completed = createPlanTicket(board, { group: production.groupId, title: 'Provide result', taskSummary: 'ProvideResult', reviewSummary: 'ReviewResult',
-      brief: 'Provide the pagination result.', reviewer: '', role: 'builder', access: 'produce', criteria: ['Page boundary'],
-      resources: ['result.txt'], depends: [], covers: ['Paging'] }, roles);
-    const [reservation] = reservePlan(board, db, [completed.id], board.workspace!.coordinator!.session, roles);
+    const completed = createPlanTicket(board, { group: production.groupId, title: 'Provide result', name: 'ProvideResult',
+      brief: 'Provide the pagination result.', access: 'produce', criteria: ['Page boundary'],
+      resources: ['result.txt'], depends: [], covers: ['Paging'] });
+    const [reservation] = reservePlan(board, db, [completed.id], board.workspace!.coordinator!.session);
     const attempt = bindAttempt(board, startAttempt(board, reservation!, board.workspace!.root, board.workspace!.rootIdentity), 'author-session');
     closeAttempt(board, attempt, 'submit', 'Verified ticket result', ['result.txt']);
     acceptProductionEvidence(board, completed.id);
     expect(submitGroup(board, db, { groupId: production.groupId, planRev: production.planRev }).state).toBe('done');
   });
-  const term = terminal(reader, roles);
+  const term = terminal(reader);
   try {
     term.key('\x1b[F');
     expect(term.screen()).toContain('Paging r1 · Verified');
     writer.mutate((board, db) => {
       const verification = createPlanGroup(board, 'verification', { covers: ['Paging'], criteria: ['Combined checkout passes'] });
-      createPlanTicket(board, { group: verification.groupId, title: 'Verify pagination', taskSummary: 'VerifyPaging', reviewSummary: 'ReviewPaging',
-        brief: 'Review the combined checkout without modifying the project.', reviewer: '', role: 'verifier', access: 'inspect',
-        criteria: ['Combined checkout passes'], resources: [], depends: [], covers: ['Paging'], required: false }, roles);
+      createPlanTicket(board, { group: verification.groupId, title: 'Verify pagination', name: 'VerifyPaging',
+        brief: 'Review the combined checkout without modifying the project.', access: 'inspect',
+        criteria: ['Combined checkout passes'], resources: [], depends: [], covers: ['Paging'], required: false });
       const result = submitGroup(board, db, { groupId: verification.groupId, planRev: verification.planRev });
       expect(result.state).toBe('blocked');
       expect(result.blockers.some(blocker => blocker.blockedBy === 'Combined checkout passes')).toBe(true);
@@ -353,7 +345,7 @@ test('archived panel separates historical publication, blocked consumer and comp
 test('routed experts and non-interactive Main cannot even read the panel store', async () => {
   const commands = new Map<string, Parameters<ExtensionAPI['registerCommand']>[1]>();
   registerSharedPanel({ registerCommand: (name, command) => { commands.set(name, command); } },
-    () => { throw new Error('Unexpected store access'); }, () => { throw new Error('Unexpected catalog access'); });
+    () => { throw new Error('Unexpected store access'); });
   const handler = commands.get('team')!.handler;
   for (const ctx of [
     { agent: { kind: 'sub', depth: 1 }, hasUI: true, mode: 'tui' },

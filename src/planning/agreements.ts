@@ -7,8 +7,8 @@ import { coversPath, type FileDelta, type Tree } from '../collaboration/contribu
 import { controlEntryBlockers, excludedAlternative } from './control.ts';
 import { mainlineSteps, type ExternalInput } from '../publication/external-input.ts';
 import type { Board, Ticket } from './model.ts';
-import { assertCommitmentTransfer, logicalGroup, planTicket, PlanError, refreshPlan, requireActiveAttempt, type GroupPromise, type MilestoneRef,
-  type PlanOutput, type SharedAssignment } from './plan.ts';
+import { assertCommitmentTransfer, logicalGroup, planTicket, PlanError, refreshPlan, requireActiveAttempt, teamMemberName,
+  type GroupPromise, type MilestoneRef, type PlanOutput, type SharedAssignment } from './plan.ts';
 import type { SubmissionCheckProof } from '../collaboration/submission-check.ts';
 export { acceptSettledProduction, assertGroupsComplete, groupReviewContext, groupsProjection, recordGroupRun, requestGroupReview, settleGroupReview,
   submitGroup, type GroupRunEvidence } from './group-checks.ts';
@@ -522,7 +522,8 @@ export function confirmAgreement(board: Board, db: Database, claim: SharedAssign
     return !ref.output || !!declared(ticket, ref.output)?.allowedGroups?.length;
   });
   if (author && (issue.groupIds.length !== 1 || author.group !== issue.groupIds[0] || external || !owner ||
-      ![author.id, author.member, `${author.id}/${author.phase}`].includes(owner))) {
+      owner !== author.id && owner !== `${author.id}/${author.phase}` &&
+      owner.toLowerCase() !== author.member.toLowerCase() && owner.toLowerCase() !== teamMemberName(author.member).toLowerCase())) {
     throw new PlanError('Only the coordinator can decide a cross-group or public contract; an internal decision needs delegated authority.');
   }
   issue.decision = { verdict: request.decision, by: author?.member ?? 'coordinator', reason: nonblank(request.reason, 'Decision reason') };
@@ -545,12 +546,14 @@ export function agreementProjection(board: Board, ownGroup?: string) {
   const state = board.groupAgreements;
   return {
     issues: (state?.issues ?? []).filter(issue => !ownGroup || issue.groupIds.includes(ownGroup)).map(issue => {
-      const { proposals, decision, ...fields } = issue;
+      const { proposals, decision, openedBy, ...fields } = issue;
       const contact = issue.contactTicketId && board.tickets.find(ticket => ticket.id === issue.contactTicketId);
-      return { ...fields, contact: contact ? contact.active?.member ?? contact.id : undefined,
-        proposals: proposals.map(p => !ownGroup || p.groupId === ownGroup ? p :
-          { groupId: p.groupId, participant: p.participant, proposal: p.proposal }),
-        decision: decision && (!ownGroup || issue.groupIds.length === 1 ? decision : { verdict: decision.verdict, by: decision.by }) };
+      return { ...fields, openedBy: teamMemberName(openedBy), contact: contact ? contact.active ? teamMemberName(contact.active.member) : contact.id : undefined,
+        proposals: proposals.map(({ participant, ...p }) => ({
+          ...(!ownGroup || p.groupId === ownGroup ? p : { groupId: p.groupId, proposal: p.proposal }), participant: teamMemberName(participant),
+        })),
+        decision: decision && { ...(!ownGroup || issue.groupIds.length === 1 ? decision : { verdict: decision.verdict }),
+          by: teamMemberName(decision.by) } };
     }),
     stages: (state?.stages ?? []).map(({ evidence, paths, conditions, inputs, ...row }) => ({ ...row,
       ...(!ownGroup || ownGroup === row.groupId ? { evidence, paths, conditions, inputs } : {}),
