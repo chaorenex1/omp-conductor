@@ -2,15 +2,18 @@ import type { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
 import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { checkPath, digest, git, isControl, nul, records } from './baseline-git.ts';
 import { privatePath, safeControl } from './baseline-files.ts';
 import { findBaselineExclusion, type Baseline } from './baseline.ts';
+import { revisionTree } from './branch-state.ts';
+import { recordSaves } from './collaboration.ts';
 import { contributionObjects, coversPath, describeDelta, fragmentFiles, fragmentPrerequisites, overlayTree,
-  relatedPaths, treeDeltas, type FileDelta, type Fragment } from './contribution-replay.ts';
+  portableDelta, relatedPaths, treeDeltas, type FileDelta, type Fragment, type TreeEntry } from './contribution-replay.ts';
 import type { Assignment, Board } from './model.ts';
 import { logicalGroup, type LogicalGroup } from './plan.ts';
 import type { Workspace, WorkspaceCheckpoint } from './workspace.ts';
-import type { WorkspaceLease, WorkspaceStore } from './workspace-store.ts';
+import type { WorkspaceLease, WorkspaceState, WorkspaceStore } from './workspace-store.ts';
 
 type CallPhase = 'running' | 'held' | 'terminal' | 'settled' | 'abandoned';
 export interface OperationAnomaly { path: string; reason: 'unknown-author' | 'outside-resources' | 'ignored-output' | 'private-path' | 'mixed-generated'; }
@@ -36,10 +39,19 @@ export interface DurableCheckpoint extends WorkspaceCheckpoint {
   generation: number; epoch: number; head: string; workRev: number; operationRefs: string[];
 }
 interface NativeRoot { cwd: string; rootIdentity: string; generation: number; seq: number; writableHandles: number; }
-interface Fence { token: string; epoch: number; kind: 'checkpoint' | 'restore'; generation?: number; }
+interface Fence { token: string; epoch: number; kind: 'checkpoint' | 'restore' | 'advance'; generation?: number; }
 interface Issue { id: string; seq: number; anomalies: OperationAnomaly[]; files: FileDelta[]; }
-export interface LedgerState { checkpoint?: DurableCheckpoint; fence?: Fence; issue?: Issue; triedGeneration?: number; }
+export interface LedgerState {
+  checkpoint?: DurableCheckpoint;
+  checkpointRef?: string;
+  restoreCheckpointId?: string;
+  fence?: Fence;
+  issue?: Issue;
+  triedGeneration?: number;
+  draftTransition?: boolean;
+}
 type StoredLedger = Omit<LedgerState, 'checkpoint'> & { checkpointId?: string };
+type CheckpointBinding = Pick<DurableCheckpoint, 'id' | 'epoch' | 'generation' | 'head' | 'workRev' | 'operationRefs'>;
 export interface LedgerKey { goalId: string; groupId: string; }
 export interface LedgerTransaction { db: Database; board: Board; key: LedgerKey; group: LogicalGroup; state: LedgerState; epoch: number; }
 
@@ -49,6 +61,9 @@ function schema(db: Database) {
   ); CREATE TABLE IF NOT EXISTS workspace_proof_checkpoints (
     goal_id TEXT NOT NULL, group_id TEXT NOT NULL, checkpoint_id TEXT NOT NULL, payload TEXT NOT NULL,
     PRIMARY KEY(goal_id,group_id,checkpoint_id)
+  ); CREATE TABLE IF NOT EXISTS workspace_proof_bindings (
+    goal_id TEXT NOT NULL, group_id TEXT NOT NULL, ref TEXT NOT NULL, payload TEXT NOT NULL,
+    PRIMARY KEY(goal_id,group_id,ref)
   ); CREATE TABLE IF NOT EXISTS workspace_proof_calls (
     goal_id TEXT NOT NULL, group_id TEXT NOT NULL, attempt_id TEXT NOT NULL, call_id TEXT NOT NULL,
     phase TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(goal_id,group_id,attempt_id,call_id)
@@ -57,6 +72,18 @@ function schema(db: Database) {
     position INTEGER PRIMARY KEY, goal_id TEXT NOT NULL, group_id TEXT NOT NULL, change_id TEXT NOT NULL, payload TEXT NOT NULL,
     UNIQUE(goal_id,group_id,change_id)
   ); CREATE INDEX IF NOT EXISTS workspace_proof_history ON workspace_proof_fragments(goal_id,group_id,position);
+  CREATE TABLE IF NOT EXISTS workspace_save_events (
+    seq INTEGER PRIMARY KEY, goal_id TEXT NOT NULL, group_id TEXT NOT NULL, work_rev INTEGER NOT NULL,
+    checkpoint_ref TEXT NOT NULL, changes TEXT NOT NULL,
+    UNIQUE(goal_id,group_id,work_rev)
+  ); CREATE INDEX IF NOT EXISTS workspace_save_event_cursor ON workspace_save_events(goal_id,seq);
+  CREATE TABLE IF NOT EXISTS workspace_proof_pending (
+    goal_id TEXT NOT NULL, group_id TEXT NOT NULL, slot INTEGER NOT NULL, payload TEXT NOT NULL,
+    PRIMARY KEY(goal_id,group_id,slot)
+  ); CREATE TABLE IF NOT EXISTS workspace_proof_fragment_transitions (
+    position INTEGER PRIMARY KEY, goal_id TEXT NOT NULL, group_id TEXT NOT NULL, change_id TEXT NOT NULL,
+    revision TEXT NOT NULL, disposition TEXT NOT NULL, payload TEXT NOT NULL
+  ); CREATE INDEX IF NOT EXISTS workspace_proof_transitions ON workspace_proof_fragment_transitions(goal_id,group_id,change_id,position);
   CREATE TABLE IF NOT EXISTS workspace_proof_recoveries (
     goal_id TEXT NOT NULL, group_id TEXT NOT NULL, generation INTEGER NOT NULL, payload TEXT NOT NULL,
     PRIMARY KEY(goal_id,group_id,generation)
@@ -71,25 +98,56 @@ export class ContributionError extends Error {
 }
 
 export function ledgerTransaction(board: Board, db: Database, groupId: string): LedgerTransaction {
-  if (!board.workspace?.head || board.workspace.mode !== 'isolated' || !board.workspace.runEpoch || !board.workspace.coordinator) {
-    throw new ContributionError('STALE_WORKSPACE', 'An isolated workspace run with a fixed baseline is required.');
+  if (!board.workspace?.head || (board.workspace.phase !== 'P1' && board.workspace.mode !== 'isolated') ||
+    !board.workspace.runEpoch || !board.workspace.coordinator) {
+    throw new ContributionError('STALE_WORKSPACE', 'A shared workspace run with a fixed baseline is required.');
   }
   const group = logicalGroup(board, groupId);
-  const key = { goalId: board.workspace.goalId, groupId };
   schema(db);
+  return loadLedger(board, db, group, board.workspace);
+}
+
+/** Query a ledger using the caller's board snapshot without creating schema or requiring a live lease. */
+export function readLedger(board: Board, db: Database, groupId: string): LedgerTransaction | undefined {
+  const group = board.groups?.find(group => group.groupId === groupId);
+  if (!board.workspace || !group) return;
+  if (!db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='workspace_proof_state'").get()) {
+    if (group.checkpointId) throw new ContributionError('AUDIT_UNKNOWN', 'Group metadata claims a checkpoint without durable proof.');
+    return;
+  }
+  return loadLedger(board, db, group, board.workspace);
+}
+
+function loadLedger(board: Board, db: Database, group: LogicalGroup, workspace: WorkspaceState): LedgerTransaction {
+  const { goalId, runEpoch: epoch } = workspace;
+  const { groupId } = group;
+  const key = { goalId, groupId };
   const row = db.query<{ payload: string }, [string, string]>(
-    'SELECT payload FROM workspace_proof_state WHERE goal_id=? AND group_id=?').get(key.goalId, groupId);
+    'SELECT payload FROM workspace_proof_state WHERE goal_id=? AND group_id=?').get(goalId, groupId);
   const saved: StoredLedger = row ? JSON.parse(row.payload) : {};
   const { checkpointId, ...state } = saved;
-  const record = checkpointId ? db.query<{ payload: string }, [string, string, string]>(
-    'SELECT payload FROM workspace_proof_checkpoints WHERE goal_id=? AND group_id=? AND checkpoint_id=?',
-  ).get(key.goalId, groupId, checkpointId) : null;
-  const checkpoint: DurableCheckpoint | undefined = record?.payload ? JSON.parse(record.payload) : undefined;
+  const manifest = checkpointId && readNativeCheckpoint(db, key, checkpointId);
+  const bound = state.checkpointRef ? db.query<{ payload: string }, [string, string, string]>(
+    'SELECT payload FROM workspace_proof_bindings WHERE goal_id=? AND group_id=? AND ref=?',
+  ).get(key.goalId, groupId, state.checkpointRef) : null;
+  const binding: CheckpointBinding | undefined = bound ? JSON.parse(bound.payload) : undefined;
+  // Older P0 runs only stored the manifest's first use; their board still names the latest mounted view.
+  const checkpoint = !manifest ? undefined : binding ? { ...manifest, ...binding } : group.view ?
+    { ...manifest, generation: group.view.generation, epoch: group.view.epoch } : manifest;
   if (group.checkpointId !== checkpointId || checkpointId !== checkpoint?.id ||
-    (checkpoint && checkpoint.workRev !== group.workRev)) {
+    (state.checkpointRef && (!bound || digest(bound.payload) !== state.checkpointRef || binding?.id !== checkpointId)) ||
+    (checkpoint && (checkpoint.workRev !== group.workRev || checkpoint.head !== group.head ||
+      checkpoint.generation !== group.mountGeneration || checkpoint.epoch !== (group.view?.epoch ?? checkpoint.epoch)))) {
     throw new ContributionError('AUDIT_UNKNOWN', 'Group metadata and durable checkpoint disagree.');
   }
-  return { board, db, key, group, state: { ...state, checkpoint }, epoch: board.workspace.runEpoch };
+  return { board, db, key, group, state: { ...state, checkpoint }, epoch };
+}
+
+export function readNativeCheckpoint(db: Database, key: LedgerKey, checkpointId: string): DurableCheckpoint | undefined {
+  const row = db.query<{ payload: string }, [string, string, string]>(
+    'SELECT payload FROM workspace_proof_checkpoints WHERE goal_id=? AND group_id=? AND checkpoint_id=?',
+  ).get(key.goalId, key.groupId, checkpointId);
+  return row ? JSON.parse(row.payload) : undefined;
 }
 
 export function ledger<T>(store: WorkspaceStore, groupId: string, read: (tx: LedgerTransaction) => T, lease?: WorkspaceLease): T {
@@ -124,6 +182,11 @@ export function unfinished({ db, key }: LedgerTransaction, attemptId?: string): 
     .all(...params).map(row => JSON.parse(row.payload) as OperationRecord);
 }
 
+export function hasHeldOperation({ db, key }: LedgerTransaction): boolean {
+  return db.query(`SELECT 1 FROM workspace_proof_calls WHERE goal_id=? AND group_id=? AND phase='held' LIMIT 1`)
+    .get(key.goalId, key.groupId) !== null;
+}
+
 export function terminalWindowGroups(store: WorkspaceStore, lease: WorkspaceLease): string[] {
   return store.mutate((board, db) => {
     const mounted = new Set(board.groups?.filter(group => group.view?.epoch === lease.runEpoch).map(group => group.groupId));
@@ -134,10 +197,70 @@ export function terminalWindowGroups(store: WorkspaceStore, lease: WorkspaceLeas
   }, lease);
 }
 
-export function fragmentHistory({ db, key }: LedgerTransaction): Fragment[] {
-  return db.query<{ payload: string }, [string, string]>(
+export function fragmentHistory({ db, key, state }: LedgerTransaction): Fragment[] {
+  return db.query<{ payload: string }, [string, string]>(state.draftTransition ?
+    'SELECT payload FROM workspace_proof_pending WHERE goal_id=? AND group_id=? ORDER BY slot' :
     'SELECT payload FROM workspace_proof_fragments WHERE goal_id=? AND group_id=? ORDER BY position',
   ).all(key.goalId, key.groupId).map(row => JSON.parse(row.payload) as Fragment);
+}
+
+export function workspaceSaves(db: Database, goalId: string, after: number, limit = 128):
+  { seq: number; groupId: string; workRev: number; head: string; checkpointId: string; fragments: Fragment[] }[] {
+  schema(db);
+  const fragment = db.query<{ payload: string }, [string, string, string]>(`SELECT payload FROM workspace_proof_fragments
+    WHERE goal_id=? AND group_id=? AND change_id=?`);
+  return db.query<{ seq: number; groupId: string; workRev: number; changes: string; binding: string }, [string, number, number]>(`
+    SELECT event.seq, event.group_id AS groupId, event.work_rev AS workRev, event.changes, point.payload AS binding
+    FROM workspace_save_events event JOIN workspace_proof_bindings point
+      ON point.goal_id=event.goal_id AND point.group_id=event.group_id AND point.ref=event.checkpoint_ref
+    WHERE event.goal_id=? AND event.seq>? ORDER BY event.seq LIMIT ?
+  `).all(goalId, after, limit).map(({ seq, groupId, workRev, changes, binding }) => {
+    const { id: checkpointId, head } = JSON.parse(binding) as CheckpointBinding;
+    return { seq, groupId, workRev, head, checkpointId,
+      fragments: (JSON.parse(changes) as string[]).map(id => JSON.parse(fragment.get(goalId, groupId, id)!.payload)) };
+  });
+}
+
+function archiveFragment({ db, key }: LedgerTransaction, fragment: Fragment) {
+  db.run('INSERT INTO workspace_proof_fragments(goal_id,group_id,change_id,payload) VALUES (?,?,?,?)',
+    [key.goalId, key.groupId, fragment.id, JSON.stringify(fragment)]);
+}
+
+export function replaceDrafts(tx: LedgerTransaction, previous: readonly Fragment[], pending: readonly Fragment[],
+  equivalent: readonly string[], revision: string): void {
+  const { db, key, state } = tx;
+  const prior = new Map(previous.map(fragment => [fragment.id, fragment]));
+  const retained = new Set(pending.map(fragment => fragment.id));
+  const redundant = new Set(equivalent);
+  if (retained.size !== pending.length || redundant.size !== equivalent.length ||
+    equivalent.some(id => retained.has(id) || !prior.has(id))) {
+    throw new ContributionError('AUDIT_UNKNOWN', 'A branch transition assigned a draft to multiple destinations.');
+  }
+  if (isDeepStrictEqual(previous, pending)) return;
+  const keys: [string, string] = [key.goalId, key.groupId];
+  const record = db.query(`INSERT INTO workspace_proof_fragment_transitions
+    (goal_id,group_id,change_id,revision,disposition,payload) VALUES (?,?,?,?,?,?)`);
+  db.run('DELETE FROM workspace_proof_pending WHERE goal_id=? AND group_id=?', keys);
+  for (const [slot, fragment] of pending.entries()) {
+    const old = prior.get(fragment.id);
+    if (old) {
+      if (old.attemptId !== fragment.attemptId || old.member !== fragment.member || old.ticketId !== fragment.ticketId ||
+        old.callId !== fragment.callId || old.specRev !== fragment.specRev || old.seq !== fragment.seq || old.revision > fragment.revision) {
+        throw new ContributionError('AUDIT_UNKNOWN', `A branch transition changed the provenance of ${fragment.id}.`);
+      }
+    } else archiveFragment(tx, fragment);
+    const prerequisites = fragment.prerequisites.filter(id => !prior.has(id) || retained.has(id));
+    const next = prerequisites.length === fragment.prerequisites.length ? fragment : { ...fragment, prerequisites };
+    const updated = old && !isDeepStrictEqual(old, next) && next.revision === old.revision ?
+      { ...next, revision: next.revision + 1 } : next;
+    const payload = JSON.stringify(updated);
+    db.run('INSERT INTO workspace_proof_pending VALUES (?,?,?,?)', [...keys, slot, payload]);
+    if (old && updated.revision !== old.revision) record.run(...keys, fragment.id, revision, 'rebased', payload);
+  }
+  for (const fragment of previous) if (!retained.has(fragment.id)) {
+    record.run(...keys, fragment.id, revision, redundant.has(fragment.id) ? 'equivalent' : 'retired', JSON.stringify(fragment));
+  }
+  state.draftTransition = true;
 }
 
 export function normalizedPaths(paths: string[]): string[] {
@@ -198,12 +321,27 @@ export async function checkedCapture(workspace: Workspace, groupId: string, epoc
 export function recordCheckpoint(tx: LedgerTransaction, point: WorkspaceCheckpoint, changed: boolean, operationRefs: string[]) {
   const { db, key, group, state, epoch } = tx;
   if (changed) group.workRev++;
-  const checkpoint: DurableCheckpoint = { ...point, generation: group.mountGeneration, epoch, head: group.head,
+  const binding: CheckpointBinding = { id: point.id, generation: group.mountGeneration, epoch, head: group.head,
     workRev: group.workRev, operationRefs };
-  db.run(`INSERT INTO workspace_proof_checkpoints VALUES (?,?,?,?) ON CONFLICT(goal_id,group_id,checkpoint_id) DO NOTHING`,
+  const checkpoint: DurableCheckpoint = { ...point, ...binding };
+  // The native manifest may be reused after remount or when the draft bytes stay unchanged across a publication.
+  const inserted = db.run(`INSERT INTO workspace_proof_checkpoints VALUES (?,?,?,?) ON CONFLICT(goal_id,group_id,checkpoint_id) DO NOTHING`,
     [key.goalId, key.groupId, point.id, JSON.stringify(checkpoint)]);
+  if (!inserted.changes) {
+    const previous = readNativeCheckpoint(db, key, point.id)!;
+    if (previous.seq !== point.seq || !isDeepStrictEqual(previous.changes, point.changes) ||
+      !isDeepStrictEqual(previous.revisions, point.revisions)) {
+      throw new ContributionError('AUDIT_UNKNOWN', 'A native checkpoint ID was reused for a different manifest.');
+    }
+  }
+  const payload = JSON.stringify(binding);
+  const ref = digest(payload);
+  db.run('INSERT INTO workspace_proof_bindings VALUES (?,?,?,?) ON CONFLICT(goal_id,group_id,ref) DO NOTHING',
+    [key.goalId, key.groupId, ref, payload]);
   group.checkpointId = point.id;
   state.checkpoint = checkpoint;
+  state.checkpointRef = ref;
+  delete state.restoreCheckpointId;
   delete state.fence;
   writeState(tx);
   return checkpoint;
@@ -345,14 +483,27 @@ export function prepareWindows(key: LedgerKey, baseline: Baseline, previous: Wor
   return { fragments, results };
 }
 
+function stateSlot({ db, key, state }: LedgerTransaction, count: number): number | undefined {
+  if (!state.draftTransition || !count) return;
+  return db.query<{ slot: number }, [string, string]>(`SELECT COALESCE(MAX(slot)+1,0) AS slot FROM workspace_proof_pending
+    WHERE goal_id=? AND group_id=?`).get(key.goalId, key.groupId)!.slot;
+}
+
 export function commitWindows(tx: LedgerTransaction, point: WorkspaceCheckpoint, finished: FinishedWindows) {
   const { db, key } = tx;
+  let slot = stateSlot(tx, finished.fragments.length);
   for (const fragment of finished.fragments) {
-    db.run('INSERT INTO workspace_proof_fragments(goal_id,group_id,change_id,payload) VALUES (?,?,?,?)',
-      [key.goalId, key.groupId, fragment.id, JSON.stringify(fragment)]);
+    archiveFragment(tx, fragment);
+    if (slot !== undefined) db.run('INSERT INTO workspace_proof_pending VALUES (?,?,?,?)',
+      [key.goalId, key.groupId, slot++, JSON.stringify(fragment)]);
   }
   recordCheckpoint(tx, point, finished.fragments.length > 0,
     [...finished.results.keys()].map(call => `${call.attempt.attemptId}/${call.callId}`));
+  if (tx.board.workspace?.phase === 'P1' && finished.fragments.length) {
+    db.run('INSERT INTO workspace_save_events(goal_id,group_id,work_rev,checkpoint_ref,changes) VALUES (?,?,?,?,?)',
+      [key.goalId, key.groupId, tx.group.workRev, tx.state.checkpointRef!, JSON.stringify(finished.fragments.map(fragment => fragment.id))]);
+    recordSaves(tx.board, db);
+  }
   for (const [call, result] of finished.results) putCall(tx, { ...call, phase: 'settled', result });
 }
 
@@ -364,18 +515,22 @@ export async function recoverGroup(store: WorkspaceStore, workspace: Workspace, 
     const { group, state, epoch, board } = tx;
     if (status.backend !== 'winfsp' || status.epoch !== epoch) throw new ContributionError('STALE_WORKSPACE', 'Provider run changed.');
     if (group.state === 'discarded') throw new ContributionError('STALE_WORKSPACE', 'A discarded group cannot be mounted.');
+    if (state.fence?.epoch === epoch) throw new ContributionError('WORKSPACE_BUSY', 'A workspace checkpoint or recovery is in flight.');
     const live = status.views[groupId];
     if (live) {
       const root = mountedRoot(tx);
-      if (live.cwd !== root.cwd || live.rootIdentity !== root.rootIdentity || live.generation !== root.generation) {
+      if (live.cwd !== root.cwd || live.rootIdentity !== root.rootIdentity || live.generation !== root.generation || live.seq < root.seq) {
         throw new ContributionError('STALE_WORKSPACE', 'Unexpected existing provider view.');
       }
+      if (live.ioFault) throw new ContributionError('WORKSPACE_IO_FAULT', `The provider reported a write fault in ${groupId}.`);
       if (options.discardUnconfirmed) throw new ContributionError('WRITERS_PENDING', 'Stop the old provider before discarding an unconfirmed tail.');
       return { view: { cwd: live.cwd, rootIdentity: live.rootIdentity } };
     }
-    if (state.fence?.epoch === epoch) throw new ContributionError('WORKSPACE_BUSY', 'A workspace checkpoint or recovery is in flight.');
     const outstanding = unfinished(tx);
-    const previous = Boolean(group.view || state.checkpoint || state.triedGeneration);
+    const restore = state.checkpoint ?? (state.restoreCheckpointId ?
+      readNativeCheckpoint(tx.db, tx.key, state.restoreCheckpointId) : undefined);
+    if (state.restoreCheckpointId && !restore) throw new ContributionError('AUDIT_UNKNOWN', 'The prior native restore manifest is missing.');
+    const previous = Boolean(group.view || restore || state.triedGeneration);
     if (previous && board.tickets.some(ticket => ticket.active?.group === groupId)) {
       throw new ContributionError('WRITERS_PENDING', 'Resolve the old group sessions and jobs before remounting.');
     }
@@ -388,42 +543,51 @@ export async function recoverGroup(store: WorkspaceStore, workspace: Workspace, 
       });
     }
     const generation = previous ? Math.max(group.mountGeneration, state.triedGeneration ?? 0) + 1 : group.mountGeneration;
+    const seed = !state.checkpoint && group.head !== disk.tree ?
+      portableDelta(overlayTree(disk.entries, []), revisionTree(tx.db, disk, group.head)) : undefined;
     const token = crypto.randomUUID();
     state.triedGeneration = generation;
     state.fence = { token, epoch, generation, kind: 'restore' };
     writeState(tx);
-    return { token, epoch, generation, checkpoint: state.checkpoint, outstanding, issue: state.issue };
+    return { token, epoch, generation, head: group.head, workRev: group.workRev, restore, seed, outstanding, issue: state.issue };
   });
   if ('view' in start && start.view) return start.view;
   if (!('token' in start) || !start.token) throw new Error('Workspace recovery reservation is missing.');
   let opened = false;
   try {
-    const view = await workspace.openView(groupId, start.generation, start.checkpoint?.id, options.discardUnconfirmed === true);
+    if (start.seed && !workspace.switchView) throw new ContributionError('STALE_WORKSPACE', 'The provider cannot install the published branch input.');
+    const view = await workspace.openView(groupId, start.generation, start.restore?.id, options.discardUnconfirmed === true);
     opened = true;
-    const root = { ...view, generation: start.generation, seq: start.checkpoint?.seq ?? 0, writableHandles: 0 };
+    const root = { ...view, generation: start.generation, seq: start.restore?.seq ?? 0, writableHandles: 0 };
     const restored = await checkedCapture(workspace, groupId, start.epoch, root, false);
-    if (restored.seq !== root.seq || snapshotDeltas(disk, start.checkpoint, restored).length) {
+    if (restored.seq !== root.seq || snapshotDeltas(disk, start.restore, restored).length) {
       throw new ContributionError('AUDIT_UNKNOWN', 'Restored view does not match its SQLite-confirmed checkpoint.');
     }
-    const confirmed = await checkedCapture(workspace, groupId, start.epoch, root, true);
-    if (confirmed.seq !== restored.seq || snapshotDeltas(disk, restored, confirmed).length) {
+    const point = start.seed ?
+      await workspace.switchView!(groupId, start.generation, restored.seq, start.seed) : restored;
+    const expected: readonly TreeEntry[] = start.seed ?? restored.changes;
+    const confirmed = await checkedCapture(workspace, groupId, start.epoch, { ...root, seq: point.seq }, !start.seed);
+    if (confirmed.seq !== point.seq || (start.seed !== undefined && (point.seq !== restored.seq + 1 || confirmed.id !== point.id)) ||
+      treeDeltas(overlayTree(disk.entries, expected), overlayTree(disk.entries, confirmed.changes), confirmed.changes).length) {
       throw new ContributionError('AUDIT_UNKNOWN', 'Restored view was modified before it could be confirmed.');
     }
     ledger(store, groupId, tx => {
       const { group, state, db, key, epoch } = tx;
-      if (state.fence?.token !== start.token || epoch !== start.epoch) throw new ContributionError('STALE_WORKSPACE', 'Recovery was superseded.');
+      if (state.fence?.token !== start.token || epoch !== start.epoch || group.head !== start.head || group.workRev !== start.workRev) {
+        throw new ContributionError('STALE_WORKSPACE', 'Recovery was superseded.');
+      }
       group.mountGeneration = start.generation;
       group.view = { ...view, generation: start.generation, epoch };
       if (options.discardUnconfirmed) {
-        const evidence = { checkpointId: start.checkpoint?.id, seq: root.seq, issue: start.issue,
+        const evidence = { checkpointId: start.restore?.id, seq: root.seq, issue: start.issue,
           operations: start.outstanding.map(call => ({ callId: call.callId, start: call.start, paths: call.paths, attemptId: call.attempt.attemptId })) };
         db.run('INSERT INTO workspace_proof_recoveries VALUES (?,?,?,?)', [key.goalId, groupId, start.generation, JSON.stringify(evidence)]);
         for (const call of start.outstanding) putCall(tx, { ...call, phase: 'abandoned', result: {
-          status: 'unknown', changes: [], anomalies: start.issue?.anomalies ?? [], checkpointId: start.checkpoint?.id,
+          status: 'unknown', changes: [], anomalies: start.issue?.anomalies ?? [], checkpointId: start.restore?.id,
         } });
         delete state.issue;
       }
-      recordCheckpoint(tx, confirmed, false, start.checkpoint?.operationRefs ?? []);
+      recordCheckpoint(tx, confirmed, false, start.restore?.operationRefs ?? []);
     });
     return view;
   } catch (error) {
@@ -432,7 +596,7 @@ export async function recoverGroup(store: WorkspaceStore, workspace: Workspace, 
       if (tx.state.fence?.token === start.token) { delete tx.state.fence; writeState(tx); }
     });
     if (error instanceof Error && 'code' in error && error.code === 'UNCONFIRMED') {
-      throw new ContributionError('UNCONFIRMED_TAIL', error.message, { checkpointId: start.checkpoint?.id, seq: start.checkpoint?.seq ?? 0 });
+      throw new ContributionError('UNCONFIRMED_TAIL', error.message, { checkpointId: start.restore?.id, seq: start.restore?.seq ?? 0 });
     }
     throw error;
   }

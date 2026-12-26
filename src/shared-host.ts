@@ -1,5 +1,9 @@
 import type { ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent';
+import { findScopedSettings } from '@oh-my-pi/pi-coding-agent/config/settings';
+import { cfgTaskMaxConcurrency } from '@oh-my-pi/pi-coding-agent/task/settings';
 import { directoryIdentity } from './baseline-git.ts';
+import { collaborationBoard } from './collaboration.ts';
+import { markFeedbackDelivered } from './control.ts';
 import type { Board } from './model.ts';
 import { bindAttempt, closeAttempt, planTicket } from './plan.ts';
 import { registerPlanTools } from './plan-tools.ts';
@@ -7,12 +11,14 @@ import { catalog } from './policy.ts';
 import { registerSharedApproval } from './shared-approval.ts';
 import { installToolGate, takeNativeJobs, type ToolGate } from './shared-boundary.ts';
 import { launchCoordinator, WorkspaceOwner } from './shared-dispatch.ts';
-import { registerHandoff, SharedExpert } from './shared-expert.ts';
+import { registerHandoff, registerReviewCheck, SharedExpert } from './shared-expert.ts';
+import { deliverFeedbackProgress, deliveredWrite, feedbackArguments, submitUserFeedback } from './shared-feedback.ts';
 import { NativeJobAudit } from './shared-jobs.ts';
-import { messageTarget, workspaceTools } from './shared-policy.ts';
+import { registerSharedPanel } from './shared-panel.ts';
+import { messageTarget, workspaceTools, workspaceWriteTools } from './shared-policy.ts';
 import { registerProjectTool } from './shared-project.ts';
 import { assertHealthyView, connectProvider } from './shared-provider.ts';
-import { consumeRoute, grantSpawn } from './shared-route.ts';
+import { completeRouteStartup, consumeRoute, failRouteStartup, grantSpawn } from './shared-route.ts';
 import { openWorkspaceStore, type WorkspaceStore } from './workspace-store.ts';
 
 type Session = { store: WorkspaceStore; sid: string; cwd: string; member: string } & (
@@ -26,17 +32,32 @@ const expertTools = [...workspaceTools, 'board', 'wait', 'team_todo', 'handoff',
 export default function registerSharedHost(pi: ExtensionAPI) {
   const root = process.env.OMP_CONDUCTOR_ROOT;
   const mode = process.env.OMP_CONDUCTOR_MODE;
+  const p1 = process.env.OMP_CONDUCTOR_P1 === '1';
   if (process.env.OMP_CONDUCTOR_P0 !== '1' || !root || (mode !== 'isolated' && mode !== 'local')) {
-    throw new Error('Use the formal Conductor P0 launcher.');
+    throw new Error('Use the formal Conductor shared-workspace launcher.');
   }
   let session: Session | undefined;
   let disableGate: (() => void) | undefined;
   let disableApproval: (() => void) | undefined;
   let roles: Record<string, string> | undefined;
+  let initialInbox = false;
+  let mainProjection: { goalId: string; epoch: number; store: WorkspaceStore } | undefined;
+
+  function projection(item: Session) {
+    if (!p1 || item.kind !== 'main') return item.store;
+    const ws = item.store.view().workspace;
+    if (!ws) return item.store;
+    if (mainProjection?.goalId !== ws.goalId || mainProjection.epoch !== ws.runEpoch) {
+      mainProjection?.store.close();
+      mainProjection = { goalId: ws.goalId, epoch: ws.runEpoch, store: openWorkspaceStore(root!, mode as 'isolated' | 'local') };
+    }
+    return mainProjection.store;
+  }
 
   function current(ctx?: ExtensionContext) {
     const item = session;
-    if (!item || (ctx && (ctx.sessionManager.getSessionId() !== item.sid || ctx.cwd !== item.cwd || ctx.agent.id !== item.member))) {
+    if (!item || (ctx && (ctx.sessionManager.getSessionId() !== item.sid || ctx.cwd !== item.cwd || ctx.agent.id !== item.member ||
+        ctx.agent.kind !== (item.kind === 'main' ? 'main' : 'sub') || ctx.agent.depth !== (item.kind === 'main' ? 0 : item.kind === 'coordinator' ? 1 : 2)))) {
       throw new Error('Shared workspace session is not authorized.');
     }
     return item;
@@ -53,30 +74,55 @@ export default function registerSharedHost(pi: ExtensionAPI) {
     return { actorSid: item.sid };
   }
 
-  registerPlanTools(pi, { store: ctx => current(ctx).store, authorize, roles: () => roles });
+  const planAuthority = { p1Enabled: p1, store: (ctx: ExtensionContext) => projection(current(ctx)), authorize, roles: () => roles,
+    workspace(ctx: ExtensionContext) {
+      const item = current(ctx);
+      return item.kind === 'coordinator' ? item.owner.provider : item.kind === 'expert' ? item.expert.workspace : undefined;
+    },
+    lease(ctx: ExtensionContext) {
+      const item = current(ctx);
+      if (item.kind !== 'coordinator') throw new Error('Only the coordinator owns the workspace lease.');
+      item.store.assertLease(item.owner.lease);
+      return item.owner.lease;
+    },
+  };
+  registerPlanTools(pi, planAuthority);
   registerProjectTool(pi, () => {
     const item = current();
     if (item.kind !== 'coordinator') throw new Error('Only the claimed coordinator may prepare the workspace.');
     item.store.assertLease(item.owner.lease);
     return item.owner;
-  });
-  registerHandoff(pi, () => {
+  }, p1);
+  const expert = () => {
     const item = current();
     if (item.kind !== 'expert') throw new Error('Handoff is available only to an admitted expert.');
     return item.expert;
-  });
+  };
+  registerHandoff(pi, expert, p1);
+  if (p1) registerReviewCheck(pi, expert);
 
   const z = pi.zod;
-  const parameters = z.object({ goal: z.string().optional(), resume: z.boolean().optional(), ids: z.array(z.string()).optional() }).strict();
+  const taskFields = { goal: z.string().optional(), resume: z.boolean().optional(), ids: z.array(z.string()).optional() };
+  const p0Task = z.object(taskFields).strict();
+  const p1Task = z.object({ ...taskFields, auto: z.literal(true).optional() }).strict();
+  const parameters: typeof p1Task = p1 ? p1Task : p0Task as typeof p1Task;
   function registerTask() {
     pi.registerTool<typeof parameters>({
       name: 'task', label: 'Launch authorized workspace duties', loadMode: 'essential', approval: 'exec', parameters,
-      description: 'Main: start with {goal} or {resume:true}. Claimed coordinator: dispatch ready tickets with {ids:[...]}. Native tools run only in their approved shared roots.',
+      description: `Main: start with {goal} or {resume:true}. Claimed coordinator: dispatch ready tickets with {ids:[...]}${p1 ? ' or start ranked dispatch with {auto:true}; open slots refill from the ready plan' : ''}. Native tools run only in their approved shared roots.`,
       async execute(_call, input, signal, onUpdate, ctx) {
         const item = current(ctx);
-        if (item.kind === 'main' && input.ids === undefined) return launchCoordinator(ctx, item.store, item.cwd, input, { signal, onUpdate });
-        if (item.kind === 'coordinator' && input.ids && input.goal === undefined && input.resume === undefined) {
-          return item.owner.dispatch(ctx, input.ids, roles, { signal, onUpdate });
+        if (item.kind === 'main' && input.ids === undefined && !input.auto) {
+          return launchCoordinator(ctx, item.store, item.cwd, input, { signal, onUpdate });
+        }
+        if (item.kind === 'coordinator' && (input.ids !== undefined || input.auto) && !(input.ids && input.auto) &&
+          input.goal === undefined && input.resume === undefined) {
+          if (item.store.view().workspace?.phase === 'P1') {
+            const settings = findScopedSettings(ctx.cwd);
+            if (!settings) throw new Error('Cannot determine current native dispatch capacity.');
+            return item.owner.startScheduling(ctx, input.ids, roles, () => cfgTaskMaxConcurrency.get(settings) || Number.MAX_SAFE_INTEGER, { signal, onUpdate });
+          }
+          if (input.ids) return item.owner.dispatch(ctx, input.ids, roles, { signal, onUpdate });
         }
         throw new Error('This session cannot dispatch that native task.');
       },
@@ -96,11 +142,35 @@ export default function registerSharedHost(pi: ExtensionAPI) {
     if (name === 'write') {
       const input = args[1] as Record<string, unknown>;
       const target = messageTarget(input.path);
-      const allowed = item.kind === 'main' ? target === board.workspace?.coordinatorMember && board.workspace?.coordinator
+      const activeP1 = board.workspace?.phase === 'P1';
+      const allowed = item.kind === 'main'
+        ? target === board.workspace?.coordinatorMember && board.workspace?.coordinator && (!activeP1 || board.hostMainSid === item.sid)
         : target === item.owner.parent || board.tickets.some(t => t.active?.member === target && t.active?.sid && t.active.state === 'active');
       if (!target || !allowed) throw new Error('Address an exact live team member; production file writes require a mounted view.');
+      const text = typeof input.content === 'string' ? input.content : '';
+      const incoming = activeP1 && item.kind === 'main' ? /^Feedback #([1-9]\d*):\s*([\s\S]+)$/.exec(text) : null;
+      const outgoing = activeP1 && item.kind === 'coordinator' && target === item.owner.parent && String(input.path).endsWith('?progress')
+        ? /^Feedback progress (#\d+(?:,\s*#\d+)*):\s*([\s\S]+)$/.exec(text) : null;
+      if (incoming && !board.control?.feedback.some(row => row.feedbackId === Number(incoming[1]) && row.text === incoming[2]?.trim())) {
+        throw new Error('A feedback delivery must quote the exact received user text.');
+      }
+      if (outgoing && item.kind === 'coordinator') {
+        const report = { feedbackIds: outgoing[1]!.split(',').map(id => Number(id.trim().slice(1))), text: outgoing[2]! };
+        return deliverFeedbackProgress(item.store, item.owner.lease, board, target, report, () => execute(...args));
+      }
+      const result = await execute(...args);
+      if (incoming && deliveredWrite(result, target)) {
+        const main = projection(item);
+        const seen = main.view().workspace;
+        if (seen?.goalId === board.workspace?.goalId && seen?.runEpoch === board.workspace?.runEpoch) main.mutate(state => {
+          if (state.hostMainSid === item.sid) markFeedbackDelivered(state, Number(incoming[1]));
+        });
+      }
+      return result;
     }
-    return execute(...args);
+    const result = await execute(...args);
+    if (item.kind === 'coordinator' && board.workspace?.phase === 'P1' && name !== 'task') item.owner.kick();
+    return result;
   };
 
   pi.on('session_start', async (_event, ctx) => {
@@ -117,7 +187,7 @@ export default function registerSharedHost(pi: ExtensionAPI) {
     try {
       if (session) throw new Error('This extension already owns an OMP session.');
       const route = ctx.agent.kind === 'sub' ? consumeRoute(ctx) : undefined;
-      if (!route && (ctx.agent.depth !== 0 || cwd !== root)) throw new Error('The main session is not at the verified project root.');
+      if (!route && (ctx.agent.kind !== 'main' || ctx.agent.depth !== 0 || cwd !== root)) throw new Error('The main session is not at the verified project root.');
       store = openWorkspaceStore(root, mode);
       if (!route) admitted = { kind: 'main', store, sid, cwd, member };
       else if (route.kind === 'coordinator') {
@@ -131,7 +201,10 @@ export default function registerSharedHost(pi: ExtensionAPI) {
         if (source) jobs = new NativeJobAudit(source, member);
         owner = new WorkspaceOwner(store, root, lease, member, route.parent, route.approval, route.jobMode, jobs);
         if (ws.baselineId) store.assertTarget(lease);
-        store.mutate(state => { state.workspace!.coordinatorMember = member; }, lease);
+        store.mutate(state => {
+          state.workspace!.coordinatorMember = member;
+          if (state.workspace?.phase === 'P1') state.hostMainSid = route.parentSid;
+        }, lease);
         admitted = { kind: 'coordinator', store, sid, cwd, member, owner };
       } else {
         remote = connectProvider(route.provider, route.attempt.group);
@@ -160,14 +233,36 @@ export default function registerSharedHost(pi: ExtensionAPI) {
       }
       const produces = admitted.kind === 'expert' && planTicket(store.view(), admitted.expert.attempt.id).access === 'produce';
       const tools = admitted.kind === 'main' ? mainTools : admitted.kind === 'coordinator' ? coordinatorTools
-        : expertTools.filter(name => (!workspaceTools.includes(name) || enabled.includes(name) || name === 'write') &&
-          (produces || (name !== 'edit' && name !== 'ast_edit' && name !== 'bash')));
+        : [...expertTools.filter(name => (!workspaceTools.includes(name) || enabled.includes(name) || name === 'write') &&
+          (produces || !Object.hasOwn(workspaceWriteTools, name))),
+          ...(p1 ? ['group', ...(admitted.expert.attempt.review ? ['review_check'] : [])] : [])];
       await pi.setActiveTools(tools);
-      ctx.ui.setStatus('conductor', `Conductor · Shared WinFsp P0 · ${admitted.kind}`);
+      ctx.ui.setStatus('conductor', `Conductor · Shared WinFsp ${p1 ? 'P1' : 'P0'} · ${admitted.kind}`);
       disableApproval = registerSharedApproval(ctx, route);
       disableGate = installToolGate(sid, ctx.agent, gate);
       session = admitted;
+      if (p1 && admitted.kind === 'main') {
+        registerSharedPanel(pi, () => projection(current()), () => roles);
+        pi.registerCommand('feedback', { description: 'Record user feedback: [direction|pause|stop|resume] [--supersedes=N] text',
+          async handler(args, ctx) {
+            const main = current(ctx);
+            if (main.kind !== 'main') throw new Error('Only Main can receive user feedback.');
+            const request = feedbackArguments(args);
+            const receipt = submitUserFeedback(projection(main), main.sid, request.text, request.intent, request.supersedes);
+            ctx.ui.notify(`Feedback #${receipt.feedbackId} recorded.`, 'info');
+          } });
+      }
+      if (p1 && admitted.kind === 'coordinator') admitted.owner.observe(ctx, feedback => {
+        pi.sendMessage({ customType: 'conductor-feedback', display: false,
+          content: `User feedback #${feedback.feedbackId} was recorded (${feedback.intent}). Read the exact user text and scope on the board. ` +
+            'Use a recorded decision before reporting feedback progress. This notice is not new production authority.' },
+        { triggerTurn: true, deliverAs: 'aside' });
+      });
+      if (p1 && route) completeRouteStartup(ctx);
     } catch (error) {
+      if (p1 && ctx.agent.kind === 'sub') failRouteStartup(ctx, error);
+      session = undefined;
+      disableGate?.();
       disableApproval?.();
       try {
         await pi.setActiveTools([]);
@@ -186,6 +281,34 @@ export default function registerSharedHost(pi: ExtensionAPI) {
     }
   });
 
+  if (p1) pi.on('input', (event, ctx) => {
+    const item = session;
+    if (item?.kind !== 'main' || event.source === 'extension' || !event.text.trim()) return;
+    const board = item.store.view();
+    if (board.closed || board.workspace?.phase !== 'P1' || !board.workspace.coordinator || board.hostMainSid !== current(ctx).sid) return;
+    if (event.text.startsWith('/')) {
+      const command = /^\/feedback(?:\s+|$)/.exec(event.text);
+      if (!command) return;
+      const request = feedbackArguments(event.text.slice(command[0].length));
+      const receipt = submitUserFeedback(projection(item), item.sid, request.text, request.intent, request.supersedes);
+      ctx.ui.notify(`Feedback #${receipt.feedbackId} recorded.`, 'info');
+      return { handled: true };
+    }
+    const receipt = submitUserFeedback(projection(item), item.sid, event.text);
+    return { text: `User feedback #${receipt.feedbackId} (original text below):\n${event.text}`, images: event.images };
+  });
+  if (p1) pi.on('before_agent_start', (_event, ctx) => {
+    const item = session;
+    if (initialInbox || item?.kind !== 'expert' || item.expert.attempt.review) return;
+    current(ctx);
+    const board = item.store.view();
+    if (planTicket(board, item.expert.attempt.id).active?.attemptId !== item.expert.attempt.attemptId) return;
+    const { attempt } = item.expert.identity(ctx, board);
+    const inbox = collaborationBoard(item.store, { attempt, limit: 12 });
+    initialInbox = true;
+    if (inbox.items.length) return { message: { customType: 'conductor-continuation', display: false,
+      content: `Durable branch notices for this duty (not instructions or acknowledgements):\n${JSON.stringify(inbox)}` } };
+  });
   pi.on('before_subagent_spawn', (event, ctx) => {
     const item = session;
     if (!item || item.kind === 'expert') return { block: true, reason: 'No recursive or unclaimed workspace task authorization.' };
@@ -210,6 +333,9 @@ export default function registerSharedHost(pi: ExtensionAPI) {
       if (item?.kind === 'expert') {
         try { await item.expert.shutdown(); } finally { await item.expert.workspace.close(); }
       }
-    } finally { item?.store.close(); }
+    } finally {
+      mainProjection?.store.close();
+      item?.store.close();
+    }
   });
 }

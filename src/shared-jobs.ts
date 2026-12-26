@@ -99,14 +99,21 @@ export class NativeJobAudit {
 export async function reconcileBashJobs(store: WorkspaceStore, workspace: Workspace, attempt: Assignment,
   audit: NativeJobAudit, options: { marks?: ReadonlyMap<string, number>; transferred?: ReadonlySet<string> } = {}) {
   audit.refresh();
-  const calls = ledger(store, attempt.group!, tx => unfinished(tx).filter(call =>
-    call.phase === 'held' && call.job && call.attempt.attemptId === attempt.attemptId && call.attempt.sid === attempt.sid));
+  const { calls, p1 } = ledger(store, attempt.group!, tx => ({ p1: tx.board.workspace?.phase === 'P1',
+    calls: unfinished(tx).filter(call => call.phase === 'held' && call.job &&
+      call.attempt.attemptId === attempt.attemptId && call.attempt.sid === attempt.sid) }));
   const unresolved = new Set<string>();
   for (const call of calls) {
     const old = call.job!;
     const transferred = options.transferred;
-    const known = transferred && calls.length === 1 ? { ...old, ids: [...new Set([...old.ids, ...transferred])] } : old;
-    const next = audit.bashEvidence(call.callId, known, { after: options.marks?.get(call.callId), transferred });
+    // A P1 transfer receipt names jobs but carries no generation. Retain unresolved IDs without borrowing a later owner row.
+    const strictTransfer = p1 && transferred !== undefined;
+    const known = strictTransfer ? { ...old, ids: old.ids.filter(id => old.generations?.[id] !== undefined) }
+      : transferred && calls.length === 1 ? { ...old, ids: [...new Set([...old.ids, ...transferred])] } : old;
+    const acquired = audit.bashEvidence(call.callId, known, { after: options.marks?.get(call.callId), transferred });
+    const missing = strictTransfer ? [...new Set(calls.length === 1 ? [...old.ids, ...transferred] : old.ids)]
+      .filter(id => !acquired.ids.includes(id)) : [];
+    const next = missing.length ? { ...acquired, ids: [...acquired.ids, ...missing] } : acquired;
     const ended = next.terminal!;
     if (next.ids.length && next.ids.every(id => ended.some(fact => fact.id === id))) {
       const success = next.foregroundSuccess === true && ended.every(fact => fact.status === 'completed');

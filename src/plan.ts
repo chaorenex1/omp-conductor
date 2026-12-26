@@ -1,4 +1,9 @@
 import type { Database } from 'bun:sqlite';
+import { inputStage, recordAttemptConsumption, resolveStageRef, type PinnedInput } from './agreements.ts';
+import { assertGroupDiscardable, hasVerifiedSuccessor, invalidateStaleGroupEvidence } from './group-checks.ts';
+import { assertControlFinishable, assertDiagnosticRevisionEditable, attemptSuperseded, controlEntryBlockers, excludedAlternative, hasCurrentDecision,
+  hasVerifiedQualitySuccessors, occupiedDispatchSlots,
+} from './control.ts';
 import type { Assignment, Board, Report, Spec, Ticket } from './model.ts';
 import { memberBase, relativeResource } from './store.ts';
 import { submissionCheckDefinition } from './submission-check.ts';
@@ -19,6 +24,12 @@ export interface PlanArtifact {
   sourceHead: string;
   availableTo: string[];
   state: 'available' | 'withdrawn';
+}
+export interface PlanReview {
+  snapshotId: string;
+  tree: string;
+  producerAttemptIds: readonly string[];
+  requiredInputs?: readonly MilestoneRef[];
 }
 export interface GoalPlanDefinition {
   text: string;
@@ -136,7 +147,7 @@ export function planTicket(board: Board, id: string): Ticket {
   return ticket;
 }
 function editableGroup(board: Board, id: string, expectedRev: number | undefined) {
-  workspace(board);
+  editablePlan(board);
   const group = logicalGroup(board, id);
   if (expectedRev !== group.planRev) throw new PlanError(`Stale group ${id}; expected planRev ${group.planRev}.`);
   if (group.state === 'discarded') throw new PlanError(`Group ${id} was discarded.`);
@@ -161,7 +172,7 @@ function groupDefinition(board: Board, id: string, definition: GroupDefinition):
   return definition;
 }
 export function createPlanGroup(board: Board, name: string, definition: GroupDefinition = {}, from?: string, at?: string): LogicalGroup {
-  const state = workspace(board);
+  const state = editablePlan(board);
   if (!slug.test(name) || name === 'main' || name === 'integration') throw new PlanError(`Invalid or reserved group name: ${name}`);
   if (board.groups?.some(g => g.groupId === name || g.name === name)) throw new PlanError(`Group already exists: ${name}`);
   const source = from && from !== 'main' && from !== 'integration' ? logicalGroup(board, from) : undefined;
@@ -213,11 +224,13 @@ export function pausePlanGroup(board: Board, id: string, expectedRev: number | u
   refreshPlan(board);
   return group;
 }
-export function discardPlanGroup(board: Board, id: string, expectedRev: number | undefined, reason: string) {
+export function discardPlanGroup(board: Board, id: string, expectedRev: number | undefined, reason: string, db?: Database) {
   const group = editableGroup(board, id, expectedRev);
-  const affected = board.tickets.filter(t => t.groupId === id && t.status !== 'cancelled');
+  assertGroupDiscardable(board, group, db);
+  const affected = board.tickets.filter(t => t.groupId === id && t.status !== 'cancelled' && !(board.workspace?.phase === 'P1' && !t.active &&
+    (t.status === 'done' || t.status === 'submitted' || Object.values(t.planArtifacts ?? {}).some(a => a.state === 'available'))));
   for (const ticket of affected) canCancel(ticket);
-  validatePlan(board.tickets, new Set(affected.map(t => t.id)));
+  validatePlan(board, board.tickets, new Set(affected.map(t => t.id)));
   const promise = board.groups?.find(g => g.groupId !== id && g.state !== 'discarded' && g.promises?.some(p => p.consumerGroupIds.includes(id)));
   if (promise) throw new PlanError(`Update incoming commitments from ${promise.groupId} before discarding group ${id}.`);
   group.reason = text(reason, 'Discard reason');
@@ -228,7 +241,7 @@ export function discardPlanGroup(board: Board, id: string, expectedRev: number |
   return group;
 }
 export function reviseGoalPlan(board: Board, expectedRev: number, definition: GoalPlanDefinition): GoalPlan {
-  workspace(board);
+  editablePlan(board);
   const previous = board.goalPlan;
   if (expectedRev !== (previous?.revision ?? 0)) throw new PlanError(`Stale goal plan; expected revision ${previous?.revision ?? 0}.`);
   const revision = expectedRev + 1;
@@ -364,8 +377,9 @@ function validateSuccessors(tickets: Ticket[], live: Ticket[]) {
   }
 }
 interface Link { from: string; kind: string }
-function validatePlan(tickets: Ticket[], cancelling?: ReadonlySet<string>) {
-  const live = tickets.filter(t => t.status !== 'cancelled' && !cancelling?.has(t.id));
+function validatePlan(board: Board, tickets: Ticket[], cancelling?: ReadonlySet<string>,
+  transfer?: { previous: MilestoneRef; successor: MilestoneRef }) {
+  const live = tickets.filter(t => t.status !== 'cancelled' && !t.pendingCancellation && !cancelling?.has(t.id));
   validateSuccessors(tickets, live);
   const byId = new Map(live.map(t => [t.id, t]));
   const owners = outputOwners(live);
@@ -379,6 +393,10 @@ function validatePlan(tickets: Ticket[], cancelling?: ReadonlySet<string>) {
   const done = (t: Ticket) => `${t.id}:done`;
   const outputId = (t: Ticket, name: string) => `${t.id}:output:${name}`;
   const source = (ref: MilestoneRef, consumer: Ticket) => {
+    ref = resolveStageRef(board, ref, true);
+    if (transfer && ref.generation === undefined && ref.ticketId === transfer.previous.ticketId && ref.output === transfer.previous.output) {
+      ref = transfer.successor;
+    }
     const target = byId.get(ref.ticketId);
     if (!target) throw new PlanError(`${consumer.id} depends on missing or cancelled ticket ${ref.ticketId}.`);
     if (!ref.output) {
@@ -431,35 +449,47 @@ function validatePlan(tickets: Ticket[], cancelling?: ReadonlySet<string>) {
   for (const node of graph.keys()) visit(node);
 }
 
+export function assertCommitmentTransfer(board: Board, previous: MilestoneRef, successor: MilestoneRef) {
+  validatePlan(board, board.tickets, undefined, { previous, successor });
+}
+
+function editablePlan(board: Board) {
+  const state = workspace(board);
+  const blockers = controlEntryBlockers(board).filter(item => item.blockedBy === 'final-verification');
+  if (blockers.length) throw new PlanError(blockers[0]!.reason, blockers);
+  return state;
+}
 function updatePlans(board: Board, ...ids: (string | undefined)[]) {
   for (const id of new Set(ids)) if (id) logicalGroup(board, id).planRev++;
   refreshPlan(board);
 }
 export function createPlanTicket(board: Board, spec: Spec, roles?: HostRoles): Ticket {
-  workspace(board);
+  editablePlan(board);
   const normalized = normalizeTicket(board, spec, roles);
   const ticket: Ticket = { ...normalized, id: `T${board.tickets.length + 1}`, version: 1, failures: 0, status: 'pending', history: [] };
   let predecessor: Ticket | undefined;
   if (spec.successorOf) {
     predecessor = planTicket(board, spec.successorOf);
-    if (predecessor.active || !predecessor.history.length) {
+    if (predecessor.active || predecessor.pendingCancellation || !predecessor.history.length) {
       throw new PlanError(`Close ${predecessor.id}'s prior duty before creating a successor.`);
     }
   }
-  validatePlan([...board.tickets, ticket]);
+  validatePlan(board, [...board.tickets, ticket]);
   board.tickets.push(ticket);
   updatePlans(board, ticket.groupId, predecessor?.groupId);
   return ticket;
 }
 function editableTicket(board: Board, id: string, expectedRev: number | undefined) {
-  workspace(board);
+  editablePlan(board);
   const ticket = planTicket(board, id);
   if (expectedRev !== ticket.version) throw new PlanError(`Stale ticket ${id}; expected version ${ticket.version}.`);
   if (ticket.active || ticket.status === 'cancelled') throw new PlanError(`Ticket ${id} has active authority or was cancelled.`);
+  if (ticket.pendingCancellation) throw new PlanError(`Ticket ${id} has an unresolved draft cancellation.`);
   return ticket;
 }
 export function revisePlanTicket(board: Board, id: string, expectedRev: number | undefined, spec: Spec, roles?: HostRoles): Ticket {
   const prior = editableTicket(board, id, expectedRev);
+  assertDiagnosticRevisionEditable(board, id);
   const normalized = normalizeTicket(board, spec, roles, prior);
   if (prior.history.length && prior.groupId !== normalized.groupId) throw new PlanError(`Existing duty ${id} cannot move groups; create a successor.`);
   if (prior.status === 'done' || prior.status === 'submitted' || Object.values(prior.planArtifacts ?? {}).some(a => a.state === 'available')) {
@@ -467,14 +497,15 @@ export function revisePlanTicket(board: Board, id: string, expectedRev: number |
   }
   if (prior.successorOf !== spec.successorOf) throw new PlanError(`A revision cannot transfer the history of ${id}.`);
   const next: Ticket = { ...normalized, id, history: prior.history, version: prior.version + 1, failures: prior.failures, status: 'pending',
-    planArtifacts: prior.planArtifacts, readySeq: prior.readySeq };
-  validatePlan(board.tickets.map(t => t === prior ? next : t));
+    planArtifacts: prior.planArtifacts, readySeq: prior.readySeq, review: normalized.phase === prior.phase ? prior.review : undefined };
+  validatePlan(board, board.tickets.map(t => t === prior ? next : t));
   board.tickets[board.tickets.indexOf(prior)] = next;
   updatePlans(board, prior.groupId, next.groupId);
   return next;
 }
 function canCancel(ticket: Ticket) {
-  if (ticket.active || ticket.status === 'done' || ticket.status === 'submitted' || Object.values(ticket.planArtifacts ?? {}).some(a => a.state === 'available')) {
+  if (ticket.active || ticket.pendingCancellation || ticket.status === 'done' || ticket.status === 'submitted' ||
+      Object.values(ticket.planArtifacts ?? {}).some(a => a.state === 'available')) {
     throw new PlanError(`Cannot cancel active, submitted, or published work: ${ticket.id}.`);
   }
 }
@@ -484,16 +515,21 @@ function markCancelled(ticket: Ticket, reason: string) {
   ticket.version++;
   delete ticket.readySeq;
 }
-export function cancelPlanTicket(board: Board, id: string, expectedRev: number | undefined, reason: string) {
+export function assertPlanTicketCancellable(board: Board, id: string, expectedRev: number | undefined) {
   const ticket = editableTicket(board, id, expectedRev);
   canCancel(ticket);
-  validatePlan(board.tickets, new Set([id]));
+  validatePlan(board, board.tickets, new Set([id]));
+  return ticket;
+}
+export function cancelPlanTicket(board: Board, id: string, expectedRev: number | undefined, reason: string) {
+  const ticket = assertPlanTicketCancellable(board, id, expectedRev);
   markCancelled(ticket, text(reason, 'Cancellation reason'));
   updatePlans(board, ticket.groupId);
   return ticket;
 }
 export function unblockPlanTicket(board: Board, id: string, expectedRev: number | undefined, reason: string, roles?: HostRoles) {
   const ticket = editableTicket(board, id, expectedRev);
+  assertDiagnosticRevisionEditable(board, id);
   if (ticket.status !== 'blocked') throw new PlanError(`Ticket ${id} is not blocked.`);
   const blockers = startBlockers(board, ticket, roles, false);
   if (blockers.length) throw new PlanError(`Ticket ${id} is still blocked.`, blockers);
@@ -508,13 +544,16 @@ export function unblockPlanTicket(board: Board, id: string, expectedRev: number 
 function blocker(reason: string, blockedBy: string, owner: string, nextAction: string, wakeOn: string): PlanBlocker {
   return { reason, blockedBy, owner, nextAction, wakeOn };
 }
-function dependencyBlocker(board: Board, ticket: Ticket, ref: MilestoneRef, legacyDepends = false): PlanBlocker | undefined {
+function dependencyBlocker(board: Board, ticket: Ticket, ref: PinnedInput, legacyDepends = false): PlanBlocker | undefined {
+  ref = resolveStageRef(board, ref);
   const provider = board.tickets.find(t => t.id === ref.ticketId);
-  if (ref.output) {
-    const artifact = provider && outputArtifact(provider, ref.output);
-    if (artifact?.state === 'available' && (ref.generation === undefined || artifact.generation === ref.generation) &&
-      artifact.availableTo.includes(ticket.groupId!)) return;
-  } else if (provider?.status === 'done') {
+  if (ref.output || board.workspace?.phase === 'P1') {
+    if (inputStage(board, ticket.groupId!, ref)) return;
+    if (!ref.output && ref.producerAttemptId && provider?.status === 'done') {
+      return blocker('The prerequisite completion no longer matches this attempt’s input.', ref.ticketId,
+        provider.groupId ?? 'coordinator', 'Start a new attempt on the current verified prerequisite.', 'new attempt');
+    }
+  } else if (provider?.status === 'done' && !excludedAlternative(board, provider.groupId)) {
     const evidence = provider.history.at(-1);
     const staleCondition = !legacyDepends && board.goalPlan?.conditions.find(c => provider.covers?.includes(c.id) &&
       evidence?.conditionRevisions?.[c.id] !== c.revision);
@@ -528,13 +567,20 @@ function dependencyBlocker(board: Board, ticket: Ticket, ref: MilestoneRef, lega
     ref.output ? 'Publish and sync the required output generation.' : 'Complete the prerequisite and verify its evidence.',
     ref.output ? 'artifact available' : 'ticket settled');
 }
-export function planStageBlocker(ticket: Pick<Spec, 'phase'>): PlanBlocker | undefined {
-  if (!ticket.phase || ticket.phase === 'work') return;
+export function planStageBlocker(ticket: Pick<Ticket, 'phase' | 'review'>): PlanBlocker | undefined {
+  if (!ticket.phase || ticket.phase === 'work' || ticket.review) return;
   return blocker(`Independent ${ticket.phase} requires a verified read-only candidate snapshot, not a live branch view.`,
     'candidate-snapshot', 'coordinator', 'Pin and verify the read-only review input before dispatch.', 'candidate snapshot pinned');
 }
+function startingInputs(ticket: Ticket) {
+  return [...(ticket.inputs ?? []), ...(ticket.edges?.filter(edge => edge.kind === 'start') ?? []), ...(ticket.review?.requiredInputs ?? [])];
+}
+function pinInput(versions: PinnedInput[], pin: PinnedInput) {
+  if (!versions.some(ref => ref.ticketId === pin.ticketId && ref.output === pin.output && ref.generation === pin.generation &&
+    ref.ticketVersion === pin.ticketVersion && ref.producerAttemptId === pin.producerAttemptId)) versions.push(pin);
+}
 function startBlockers(board: Board, ticket: Ticket, roles?: HostRoles, checkManual = true, checkRoles = true): PlanBlocker[] {
-  const blockers: PlanBlocker[] = [];
+  const blockers = controlEntryBlockers(board, ticket);
   const group = logicalGroup(board, ticket.groupId!);
   const stage = planStageBlocker(ticket);
   if (stage) blockers.push(stage);
@@ -551,7 +597,7 @@ function startBlockers(board: Board, ticket: Ticket, roles?: HostRoles, checkMan
     for (const id of ticket.covers ?? []) if (board.goalPlan?.conditions.some(c => c.id === id && c.disputed)) {
       blockers.push(blocker('A required product decision is unresolved.', id, 'coordinator', 'Resolve the disputed condition.', 'goal plan revised'));
     }
-    for (const index of ticket.blockedByDecisions ?? []) if (!board.decisions.includes(index)) {
+    for (const index of ticket.blockedByDecisions ?? []) if (!hasCurrentDecision(board, index)) {
       blockers.push(blocker('A declared decision is unresolved.', index, 'coordinator', 'Record the required decision.', 'decision recorded'));
     }
   }
@@ -563,9 +609,23 @@ function startBlockers(board: Board, ticket: Ticket, roles?: HostRoles, checkMan
     const missing = dependencyBlocker(board, ticket, { ticketId }, true);
     if (missing) blockers.push(missing);
   }
-  const refs = [...(ticket.inputs ?? []), ...(ticket.edges?.filter(e => e.kind === 'start') ?? [])];
-  for (const ref of refs) {
+  for (const ref of startingInputs(ticket)) {
     const missing = dependencyBlocker(board, ticket, ref);
+    if (missing) blockers.push(missing);
+  }
+  return blockers;
+}
+function staleInputBlockers(board: Board, ticket: Ticket, attempt: Assignment) {
+  const blockers: PlanBlocker[] = [];
+  if (attemptSuperseded(board, ticket, attempt)) blockers.push(blocker('This attempt predates a change to its authority.',
+    ticket.id, 'coordinator', 'Drain the old attempt and dispatch a new duty.', 'new attempt'));
+  for (const condition of board.goalPlan?.conditions ?? []) if (ticket.covers?.includes(condition.id) &&
+    attempt.conditionRevisions?.[condition.id] !== condition.revision) {
+    blockers.push(blocker('The attempt is pinned to an older goal condition.', condition.id, 'coordinator',
+      'Close the outdated duty and reserve the revised plan.', 'new attempt'));
+  }
+  for (const input of attempt.inputVersions ?? []) {
+    const missing = dependencyBlocker(board, ticket, input);
     if (missing) blockers.push(missing);
   }
   return blockers;
@@ -579,17 +639,7 @@ function acceptBlockers(board: Board, ticket: Ticket) {
   });
 }
 function attemptBlockers(board: Board, ticket: Ticket, attempt: Assignment) {
-  const blockers = startBlockers(board, ticket, undefined, false, false);
-  for (const condition of board.goalPlan?.conditions ?? []) if (ticket.covers?.includes(condition.id) &&
-    attempt.conditionRevisions?.[condition.id] !== condition.revision) {
-    blockers.push(blocker('The attempt is pinned to an older goal condition.', condition.id, 'coordinator',
-      'Close the outdated duty and reserve the revised plan.', 'new attempt'));
-  }
-  for (const input of attempt.inputVersions ?? []) {
-    const missing = dependencyBlocker(board, ticket, input);
-    if (missing) blockers.push(missing);
-  }
-  return blockers;
+  return [...startBlockers(board, ticket, undefined, false, false), ...staleInputBlockers(board, ticket, attempt)];
 }
 function acceptanceBlockers(board: Board, ticket: Ticket) {
   const submission = ticket.history.at(-1);
@@ -611,7 +661,10 @@ function settleInspections(board: Board) {
       const upstream = pending.get(edge.ticketId);
       if (upstream) settle(upstream);
     }
-    if (!acceptanceBlockers(board, ticket).length) ticket.status = 'done';
+    if (!acceptanceBlockers(board, ticket).length) {
+      pinAcceptedInputs(board, ticket);
+      ticket.status = 'done';
+    }
   };
   for (const ticket of pending.values()) settle(ticket);
 }
@@ -622,7 +675,25 @@ function isReadyCandidate(ticket: Ticket, now: number) {
   return expiredReservation(ticket, now) ||
     (!ticket.active && (ticket.status === 'ready' || ticket.status === 'pending' || ticket.status === 'rework'));
 }
-function refreshPlan(board: Board, now = Date.now()) {
+export function refreshPlan(board: Board, now = Date.now()) {
+  if (board.workspace?.phase === 'P1') {
+    for (;;) {
+      let changed = invalidateStaleGroupEvidence(board);
+      for (const ticket of board.tickets) {
+        if (ticket.status !== 'done' && ticket.status !== 'submitted') continue;
+        const submission = ticket.history.at(-1);
+        if (!submission || submission.report?.outcome !== 'submit') continue;
+        const stale = staleInputBlockers(board, ticket, submission)[0] ??
+          (ticket.status === 'done' ? acceptBlockers(board, ticket)[0] : undefined);
+        if (!stale) continue;
+        ticket.status = 'rework';
+        ticket.reason = stale.reason;
+        delete ticket.readySeq;
+        changed = true;
+      }
+      if (!changed) break;
+    }
+  }
   settleInspections(board);
   for (const ticket of board.tickets) {
     if (ticket.active?.state === 'reserved' && (expiredReservation(ticket, now) || attemptBlockers(board, ticket, ticket.active).length)) {
@@ -642,21 +713,22 @@ function refreshPlan(board: Board, now = Date.now()) {
   }
 }
 
-export function planCoverage(board: Board) {
+function coverageProjection(board: Board, provisionalReviewTicketId?: string) {
   return (board.goalPlan?.conditions ?? []).map(condition => {
-    const groups = (board.groups ?? []).filter(g => g.state !== 'discarded' && g.covers?.includes(condition.id));
+    const groups = (board.groups ?? []).filter(g => g.state !== 'discarded' && !excludedAlternative(board, g.groupId) && g.covers?.includes(condition.id));
     const ids = new Set(groups.map(g => g.groupId));
     const tickets = board.tickets.filter(t => t.status !== 'cancelled' && t.covers?.includes(condition.id));
     const required = tickets.filter(t => t.required !== false && ids.has(t.groupId!));
     const replaced = new Set<string>();
-    for (const ticket of required) if (ticket.successorOf) replaced.add(ticket.successorOf);
+    for (const ticket of required) if (ticket.successorOf && ticket.id !== provisionalReviewTicketId) replaced.add(ticket.successorOf);
     const responsible = new Set<string>();
     let complete = true;
     for (const ticket of required) {
       if (replaced.has(ticket.id)) continue;
       responsible.add(ticket.id);
-      complete &&= ticket.status === 'done' && ticket.history.some(entry =>
-        entry.conditionRevisions?.[condition.id] === condition.revision && entry.report?.outcome === 'submit');
+      complete &&= ticket.id === provisionalReviewTicketId || ticket.status === 'done' && ticket.history.some(entry =>
+        entry.conditionRevisions?.[condition.id] === condition.revision && entry.report?.outcome === 'submit' &&
+        !attemptSuperseded(board, ticket, entry));
     }
     const state = condition.disputed ? 'disputed' : !responsible.size ? 'uncovered' : complete ? 'complete' : 'planned';
     return { ...condition, state, groups: [...ids], tickets: tickets.map(t => ({ id: t.id, groupId: t.groupId,
@@ -664,13 +736,27 @@ export function planCoverage(board: Board) {
       responsible: responsible.has(t.id), superseded: replaced.has(t.id) })) };
   });
 }
-export function assertPlanFinishable(board: Board) {
+export function planCoverage(board: Board) {
+  return coverageProjection(board);
+}
+export function assertPlanFinishable(board: Board, provisionalReviewTicketId?: string) {
+  assertControlFinishable(board);
   if (!board.goalPlan) throw new PlanError('Record required goal conditions before closing the plan.');
-  const coverage = planCoverage(board);
+  if (provisionalReviewTicketId) {
+    const review = planTicket(board, provisionalReviewTicketId);
+    if (board.workspace?.phase !== 'P1' || review.access !== 'inspect' || (review.phase !== 'verify' && review.phase !== 'review') ||
+      review.active || !['pending', 'ready', 'rework'].includes(review.status) || excludedAlternative(board, review.groupId)) {
+      throw new PlanError('Provisional freeze requires an unstarted independent review duty.');
+    }
+  }
+  const coverage = coverageProjection(board, provisionalReviewTicketId);
   const blockers = coverage.filter(c => c.required !== false && c.state !== 'complete').map(c =>
     blocker(`Goal condition is ${c.state}.`, c.id, c.groups.join(', ') || 'coordinator', 'Assign and verify the missing required work.', 'coverage evidence recorded'));
   for (const ticket of board.tickets) {
-    if (!ticket.active && (ticket.required === false || ticket.status === 'done' || ticket.status === 'cancelled')) continue;
+    if (ticket.id === provisionalReviewTicketId) continue;
+    if (!ticket.active && (ticket.required === false || ticket.status === 'done' || ticket.status === 'cancelled' ||
+        excludedAlternative(board, ticket.groupId) || hasVerifiedQualitySuccessors(board, ticket) ||
+        (board.workspace?.phase === 'P1' && hasVerifiedSuccessor(board, ticket)))) continue;
     // A retained read-only submission is history once verified successors cover its entire duty.
     if (!ticket.active && ticket.access === 'inspect' && ticket.status === 'submitted' && ticket.covers?.length &&
         ticket.covers.every(id => coverage.some(c => c.id === id && c.state === 'complete' && c.tickets.some(t => t.id === ticket.id && t.superseded)))) continue;
@@ -678,11 +764,11 @@ export function assertPlanFinishable(board: Board) {
   }
   if (blockers.length) throw new PlanError('The plan cannot be closed.', blockers);
 }
-export function readyPlan(board: Board, roles: HostRoles, limit = Infinity) {
+export function readyPlan(board: Board, roles: HostRoles, limit = Infinity, eligible?: (ticket: Ticket) => boolean) {
   const byGroup = new Map((board.groups ?? []).map(g => [g.groupId, g.lastScheduled]));
   const requiredPrerequisites = new Set<string>();
   for (const ticket of board.tickets) {
-    if (ticket.required !== false && ticket.status !== 'cancelled' && ticket.status !== 'done') {
+    if (ticket.required !== false && ticket.status !== 'cancelled' && ticket.status !== 'done' && !excludedAlternative(board, ticket.groupId)) {
       for (const id of ticket.depends) if (dependencyBlocker(board, ticket, { ticketId: id }, true)) requiredPrerequisites.add(id);
       for (const ref of strongRefs(ticket)) if (dependencyBlocker(board, ticket, ref)) requiredPrerequisites.add(ref.ticketId);
     }
@@ -698,7 +784,7 @@ export function readyPlan(board: Board, roles: HostRoles, limit = Infinity) {
   const order = (a: Ticket, b: Ticket) => (a.readySeq ?? Infinity) - (b.readySeq ?? Infinity) ||
     Number(a.id.slice(1)) - Number(b.id.slice(1));
   const now = Date.now();
-  const ready = board.tickets.filter(t => isReadyCandidate(t, now) && !startBlockers(board, t, roles).length)
+  const ready = board.tickets.filter(t => isReadyCandidate(t, now) && (!eligible || eligible(t)) && !startBlockers(board, t, roles).length)
     .map(t => ({ ticket: t, tier: tier(t), priority: priority(t) }));
   ready.sort((a, b) => a.tier - b.tier || b.priority - a.priority || order(a.ticket, b.ticket));
   const chosen: Ticket[] = [];
@@ -724,13 +810,18 @@ export function readyPlan(board: Board, roles: HostRoles, limit = Infinity) {
 }
 
 export type CloseOutcome = 'submit' | 'blocked' | 'interrupt' | 'refused' | 'unknown' | 'missing-handoff';
-export function reservePlan(board: Board, db: Database, ids: string[], parentSid: string, roles?: HostRoles, parentMember?: string): SharedAssignment[] {
+export function reservePlan(board: Board, db: Database, ids: string[], parentSid: string, roles?: HostRoles, parentMember?: string,
+  capacity?: number): SharedAssignment[] {
   const state = workspace(board);
   if (!parentSid || state.coordinator?.session !== parentSid || !ids.length) {
     throw new PlanError('Only the current coordinator may reserve a nonempty ticket batch.');
   }
   unique(ids, 'selected ticket');
   const now = Date.now();
+  if (state.phase === 'P1' && capacity !== undefined &&
+      (!Number.isSafeInteger(capacity) || ids.length > capacity - occupiedDispatchSlots(board, now))) {
+    throw new PlanError('There are not enough free native dispatch slots for this batch.');
+  }
   const tickets = ids.map(id => planTicket(board, id));
   for (const ticket of tickets) {
     if (!isReadyCandidate(ticket, now)) throw new PlanError(`Ticket ${ticket.id} is not dispatchable (${ticket.active?.state ?? ticket.status}).`);
@@ -750,15 +841,18 @@ export function reservePlan(board: Board, db: Database, ids: string[], parentSid
     const local = count === 1 ? base : `${base}-${count}`;
     const parent = parentMember ?? board.coordinator?.member;
     const member = parent ? `${parent}.${local}` : local;
-    const generation = group.mountGeneration;
+    const generation = ticket.review ? 0 : group.mountGeneration;
     const conditionRevisions = Object.fromEntries((board.goalPlan?.conditions ?? []).filter(c => ticket.covers?.includes(c.id)).map(c => [c.id, c.revision]));
-    const inputVersions: MilestoneRef[] = [];
-    for (const ref of [...(ticket.inputs ?? []), ...(ticket.edges?.filter(e => e.kind === 'start') ?? [])]) {
-      if (ref.output) inputVersions.push({ ticketId: ref.ticketId, output: ref.output,
-        generation: outputArtifact(planTicket(board, ref.ticketId), ref.output)!.generation });
+    const inputVersions: PinnedInput[] = [];
+    if (state.phase === 'P1') for (const ticketId of ticket.depends) {
+      pinInput(inputVersions, inputStage(board, group.groupId, { ticketId })!);
+    }
+    for (const ref of startingInputs(ticket)) {
+      if (state.phase === 'P1' || ref.output) pinInput(inputVersions, inputStage(board, group.groupId, ref)!);
     }
     const attempt: SharedAssignment = { id: ticket.id, member, group: group.groupId, generation, version: ticket.version, role: ticket.role,
       roleSource: ticket.roleSource, roleLabel: ticket.roleLabel, parentSid, session: parentSid, phase, conditionRevisions, inputVersions,
+      ...(state.phase === 'P1' ? { controlRevision: board.control?.revision ?? 0, review: ticket.review } : {}),
       attemptId: crypto.randomUUID(), authRev: ticket.history.length + 1, runEpoch: state.runEpoch, state: 'reserved', reservedUntil: now + reservationMs };
     ticket.active = attempt;
     ticket.status = phase === 'review' ? 'reviewing' : phase === 'verify' ? 'verifying' : 'running';
@@ -785,7 +879,7 @@ function currentAttempt(board: Board, claim: Assignment) {
     claim.group !== attempt.group || claim.parentSid !== attempt.parentSid || claim.version !== attempt.version ||
     claim.generation !== attempt.generation) throw new PlanError('The attempt is stale, closed, or belongs to a different session.');
   const group = logicalGroup(board, attempt.group);
-  if (attempt.generation !== group.mountGeneration) throw new PlanError('The mount generation has changed.');
+  if (attempt.generation !== (attempt.review ? 0 : group.mountGeneration)) throw new PlanError('The mount generation has changed.');
   return { ticket, attempt, group };
 }
 function checkEntry(board: Board, ticket: Ticket, group: LogicalGroup, attempt: SharedAssignment) {
@@ -798,11 +892,13 @@ export function startAttempt(board: Board, claim: Assignment, cwd: string, rootI
     throw new PlanError('Only an unused, unexpired reservation can start with a verified workspace root.');
   }
   checkEntry(board, ticket, group, attempt);
-  const view = group.view;
-  if (view?.epoch === attempt.runEpoch && view.generation === attempt.generation) {
-    if (view.cwd !== cwd || view.rootIdentity !== rootIdentity) throw new PlanError('This group generation already has a different workspace root.');
-  } else {
-    group.view = { epoch: attempt.runEpoch, generation: group.mountGeneration, cwd, rootIdentity };
+  if (!attempt.review) {
+    const view = group.view;
+    if (view?.epoch === attempt.runEpoch && view.generation === attempt.generation) {
+      if (view.cwd !== cwd || view.rootIdentity !== rootIdentity) throw new PlanError('This group generation already has a different workspace root.');
+    } else {
+      group.view = { epoch: attempt.runEpoch, generation: group.mountGeneration, cwd, rootIdentity };
+    }
   }
   attempt.state = 'starting';
   attempt.cwd = cwd;
@@ -818,6 +914,7 @@ export function bindAttempt(board: Board, claim: Assignment, sid: string): Share
   checkEntry(board, ticket, group, attempt);
   attempt.state = 'active';
   attempt.sid = sid;
+  recordAttemptConsumption(board, attempt);
   return { ...attempt };
 }
 export function requireActiveAttempt(board: Board, claim: Assignment, sid: string, write = false): SharedAssignment {
@@ -838,6 +935,110 @@ function releaseAttempt(board: Board, ticket: Ticket, attempt: SharedAssignment,
   ticket.history.push({ ...attempt, state, reason, report });
   delete ticket.active;
 }
+
+/** Bind a host-verified immutable candidate to this idle read-only duty. */
+export function pinPlanReview(board: Board, request: PlanReview & { ticketId: string }) {
+  if (workspace(board).phase !== 'P1') throw new PlanError('Pinned reviews require P1.');
+  const { ticketId, ...review } = request;
+  const ticket = planTicket(board, ticketId);
+  if (ticket.access !== 'inspect' || !ticket.phase || ticket.phase === 'work' || ticket.active ||
+      ticket.status === 'done' || ticket.status === 'cancelled' || !review.snapshotId.trim() || !review.tree.trim()) {
+    throw new PlanError('Pin a verified snapshot to an idle review or verification duty.');
+  }
+  for (const ref of review.requiredInputs ?? []) {
+    const declaredInput = (input: MilestoneRef) => {
+      const resolved = resolveStageRef(board, input);
+      return resolved.ticketId === ref.ticketId && resolved.output === ref.output;
+    };
+    if (!(ticket.inputs?.some(declaredInput) || ticket.edges?.some(edge => edge.kind === 'start' && declaredInput(edge)))) {
+      throw new PlanError('Declare candidate inputs as starting prerequisites before pinning them.');
+    }
+  }
+  for (const id of review.producerAttemptIds) if (!board.tickets.some(t =>
+    t.access === 'produce' && (t.active?.attemptId === id || t.history.some(entry => entry.attemptId === id)))) {
+    throw new PlanError('The candidate has an unknown producer attempt.');
+  }
+  if (ticket.status === 'blocked' && ticket.review?.snapshotId === review.snapshotId) {
+    throw new PlanError('Pin a new verified candidate after a failed review.');
+  }
+  ticket.review = review;
+  if (ticket.status === 'submitted' || ticket.status === 'blocked') ticket.status = 'rework';
+  refreshPlan(board);
+  return ticket;
+}
+
+function sealAttempt(board: Board, ticket: Ticket, attempt: SharedAssignment, summary?: string, evidence: string[] = []) {
+  if (!summary?.trim() || !evidence.some(item => item.trim())) throw new PlanError('Submitting requires a summary and evidence.');
+  releaseAttempt(board, ticket, attempt, 'sealed', undefined, { outcome: 'submit', summary, evidence });
+  if (attemptSuperseded(board, ticket, attempt)) {
+    ticket.status = 'rework';
+    ticket.reason = 'The verified receipt is retained, but the attempt no longer matches the current plan.';
+  } else {
+    ticket.status = 'submitted';
+    delete ticket.reason;
+  }
+}
+
+/** Receipt settlement only: call after the protected batch's issued writes have all been verified. */
+export function settlePublishedAttempt(board: Board, claim: SharedAssignment, summary: string, evidence: string[]) {
+  const { ticket, attempt } = currentAttempt(board, claim);
+  if (board.workspace?.phase !== 'P1' || board.publicationPending?.state !== 'applying' || ticket.access !== 'produce') {
+    throw new PlanError('A verified in-flight P1 production receipt is required.');
+  }
+  requireActiveAttempt(board, claim, claim.sid ?? '');
+  sealAttempt(board, ticket, attempt, summary, evidence);
+  refreshPlan(board);
+  return ticket;
+}
+
+/** Only the bound reviewer and the verified candidate's evidence protocol may settle this result. */
+export function settlePlanReview(board: Board, claim: SharedAssignment, verdict: 'pass' | 'reject' | 'blocked', summary: string, evidence: string[]) {
+  const { ticket, attempt, group } = currentAttempt(board, claim);
+  requireActiveAttempt(board, claim, claim.sid ?? '');
+  if (!attempt.review || !attempt.sid || !summary.trim() || !evidence.some(item => item.trim())) {
+    throw new PlanError('A pinned review and concrete evidence are required.');
+  }
+  checkEntry(board, ticket, group, attempt);
+  const producers = new Set(attempt.review.producerAttemptIds);
+  for (const duty of board.tickets) {
+    const active = duty.active;
+    if (active?.attemptId && producers.has(active.attemptId) && (active.member === attempt.member || active.sid === attempt.sid) ||
+      duty.history.some(entry => entry.attemptId && producers.has(entry.attemptId) && (entry.member === attempt.member || entry.sid === attempt.sid))) {
+      throw new PlanError('NO_REVIEWER: a contributing session cannot independently review this candidate.');
+    }
+  }
+  if (verdict === 'pass') sealAttempt(board, ticket, attempt, summary, evidence);
+  else {
+    releaseAttempt(board, ticket, attempt, 'sealed', summary, { outcome: verdict, summary, evidence });
+    ticket.status = 'blocked';
+    ticket.reason = summary;
+  }
+  refreshPlan(board);
+  return ticket;
+}
+
+function pinAcceptedInputs(board: Board, ticket: Ticket) {
+  if (board.workspace?.phase !== 'P1') return;
+  const submission = ticket.history.at(-1) as SharedAssignment;
+  for (const edge of ticket.edges ?? []) if (edge.kind === 'accept') {
+    pinInput(submission.inputVersions ??= [], inputStage(board, ticket.groupId!, edge)!);
+  }
+  recordAttemptConsumption(board, submission);
+}
+
+/** The caller has independently verified this attempt's business conditions. */
+export function acceptProductionEvidence(board: Board, ticketId: string) {
+  const ticket = planTicket(board, ticketId);
+  if (board.workspace?.phase !== 'P1' || ticket.access !== 'produce' || ticket.status !== 'submitted') {
+    throw new PlanError(`No sealed production evidence is ready to accept for ${ticketId}.`);
+  }
+  const blockers = acceptanceBlockers(board, ticket);
+  if (blockers.length) throw new PlanError(`Production evidence for ${ticketId} is not current.`, blockers);
+  pinAcceptedInputs(board, ticket);
+  ticket.status = 'done';
+  refreshPlan(board);
+  return ticket;
+}
 export function closeAttempt(board: Board, claim: Assignment, outcome: CloseOutcome, reason?: string, evidence: string[] = []): Ticket {
   const { ticket, attempt } = currentAttempt(board, claim);
   if (claim.sid && claim.sid !== attempt.sid) throw new PlanError('The completion does not belong to the bound session.');
@@ -849,18 +1050,16 @@ export function closeAttempt(board: Board, claim: Assignment, outcome: CloseOutc
   }
   if (outcome === 'refused' && attempt.sid) throw new PlanError('Cannot release a launched session as an unstarted reservation.');
   if (outcome === 'submit') {
+    if (attempt.review) throw new PlanError('A pinned review requires the verified independent verdict protocol.');
     requireActiveAttempt(board, claim, claim.sid ?? '', ticket.access === 'produce');
-    if (!reason?.trim() || !evidence.some(item => item.trim())) throw new PlanError('Submitting requires a summary and evidence.');
     checkEntry(board, ticket, logicalGroup(board, attempt.group), attempt);
-    releaseAttempt(board, ticket, attempt, 'sealed', undefined, { outcome: 'submit', summary: reason, evidence });
-    ticket.status = 'submitted';
-    delete ticket.reason;
+    sealAttempt(board, ticket, attempt, reason, evidence);
   } else {
     const summary = reason ?? (outcome === 'missing-handoff' ? 'MISSING_HANDOFF' : outcome);
     const blocked = outcome !== 'refused';
     releaseAttempt(board, ticket, attempt, blocked ? 'interrupted' : 'released', summary,
       outcome === 'blocked' ? { outcome: 'blocked', summary, evidence } : undefined);
-    ticket.status = blocked ? 'blocked' : 'pending';
+    ticket.status = attemptSuperseded(board, ticket, attempt) ? 'rework' : blocked ? 'blocked' : 'pending';
     if (blocked) ticket.reason = summary;
     else delete ticket.reason;
   }
@@ -896,8 +1095,11 @@ export function recordPlanArtifact(board: Board, ref: MilestoneRef & { output: s
 export function planWaits(board: Board, roles: HostRoles) {
   const waits = new Map<string, PlanBlocker[]>();
   for (const ticket of board.tickets) {
-    if (ticket.status === 'cancelled' || ticket.status === 'done' || ticket.active) continue;
-    const blockers = ticket.status === 'submitted' ? acceptanceBlockers(board, ticket) : startBlockers(board, ticket, roles);
+    if (ticket.status === 'cancelled' || ticket.status === 'done' || (ticket.active && board.workspace?.phase !== 'P1')) continue;
+    const blockers = ticket.active ? attemptBlockers(board, ticket, ticket.active)
+      : ticket.status === 'submitted' ? acceptanceBlockers(board, ticket) : startBlockers(board, ticket, roles);
+    if (ticket.active?.state === 'unknown') blockers.push(blocker('Native start is not verified.', ticket.id,
+      'coordinator', 'Check the native job/session receipt before releasing or reusing the slot.', 'startup reconciled'));
     if (blockers.length) waits.set(ticket.id, blockers);
   }
   function shortestChain(id: string) {

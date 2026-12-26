@@ -3,7 +3,7 @@ import { decodeInput } from '@oh-my-pi/pi-tui/driver/input/decoder';
 import { padTo, truncate, wrap } from '@oh-my-pi/pi-tui/text/width';
 import { clean, jobBelongsTo, safeText } from './console-data.ts';
 import type { Board, Store } from './model.ts';
-import { boardStatus, createPanelData, panelTabs, type PanelPage, type PanelRow } from './panel-data.ts';
+import { boardStatus, createPanelData, panelTabs, type PanelLink, type PanelPage, type PanelRow, type Tone } from './panel-data.ts';
 
 const pollMs = 180;
 const heartbeatMs = 1000;
@@ -60,27 +60,60 @@ export function createTeamPanel(
   jobs: Jobs,
   observe: Observe = poll,
 ): ExtensionRows {
-  let revision = store.revision();
-  const initial = store.view();
-  let data = createPanelData(initial);
-  let members = activeMembers(initial);
-  let goal = clean(initial.goal);
-  let state = boardStatus(initial);
+  let revision: number | undefined;
+  return createPanelRenderer({
+    tabs: panelTabs,
+    sample() {
+      const stamp = store.revision();
+      if (stamp === revision) return;
+      const board = store.view();
+      revision = stamp;
+      return { data: createPanelData(board), members: activeMembers(board), goal: board.goal, state: boardStatus(board) };
+    },
+  }, host, theme, done, jobs, observe);
+}
+
+type Snapshot = {
+  data: (tab: number) => PanelPage;
+  members: string[];
+  goal: string;
+  state: { text: string; tone: Tone };
+};
+type PanelSource = {
+  tabs: readonly string[];
+  drillDown?: boolean;
+  sample(): Snapshot | undefined;
+};
+
+export function createPanelRenderer(
+  source: PanelSource,
+  host: Pick<ExtensionUiHost, 'size' | 'requestRender'>,
+  theme: Pick<ExtensionTheme, 'style'>,
+  done: () => void,
+  jobs: Jobs,
+  observe: Observe = poll,
+): ExtensionRows {
+  let snapshot = source.sample()!;
+  const { tabs, drillDown } = source;
+  const trail: { tab: number; nav: Navigation }[] = [];
+  let picker: { links: PanelLink[]; index: number } | undefined;
   let readFailed = false;
   let disposed = false;
   let tab = 0;
   let filterMode = false;
   let listCache: { page: PanelPage; query: string; rows: PanelRow[] } | undefined;
   let wrappedCache: { row: PanelRow; width: number; lines: string[] } | undefined;
-  const pages: Navigation[] = panelTabs.map(() => ({ query: '', index: 0, top: 0, detailTop: 0, focus: 'list' }));
+  const linkKeys = new Map<number, Set<string>>();
+  const pages: Navigation[] = tabs.map(() => ({ query: '', index: 0, top: 0, detailTop: 0, focus: 'list' }));
 
   function activity(now: number): string {
+    const { members } = snapshot;
     if (!members.length) return '';
-    const snapshot = jobs();
-    if (!snapshot) return '无法核实本会话作业';
+    const observed = jobs();
+    if (!observed) return '无法核实本会话作业';
     let count = 0;
     let start = now;
-    for (const job of snapshot.running) {
+    for (const job of observed.running) {
       if (!members.some(member => jobBelongsTo(job, member))) continue;
       count++;
       if (job.startTime < start) start = job.startTime;
@@ -95,14 +128,16 @@ export function createTeamPanel(
     if (disposed) return;
     let changed = false;
     try {
-      const stamp = store.revision();
-      if (stamp !== revision) {
-        const board = store.view();
-        revision = stamp;
-        data = createPanelData(board);
-        members = activeMembers(board);
-        goal = clean(board.goal);
-        state = boardStatus(board);
+      const next = source.sample();
+      if (next) {
+        snapshot = next;
+        linkKeys.clear();
+        if (picker) {
+          const selected = picker.links[picker.index];
+          const related = availableLinks();
+          const index = related.findIndex(link => link.tab === selected.tab && link.key === selected.key);
+          picker = index < 0 ? undefined : { links: related, index };
+        }
         nextHeartbeat = 0;
         changed = true;
       }
@@ -119,7 +154,7 @@ export function createTeamPanel(
   });
 
   function list(): PanelRow[] {
-    const page = data(tab);
+    const page = snapshot.data(tab);
     const nav = pages[tab];
     const query = nav.query.trim().toLowerCase();
     if (listCache?.page === page && listCache.query === query) return listCache.rows;
@@ -133,6 +168,17 @@ export function createTeamPanel(
     if (rows[nav.index]?.key !== nav.selected) nav.detailTop = 0;
     nav.selected = rows[nav.index]?.key;
     return rows;
+  }
+
+  function availableLinks() {
+    return list()[pages[tab].index]?.links?.().filter(link => {
+      let keys = linkKeys.get(link.tab);
+      if (!keys) {
+        keys = new Set(snapshot.data(link.tab).rows.map(row => row.key));
+        linkKeys.set(link.tab, keys);
+      }
+      return keys.has(link.key);
+    }) ?? [];
   }
 
   function details(row: PanelRow, width: number): string[] {
@@ -151,21 +197,35 @@ export function createTeamPanel(
     const rows = list();
     const selected = rows[nav.index];
     const style = (tokens: string, value: string) => theme.style(tokens, value);
-    const heading = style('strong accent', truncate(`团队面板  /  ${panelTabs[tab]}`, width));
+    const heading = style('strong accent', truncate(`团队面板  /  ${tabs[tab]}`, width));
     if (height < 4) return [heading, style('muted', truncate('Esc 关闭', width))].slice(0, height);
+
+    if (picker) {
+      const count = height - 3;
+      const start = Math.min(Math.floor(picker.index / count) * count, Math.max(0, picker.links.length - count));
+      return [heading, style('accent', truncate('关联项 / Related', width)),
+        ...picker.links.slice(start, start + count).map((link, i) =>
+          truncate(`${i + start === picker!.index ? '› ' : '  '}${clean(link.label)}`, width)),
+        style('muted', truncate('↑↓ 选择  Enter 打开  Backspace 返回', width))];
+    }
 
     const header = [heading];
     if (height >= 7) {
-      const labels = width >= 109 ? panelTabs : ['概览', '任务组', 'TODO', '工单', '版本', '验收', '消息', '决策', '汇报'];
+      const { state } = snapshot;
+      const goal = clean(snapshot.goal);
+      const labels = drillDown || width >= 109 ? tabs : ['概览', '任务组', 'TODO', '工单', '版本', '验收', '消息', '决策', '汇报'];
       if (width >= 75) {
-        header.push(labels.map((label, index) => style(index === tab ? 'strong accent underline' : 'muted', `${index + 1} ${label}`)).join('  '));
+        header.push(labels.map((label, index) => style(index === tab ? 'strong accent underline' : 'muted',
+          truncate(`${index + 1} ${label}`, Math.floor((width - (labels.length - 1) * 2) / labels.length)))).join('  '));
       } else {
-        header.push(style('muted', truncate(`← → 切页  /  ${tab + 1} / ${panelTabs.length}  /  数字键直达`, width)));
+        header.push(style('muted', truncate(`← → 切页  /  ${tab + 1} / ${tabs.length}  /  数字键直达`, width)));
       }
       header.push(style(state.tone, truncate(`${state.text}${goal ? `  |  ${goal}` : ''}`, width)));
     }
     const { split, left, right, extraHelp, liveFooter, viewport } = layout(width, height, filterMode);
-    const help = filterMode ? 'Esc 关闭  Enter 确定  Ctrl+U 清空' : split
+    const help = filterMode ? 'Esc 关闭  Enter 确定  Ctrl+U 清空' : drillDown
+      ? 'Esc 关闭  L 关联项  Backspace 返回  / 筛选'
+      : split
       ? 'Esc 关闭   / 筛选   ←→ / 1–9 切页   ↑↓ 选择/滚动   Tab / Enter 列表与详情'
       : 'Esc 关闭  / 筛选  1–9 切页';
     const footer = [style('muted', truncate(help, width))];
@@ -193,7 +253,7 @@ export function createTeamPanel(
     header.push(split ? section(listTitle, left, nav.focus === 'list' || filterMode) + divider + section(detailTitle, right, !!detailsVisible)
       : detailsVisible ? section(detailTitle, width, true) : section(listTitle, width, true));
 
-    const empty = nav.query ? '没有匹配项。按 / 编辑，Ctrl+U 清空。' : data(tab).empty;
+    const empty = nav.query ? '没有匹配项。按 / 编辑，Ctrl+U 清空。' : snapshot.data(tab).empty;
     for (let i = 0; i < viewport; i++) {
       const item = rows[nav.top + i];
       const isSelected = item !== undefined && item === selected;
@@ -242,13 +302,42 @@ export function createTeamPanel(
           } else if (text) appendFilter(nav, text);
           continue;
         }
-        if (/^[1-9]$/.test(id)) { tab = Number(id) - 1; continue; }
+        if (picker) {
+          if (id === 'backspace' || id === 'l') picker = undefined;
+          else if (id === 'up') picker.index = Math.max(0, picker.index - 1);
+          else if (id === 'down') picker.index = Math.min(picker.links.length - 1, picker.index + 1);
+          else if (id === 'home') picker.index = 0;
+          else if (id === 'end') picker.index = picker.links.length - 1;
+          else if (id === 'enter') {
+            const target = picker.links[picker.index];
+            trail.push({ tab, nav: { ...nav } });
+            tab = target.tab;
+            pages[tab] = { query: '', index: 0, selected: target.key, top: 0, detailTop: 0, focus: 'detail' };
+            listCache = undefined;
+            picker = undefined;
+          }
+          continue;
+        }
+        if (drillDown && id === 'backspace') {
+          const from = trail.pop();
+          if (from) { tab = from.tab; pages[tab] = from.nav; listCache = undefined; }
+          continue;
+        }
+        if (/^[1-9]$/.test(id) && Number(id) <= tabs.length) {
+          tab = Number(id) - 1; trail.length = 0; continue;
+        }
         if (id === 'left' || id === 'right') {
-          tab = (tab + (id === 'left' ? -1 : 1) + panelTabs.length) % panelTabs.length;
+          tab = (tab + (id === 'left' ? -1 : 1) + tabs.length) % tabs.length;
+          trail.length = 0;
           continue;
         }
         if (id === '/' || id === 'f') { filterMode = true; nav.focus = 'list'; continue; }
         const rows = list();
+        if (drillDown && id === 'l') {
+          const links = availableLinks();
+          if (links.length) picker = { links, index: 0 };
+          continue;
+        }
         if ((id === 'tab' || id === 'shift+tab' || id === 'enter') && rows.length) {
           nav.focus = nav.focus === 'list' ? 'detail' : 'list';
           continue;

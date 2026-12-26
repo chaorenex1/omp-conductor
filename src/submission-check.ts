@@ -10,13 +10,14 @@ export interface SubmissionCheckProof {
   outcome: 'passed';
 }
 
-type CheckTicket = Pick<Ticket, 'submissionCheck' | 'submissionCheckDigest'>;
+type CheckTicket = Pick<Ticket, 'submissionCheck' | 'submissionCheckDigest'> & Partial<Pick<Ticket, 'id' | 'active' | 'version'>>;
+type FailedCheck = { name: string; candidateTree: string; exitCode: number; tickets: { ticketId: string; attemptId: string; version: number }[] };
 const safeName = /^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$/;
 const checkTimeout = 20_000;
 
 export class SubmissionCheckError extends Error {
   readonly code = 'CHECK_FAILED';
-  constructor(message: string) { super(`CHECK_FAILED: ${message}`); }
+  constructor(message: string, readonly failure?: FailedCheck) { super(`CHECK_FAILED: ${message}`); }
 }
 
 export function submissionCheckDefinition(name: string) {
@@ -68,7 +69,11 @@ export async function runSubmissionChecks(tickets: readonly CheckTicket[], cwd: 
     }
     if (signal?.aborted) throw new SubmissionCheckError(`Submission check ${name} was cancelled.`);
     if (deadline.aborted) throw new SubmissionCheckError(`Submission check ${name} timed out.`);
-    if (exitCode !== 0) throw new SubmissionCheckError(`Submission check ${name} exited with status ${exitCode}.`);
+    if (exitCode !== 0) throw new SubmissionCheckError(`Submission check ${name} exited with status ${exitCode}.`, {
+      name, candidateTree, exitCode, tickets: tickets.flatMap(ticket => ticket.submissionCheck === name && ticket.id &&
+        ticket.active?.attemptId && ticket.version !== undefined ?
+        [{ ticketId: ticket.id, attemptId: ticket.active.attemptId, version: ticket.version }] : []),
+    });
     proofs.push({ name, candidateTree, outcome: 'passed' });
   }
   return proofs;

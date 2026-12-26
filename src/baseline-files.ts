@@ -168,7 +168,7 @@ function generatedExceptions(root: string, path: string, dir?: string) {
 }
 
 export function scanWorkingTree(root: string, tracked: GitEntry[], options: {
-  gitDir?: string; initial?: boolean; write?: WriteObject;
+  gitDir?: string; initial?: boolean; write?: WriteObject; identities?: Map<string, string>;
 } = {}): Scan {
   const entries: BaseEntry[] = [];
   const exclusions: Exclusion[] = [];
@@ -248,6 +248,7 @@ export function scanWorkingTree(root: string, tracked: GitEntry[], options: {
       if (info.isDirectory()) {
         next.push({ path, allowed });
         entries.push({ path, mode: directoryMode, size: 0, object: null });
+        options.identities?.set(path, identity(info));
         continue;
       }
       if (info.size > BigInt(maxFile)) {
@@ -264,6 +265,7 @@ export function scanWorkingTree(root: string, tracked: GitEntry[], options: {
       const mode = windows ? tracked?.mode ?? fileMode : (info.mode & 0o100n ? executableMode : fileMode);
       options.write?.(bytes, object);
       entries.push({ path, mode, size: bytes.length, object });
+      options.identities?.set(path, identity(info));
     }
     dirs = next;
   }

@@ -3,10 +3,11 @@ import { addAbortListener } from 'node:events';
 import type { Assignment, Board } from './model.ts';
 import { logicalGroup, planTicket, PlanError, requireActiveAttempt } from './plan.ts';
 import { relativeResource } from './store.ts';
-import type { WorkspaceStore } from './workspace-store.ts';
+import type { WorkspaceLease, WorkspaceStore } from './workspace-store.ts';
 
 const claimMs = 1_500;
 const pollMs = 25;
+const safePointMs = 300;
 
 type QueueState = 'waiting' | 'offered' | 'held' | 'released' | 'cancelled' | 'expired';
 interface QueueRow {
@@ -36,6 +37,9 @@ function initialize(db: Database) {
   );
   CREATE INDEX IF NOT EXISTS workspace_operation_queue_live
     ON workspace_operation_queue(goal_id, epoch, seq) WHERE state IN ('waiting', 'offered', 'held');
+  CREATE TABLE IF NOT EXISTS workspace_operation_wakes (
+    goal_id TEXT NOT NULL, group_id TEXT NOT NULL, version INTEGER NOT NULL, PRIMARY KEY(goal_id,group_id)
+  );
   CREATE TRIGGER IF NOT EXISTS workspace_operation_queue_pause AFTER UPDATE OF snapshot ON goals
   WHEN NEW.format = 2 BEGIN
     UPDATE workspace_operation_queue SET state = 'cancelled'
@@ -95,20 +99,25 @@ function advance(board: Board, db: Database, now: number) {
       setState.run('expired', row.seq);
       continue;
     }
-    const attempt = board.tickets.find(ticket => ticket.id === row.ticket_id)?.active;
-    if (!attempt || owner(attempt) !== row.owner) {
-      setState.run('cancelled', row.seq);
-      continue;
-    }
-    try {
-      requireWriter(board, attempt);
-    } catch (error) {
-      if (!(error instanceof PlanError)) throw error;
+    if (row.ticket_id) {
+      const attempt = board.tickets.find(ticket => ticket.id === row.ticket_id)?.active;
+      if (!attempt || owner(attempt) !== row.owner) {
+        setState.run('cancelled', row.seq);
+        continue;
+      }
+      try {
+        requireWriter(board, attempt);
+      } catch (error) {
+        if (!(error instanceof PlanError)) throw error;
+        setState.run('cancelled', row.seq);
+        continue;
+      }
+    } else if (!board.groups?.some(group => group.groupId === row.group_id && group.state !== 'discarded')) {
       setState.run('cancelled', row.seq);
       continue;
     }
     if (row.state === 'offered') reserved.push(scope);
-    else waiting.push({ seq: row.seq, scope, bypassed: row.bypassed });
+    else waiting.push({ seq: row.seq, scope, bypassed: row.ticket_id ? row.bypassed : 1 });
   }
 
   for (let i = 0; i < waiting.length; i++) {
@@ -193,6 +202,70 @@ export async function acquireOperation(store: WorkspaceStore, attempt: Assignmen
   throw new Error('The operation was cancelled or its workspace authorization is no longer current.');
 }
 
+export function branchWakeVersion(board: Board, db: Database, groupId: string): number {
+  initialize(db);
+  return db.query<{ version: number }, [string, string]>(
+    'SELECT version FROM workspace_operation_wakes WHERE goal_id=? AND group_id=?',
+  ).get(board.workspace!.goalId, groupId)?.version ?? 0;
+}
+
+function wakeBranch(board: Board, db: Database, groupId: string) {
+  db.run(`INSERT INTO workspace_operation_wakes VALUES (?,?,1)
+    ON CONFLICT(goal_id,group_id) DO UPDATE SET version=version+1`, [board.workspace!.goalId, groupId]);
+}
+
+/** Reserve a comparator's short turn in the same FIFO as normal write windows. */
+export async function acquireBranchSlot(store: WorkspaceStore, groupId: string, options: {
+  wait?: boolean; signal?: AbortSignal; lease?: WorkspaceLease; onWait?: () => Promise<void>;
+} = {}): Promise<((wake?: boolean) => void) | undefined> {
+  const { wait, signal, lease, onWait } = options;
+  signal?.throwIfAborted();
+  const token = crypto.randomUUID();
+  const deadline = wait ? AbortSignal.timeout(safePointMs) : undefined;
+  const stop = deadline && signal ? AbortSignal.any([deadline, signal]) : deadline ?? signal;
+  const request = store.mutate((board, db) => {
+    initialize(db);
+    logicalGroup(board, groupId);
+    const { goalId, runEpoch } = board.workspace!;
+    const { seq } = db.query<{ seq: number }, [string, number, string, string, string, string]>(`
+      INSERT INTO workspace_operation_queue(goal_id,epoch,attempt_id,call_id,ticket_id,group_id,owner,scope,state)
+      VALUES (?,?,'branch-safe-point',?,'',?,?,?,'waiting') RETURNING seq`
+    ).get(goalId, runEpoch, token, groupId, token, '{"paths":null,"resources":[]}')!;
+    const state = claim(board, db, seq);
+    if (state === 'waiting' && !wait) return { seq, state: claim(board, db, seq, true) };
+    return { seq, state };
+  }, lease);
+  const move = (cancel: boolean) => store.mutate((board, db) => claim(board, db, request.seq, cancel), lease);
+  while (request.state === 'waiting') {
+    if (stop?.aborted) {
+      request.state = move(true);
+      break;
+    }
+    if (onWait) try {
+      await runWaitHook(onWait, stop);
+    } catch (error) {
+      request.state = move(true);
+      if (!stop?.aborted) throw error;
+      break;
+    }
+    if (!stop?.aborted) await Bun.sleep(pollMs);
+    request.state = move(stop?.aborted === true);
+  }
+  if (request.state !== 'held') {
+    signal?.throwIfAborted();
+    return;
+  }
+  return (wake = true) => store.mutate((board, db) => {
+    const result = db.run(`UPDATE workspace_operation_queue SET state='released'
+      WHERE seq=? AND goal_id=? AND epoch=? AND owner=? AND state='held'`,
+    [request.seq, board.workspace!.goalId, board.workspace!.runEpoch, token]);
+    if (result.changes) {
+      if (wake) wakeBranch(board, db, groupId);
+      advance(board, db, Date.now());
+    }
+  }, lease);
+}
+
 /** Release in the caller's checkpoint transaction after the operation has drained. */
 export function releaseOperationTransaction(board: Board, db: Database, attempt: Assignment, callId: string): void {
   const workspace = board.workspace!;
@@ -205,6 +278,7 @@ export function releaseOperationTransaction(board: Board, db: Database, attempt:
   }
   if (row.state === 'released') return;
   db.run("UPDATE workspace_operation_queue SET state = 'released' WHERE seq = ?", [row.seq]);
+  wakeBranch(board, db, attempt.group!);
   advance(board, db, Date.now());
 }
 

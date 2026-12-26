@@ -1,0 +1,356 @@
+import { expect, test } from 'bun:test';
+import { Database } from 'bun:sqlite';
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { prepareBaseline, type Baseline } from '../src/baseline.ts';
+import { directoryMode, fileMode, objectWriter } from '../src/baseline-files.ts';
+import { git, inspectRepository } from '../src/baseline-git.ts';
+import type { FileDelta } from '../src/contribution-replay.ts';
+import { protectDisk } from '../src/protected-disk.ts';
+
+const windows = test.skipIf(process.platform !== 'win32' || process.arch !== 'x64');
+
+async function fixture(run: (baseline: Baseline) => Promise<void>) {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), 'conductor-ntfs-'));
+  try {
+    mkdirSync(join(root, 'parent'));
+    mkdirSync(join(root, 'empty'));
+    for (const path of ['a.txt', 'parent/b.txt', 'empty/.keep']) writeFileSync(join(root, path), 'before');
+    git(root, ['init', '--initial-branch=main']).check();
+    git(root, ['add', '.']).check();
+    git(root, ['-c', 'user.name=Conductor Test', '-c', 'user.email=author@example.com', 'commit', '-m', 'base']).check();
+    rmSync(join(root, 'empty/.keep'));
+    await run(prepareBaseline(root));
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}
+
+function delta(baseline: Baseline, path: string, content: string | null): FileDelta {
+  const before = baseline.entries.find(row => row.path === path) ?? null;
+  return { path, before, after: content === null ? null :
+    { path, object: objectWriter(baseline.root)(Buffer.from(content)), mode: fileMode, size: Buffer.byteLength(content) } };
+}
+
+function outside(root: string, body: string) {
+  const result = Bun.spawnSync([process.execPath, '-e', `
+    import { linkSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+    ${body}
+  `], { cwd: root });
+  expect(result.stderr.toString()).toBe('');
+  expect(result.exitCode).toBe(0);
+  return JSON.parse(result.stdout.toString());
+}
+
+windows('holds existing, created and delete-pending names through verification on the original NTFS volume', () => fixture(async baseline => {
+  const { root } = baseline;
+  const index = readFileSync(baseline.repository.indexPath);
+  const changes = [delta(baseline, '新/nested/c.txt', 'created'), delta(baseline, 'a.txt', 'replacement'), delta(baseline, 'parent/b.txt', null),
+    { path: '新', before: null, after: { path: '新', size: 0, mode: directoryMode, object: null } },
+    { path: '新/nested', before: null, after: { path: '新/nested', size: 0, mode: directoryMode, object: null } }];
+  using state = new Database(join(root, '.omp/conductor/test-settlement.sqlite'));
+  state.exec('CREATE TABLE publication (revision INTEGER PRIMARY KEY)');
+  const disk = await protectDisk(baseline, changes);
+  try {
+    expect(readFileSync(join(root, 'a.txt'), 'utf8')).toBe('before');
+    // NTFS permits independently shared alternate streams despite a DELETE
+    // lease over the unnamed stream. Quarantine must preserve this third value.
+    expect(outside(root, `writeFileSync('parent/b.txt:label', 'outside'); console.log('true');`)).toBeTrue();
+    for (const { index } of disk.items) await disk.apply(index);
+    disk.verify();
+    state.transaction(() => {
+      state.run('INSERT INTO publication VALUES (1)');
+      expect(outside(root, `
+      const actions = [
+        () => writeFileSync('a.txt', 'external'),
+        () => renameSync('a.txt', 'old.txt'),
+        () => linkSync('a.txt', 'aliased.txt'),
+        () => renameSync('parent', 'old-parent'),
+        () => writeFileSync('新/nested/c.txt', 'external'),
+        () => renameSync('新', 'replaced'),
+        () => writeFileSync('parent/b.txt', 'race', { flag: 'wx' }),
+        () => writeFileSync('parent/b.txt:label', 'race'),
+      ];
+      console.log(JSON.stringify(actions.map(action => { try { action(); return true; } catch { return false; } })));
+      `)).toEqual(Array(8).fill(false));
+    }).immediate();
+  } finally { await disk.close(); }
+  expect(state.query('SELECT revision FROM publication').get()).toEqual({ revision: 1 });
+  expect(readFileSync(join(root, 'a.txt'), 'utf8')).toBe('replacement');
+  expect(readFileSync(join(root, '新/nested/c.txt'), 'utf8')).toBe('created');
+  expect(() => readFileSync(join(root, 'parent/b.txt'))).toThrow(/ENOENT/);
+  const retired = disk.items.find(item => item.path === 'parent/b.txt')!.temporary!;
+  expect(readFileSync(join(root, retired), 'utf8')).toBe('before');
+  expect(readFileSync(join(root, `${retired}:label`), 'utf8')).toBe('outside');
+  expect(git(root, ['rev-parse', 'HEAD']).text()).toBe(baseline.head);
+  expect(readFileSync(baseline.repository.indexPath)).toEqual(index);
+}));
+
+windows('refuses same-byte object and parent substitution before any planned write', () => fixture(async baseline => {
+  const { root } = baseline;
+  const changes = [delta(baseline, 'a.txt', 'planned'), delta(baseline, 'parent/b.txt', 'planned')];
+  outside(root, `
+    renameSync('parent/b.txt', 'parent/old');
+    writeFileSync('parent/b.txt', 'before');
+    console.log('true');
+  `);
+  await expect(protectDisk(baseline, changes)).rejects.toThrow(/Original object identity changed/);
+  outside(root, `
+    rmSync('parent/b.txt');
+    renameSync('parent/old', 'parent/b.txt');
+    renameSync('parent', 'old-parent');
+    mkdirSync('parent');
+    writeFileSync('parent/b.txt', 'before');
+    console.log('true');
+  `);
+  await expect(protectDisk(baseline, changes)).rejects.toThrow(/Original parent identity changed/);
+  expect(readFileSync(join(root, 'a.txt'), 'utf8')).toBe('before');
+  expect(readFileSync(join(root, 'parent/b.txt'), 'utf8')).toBe('before');
+}));
+
+windows('a competing create is never clobbered and stops every later operation', () => fixture(async baseline => {
+  const { root } = baseline;
+  const disk = await protectDisk(baseline, [delta(baseline, 'a.txt', 'installed'), delta(baseline, 'new.txt', 'planned'),
+    delta(baseline, 'parent/b.txt', 'untouched')]);
+  try {
+    const receipt = await disk.apply(0);
+    expect(receipt.afterIdentity).toBe(baseline.diskIdentities!['a.txt']);
+    outside(root, `writeFileSync('new.txt', 'third value', { flag: 'wx' }); console.log('true');`);
+    await expect(disk.apply(1)).rejects.toThrow(/Exclusive NTFS create/);
+    await expect(disk.apply(2)).rejects.toThrow(/no longer active/);
+    expect(() => disk.verify()).toThrow(/no longer active/);
+  } finally { await disk.close(); }
+  expect(readFileSync(join(root, 'a.txt'), 'utf8')).toBe('installed');
+  expect(readFileSync(join(root, 'new.txt'), 'utf8')).toBe('third value');
+  expect(readFileSync(join(root, 'parent/b.txt'), 'utf8')).toBe('before');
+}));
+
+windows('requires durable physical identities for objects created by earlier batches', () => fixture(async baseline => {
+  const created = delta(baseline, 'new.txt', 'one');
+  const first = await protectDisk(baseline, [created]);
+  let identity: string | null;
+  try { identity = (await first.apply(0)).afterIdentity; first.verify(); }
+  finally { await first.close(); }
+  const newer = { ...delta(baseline, 'new.txt', 'two'), before: created.after };
+  await expect(protectDisk(baseline, [newer])).rejects.toThrow(/Missing trusted original object identity/);
+  const next = await protectDisk(baseline, [newer], { identities: { 'new.txt': identity } });
+  try { await next.apply(0); next.verify(); }
+  finally { await next.close(); }
+  expect(readFileSync(join(baseline.root, 'new.txt'), 'utf8')).toBe('two');
+  expect(outside(baseline.root, `
+    renameSync('new.txt', 'old');
+    writeFileSync('new.txt', 'two');
+    console.log('true');
+  `)).toBeTrue();
+  await expect(protectDisk(baseline, [{ ...newer, before: newer.after }], { identities: { 'new.txt': identity } }))
+    .rejects.toThrow(/Original object identity changed/);
+}));
+
+windows('denies the whole batch when a later destination directory disallows creating files', () => fixture(async baseline => {
+  const parent = join(baseline.root, 'parent');
+  // Deny Everyone FILE_ADD_FILE, not directory listing or READ_CONTROL.
+  const deny = Bun.spawnSync(['icacls', parent, '/deny', '*S-1-1-0:(WD)']);
+  expect(deny.exitCode).toBe(0);
+  try {
+    await expect(protectDisk(baseline, [delta(baseline, 'a.txt', 'planned'), delta(baseline, 'parent/denied.txt', 'planned')]))
+      .rejects.toMatchObject({ code: 'UNSUPPORTED', message: expect.stringContaining('Insufficient original directory permissions') });
+    expect(readFileSync(join(baseline.root, 'a.txt'), 'utf8')).toBe('before');
+    expect(() => readFileSync(join(parent, 'denied.txt'))).toThrow(/ENOENT/);
+  } finally {
+    expect(Bun.spawnSync(['icacls', parent, '/remove:d', '*S-1-1-0']).exitCode).toBe(0);
+  }
+}));
+
+windows('creation-time edits after verification do not invalidate original file, parent, or Git identities', () => fixture(async baseline => {
+  const first = delta(baseline, 'a.txt', 'written');
+  const disk = await protectDisk(baseline, [first]);
+  const paths = ['a.txt', 'parent', '.', '.git'].map(path => join(baseline.root, path));
+  const birth = paths.map(path => lstatSync(path, { bigint: true }).birthtimeNs);
+  let afterIdentity: string | null;
+  try {
+    afterIdentity = (await disk.apply(0)).afterIdentity;
+    disk.verify();
+    expect(outside(baseline.root, `
+      import { dlopen } from 'bun:ffi';
+      const { symbols: api } = dlopen('kernel32.dll', {
+        CreateFileW: { args: ['ptr', 'u32', 'u32', 'ptr', 'u32', 'u32', 'ptr'], returns: 'u64' },
+        SetFileTime: { args: ['u64', 'ptr', 'ptr', 'ptr'], returns: 'i32' },
+        CloseHandle: { args: ['u64'], returns: 'i32' },
+      });
+      const time = Buffer.alloc(8);
+      time.writeBigUInt64LE(125000000000000000n);
+      const changed = ${JSON.stringify(paths)}.map(path => {
+        const file = api.CreateFileW(Buffer.from(path + '\\0', 'utf16le'), 0x100, 7, null, 3, 0x02000000, null);
+        if (file === 0xffffffffffffffffn) throw new Error('Cannot acquire attribute-only handle');
+        try { return Boolean(api.SetFileTime(file, time, null, null)); }
+        finally { api.CloseHandle(file); }
+      });
+      console.log(JSON.stringify(changed));
+    `)).toEqual(paths.map(() => true));
+    expect(paths.map(path => lstatSync(path, { bigint: true }).birthtimeNs)).not.toEqual(birth);
+    disk.verify();
+  } finally { await disk.close(); }
+  const repo = inspectRepository(baseline.root);
+  expect(repo.rootIdentity).toBe(baseline.rootIdentity);
+  expect(repo.repository).toEqual(baseline.repository);
+  const second = await protectDisk(baseline, [
+    { ...delta(baseline, 'a.txt', 'next'), before: first.after }, delta(baseline, 'parent/b.txt', 'next'),
+  ], { identities: { 'a.txt': afterIdentity } });
+  try {
+    for (const { index } of second.items) await second.apply(index);
+    second.verify();
+  } finally { await second.close(); }
+  expect(readFileSync(join(baseline.root, 'a.txt'), 'utf8')).toBe('next');
+  expect(readFileSync(join(baseline.root, 'parent/b.txt'), 'utf8')).toBe('next');
+}));
+
+windows('an inherit-only deny on a new nested directory blocks the whole batch before any writes', () => fixture(async baseline => {
+  const parent = join(baseline.root, 'parent');
+  // Current parent allows subdirectory creation. Its descendant directories
+  // inherit an effective deny of FILE_ADD_FILE.
+  expect(Bun.spawnSync(['icacls', parent, '/deny', '*S-1-1-0:(CI)(IO)(WD)']).exitCode).toBe(0);
+  try {
+    const changes = [delta(baseline, 'a.txt', 'planned'), delta(baseline, 'parent/new/nested/denied.txt', 'planned')];
+    for (const path of ['parent/new', 'parent/new/nested']) {
+      changes.push({ path, before: null, after: { path, size: 0, mode: directoryMode, object: null } });
+    }
+    await expect(protectDisk(baseline, changes)).rejects.toMatchObject({
+      code: 'UNSUPPORTED', message: 'Insufficient original directory permissions: parent/new/nested',
+    });
+    expect(readFileSync(join(baseline.root, 'a.txt'), 'utf8')).toBe('before');
+    expect(() => lstatSync(join(parent, 'new'))).toThrow(/ENOENT/);
+    // Exercise NTFS's actual inherited policy as a separate physical control.
+    const native = join(parent, 'native-control/nested');
+    mkdirSync(native, { recursive: true });
+    expect(() => writeFileSync(join(native, 'denied.txt'), 'native control')).toThrow(/EACCES|EPERM/);
+  } finally { expect(Bun.spawnSync(['icacls', parent, '/remove:d', '*S-1-1-0']).exitCode).toBe(0); }
+}));
+
+windows('refuses unsupported directory operations before touching other files', () => fixture(async baseline => {
+  const a = delta(baseline, 'a.txt', 'planned');
+  const dir = delta(baseline, 'parent', null);
+  const move = [a, { ...dir, before: { ...dir.before!, fileId: '7' } },
+    { path: 'moved', before: null, after: { ...dir.before!, path: 'moved', fileId: '7' } }];
+  await expect(protectDisk(baseline, move)).rejects.toThrow(/Unsupported original worktree move/);
+  await expect(protectDisk(baseline, [a, delta(baseline, 'empty', null)])).rejects.toThrow(/Unsupported original directory deletion/);
+  expect(readFileSync(join(baseline.root, 'a.txt'), 'utf8')).toBe('before');
+  expect(readFileSync(join(baseline.root, 'parent/b.txt'), 'utf8')).toBe('before');
+}));
+
+windows('regular-file move keeps its physical identity and protects both names through settlement', () => fixture(async baseline => {
+  const { root } = baseline;
+  const before = { ...delta(baseline, 'parent/b.txt', null).before!, fileId: '17' };
+  const after = { ...delta(baseline, 'destination.txt', 'moved with new content').after!, fileId: '17' };
+  const disk = await protectDisk(baseline, [{ path: after.path, before: null, after }, { path: before.path, before, after: null }]);
+  try {
+    expect((await disk.apply(0)).path).toBe(before.path);
+    const moved = await disk.apply(1);
+    expect(moved.afterIdentity).toBe(baseline.diskIdentities!['parent/b.txt']);
+    disk.verify();
+    expect(outside(root, `
+      const actions = [
+        () => writeFileSync('parent/b.txt', 'external', {flag:'wx'}),
+        () => writeFileSync('destination.txt', 'external'),
+        () => renameSync('destination.txt', 'other.txt'),
+      ];
+      console.log(JSON.stringify(actions.map(action => { try { action(); return true; } catch { return false; } })));
+    `)).toEqual([false, false, false]);
+  } finally { await disk.close(); }
+  expect(readFileSync(join(root, after.path), 'utf8')).toBe('moved with new content');
+  expect(() => readFileSync(join(root, before.path))).toThrow(/ENOENT/);
+}));
+
+windows('competing destination aborts a move without clobbering the target or losing the source', () => fixture(async baseline => {
+  const { root } = baseline;
+  const before = { ...delta(baseline, 'parent/b.txt', null).before!, fileId: '17' };
+  const after = { ...before, path: 'destination.txt' };
+  const disk = await protectDisk(baseline, [{ path: before.path, before, after: null }, { path: after.path, before: null, after }]);
+  try {
+    await disk.apply(0);
+    outside(root, `writeFileSync('destination.txt', 'third', { flag: 'wx' }); console.log('true');`);
+    await expect(disk.apply(1)).rejects.toThrow(/Rename protected original/);
+    expect(() => disk.verify()).toThrow(/no longer active/);
+  } finally { await disk.close(); }
+  expect(readFileSync(join(root, after.path), 'utf8')).toBe('third');
+  expect(readFileSync(join(root, disk.items[0].temporary!), 'utf8')).toBe('before');
+}));
+
+windows('serializes disjoint goals with different project roots on the same real worktree', () => fixture(async baseline => {
+  const nested = prepareBaseline(join(baseline.root, 'parent'));
+  const first = delta(baseline, 'a.txt', '');
+  const other = delta(nested, 'b.txt', 'second');
+  const disk = await protectDisk(baseline, [first]);
+  try {
+    await expect(protectDisk(nested, [other])).rejects.toMatchObject({ code: 'BUSY' });
+    // A separate process and a nested goal must still contend on a single real worktree.
+    const modulePath = new URL('../src/protected-disk.ts', import.meta.url).href;
+    expect(outside(baseline.root, `
+      import { protectDisk } from ${JSON.stringify(modulePath)};
+      try {
+        const disk = await protectDisk(${JSON.stringify(nested)}, [${JSON.stringify(other)}]);
+        await disk.close();
+        console.log('null');
+      } catch (error) { console.log(JSON.stringify(error.message)); }
+    `)).toMatch(/Original worktree is busy/);
+    await disk.apply(0);
+    disk.verify();
+  } finally { await disk.close(); }
+  expect(readFileSync(join(baseline.root, 'a.txt'), 'utf8')).toBe('');
+  const next = await protectDisk(nested, [other]);
+  try { await next.apply(0); next.verify(); }
+  finally { await next.close(); }
+  expect(readFileSync(join(nested.root, 'b.txt'), 'utf8')).toBe('second');
+}));
+
+async function withMapping(path: string, writable: boolean, run: () => Promise<void>) {
+  const child = Bun.spawn([process.execPath, '-e', `
+    import { dlopen } from 'bun:ffi';
+    const { symbols: api } = dlopen('kernel32.dll', {
+      CreateFileW: { args: ['ptr', 'u32', 'u32', 'ptr', 'u32', 'u32', 'ptr'], returns: 'u64' },
+      CreateFileMappingW: { args: ['u64', 'ptr', 'u32', 'u32', 'u32', 'ptr'], returns: 'u64' },
+      MapViewOfFile: { args: ['u64', 'u32', 'u32', 'u32', 'u64'], returns: 'ptr' },
+      CloseHandle: { args: ['u64'], returns: 'i32' },
+    });
+    const file = api.CreateFileW(Buffer.from(${JSON.stringify(`${path}\0`)}, 'utf16le'), ${writable ? 0xc0000000 : 0x80000000}, 7, null, 3, 0, null);
+    if (file === 0xffffffffffffffffn) throw new Error('Could not open race target');
+    const mapping = api.CreateFileMappingW(file, null, ${writable ? 4 : 2}, 0, 0, null);
+    if (!mapping || !api.MapViewOfFile(mapping, ${writable ? 2 : 4}, 0, 0, 0n)) throw new Error('Could not create race mapping');
+    api.CloseHandle(file);
+    api.CloseHandle(mapping);
+    console.log('ready');
+    await Bun.stdin.stream().getReader().read();
+  `], { stdin: 'pipe', stdout: 'pipe', stderr: 'inherit' });
+  try {
+    const reader = child.stdout.getReader();
+    try { expect(Buffer.from((await reader.read()).value ?? []).toString().trim()).toBe('ready'); }
+    finally { reader.releaseLock(); }
+    await run();
+  } finally {
+    child.stdin.end();
+    await child.exited;
+  }
+}
+
+windows('an outstanding external writable mapping blocks acquisition even after its file handle closes', () => fixture(async baseline => {
+  await withMapping(join(baseline.root, 'parent/b.txt'), true, async () => {
+    await expect(protectDisk(baseline, [delta(baseline, 'a.txt', 'planned'), delta(baseline, 'parent/b.txt', 'planned')]))
+      .rejects.toThrow(/Open protected NTFS object .*0xc0000043/);
+    expect(readFileSync(join(baseline.root, 'a.txt'), 'utf8')).toBe('before');
+  });
+}));
+
+windows('a read-only mapping blocks shrink without modifying the prefix and permits equal-size writes', () => fixture(async baseline => {
+  const path = join(baseline.root, 'parent/b.txt');
+  await withMapping(path, false, async () => {
+    const shrinking = await protectDisk(baseline, [delta(baseline, 'parent/b.txt', 'cut')]);
+    try {
+      await expect(shrinking.apply(0)).rejects.toMatchObject({
+        code: 'PROTECTION_LOST', message: expect.stringContaining('Truncate protected file'),
+      });
+    } finally { await shrinking.close(); }
+    expect(readFileSync(path, 'utf8')).toBe('before');
+    const equal = await protectDisk(baseline, [delta(baseline, 'parent/b.txt', 'edited')]);
+    try { await equal.apply(0); equal.verify(); }
+    finally { await equal.close(); }
+    expect(readFileSync(path, 'utf8')).toBe('edited');
+  });
+}));

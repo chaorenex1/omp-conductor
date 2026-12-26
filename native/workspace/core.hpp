@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace workspace {
@@ -16,6 +17,7 @@ inline constexpr uint32_t directoryMode = 0040000;
 inline constexpr uint32_t fileMode = 0100644;
 inline constexpr uint32_t executableMode = 0100755;
 inline constexpr size_t blockSize = 4096;
+inline constexpr size_t identityBits = 48;
 
 enum class Code {
     notFound, exists, notDirectory, isDirectory, notEmpty, invalidPath, accessDenied,
@@ -118,6 +120,8 @@ public:
     ~Engine();
     std::shared_ptr<View> openView(std::string_view groupId, uint64_t generation,
                                    std::string_view restore = {}, bool discardUnconfirmed = false);
+    std::pair<std::shared_ptr<View>, Checkpoint> switchView(std::string_view groupId, uint64_t generation,
+        uint64_t expectedSeq, const std::vector<Entry>& changes);
     std::shared_ptr<View> openSnapshot(std::string_view id, const std::vector<Entry>& changes);
 private:
     std::shared_ptr<detail::Repo> repo_;

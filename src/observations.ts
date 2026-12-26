@@ -10,7 +10,9 @@ import type { GrepToolDetails } from '@oh-my-pi/pi-coding-agent/tools/details/gr
 import { directoryMode, objectWriter } from './baseline-files.ts';
 import { checkPath, isControl } from './baseline-git.ts';
 import { fragmentHistory, getCall, ledger, unfinished, type LedgerTransaction } from './checkpoints.ts';
-import { contributionObjects } from './contribution-replay.ts';
+import { recordCollaborationReads } from './collaboration.ts';
+import { contributionObjects, describeDelta, type FileDelta, type Fragment, type Span, type Tree } from './contribution-replay.ts';
+import { mergeTrees, type MergeConflict, type MergeContributor } from './merge.ts';
 import type { Assignment } from './model.ts';
 import { requireActiveAttempt } from './plan.ts';
 import { WorkspaceError, type Workspace, type WorkspaceFileObservation } from './workspace.ts';
@@ -20,13 +22,14 @@ const maxProofBytes = 2 * 1024 * 1024;
 const inspectBatch = 256;
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 type File = WorkspaceFileObservation;
+type ObservationWorkspace = Pick<Workspace, 'status' | 'inspect'>;
 type Scope = { goal: string; attempt: string; group: string; epoch: number; generation: number; root: string; cwd: string };
 type ScopeValues = [goal: string, group: string, epoch: number, generation: number, root: string, attempt: string];
 type Binding = Pick<File, 'fileId' | 'basename'>;
 type ViewStamp = { instance: string; seq: number; writers: number };
 type Range = [startLine: number, endLine: number]; // inclusive, as returned by OMP
 
-type Evidence = { path: string; parents: Binding[]; call: string } & (
+type Evidence = { path: string; parents: Binding[]; call: string; head?: string } & (
   { file: File; strength: 'full' | 'range' | 'search'; ranges: Range[]; object?: string } |
   { file: null; strength: 'missing' }
 );
@@ -37,13 +40,15 @@ export type ReadObservation = {
   name: string;
   before: ViewStamp;
   opaqueWriter: boolean;
+  head?: string;
   paths: string[];
   files: Map<string, File | null>;
   selected: boolean;
 };
 
 class ObservationError extends Error {
-  constructor(readonly code: string, message: string, readonly evidence?: { observed?: Evidence; current: File | null }) {
+  constructor(readonly code: string, message: string,
+    readonly evidence?: { observed?: Evidence; current: File | null; conflicts?: MergeConflict[] }) {
     super(`${code}: ${message}`);
   }
 }
@@ -111,7 +116,7 @@ function metadataPaths(paths: readonly string[]) {
   return [...all];
 }
 
-async function metadata(workspace: Workspace, scope: Scope, paths: readonly string[]) {
+async function metadata(workspace: ObservationWorkspace, scope: Scope, paths: readonly string[]) {
   const result = new Map<string, File | null>();
   for (let i = 0; i < paths.length; i += inspectBatch) {
     const batch = paths.slice(i, i + inspectBatch);
@@ -121,7 +126,7 @@ async function metadata(workspace: Workspace, scope: Scope, paths: readonly stri
   return result;
 }
 
-async function stamp(workspace: Workspace, scope: Scope): Promise<ViewStamp> {
+async function stamp(workspace: ObservationWorkspace, scope: Scope): Promise<ViewStamp> {
   const status = await workspace.status();
   const live = status.views[scope.group];
   if (status.backend !== 'winfsp' || status.epoch !== scope.epoch || !live || live.generation !== scope.generation ||
@@ -142,15 +147,17 @@ function requireReadWindow(observation: ReadObservation, active: boolean) {
   }
 }
 
-export async function beginReadObservation(store: WorkspaceStore, workspace: Workspace, attempt: Assignment,
+export async function beginReadObservation(store: WorkspaceStore, workspace: ObservationWorkspace, attempt: Assignment,
   call: string, name: string, input: Record<string, unknown>, paths: string[] | null): Promise<ReadObservation> {
   const scope = scoped(store, attempt);
-  const active = ledger(store, scope.group, opaqueWriter);
+  const { active, head } = ledger(store, scope.group, tx => ({
+    active: opaqueWriter(tx), head: tx.board.workspace?.phase === 'P1' ? tx.group.head : undefined,
+  }));
   const before = await stamp(workspace, scope);
   const requested = metadataPaths(paths ?? []);
   const files = active || before.writers ? new Map<string, File | null>() : await metadata(workspace, scope, requested);
   const selected = paths?.length === 1 && typeof input.path === 'string' && ![undefined, 'raw'].includes(splitPathAndSel(input.path).sel);
-  return { scope, before, opaqueWriter: active, call, name, paths: paths ?? [], files, selected };
+  return { scope, before, opaqueWriter: active, head, call, name, paths: paths ?? [], files, selected };
 }
 
 function stable(before: ViewStamp, after: ViewStamp) {
@@ -311,7 +318,7 @@ function searchPaths(name: string, details: GrepToolDetails | undefined, cwd: st
   return [...new Set([...files].flatMap(path => pathIn(cwd, path) ?? []))];
 }
 
-export async function recordReadObservation(store: WorkspaceStore, workspace: Workspace, attempt: Assignment,
+export async function recordReadObservation(store: WorkspaceStore, workspace: ObservationWorkspace, attempt: Assignment,
   observation: ReadObservation, result?: AgentToolResult): Promise<void> {
   const scope = scoped(store, attempt);
   if (JSON.stringify(values(observation.scope)) !== JSON.stringify(values(scope)) || observation.scope.cwd !== scope.cwd) {
@@ -350,6 +357,9 @@ export async function recordReadObservation(store: WorkspaceStore, workspace: Wo
   ledger(store, scope.group, tx => {
     requireActiveAttempt(tx.board, attempt, attempt.sid ?? '');
     requireReadWindow(observation, opaqueWriter(tx));
+    if (observation.head !== undefined && tx.group.head !== observation.head) {
+      throw new ObservationError('UNSTABLE_READ', 'The branch base changed during the read.');
+    }
     schema(tx.db);
     const insert = tx.db.query('INSERT INTO workspace_read_observations VALUES (?,?,?,?,?,?,?,?,?,?)');
     const byPath = new Map<string, Evidence>();
@@ -358,7 +368,12 @@ export async function recordReadObservation(store: WorkspaceStore, workspace: Wo
       if (!previous || (row.strength === 'full' && previous.strength !== 'full')) byPath.set(key(row.path), row);
       else if (previous.strength === 'range' && row.strength === 'range') previous.ranges.push(...row.ranges);
     }
-    for (const [path, row] of byPath) insert.run(...values(scope), observation.call, path, observation.before.seq, JSON.stringify(row));
+    for (const [path, row] of byPath) {
+      if (row.strength === 'full' && observation.head !== undefined) row.head = observation.head;
+      insert.run(...values(scope), observation.call, path, observation.before.seq, JSON.stringify(row));
+    }
+    if (tx.board.workspace?.phase === 'P1') recordCollaborationReads(tx.board, tx.db, attempt,
+      [...byPath.values()].map(row => ({ path: row.path, fileId: row.file?.fileId })));
   });
 }
 
@@ -397,11 +412,13 @@ function latest(store: WorkspaceStore, scope: Scope, attempt: Assignment, paths:
   });
 }
 
-function fail(code: string, path: string, current: File | null, observed?: Evidence): never {
+function fail(code: string, path: string, current: File | null, observed?: Evidence, conflicts?: MergeConflict[]): never {
   const seen = observed?.file ? `${observed.file.fileId}@${observed.file.revision} (${observed.strength}, read ${observed.call})`
     : observed ? `missing (read ${observed.call})` : 'none';
   const live = current ? `${current.fileId}@${current.revision}` : 'missing';
-  throw new ObservationError(code, `Write blocked for ${path}: observed ${seen}; current ${live}. Read the current file and retry.`, { observed, current });
+  const detail = conflicts?.length ? ` ${conflicts[0]!.reason}` : '';
+  throw new ObservationError(code, `Write blocked for ${path}: observed ${seen}; current ${live}.${detail} Read the current file and retry.`,
+    { observed, current, ...(conflicts?.length ? { conflicts } : {}) });
 }
 
 type Anchor = { find: string; replace: string; wholeLines: boolean };
@@ -442,36 +459,117 @@ function textForAnchors(bytes: Buffer) {
   return { text: value.replace(/\r\n/g, '\n'), crlf: true };
 }
 
-async function provesEdit(scope: Scope, root: string, path: string, current: File, seen: PresentEvidence,
-  input: Record<string, unknown>, mode?: EditMode) {
+function staleHistory(tx: LedgerTransaction, seen: PresentEvidence, current: File): Fragment[] {
+  const sameFile = (file: FileDelta) => file.after?.fileId === current.fileId;
+  const afterRead = (fragment: Fragment) => {
+    if (!fragment.files.some(file => sameFile(file) && file.after?.revision !== undefined &&
+      BigInt(file.after.revision) > BigInt(seen.file.revision) && BigInt(file.after.revision) <= BigInt(current.revision))) return false;
+    if (!seen.head || !fragment.attemptId) return true;
+    const call = getCall(tx, fragment.attemptId, fragment.callId);
+    // Provider sequence numbers can restart on a new mount.
+    return call?.attempt.runEpoch === tx.epoch && call.attempt.generation === tx.group.mountGeneration;
+  };
+  let head = seen.head;
+  const published: Fragment[] = [];
+  // Foreign file revisions are provider-local. Only use batches proved to be
+  // between the observed and the currently installed branch bases.
+  if (head && head !== tx.group.head) for (const batch of tx.board.publications ?? []) {
+    if (batch.previousRev !== head) continue;
+    for (const fragment of batch.fragments) {
+      if (batch.sourceGroup === tx.key.groupId ? afterRead(fragment) : fragment.files.some(sameFile)) published.push(fragment);
+    }
+    head = batch.publishedRev;
+    if (head === tx.group.head) break;
+  }
+  const pending = fragmentHistory(tx).filter(afterRead);
+  return published.length && head === tx.group.head ? [...published, ...pending] : pending;
+}
+
+function compareStale(store: WorkspaceStore, scope: Scope, root: string, path: string, current: File, seen: PresentEvidence,
+  metadata: Map<string, File | null>, currentBytes: Buffer, proposal: Buffer, requested: Span) {
+  if (!seen.object) return;
+  const objects = contributionObjects(root);
+  const entry = { ...seen.file, path, object: seen.object };
+  const base: Tree = new Map();
+  for (let p = parent(path); p; p = parent(p)) {
+    const binding = metadata.get(p);
+    if (!binding || binding.mode !== directoryMode) return;
+    base.set(p, { ...binding, path: p, object: null });
+  }
+  base.set(path, entry);
+  const proposed = { ...entry, size: proposal.length, object: objects.write(proposal) };
+  const live = { ...current, path, object: objects.write(currentBytes) };
+  const ours: Tree = new Map(base).set(path, proposed);
+  const theirs: Tree = new Map(base).set(path, live);
+  const history = ledger(store, scope.group, tx => staleHistory(tx, seen, current));
+  const comparison = mergeTrees(base, ours, theirs, objects, { theirs: history, oursSpans: new Map([[path, [requested]]]) });
+  return { comparison, objects, entry, proposed, live, history };
+}
+
+async function overwriteConflicts(store: WorkspaceStore, scope: Scope, root: string, path: string, current: File,
+  seen: PresentEvidence, metadata: Map<string, File | null>, content: string): Promise<MergeConflict[] | undefined> {
+  if (!seen.object || Math.max(seen.file.size, current.size, Buffer.byteLength(content)) > maxProofBytes) return;
+  const currentBytes = await bytesAt(join(scope.cwd, path), current.size);
+  const proposal = Buffer.from(content);
+  if (proposal.equals(currentBytes)) return;
+  const requested = { start: 0, end: seen.file.size, outputStart: 0, outputEnd: proposal.length };
+  const proof = compareStale(store, scope, root, path, current, seen, metadata, currentBytes, proposal, requested);
+  if (!proof || proof.entry.object === proof.live.object) return;
+  if (proof.comparison.conflicts.length) return proof.comparison.conflicts;
+  // A whole-file replacement also discards concurrent changes when its bytes
+  // equal the old read, which is a no-op only in a three-way patch merge.
+  const change = describeDelta({ path, before: proof.entry, after: proof.live }, proof.objects);
+  const contributors: MergeContributor[] = proof.history.map(fragment => ({
+    id: fragment.id, changeId: fragment.id, attemptId: fragment.attemptId, ticketId: fragment.ticketId, member: fragment.member,
+    specRev: fragment.specRev, revision: fragment.revision, seq: fragment.seq, callId: fragment.callId, side: 'theirs',
+    paths: fragment.files.filter(file => file.after?.fileId === current.fileId).map(file => file.path),
+  }));
+  return [{ kind: 'overlap', path, paths: [path], fileId: current.fileId,
+    reason: 'Replacing the whole file would discard edits made since it was read.',
+    base: proof.entry, ours: proof.proposed, theirs: proof.live, contributors, spans: change.spans,
+    coordinates: change.spans?.map(theirs => ({ theirs })) }];
+}
+
+async function provesEdit(store: WorkspaceStore, scope: Scope, root: string, path: string, current: File,
+  seen: PresentEvidence, metadata: Map<string, File | null>, input: Record<string, unknown>, mode?: EditMode): Promise<boolean | MergeConflict[]> {
   const anchor = explicitAnchor(input, mode);
   if (!anchor || !mode || current.size > maxProofBytes || /[\r\u0000]/.test(anchor.find + anchor.replace)) return false;
   const fullPath = join(scope.cwd, path);
-  const source = textForAnchors(await bytesAt(fullPath, current.size));
+  const currentBytes = await bytesAt(fullPath, current.size);
+  const source = textForAnchors(currentBytes);
   if (!source) return false;
   const live = source.text;
   const start = uniqueAnchor(live, anchor);
-  if (start < 0) return false;
-  const end = start + anchor.find.length;
+  const originalEol = (value: string) => source.crlf ? value.replace(/\n/g, '\r\n') : value;
+  let expected: string;
   if (current.revision !== seen.file.revision) {
     if (seen.strength !== 'full' || !seen.object) return false;
-    const entry = { ...seen.file, path: seen.path, object: seen.object };
-    const before = textForAnchors(contributionObjects(root).read(entry));
-    if (!before || before.crlf !== source.crlf || before.text === live) return false;
-    const old = before.text;
-    const oldStart = uniqueAnchor(old, anchor);
-    if (oldStart < 0 || (old.slice(0, oldStart) !== live.slice(0, start) && old.slice(oldStart + anchor.find.length) !== live.slice(end))) return false;
-  } else if (seen.strength === 'range') {
+    const objects = contributionObjects(root);
+    const entry = { ...seen.file, path, object: seen.object };
+    const before = textForAnchors(objects.read(entry));
+    if (!before || before.crlf !== source.crlf) return false;
+    const oldStart = uniqueAnchor(before.text, anchor);
+    if (oldStart < 0) return false;
+    const oldEnd = oldStart + anchor.find.length;
+    const proposal = Buffer.from(originalEol(before.text.slice(0, oldStart) + anchor.replace + before.text.slice(oldEnd)));
+    const byteStart = Buffer.byteLength(originalEol(before.text.slice(0, oldStart)));
+    const proof = compareStale(store, scope, root, path, current, seen, metadata, currentBytes, proposal, {
+      start: byteStart, end: byteStart + Buffer.byteLength(originalEol(anchor.find)), outputStart: byteStart,
+      outputEnd: byteStart + Buffer.byteLength(originalEol(anchor.replace)),
+    });
+    if (!proof) return false;
+    if (proof.comparison.conflicts.length) return proof.comparison.conflicts;
+    if (start < 0) return false;
+    expected = objects.read(proof.comparison.tree.get(path)!).toString('utf8');
+  } else if (seen.strength === 'range' && start >= 0) {
     const first = live.slice(0, start).split('\n').length;
     const last = first + anchor.find.replace(/\n$/, '').split('\n').length - 1;
     if (!seen.ranges.some(([low, high]) => low <= first && high >= last)) return false;
+    expected = originalEol(live.slice(0, start) + anchor.replace + live.slice(start + anchor.find.length));
   } else return false;
 
-  // A literal match is not enough when the native edit language can also
-  // normalize, fuzzy-match or change structure. Stage the actual engine and
-  // accept only the exact single in-place result; this writer never saves.
-  const update = live.slice(0, start) + anchor.replace + live.slice(end);
-  const expected = source.crlf ? update.replace(/\n/g, '\r\n') : update;
+  // Match the original request's native dry run to the canonical result. This
+  // does not change arguments or approval, and the staging writer never saves.
   const edits = new EditStore();
   const session = new EditSession(edits, { cwd: scope.cwd, mode, allowFuzzy: false, fuzzyThreshold: 1,
     enforceSeenLines: false, maxColumns: 0, blockAutoGenerated: false, planActive: false, urlSchemes: [],
@@ -530,7 +628,7 @@ function confirmedDeletions(store: WorkspaceStore, scope: Scope, paths: string[]
   });
 }
 
-export async function assertWriteObservation(store: WorkspaceStore, workspace: Workspace, attempt: Assignment,
+export async function assertWriteObservation(store: WorkspaceStore, workspace: ObservationWorkspace, attempt: Assignment,
   name: string, input: Record<string, unknown>, paths: string[] | null, mode?: EditMode): Promise<void> {
   const scope = scoped(store, attempt);
   const observed = latest(store, scope, attempt, paths);
@@ -541,7 +639,8 @@ export async function assertWriteObservation(store: WorkspaceStore, workspace: W
   const live = await metadata(workspace, scope, wanted);
   const deleted = targets.filter(path => !live.get(path) && observed.get(key(path))?.file);
   const confirmed = deleted.length ? confirmedDeletions(store, scope, deleted) : undefined;
-  const root = store.view().workspace!.root;
+  const { root, phase } = store.view().workspace!;
+  let blocked: { path: string; current: File; seen: Evidence; conflicts: MergeConflict[] } | undefined;
   for (const path of targets) {
     const current = live.get(path) ?? null;
     const seen = observed.get(key(path));
@@ -563,8 +662,15 @@ export async function assertWriteObservation(store: WorkspaceStore, workspace: W
       continue;
     }
     if (seen?.strength === 'full' && fileVersion(seen.file, current)) continue;
-    if (name === 'edit' && seen && seen.strength !== 'missing' && current.mode !== directoryMode &&
-        await provesEdit(scope, root, path, current, seen, input, mode)) continue;
+    if (name === 'edit' && seen && seen.strength !== 'missing' && current.mode !== directoryMode) {
+      const proof = await provesEdit(store, scope, root, path, current, seen, live, input, mode);
+      if (proof === true) continue;
+      if (Array.isArray(proof)) { blocked = { path, current, seen, conflicts: proof }; break; }
+    }
+    if (phase === 'P1' && name === 'write' && typeof input.content === 'string' && seen?.strength === 'full' && current.mode !== directoryMode) {
+      const conflicts = await overwriteConflicts(store, scope, root, path, current, seen, live, input.content);
+      if (conflicts?.length) { blocked = { path, current, seen, conflicts }; break; }
+    }
     fail(seen?.file && !fileVersion(seen.file, current) ? 'STALE_WRITE' : 'READ_REQUIRED', path, current, seen);
   }
   const final = await metadata(workspace, scope, wanted);
@@ -580,4 +686,5 @@ export async function assertWriteObservation(store: WorkspaceStore, workspace: W
       fail('STALE_WRITE', path, current, observed.get(key(path)));
     }
   }
+  if (blocked) fail('STALE_WRITE', blocked.path, blocked.current, blocked.seen, blocked.conflicts);
 }

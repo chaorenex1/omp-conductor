@@ -1,0 +1,372 @@
+import { parse, resolve } from 'node:path';
+import type { Baseline } from './baseline.ts';
+import { directoryMode, fileMode, findBaselineExclusion, privatePath } from './baseline-files.ts';
+import { checkPath, fold, isControl } from './baseline-git.ts';
+import type { FileDelta } from './contribution-replay.ts';
+import { NtfsHandles, type NtfsInheritedDirectory, type NtfsObject } from './protected-ntfs.ts';
+import { DiskProtectionError, ntfsProtection } from './worktree-capabilities.ts';
+
+export { DiskProtectionError };
+
+export type DiskOptions = { identities?: Readonly<Record<string, string | null>> };
+export type DiskItem = Readonly<{
+  index: number;
+  operation: 'create' | 'replace' | 'delete';
+  path: string;
+  parentPath: string;
+  parentIdentity: string | null;
+  beforeIdentity: string | null;
+  beforeFingerprint: string | null;
+  afterFingerprint: string | null;
+  temporary: string | null;
+  movePeer: string | null;
+  mechanism: typeof ntfsProtection[keyof typeof ntfsProtection];
+  volumeSerial: string;
+}>;
+export type DiskReceipt = DiskItem & Readonly<{ afterIdentity: string | null; parentIdentity: string }>;
+export type DiskWindow = {
+  readonly items: readonly DiskItem[];
+  apply(index: number): Promise<DiskReceipt>;
+  verify(): void;
+  close(): Promise<void>;
+};
+
+type Entry = NonNullable<FileDelta['before']>;
+type Plan = {
+  delta: FileDelta; path: string; parentPath: string; leaf: string; operation: DiskItem['operation']; directory: boolean;
+  movePeer?: string; temporary?: string;
+};
+type Prepared = Plan & { item: DiskItem; object?: NtfsObject; source?: NtfsObject; reservation?: NtfsObject };
+const maxFile = 64 * 1024 * 1024;
+const sha256 = /^[0-9a-f]{64}$/;
+const fingerprint = (entry: Entry | null) => entry && `${entry.mode}:${entry.size}:${entry.object ?? ''}`;
+const parentOf = (path: string) => path.slice(0, Math.max(0, path.lastIndexOf('/')));
+const leafOf = (path: string) => path.slice(path.lastIndexOf('/') + 1);
+const errorMessage = (error: unknown) => error instanceof Error ? error.message : String(error);
+
+function validate(entry: Entry, path: string) {
+  if (entry.path !== path || (entry.mode === directoryMode ? entry.object !== null || entry.size !== 0 :
+    ![fileMode, 0o100755].includes(entry.mode) || !entry.object || !sha256.test(entry.object) ||
+    !Number.isSafeInteger(entry.size) || entry.size < 0 || entry.size > maxFile)) throw new Error(`Invalid original worktree entry: ${path}`);
+}
+
+function planFiles(baseline: Baseline, files: readonly FileDelta[]) {
+  const paths = new Map<string, Plan>();
+  const removed = new Map<string, string>();
+  const added = new Map<string, string>();
+  for (const delta of files) {
+    const { path, before, after } = delta;
+    checkPath(path);
+    if (path.split('/').some(component => component.length > 255)) throw new Error(`NTFS path component exceeds 255 UTF-16 units: ${path}`);
+    if (isControl(path) || privatePath(path) || findBaselineExclusion(baseline.workingTree.exclusions, path)) {
+      throw new Error(`Excluded original worktree path: ${path}`);
+    }
+    if (paths.has(fold(path)) || (!before && !after)) throw new Error(`Duplicate or empty original worktree operation: ${path}`);
+    if (before) validate(before, path);
+    if (after) validate(after, path);
+    if (before && after && (before.mode !== after.mode || before.mode === directoryMode)) {
+      throw new Error(`Unsupported original object type, directory identity or mode replacement: ${path}`);
+    }
+    const oldId = before?.fileId;
+    const newId = after?.fileId;
+    if (oldId !== undefined && oldId !== newId) removed.set(oldId, path);
+    if (newId !== undefined && oldId !== newId) added.set(newId, path);
+    const directory = (before ?? after)!.mode === directoryMode;
+    paths.set(fold(path), { delta: { path, before: before && { ...before }, after: after && { ...after } },
+      path, parentPath: parentOf(path), leaf: leafOf(path), directory,
+      operation: !before ? 'create' : !after ? 'delete' : 'replace' });
+  }
+  for (const [id, from] of removed) {
+    const to = added.get(id);
+    if (to === undefined || to === from) continue;
+    const source = paths.get(fold(from))!;
+    const destination = paths.get(fold(to))!;
+    if (source.operation !== 'delete' || destination.operation !== 'create' || source.directory || destination.directory ||
+        source.delta.before!.mode !== destination.delta.after!.mode) {
+      throw new Error(`Unsupported original worktree move ${from} -> ${to}: requires a regular file and an absent destination`);
+    }
+    source.movePeer = to;
+    destination.movePeer = from;
+  }
+  for (const plan of paths.values()) {
+    if (plan.operation === 'delete') {
+      if (plan.directory) throw new Error(`Unsupported original directory deletion: ${plan.path}`);
+      plan.temporary = `.omp/conductor/retired-${crypto.randomUUID()}`;
+      if (plan.movePeer) paths.get(fold(plan.movePeer))!.temporary = plan.temporary;
+    } else if (plan.operation === 'create' && plan.delta.after!.mode === 0o100755 && !plan.movePeer) {
+      throw new Error(`Cannot install executable mode in the original Windows worktree: ${plan.path}`);
+    }
+    for (let dir = plan.parentPath; dir; dir = parentOf(dir)) {
+      const ancestor = paths.get(fold(dir));
+      if (!ancestor) continue;
+      if (!ancestor.directory || ancestor.operation !== 'create' || plan.operation !== 'create' || ancestor.path !== dir) {
+        throw new Error(`Unsupported dependent operation ${plan.path} under ${ancestor.path}`);
+      }
+    }
+  }
+  // Retire move sources first; ancestor directory creates precede their children.
+  return [...paths.values()].sort((a, b) => Number(b.operation === 'delete') - Number(a.operation === 'delete') ||
+    (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+}
+
+/** Hold verified NTFS names, content, and real-worktree serialization through the caller's control transaction. */
+export async function protectDisk(baseline: Baseline, files: readonly FileDelta[], options: DiskOptions = {}): Promise<DiskWindow> {
+  const capability = baseline.worktreeCapabilities;
+  const volume = capability?.volume;
+  if (process.platform !== 'win32' || process.arch !== 'x64' || !capability || capability.issue ||
+      volume?.fileSystem !== 'NTFS' || !baseline.diskIdentities) {
+    throw new DiskProtectionError('UNSUPPORTED', 'Original worktree protection requires a verified local Windows x64 NTFS baseline');
+  }
+  let plans: Plan[];
+  try { plans = planFiles(baseline, files); }
+  catch (error) { throw new DiskProtectionError('UNSUPPORTED', errorMessage(error), { cause: error }); }
+  const moveParents = new Set(plans.filter(row => row.operation === 'create' && row.movePeer).map(row => row.parentPath));
+  const createdDirectories = new Set(plans.filter(row => row.operation === 'create' && row.directory).map(row => row.path));
+  for (const parent of moveParents) {
+    if (createdDirectories.has(parent)) throw new DiskProtectionError('UNSUPPORTED', `Unsupported original move into a newly created directory: ${parent}`);
+  }
+  const root = resolve(baseline.root);
+  const worktree = resolve(baseline.repository.worktree);
+  const drivePath = parse(root).root;
+  if (!/^[a-z]:\\$/i.test(drivePath) || capability.root !== root) {
+    throw new DiskProtectionError('UNSUPPORTED', 'Original worktree is not a bound local drive path');
+  }
+  const nt = new NtfsHandles();
+  try {
+    const drive = nt.drive(drivePath);
+    if (drive.volume !== volume.serial) throw new DiskProtectionError('STALE', `Original worktree volume changed: ${root}`);
+    const ancestry = [drive];
+    const bound = capability.parentChain;
+    const components = root.slice(drivePath.length).split('\\').filter(Boolean);
+    if (bound.length !== components.length + 1) throw new Error(`Original ancestor evidence is missing: ${root}`);
+    for (const leaf of components) {
+      const last = ancestry.at(-1)!;
+      const path = last.path.endsWith('\\') ? last.path + leaf : `${last.path}\\${leaf}`;
+      ancestry.push(nt.child(last, leaf, path, true, path === root && moveParents.has('') ? 'content-directory' : 'read', false));
+    }
+    for (const [index, actual] of ancestry.entries()) {
+      const expected = bound[index];
+      if (actual.path !== expected.path || actual.fileId !== expected.fileId || actual.volume !== expected.volumeSerial) {
+        throw new DiskProtectionError('STALE', `Original ancestor identity changed: ${actual.path}`);
+      }
+    }
+    const project = ancestry.at(-1)!;
+    const repository = ancestry.find(parent => parent.path === worktree);
+    if (project.identity !== baseline.rootIdentity || repository?.identity !== baseline.repository.worktreeIdentity) {
+      throw new DiskProtectionError('STALE', 'Original project or Git worktree identity changed');
+    }
+    nt.serialize(repository);
+
+    const directories = new Map<string, NtfsObject>([['', project]]);
+    const objects = new Map<string, NtfsObject>();
+    const identities = baseline.diskIdentities;
+    let control: NtfsObject | undefined;
+    let contentStore: NtfsObject | undefined;
+    function expectedIdentity(path: string) {
+      return options.identities && Object.hasOwn(options.identities, path) ? options.identities[path] :
+        Object.hasOwn(identities, path) ? identities[path] : undefined;
+    }
+    function bindDirectory(path: string): NtfsObject | undefined {
+      const cached = directories.get(path);
+      if (cached) return cached;
+      if (createdDirectories.has(path)) return;
+      const parent = bindDirectory(parentOf(path));
+      if (!parent) return;
+      const expected = expectedIdentity(path);
+      if (!expected) throw new DiskProtectionError('STALE', `Missing trusted original directory identity: ${path}`);
+      const actual = nt.child(parent, leafOf(path), path, true, moveParents.has(path) ? 'content-directory' : 'read');
+      if (actual.identity !== expected) throw new DiskProtectionError('STALE', `Original parent identity changed: ${path}`);
+      directories.set(path, actual);
+      return actual;
+    }
+    function checkEntry(object: NtfsObject, entry: Entry, modifying = false) {
+      const size = nt.check(object, false, modifying);
+      if (!object.directory && (size !== BigInt(entry.size) || nt.hash(object, entry.size) !== entry.object)) {
+        throw new DiskProtectionError('STALE', `Original contents changed or content object is invalid: ${object.path}`);
+      }
+    }
+    function bindControl() {
+      if (!control) {
+        const omp = nt.child(project, '.omp', '.omp', true, 'content-directory');
+        control = nt.child(omp, 'conductor', '.omp/conductor', true, 'content-directory');
+        contentStore = nt.child(control, 'objects', '.omp/conductor/objects', true, 'content-directory');
+        ancestry.push(omp, control, contentStore);
+      }
+      return control;
+    }
+    function getContent(entry: Entry) {
+      const oid = entry.object!;
+      let object = objects.get(oid);
+      if (!object) {
+        bindControl();
+        object = nt.child(contentStore!, oid, `content object ${oid}`, false, 'read');
+        checkEntry(object, entry);
+        objects.set(oid, object);
+      } else if (nt.check(object, false) !== BigInt(entry.size)) {
+        throw new Error(`Conflicting content object lengths: ${oid}`);
+      }
+      return object;
+    }
+
+    if (moveParents.size) {
+      // The NT rename implementation opens the destination directory for an add;
+      // it needs FILE_SHARE_WRITE there. Keep a name pinned in every such parent:
+      // NTFS refuses installing a reparse point on a nonempty directory.
+      const changed = new Set(plans.map(row => fold(row.path)));
+      const witnesses = new Map<string, Entry>();
+      for (const entry of baseline.entries) {
+        const dir = parentOf(entry.path);
+        if (moveParents.has(dir) && !witnesses.has(dir) && !changed.has(fold(entry.path)) && expectedIdentity(entry.path)) {
+          witnesses.set(dir, entry);
+        }
+      }
+      for (const path of moveParents) {
+        if (!path) { bindControl(); continue; } // The pinned .omp entry is the witness in the project root.
+        const witness = witnesses.get(path);
+        if (!witness) throw new DiskProtectionError('UNSUPPORTED', `Original move destination parent lacks a protected nonempty witness: ${path}`);
+        if (witness.mode === directoryMode) bindDirectory(witness.path);
+        else {
+          const pinned = nt.child(bindDirectory(path)!, leafOf(witness.path), witness.path, false, 'read');
+          if (pinned.identity !== expectedIdentity(witness.path)) throw new DiskProtectionError('STALE', `Original move parent witness changed: ${witness.path}`);
+          ancestry.push(pinned);
+        }
+      }
+    }
+
+    const prepared: Prepared[] = plans.map((plan, index) => {
+      const { path, parentPath, leaf, operation, directory, delta } = plan;
+      const parent = bindDirectory(parentPath);
+      const expected = expectedIdentity(path);
+      let object: NtfsObject | undefined;
+      if (delta.before) {
+        if (!parent || !expected) throw new DiskProtectionError('STALE', `Missing trusted original object identity: ${path}`);
+        object = nt.child(parent, leaf, path, directory, operation === 'delete' ? 'retire' : 'replace');
+        if (object.identity !== expected) throw new DiskProtectionError('STALE', `Original object identity changed: ${path}`);
+        checkEntry(object, delta.before, true);
+        if (operation === 'delete') {
+          nt.prepareReservations();
+          nt.assertAbsent(bindControl(), leafOf(plan.temporary!), plan.temporary!);
+        }
+      } else {
+        if (expected) throw new DiskProtectionError('STALE', `Expected absent path conflicts with trusted original identity: ${path}`);
+        if (parent) nt.assertAbsent(parent, leaf, path);
+      }
+      const source = delta.after && !directory ? getContent(delta.after) : undefined;
+      const item: DiskItem = Object.freeze({ index, operation, path, parentPath, parentIdentity: parent?.identity ?? null,
+        beforeIdentity: object?.identity ?? null, beforeFingerprint: fingerprint(delta.before), afterFingerprint: fingerprint(delta.after),
+        temporary: plan.temporary ?? null, movePeer: plan.movePeer ?? null,
+        mechanism: ntfsProtection[plan.movePeer ? 'move' : operation], volumeSerial: drive.volume });
+      return { ...plan, item, object, source };
+    });
+    const preparedByPath = new Map(prepared.map(row => [row.path, row]));
+    const additions = new Map<string, number>();
+    let growth = 0n;
+    for (const row of prepared) {
+      if (row.operation === 'replace') {
+        growth += BigInt(Math.max(0, row.delta.after!.size - row.delta.before!.size));
+      } else {
+        const add = row.directory ? 4 : 2; // FILE_ADD_SUBDIRECTORY / FILE_ADD_FILE
+        additions.set(row.parentPath, (additions.get(row.parentPath) ?? 0) | add);
+        const before = row.movePeer ? preparedByPath.get(row.movePeer)!.delta.before?.size ?? 0 : 0;
+        growth += 4096n + BigInt(Math.max(0, (row.delta.after?.size ?? 0) - before));
+      }
+    }
+    if (control && prepared.some(row => row.operation === 'delete')) nt.checkAdds(control, 2);
+    const inherited = new Map<string, NtfsInheritedDirectory>();
+    function directoryForPreflight(path: string): NtfsObject | NtfsInheritedDirectory {
+      const known = directories.get(path) ?? inherited.get(path);
+      if (known) return known;
+      if (!createdDirectories.has(path)) throw new DiskProtectionError('UNSUPPORTED', `Unverified NTFS parent permissions: ${path}`);
+      const projected = nt.inheritDirectory(directoryForPreflight(parentOf(path)), path);
+      inherited.set(path, projected);
+      return projected;
+    }
+    for (const [path, access] of additions) nt.checkAdds(directoryForPreflight(path), access);
+    if (growth) nt.checkSpace(drive, growth);
+
+    let next = 0;
+    let failed = false;
+    let closed = false;
+    function assertLive() {
+      if (closed || failed) throw new DiskProtectionError('PROTECTION_LOST', 'Original worktree protection is no longer active');
+    }
+    function loseProtection(error: unknown): never {
+      failed = true;
+      throw new DiskProtectionError('PROTECTION_LOST', errorMessage(error), { cause: error });
+    }
+    function checkParent(path: string) {
+      nt.checkDrive(drive);
+      for (const entry of ancestry) nt.check(entry, false);
+      for (let dir = path; dir; dir = parentOf(dir)) nt.check(directories.get(dir)!, false);
+      return directories.get(path)!;
+    }
+    return {
+      items: Object.freeze(prepared.map(row => row.item)),
+      async apply(index) {
+        assertLive();
+        if (index !== next || index >= prepared.length) throw new Error(`Original worktree requires the next planned operation (${next})`);
+        const row = prepared[index];
+        try {
+          const parent = checkParent(row.parentPath);
+          if (row.operation === 'create') {
+            if (row.movePeer) {
+              const retired = preparedByPath.get(row.movePeer)!;
+              row.object = retired.object!;
+              nt.check(retired.reservation!, true);
+              nt.rename(row.object, parent, row.leaf, row.path);
+            } else {
+              row.object = nt.child(parent, row.leaf, row.path, row.directory, 'create');
+              if (row.directory) {
+                directories.set(row.path, row.object);
+                const access = additions.get(row.path);
+                if (access) nt.checkAdds(row.object, access);
+              }
+            }
+          }
+          const object = row.object!;
+          if (row.operation === 'delete') {
+            nt.check(object, false, true);
+            // An NTFS DELETE handle on the unnamed stream does not exclude writers
+            // on separately shared named streams. Retain the entire original NTFS
+            // object in quarantine instead of deleting streams we cannot lock.
+            nt.rename(object, control!, leafOf(row.temporary!), row.temporary!);
+            row.reservation = nt.reserveAbsent(parent, row.leaf, row.path);
+          } else {
+            if (row.operation === 'replace') nt.check(object, false, true);
+            const original = row.movePeer && preparedByPath.get(row.movePeer)!.delta.before;
+            if (row.source && (!original || original.object !== row.delta.after!.object)) nt.install(object, row.source, row.delta.after!.size);
+            checkEntry(object, row.delta.after!);
+          }
+          ++next;
+          return { ...row.item, parentIdentity: parent.identity, afterIdentity: row.operation === 'delete' ? null : object.identity };
+        } catch (error) { loseProtection(error); }
+      },
+      verify() {
+        assertLive();
+        if (next !== prepared.length) throw new Error('Original worktree batch is not fully applied');
+        try {
+          nt.checkDrive(drive);
+          for (const entry of ancestry) nt.check(entry, false);
+          for (const entry of directories.values()) if (entry !== project) nt.check(entry, false);
+          for (const row of prepared) {
+            if (row.delta.after) checkEntry(row.object!, row.delta.after);
+            else {
+              nt.check(row.reservation!, true);
+              if (!row.movePeer) checkEntry(row.object!, row.delta.before!);
+            }
+          }
+        } catch (error) { loseProtection(error); }
+      },
+      async close() {
+        if (closed) return;
+        closed = true;
+        nt.close();
+      },
+    };
+  } catch (error) {
+    try { nt.close(); }
+    catch (closeError) { throw new AggregateError([error, closeError], 'Original worktree preflight and handle release failed'); }
+    if (error instanceof DiskProtectionError) throw error;
+    throw new DiskProtectionError('UNSUPPORTED', errorMessage(error), { cause: error });
+  }
+}

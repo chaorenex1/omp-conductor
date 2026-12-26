@@ -5,23 +5,44 @@ import { checkPath, digest, isControl, order } from './baseline-git.ts';
 import type { BaseEntry } from './baseline.ts';
 import type { WorkspaceEntry } from './workspace.ts';
 
-type TreeEntry = BaseEntry & Partial<Pick<WorkspaceEntry, 'fileId' | 'revision' | 'baseFileId'>>;
-export type Span = { start: number; end: number; outputStart: number; outputEnd: number };
+export type TreeEntry = BaseEntry & Partial<Pick<WorkspaceEntry, 'fileId' | 'revision' | 'baseFileId'>>;
+export type Span = { start: number; end: number; outputStart: number; outputEnd: number; ambiguous?: true };
 export type FileDelta = { path: string; before: TreeEntry | null; after: TreeEntry | null; spans?: Span[] };
 export interface ReplayProof {
   changes: TreeEntry[];
   candidateTree: string;
   workTree: string;
   inputTree: string;
-  remainder: { id: string; author: string | null; revision: number; files: FileDelta[] }[];
+  remainder: FragmentReplay[];
+  selected?: FragmentReplay[];
 }
+type FragmentReplay = { id: string; author: string | null; revision: number; files: FileDelta[] };
 export type Fragment = {
   id: string; revision: number; callId: string; attemptId: string | null; ticketId: string | null;
   member: string | null; specRev: number | null; seq: number; files: FileDelta[];
   prerequisites: string[]; status: 'eligible' | 'generated' | 'failed' | 'unauthorized' | 'unknown';
 };
 
-type Tree = Map<string, TreeEntry>;
+export type Tree = Map<string, TreeEntry>;
+const overlayIdentities = new WeakMap<Tree, ReadonlyMap<string, string>>();
+export const baselineIdentities = (tree: Tree) => overlayIdentities.get(tree);
+
+export function inheritBaselineIdentities(tree: Tree, ...sources: Tree[]): void {
+  let inherited: ReadonlyMap<string, string> | undefined;
+  let combined: Map<string, string> | undefined;
+  for (const source of sources) {
+    const identities = overlayIdentities.get(source);
+    if (!identities || identities === inherited) continue;
+    if (!inherited) { inherited = identities; continue; }
+    combined ??= new Map(inherited);
+    for (const [path, id] of identities) {
+      const previous = combined.get(path);
+      if (previous && previous !== id) throw new Error(`Conflicting V0 identity at ${path}`);
+      combined.set(path, id);
+    }
+  }
+  if (inherited) overlayIdentities.set(tree, combined ?? inherited);
+}
 type Step = { fragment: Fragment; offsets: Map<string, number[]> };
 export interface ContributionObjects { read(entry: TreeEntry): Buffer; write(bytes: Buffer): string; }
 const hash = /^[0-9a-f]{64}$/;
@@ -52,15 +73,26 @@ function same(a: TreeEntry | undefined | null, b: TreeEntry | undefined | null) 
     (a.fileId === undefined || b.fileId === undefined || a.fileId === b.fileId);
 }
 
-export function overlayTree(baseline: readonly TreeEntry[], overlay: readonly TreeEntry[]): Tree {
+export function overlayTree(baseline: readonly TreeEntry[], overlay: readonly TreeEntry[], ancestry?: Tree): Tree {
   const tree = new Map(baseline.map(entry => [entry.path, entry]));
+  const identities = new Map<string, string>();
+  const inherited = ancestry && overlayIdentities.get(ancestry);
   for (const entry of overlay) {
     checkPath(entry.path);
     if (isControl(entry.path)) throw new Error(`Control path in workspace ${entry.path}`);
+    const original = tree.get(entry.path);
+    if (original) {
+      const originalId = ancestry ? undefined : original.fileId;
+      const removedId = !entry.mode && (!ancestry || !original.fileId) ? entry.fileId : undefined;
+      const id = inherited?.get(entry.path) ?? original.baseFileId ?? entry.baseFileId ?? originalId ?? removedId;
+      if (id) identities.set(entry.path, id);
+    }
     if (!entry.mode) tree.delete(entry.path);
   }
   for (const entry of overlay) if (entry.mode) tree.set(entry.path, entry);
   validateTree(tree);
+  if (identities.size) overlayIdentities.set(tree, identities);
+  if (ancestry && inherited) inheritBaselineIdentities(tree, tree, ancestry);
   return tree;
 }
 
@@ -83,9 +115,12 @@ function validateTree(tree: Tree) {
 export function treeDeltas(before: Tree, after: Tree, journal: readonly TreeEntry[] = []): FileDelta[] {
   const files: FileDelta[] = [];
   const removed = new Map(journal.filter(entry => !entry.mode).map(entry => [entry.path, entry]));
+  const oldIds = overlayIdentities.get(before), newIds = overlayIdentities.get(after);
   for (const [path, from] of before) {
     const to = after.get(path);
-    const baseFileId = from.baseFileId ?? to?.baseFileId ?? removed.get(path)?.baseFileId ?? removed.get(path)?.fileId;
+    const tombstone = removed.get(path);
+    const baseFileId = from.baseFileId ?? to?.baseFileId ?? tombstone?.baseFileId ?? tombstone?.fileId ??
+      oldIds?.get(path) ?? newIds?.get(path);
     const original = from.fileId === undefined && baseFileId ? { ...from, fileId: baseFileId } : from;
     const current = to && to.fileId === undefined && baseFileId ? { ...to, fileId: baseFileId } : to;
     if (!same(original, current)) files.push({ path, before: original, after: current ?? null });
@@ -94,11 +129,11 @@ export function treeDeltas(before: Tree, after: Tree, journal: readonly TreeEntr
   return files.sort(order);
 }
 
-export function portableDelta(before: Tree, after: Tree): TreeEntry[] {
+export function portableDelta(before: Tree, after: Tree, journal?: readonly TreeEntry[]): TreeEntry[] {
   const rebuilt = new Set<string>();
-  const changes: TreeEntry[] = treeDeltas(before, after).map(file => {
+  const changes: TreeEntry[] = treeDeltas(before, after, journal).map(file => {
     if (file.before?.mode === directoryMode && file.after?.mode === directoryMode) rebuilt.add(file.path);
-    return file.after ?? { path: file.path, mode: 0, object: null, size: 0, fileId: file.before?.fileId };
+    return file.after ?? { path: file.path, mode: 0, object: null, size: 0, fileId: file.before?.fileId, baseFileId: file.before?.baseFileId };
   });
   if (!rebuilt.size) return changes;
   const included = new Set(changes.map(entry => entry.path));
@@ -159,18 +194,17 @@ function indelEnvelope(span: Span, before: Buffer, after: Buffer): Span {
   while (right < maxRight && bytes[from + right] === bytes[to + right]) right++;
   while (left < maxLeft && (continuation(before[start - left]) || continuation(after[outputStart - left]))) left++;
   while (right < maxRight && (continuation(before[end + right]) || continuation(after[outputEnd + right]))) right++;
-  return { start: start - left, end: end + right, outputStart: outputStart - left, outputEnd: outputEnd + right };
+  return left || right ? { start: start - left, end: end + right, outputStart: outputStart - left, outputEnd: outputEnd + right,
+    ambiguous: true } : span;
 }
 
-export function describeDelta(file: FileDelta, objects: ContributionObjects): FileDelta {
-  const { before, after } = file;
-  if (!before?.object || !after?.object || before.object === after.object || before.mode !== after.mode ||
-    before.fileId !== after.fileId) return file;
-  // Bound diff work and memory; opaque replacements still replay as atomic edits.
-  if (Math.max(before.size, after.size) > 2 * 1024 * 1024) return file;
-  const a = objects.read(before), b = objects.read(after);
+type DiffFailure = 'binary' | 'budget' | 'ambiguous';
+
+export function diffSpans(a: Buffer, b: Buffer): Span[] | DiffFailure {
+  if (a.equals(b)) return [];
+  if (Math.max(a.length, b.length) > 2 * 1024 * 1024) return 'budget';
   const old = text(a), next = text(b);
-  if (old === undefined || next === undefined) return file;
+  if (old === undefined || next === undefined) return 'binary';
   const A = lines(old), B = lines(next);
   let start = 0, endA = A.length, endB = B.length;
   if ((endA + 1) * (endB + 1) > 240_000) {
@@ -187,7 +221,7 @@ export function describeDelta(file: FileDelta, objects: ContributionObjects): Fi
   }
   const width = endB - start + 1;
   const cells = (endA - start + 1) * width;
-  if (cells > 240_000) return file;
+  if (cells > 240_000) return 'budget';
   const lcs = new Uint16Array(cells);
   // Encode the first matched pair; different optimal pairs are ambiguous even if the text is identical.
   const first = new Int32Array(cells);
@@ -204,7 +238,7 @@ export function describeDelta(file: FileDelta, objects: ContributionObjects): Fi
         first[down] === first[right] ? first[down]! : -1;
     }
   }
-  if (first[0]! < 0) return file;
+  if (first[0]! < 0) return 'ambiguous';
   const x = ends(A), y = ends(B);
   const spans: Span[] = [];
   const append = (a0: number, a1: number, b0: number, b1: number) => {
@@ -219,8 +253,191 @@ export function describeDelta(file: FileDelta, objects: ContributionObjects): Fi
     startB = j + 1;
   }
   append(startA, endA, startB, endB);
-  if (spans.some((span, i) => i > 0 && (spans[i - 1]!.end > span.start || spans[i - 1]!.outputEnd > span.outputStart))) return file;
-  return { ...file, spans };
+  if (spans.some((span, i) => i > 0 && (spans[i - 1]!.end > span.start || spans[i - 1]!.outputEnd > span.outputStart))) return 'ambiguous';
+  return spans;
+}
+
+export function describeDelta(file: FileDelta, objects: ContributionObjects): FileDelta {
+  const { before, after } = file;
+  if (!before?.object || !after?.object || before.object === after.object || before.mode !== after.mode ||
+    before.fileId !== after.fileId || Math.max(before.size, after.size) > 2 * 1024 * 1024) return file;
+  const spans = diffSpans(objects.read(before), objects.read(after));
+  return Array.isArray(spans) ? { ...file, spans } : file;
+}
+
+export const width = (span: Span) => span.end - span.start;
+export const inserted = (span: Span) => span.outputEnd - span.outputStart;
+
+export function provenSpans(before: Buffer, after: Buffer, spans: readonly Span[]): boolean {
+  let from = 0, to = 0;
+  for (const span of spans) {
+    if (![span.start, span.end, span.outputStart, span.outputEnd].every(Number.isSafeInteger) ||
+        span.start < from || span.end < span.start || span.end > before.length ||
+        span.outputStart < to || span.outputEnd < span.outputStart || span.outputEnd > after.length ||
+        [before[span.start], before[span.end], after[span.outputStart], after[span.outputEnd]].some(continuation) ||
+        !before.subarray(from, span.start).equals(after.subarray(to, span.outputStart))) return false;
+    from = span.end;
+    to = span.outputEnd;
+  }
+  return before.subarray(from).equals(after.subarray(to));
+}
+
+// Translate an unchanged boundary through ordered spans, choosing its side
+// explicitly if another edit inserts or deletes at exactly that boundary.
+function boundary(spans: readonly Span[], point: number, inverse: boolean, after: boolean): number {
+  let low = 0, high = spans.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    const end = inverse ? spans[mid]!.outputEnd : spans[mid]!.end;
+    if (end < point || after && end === point) low = mid + 1;
+    else high = mid;
+  }
+  const span = spans[low];
+  if (span) {
+    const start = inverse ? span.outputStart : span.start, end = inverse ? span.outputEnd : span.end;
+    const mappedStart = inverse ? span.start : span.outputStart, mappedEnd = inverse ? span.end : span.outputEnd;
+    if (point >= start) {
+      if (point === start && start !== end) return mappedStart;
+      if (point === end && start !== end) return mappedEnd;
+      return after ? mappedEnd : mappedStart;
+    }
+  }
+  const prior = spans[low - 1];
+  return prior ? point + (inverse ? prior.end - prior.outputEnd : prior.outputEnd - prior.end) : point;
+}
+
+export function composeSpans(first: readonly Span[], second: readonly Span[]): Span[] {
+  // Connect ranges in the intermediate image only where they actually overlap.
+  // In particular `[1, 2)` and an insertion at `2` remain separate effects.
+  const events: { start: number; end: number; before?: Span; after?: Span }[] =
+    first.map(span => ({ start: span.outputStart, end: span.outputEnd, before: span }));
+  for (const span of second) events.push({ start: span.start, end: span.end, after: span });
+  events.sort((a, b) => a.start - b.start || a.end - b.end);
+  const result: Span[] = [];
+  for (let i = 0; i < events.length;) {
+    const start = events[i]!.start;
+    let end = events[i]!.end;
+    let a0 = Infinity, a1 = -Infinity, b0 = Infinity, b1 = -Infinity;
+    let ambiguous: true | undefined;
+    do {
+      const event = events[i++]!;
+      end = Math.max(end, event.end);
+      if (event.before) {
+        a0 = Math.min(a0, event.before.start);
+        a1 = Math.max(a1, event.before.end);
+      }
+      if (event.after) {
+        b0 = Math.min(b0, event.after.outputStart);
+        b1 = Math.max(b1, event.after.outputEnd);
+      }
+      ambiguous ||= event.before?.ambiguous || event.after?.ambiguous;
+    } while (i < events.length && (events[i]!.start < end ||
+      start === end && events[i]!.start === start && events[i]!.end === end));
+    const span: Span = {
+      start: Math.min(a0, boundary(first, start, true, true)),
+      end: Math.max(a1, boundary(first, end, true, false)),
+      outputStart: Math.min(b0, boundary(second, start, false, true)),
+      outputEnd: Math.max(b1, boundary(second, end, false, false)),
+      ...(ambiguous ? { ambiguous } : {}),
+    };
+    const previous = result.at(-1);
+    // Two writes into the same original insertion anchor are one net insertion.
+    if (previous && previous.start === previous.end && span.start === span.end && previous.end === span.start) {
+      previous.outputEnd = Math.max(previous.outputEnd, span.outputEnd);
+      if (span.ambiguous) previous.ambiguous = true;
+    } else result.push(span);
+  }
+  return result;
+}
+
+// Both inputs use half-open coordinates on the same preimage. A widened
+// insertion envelope still permits insertion at either endpoint.
+function intersects(a: Span, b: Span): boolean {
+  if (width(a) && width(b)) return a.start < b.end && b.start < a.end ||
+    (a.end === b.start || b.end === a.start) &&
+      !!(a.ambiguous && (!inserted(b) || b.ambiguous) || b.ambiguous && !inserted(a));
+  if (!width(a) && !width(b)) return a.start === b.start;
+  const [point, range] = width(a) ? [b, a] : [a, b];
+  return point.start > range.start && point.start < range.end ||
+    (!inserted(range) || range.ambiguous === true) && point.start >= range.start && point.start <= range.end;
+}
+
+class ByteComposition {
+  private readonly parts: Buffer[] = [];
+  private seek = 0;
+  private delta = 0;
+
+  constructor(private readonly base: Buffer) {}
+
+  append(start: number, end: number, output: Buffer): number {
+    this.parts.push(this.base.subarray(this.seek, start), output);
+    this.seek = end;
+    const outputStart = start + this.delta;
+    this.delta += output.length - (end - start);
+    return outputStart;
+  }
+
+  finish() {
+    this.parts.push(this.base.subarray(this.seek));
+    return Buffer.concat(this.parts, this.base.length + this.delta);
+  }
+}
+
+type ByteEdit = { span: Span; output: Buffer; side: 'ours' | 'theirs' };
+type ByteConflict = { reason: DiffFailure | 'overlap'; ours?: Span; theirs?: Span };
+type ByteMerge = { bytes: Buffer; spans: Span[]; oursOnly: Span[]; equivalent: Span[]; conflicts?: never } |
+  { conflicts: ByteConflict[] };
+
+export function mergeContent(base: Buffer, ours: Buffer, theirs: Buffer,
+  known?: { ours?: readonly Span[]; theirs?: readonly Span[] }): ByteMerge {
+  if (ours.equals(theirs)) return { bytes: theirs, spans: [], oursOnly: [], equivalent: [] };
+  if (ours.equals(base)) return { bytes: theirs, spans: [], oursOnly: [], equivalent: [] };
+  if (theirs.equals(base) && !known?.ours) {
+    const spans = diffSpans(base, ours);
+    return { bytes: ours, spans: Array.isArray(spans) ? spans : [], oursOnly: Array.isArray(spans) ? spans : [], equivalent: [] };
+  }
+  const knownText = (known?.ours || known?.theirs) && text(base) !== undefined;
+  const read = (side: Buffer, spans?: readonly Span[]) =>
+    knownText && spans && text(side) !== undefined && provenSpans(base, side, spans) ? spans : diffSpans(base, side);
+  const a = read(ours, known?.ours), b = read(theirs, known?.theirs);
+  if (typeof a === 'string' || typeof b === 'string') {
+    return { conflicts: [{ reason: typeof a === 'string' ? a : b as DiffFailure }] };
+  }
+  const edits: ByteEdit[] = [];
+  const conflicts: ByteConflict[] = [];
+  const oursOnly: Span[] = [], equivalent: Span[] = [];
+  let cursor = 0;
+  for (const left of a) {
+    let identical = false;
+    const output = ours.subarray(left.outputStart, left.outputEnd);
+    while (cursor < b.length && b[cursor]!.end < left.start) cursor++;
+    for (let i = cursor; i < b.length && b[i]!.start <= left.end; i++) {
+      const right = b[i]!;
+      if (!intersects(left, right)) continue;
+      if (left.start === right.start && left.end === right.end &&
+          output.equals(theirs.subarray(right.outputStart, right.outputEnd))) identical = true;
+      else conflicts.push({ reason: 'overlap', ours: left, theirs: right });
+    }
+    if (identical) equivalent.push(left);
+    else {
+      oursOnly.push(left);
+      edits.push({ span: left, output, side: 'ours' });
+    }
+  }
+  if (conflicts.length) return { conflicts };
+  if (!edits.length) return { bytes: theirs, spans: [], oursOnly, equivalent };
+  for (const span of b) edits.push({ span, output: theirs.subarray(span.outputStart, span.outputEnd), side: 'theirs' });
+  edits.sort((x, y) => x.span.start - y.span.start || x.span.end - y.span.end);
+  const composition = new ByteComposition(base);
+  const spans: Span[] = [];
+  let targetShift = 0;
+  for (const { span, output, side } of edits) {
+    const outputStart = composition.append(span.start, span.end, output);
+    if (side === 'ours') spans.push({ ...span, start: span.start + targetShift, end: span.end + targetShift,
+      outputStart, outputEnd: outputStart + output.length });
+    else targetShift += output.length - width(span);
+  }
+  return { bytes: composition.finish(), spans, oursOnly, equivalent };
 }
 
 export function fragmentFiles(files: FileDelta[]): FileDelta[][] {
@@ -255,8 +472,6 @@ export function fragmentFiles(files: FileDelta[]): FileDelta[][] {
 
 function step(fragment: Fragment): Step { return { fragment, offsets: new Map() }; }
 function offsets(edit: Step, file: FileDelta) { return edit.offsets.get(file.path) ?? file.spans!.map(span => span.start); }
-const width = (span: Span) => span.end - span.start;
-const inserted = (span: Span) => span.outputEnd - span.outputStart;
 
 // Commute A followed by B. Refuse edits touching the content introduced by A, or the same insertion anchor.
 function commute(A: Step, B: Step): [Step, Step] | null {
@@ -271,9 +486,14 @@ function commute(A: Step, B: Step): [Step, Step] | null {
       const low = atA[i]! + prior, high = low + inserted(left);
       for (const [j, right] of b.spans.entries()) {
         const start = atB[j]!, end = start + width(right);
-        if (end <= low && (start < low || end > start)) shiftA[i]! += inserted(right) - width(right);
-        else if (start >= high && (start > high || end > start)) shiftB[j]! -= inserted(left) - width(left);
-        else return null;
+        const oppositeDeletion = (!width(left) || left.ambiguous) && width(right) && (!inserted(right) || right.ambiguous) ||
+          !width(left) && right.ambiguous;
+        const replacementBoundary = width(left) && inserted(left) && !left.ambiguous;
+        if (end < low || end === low && (start < low ? !oppositeDeletion : replacementBoundary)) {
+          shiftA[i]! += inserted(right) - width(right);
+        } else if (start > high || start === high && (end > start ? !oppositeDeletion : replacementBoundary)) {
+          shiftB[j]! -= inserted(left) - width(left);
+        } else return null;
       }
       prior += inserted(left) - width(left);
     }
@@ -312,34 +532,36 @@ function apply(tree: Tree, edit: Step, objects: ContributionObjects): FileDelta[
     const before = objects.read(file.before), after = objects.read(file.after);
     const bytes = current.object === file.before.object ? before : objects.read(current);
     const positions = offsets(edit, file);
-    const parts: Buffer[] = [];
+    const composition = new ByteComposition(bytes);
     const spans: Span[] = [];
-    let seek = 0, size = bytes.length;
+    let seek = 0;
     for (const [i, span] of file.spans.entries()) {
       const at = positions[i]!, end = at + width(span);
       if (at < seek || end > bytes.length || !bytes.subarray(at, end).equals(before.subarray(span.start, span.end))) {
         throw new Error(`REPLAY_MISMATCH: ${edit.fragment.id} has a different preimage at ${file.path}:${at}`);
       }
-      parts.push(bytes.subarray(seek, at), after.subarray(span.outputStart, span.outputEnd));
-      const outputStart = at + size - bytes.length;
-      spans.push({ start: at, end, outputStart, outputEnd: outputStart + inserted(span) });
+      const outputStart = composition.append(at, end, after.subarray(span.outputStart, span.outputEnd));
+      spans.push({ ...span, start: at, end, outputStart, outputEnd: outputStart + inserted(span) });
       seek = end;
-      size += inserted(span) - width(span);
     }
-    parts.push(bytes.subarray(seek));
-    const result = Buffer.concat(parts, size);
+    const result = composition.finish();
     if (text(result) === undefined) throw new Error(`REPLAY_MISMATCH: text edits produce invalid content at ${file.path}`);
-    updates.push({ path: file.path, before: current, after: { ...file.after, size, object: objects.write(result) }, spans });
+    // A commuted byte edit keeps the original file identity even when its
+    // fixed V0 preimage has not yet been bound to a native ID.
+    const preimage = !current.fileId && file.before.fileId && file.before.fileId === file.after.fileId
+      ? { ...current, fileId: file.before.fileId } : current;
+    updates.push({ path: file.path, before: preimage, after: { ...file.after, size: result.length, object: objects.write(result) }, spans });
   }
   for (const { path, after } of updates) if (after) tree.set(path, after); else tree.delete(path);
   return updates;
 }
 
-function treeHash(tree: Tree) {
+export function treeHash(tree: Tree) {
   return digest(JSON.stringify([...tree.values()].sort(order).map(entry => [entry.path, entry.mode, entry.object, entry.size, entry.fileId ?? null])));
 }
 
-export function proveReplay(base: Tree, work: Tree, fragments: readonly Fragment[], selected: ReadonlySet<string>, objects: ContributionObjects): ReplayProof {
+export function proveReplay(base: Tree, work: Tree, fragments: readonly Fragment[], selected: ReadonlySet<string>, objects: ContributionObjects,
+  options?: { retainSelected: boolean }): ReplayProof {
   const original = new Map(base);
   for (const fragment of fragments) apply(original, step(fragment), objects);
   if (treeDeltas(original, work).length) throw new Error('AUDIT_UNKNOWN: original ledger does not reconstruct the checkpoint.');
@@ -356,7 +578,23 @@ export function proveReplay(base: Tree, work: Tree, fragments: readonly Fragment
     selectedCount++;
   }
   const candidate = new Map(base);
-  for (let i = 0; i < selectedCount; i++) apply(candidate, ordered[i]!, objects);
+  const journal = new Map<string, TreeEntry>();
+  const seen = new Set<string>();
+  const retained: FragmentReplay[] | undefined = options?.retainSelected ? [] : undefined;
+  for (let i = 0; i < selectedCount; i++) {
+    const edit = ordered[i]!;
+    const { fragment } = edit;
+    const files = apply(candidate, edit, objects);
+    retained?.push({ id: fragment.id, author: fragment.attemptId, revision: fragment.revision, files });
+    for (const file of files) {
+      if (seen.has(file.path)) continue;
+      seen.add(file.path);
+      // Bind a baseline identity from its first verified preimage, never from a recreation.
+      if (file.before?.fileId && !base.get(file.path)?.fileId) {
+        journal.set(file.path, { ...file.before, mode: 0, object: null, size: 0 });
+      }
+    }
+  }
   validateTree(candidate);
   const restored = new Map(candidate);
   const remainder: ReplayProof['remainder'] = [];
@@ -365,6 +603,6 @@ export function proveReplay(base: Tree, work: Tree, fragments: readonly Fragment
     remainder.push({ id: fragment.id, author: fragment.attemptId, revision: fragment.revision, files: apply(restored, edit, objects) });
   }
   if (treeDeltas(restored, work).length) throw new Error('REPLAY_MISMATCH: the candidate and unselected fragments do not reconstruct the checkpoint.');
-  return { changes: portableDelta(base, candidate), candidateTree: treeHash(candidate), workTree: treeHash(work),
-    inputTree: treeHash(base), remainder };
+  return { changes: portableDelta(base, candidate, [...journal.values()]), candidateTree: treeHash(candidate), workTree: treeHash(work),
+    inputTree: treeHash(base), remainder, ...(retained ? { selected: retained } : {}) };
 }

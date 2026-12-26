@@ -19,7 +19,9 @@ export function stat(path: string) {
 }
 
 export function identity(info: BigIntStats) {
-  return `${info.dev}:${info.ino}:${info.birthtimeNs}`;
+  // A Windows file's creation time can be changed through an attributes-only
+  // handle even while the file itself is protected from writes and deletion.
+  return process.platform === 'win32' ? `${info.dev}:${info.ino}` : `${info.dev}:${info.ino}:${info.birthtimeNs}`;
 }
 
 export function directoryIdentity(path: string) {

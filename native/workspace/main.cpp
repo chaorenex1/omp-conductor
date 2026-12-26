@@ -10,11 +10,12 @@ namespace {
 using namespace workspace;
 using namespace workspace::winfsp;
 
-constexpr uint32_t protocol = 4;
+constexpr uint32_t protocol = 5;
 constexpr uint32_t maxFrame = 128 * 1024 * 1024;
 constexpr size_t envelopeSize = 17;
 constexpr uint32_t maxInspectPaths = 256;
-enum class Command : uint8_t { hello = 1, open, status, checkpoint, snapshot, close, capture, inspect };
+enum class Command : uint8_t { hello = 1, open, status, checkpoint, snapshot, close, capture, inspect, switchView,
+    snapshotStatus, inspectSnapshot };
 
 struct ProtocolError : Failure {
     explicit ProtocolError(const char* detail) : Failure("WORKSPACE_PROTOCOL", detail) {}
@@ -206,6 +207,7 @@ struct MountedView {
 };
 struct FrozenView {
     std::array<uint8_t, 32> manifest;
+    std::shared_ptr<View> view;
     Root root;
 };
 
@@ -255,10 +257,11 @@ public:
         const auto existing = groups_.find(group);
         if (existing != groups_.end()) {
             const auto& view = existing->second;
-            if (view.generation != generation || (!restore.empty() && view.restore != restore) ||
-                (discard && !view.discardUnconfirmed))
+            if (view.generation != generation || (discard && !view.discardUnconfirmed))
                 throw Error(Code::staleGeneration, "Mounted branch generation or restore checkpoint does not match; close the old provider before recovery.");
             requireHealthy(view.root);
+            if (!restore.empty() && view.restore != restore)
+                engine_->openView(group, generation, restore);
             response.root(view.root);
             return;
         }
@@ -271,17 +274,27 @@ public:
         const auto group = input.text();
         input.done();
         auto& view = mountedView(group);
-        const auto checkpoint = durable ? view.checkpoint() : view.capture();
-        response.text(checkpoint.id);
-        response.number(checkpoint.seq);
-        response.entries(checkpoint.changes);
-        response.revisions(checkpoint.revisions);
+        writeCheckpoint(response, durable ? view.checkpoint() : view.capture());
     }
-    void inspect(Input& input, Output& response) const {
+    void switchView(Input& input, Output& response) {
         const auto group = input.text();
+        const auto generation = input.number<uint64_t>();
+        const auto sequence = input.number<uint64_t>();
+        const auto changes = input.entries();
+        input.done();
+        const auto found = groups_.find(group);
+        if (found == groups_.end()) throw Error(Code::notFound, "No mounted workspace matches this group.");
+        auto& live = found->second;
+        requireHealthy(live.root);
+        auto switched = mount_->switchView(live.root, *engine_, group, generation, sequence, changes);
+        live.view = std::move(switched.first);
+        writeCheckpoint(response, switched.second);
+    }
+    void inspect(Input& input, Output& response, bool frozen) const {
+        const auto id = input.text();
         const auto count = input.number<uint32_t>();
         if (count > maxInspectPaths) throw Error(Code::resource, "Too many paths requested for workspace metadata inspection.");
-        const auto& view = mountedView(group);
+        const auto& view = frozen ? *frozenView(id).view : mountedView(id);
         response.number(count);
         for (uint32_t i = 0; i < count; ++i) {
             const auto path = input.text();
@@ -313,11 +326,29 @@ public:
         }
         const auto changes = input.entries();
         input.done();
-        auto root = mount_->add(engine_->openSnapshot(id, changes));
-        response.root(snapshots_.emplace(id, FrozenView{digest, std::move(root)}).first->second.root);
+        auto view = engine_->openSnapshot(id, changes);
+        auto root = mount_->add(view);
+        response.root(snapshots_.emplace(id, FrozenView{digest, std::move(view), std::move(root)}).first->second.root);
+    }
+    void snapshotStatus(Input& input, Output& response) const {
+        const auto id = input.text();
+        input.done();
+        response.root(frozenView(id).root);
     }
     void close() { mount_->close(); }
 private:
+    static void writeCheckpoint(Output& response, const Checkpoint& checkpoint) {
+        response.text(checkpoint.id);
+        response.number(checkpoint.seq);
+        response.entries(checkpoint.changes);
+        response.revisions(checkpoint.revisions);
+    }
+    const FrozenView& frozenView(const std::string& id) const {
+        const auto found = snapshots_.find(id);
+        if (found == snapshots_.end()) throw Error(Code::notFound, "No mounted workspace matches this snapshot.");
+        requireHealthy(found->second.root);
+        return found->second;
+    }
     void requireHealthy(const Root& root) const {
         mount_->verify(root);
         if (root.fault().seq) throw Failure("WORKSPACE_IO_FAULT", "The mounted branch reported an I/O fault; its results are unverified.");
@@ -408,7 +439,10 @@ int run() {
             case Command::checkpoint: provider->checkpoint(input, response, true); break;
             case Command::capture: provider->checkpoint(input, response, false); break;
             case Command::snapshot: provider->snapshot(input, response); break;
-            case Command::inspect: provider->inspect(input, response); break;
+            case Command::inspect: provider->inspect(input, response, false); break;
+            case Command::switchView: provider->switchView(input, response); break;
+            case Command::snapshotStatus: provider->snapshotStatus(input, response); break;
+            case Command::inspectSnapshot: provider->inspect(input, response, true); break;
             case Command::close:
                 input.done();
                 provider->close();

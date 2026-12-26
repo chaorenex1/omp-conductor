@@ -5,13 +5,16 @@ import type { Readable } from 'node:stream';
 import type { BaseEntry, Baseline } from './baseline.ts';
 import { directoryIdentity } from './baseline-git.ts';
 
-const protocol = 4;
+const protocol = 5;
 const maxFrame = 128 * 1024 * 1024;
 const envelopeSize = 17;
 const maxInspectPaths = 256;
 const controlTimeout = 30_000;
 const exe = join(import.meta.dir, '..', 'native', 'workspace', 'build', 'omp-workspace.exe');
-const Command = { hello: 1, open: 2, status: 3, checkpoint: 4, snapshot: 5, close: 6, capture: 7, inspect: 8 } as const;
+const Command = {
+  hello: 1, open: 2, status: 3, checkpoint: 4, snapshot: 5, close: 6, capture: 7, inspect: 8,
+  switchView: 9, snapshotStatus: 10, inspectSnapshot: 11,
+} as const;
 const faultOperations = ['read', 'write', 'flush', 'delete'] as const;
 
 type MountedRoot = { cwd: string; rootIdentity: string };
@@ -47,6 +50,12 @@ export interface Workspace {
   checkpoint(groupId: string): Promise<WorkspaceCheckpoint>;
   capture(groupId: string): Promise<WorkspaceCheckpoint>;
   snapshot(id: string, changes: readonly BaseEntry[]): Promise<string>;
+  snapshotRoot?(id: string, changes: readonly BaseEntry[]): Promise<MountedRoot>;
+  snapshotStatus?(id: string): Promise<MountedRoot>;
+  inspectSnapshot?(id: string, paths: readonly string[]): Promise<(WorkspaceFileObservation | null)[]>;
+  switchView?(groupId: string, generation: number, expectedSeq: number,
+    changes: readonly (BaseEntry & { fileId?: string })[]): Promise<WorkspaceCheckpoint>;
+  notifyPublished?(): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -115,7 +124,7 @@ class Writer {
     const at = this.take(bytes);
     this.buffer.write(value, at, bytes, 'utf8');
   }
-  entries(entries: readonly BaseEntry[]) {
+  entries(entries: readonly BaseEntry[], includeRevisions = true) {
     this.word(entries.length);
     for (const entry of entries) {
       const metadata = entry as Partial<WorkspaceEntry>;
@@ -124,7 +133,7 @@ class Writer {
       this.long(entry.size);
       this.word(entry.mode);
       this.long(metadata.fileId ?? 0);
-      this.long(metadata.revision ?? 0);
+      this.long(includeRevisions ? metadata.revision ?? 0 : 0);
     }
   }
   frame() {
@@ -362,10 +371,13 @@ class Control implements Workspace {
 
   status() { return this.call(Command.status, () => {}, r => this.decodeStatus(r)); }
 
-  inspect(groupId: string, paths: readonly string[]) {
-    return this.call(Command.inspect, w => {
+  inspect(groupId: string, paths: readonly string[]) { return this.readObservations(Command.inspect, groupId, paths); }
+  inspectSnapshot(id: string, paths: readonly string[]) { return this.readObservations(Command.inspectSnapshot, id, paths); }
+
+  private readObservations(command: number, id: string, paths: readonly string[]) {
+    return this.call(command, w => {
       if (paths.length > maxInspectPaths) throw new WorkspaceError('WORKSPACE_RESOURCE', 'Too many paths requested for workspace metadata inspection.');
-      w.text(groupId);
+      w.text(id);
       w.word(paths.length);
       for (const path of paths) w.text(path);
     }, r => {
@@ -383,16 +395,28 @@ class Control implements Workspace {
     });
   }
 
-  private readCheckpoint(command: number, groupId: string) {
-    return this.call(command, w => w.text(groupId), r => ({
+  private readCheckpoint(command: number, payload: (w: Writer) => void) {
+    return this.call(command, payload, r => ({
       id: r.text(), seq: r.integer(), changes: r.entries(), revisions: r.revisions(),
     }));
   }
-  checkpoint(groupId: string) { return this.readCheckpoint(Command.checkpoint, groupId); }
-  capture(groupId: string) { return this.readCheckpoint(Command.capture, groupId); }
+  checkpoint(groupId: string) { return this.readCheckpoint(Command.checkpoint, w => w.text(groupId)); }
+  capture(groupId: string) { return this.readCheckpoint(Command.capture, w => w.text(groupId)); }
 
-  snapshot(id: string, changes: readonly BaseEntry[]) {
-    return this.call(Command.snapshot, w => { w.text(id); w.entries(changes); }, r => this.decodeRoot(r, this.initial!.mountRoot).cwd);
+  switchView(groupId: string, generation: number, expectedSeq: number, changes: readonly (BaseEntry & { fileId?: string })[]) {
+    return this.readCheckpoint(Command.switchView, w => {
+      w.text(groupId); w.long(generation); w.long(expectedSeq); w.entries(changes, false);
+    });
+  }
+
+  snapshotRoot(id: string, changes: readonly BaseEntry[]) {
+    return this.call(Command.snapshot, w => { w.text(id); w.entries(changes); }, r => this.decodeRoot(r, this.initial!.mountRoot));
+  }
+
+  async snapshot(id: string, changes: readonly BaseEntry[]) { return (await this.snapshotRoot(id, changes)).cwd; }
+
+  snapshotStatus(id: string) {
+    return this.call(Command.snapshotStatus, w => w.text(id), r => this.decodeRoot(r, this.initial!.mountRoot));
   }
 
   close(): Promise<void> {

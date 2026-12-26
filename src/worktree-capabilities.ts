@@ -33,6 +33,24 @@ const requirements = {
 } as const;
 const operations = ['create', 'replace', 'move', 'delete'] as const;
 const lossSignals = ['share-conflict', 'volume-or-file-id-changed', 'reparse-point', 'handle-loss'] as const;
+const ntfsLeaseBounds = 'A live lease guards supported names and the unnamed data stream only while its handles are retained. ' +
+  'Attribute/ACL-only changes and deliberate FSCTL reparse tagging are not excluded; object type and content are rechecked ' +
+  'before settlement. This is not an OS sandbox.';
+
+export class DiskProtectionError extends Error {
+  constructor(readonly code: 'BUSY' | 'STALE' | 'UNSUPPORTED' | 'PROTECTION_LOST', message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = 'DiskProtectionError';
+  }
+}
+
+/** Live lease mechanisms, distinct from the read-only baseline probe below. */
+export const ntfsProtection = {
+  create: 'Exclusive relative NTFS create with retained object and parent handles',
+  replace: 'In-place write through the verified handle; no write/delete sharing or writable mappings',
+  delete: 'No-replace quarantine of the whole NTFS object, followed by an ACL-protected delete-pending name reservation',
+  move: 'No-replace NTFS renames with both parent bindings, a retained source name reservation, and the same file ID at destination',
+} as const;
 
 export type WorktreeCapabilities = {
   root: string;
@@ -40,6 +58,7 @@ export type WorktreeCapabilities = {
   volume: Volume | null;
   parentChain: Directory[];
   issue: Issue | null;
+  leaseBounds?: string;
   operations: {
     operation: typeof operations[number];
     parentIdentity: string | null;
@@ -115,6 +134,7 @@ export function worktreeCapabilities(root: string): WorktreeCapabilities {
   const parentIdentity = parent?.path === root ? `${parent.volumeSerial}:${parent.fileId}` : null;
   return {
     root, platform, volume: volume ?? null, parentChain, issue: issue ?? null,
+    ...(volume?.fileSystem === 'NTFS' && { leaseBounds: ntfsLeaseBounds }),
     operations: operations.map(operation => ({
       operation, parentIdentity, expectedObject: operation === 'create' ? 'must-be-absent' : 'unverified',
       mechanism: requirements[operation], coveredWriters: [],

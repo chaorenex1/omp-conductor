@@ -4,8 +4,9 @@ import { WorkspaceError, type Workspace, type WorkspaceStatus } from './workspac
 
 const timeout = 35_000;
 type RequestBody =
-  | { op: 'status' | 'capture' | 'checkpoint' | 'departed' }
+  | { op: 'status' | 'capture' | 'checkpoint' | 'departed' | 'published' }
   | { op: 'snapshot'; candidate: string; changes: readonly BaseEntry[] }
+  | { op: 'switch'; generation: number; expectedSeq: number; changes: readonly (BaseEntry & { fileId?: string })[] }
   | { op: 'inspect'; paths: readonly string[] };
 type Request = RequestBody & { id: string };
 type Reply = { id: string; value: unknown } | { id: string; error: string; code: string };
@@ -18,8 +19,8 @@ export function assertHealthyView(status: WorkspaceStatus, group: string) {
 
 // Node's worker_threads BroadcastChannel is process-local. The random channel
 // name is a capability transported only in the executor's private route data.
-// The relay cannot open another group, replace the mount or close the provider.
-export function serveProvider(workspace: Workspace, group: string, validate: () => void, departed?: () => void) {
+// A capability cannot open another group, replace the mount or close the provider.
+function relay(validate: (data: RequestBody) => void, handle: (data: RequestBody) => unknown) {
   const capability = `conductor-workspace:${crypto.randomUUID()}`;
   const channel = new BroadcastChannel(capability);
   channel.unref();
@@ -27,26 +28,9 @@ export function serveProvider(workspace: Workspace, group: string, validate: () 
   channel.onmessage = async ({ data }: { data: Request }) => {
     let reply: Reply;
     try {
-      validate();
-      let value: unknown;
-      switch (data.op) {
-        case 'status': {
-          const status = await workspace.status();
-          const view = status.views[group];
-          value = { ...status, views: view ? { [group]: view } : {} };
-          break;
-        }
-        case 'departed': departed?.(); break;
-        case 'capture': value = await workspace.capture(group); break;
-        case 'checkpoint': value = await workspace.checkpoint(group); break;
-        case 'inspect':
-          if (data.paths.length > 256) throw new WorkspaceError('WORKSPACE_RESOURCE', 'Too many paths in one observation request.');
-          value = await workspace.inspect(group, data.paths);
-          break;
-        case 'snapshot': value = await workspace.snapshot(data.candidate, data.changes); break;
-        default: throw new WorkspaceError('WORKSPACE_PROTOCOL', 'Provider relay operation is not authorized.');
-      }
-      validate();
+      validate(data);
+      const value = await handle(data);
+      validate(data);
       reply = { id: data.id, value };
     } catch (error) {
       reply = { id: data.id, error: error instanceof Error ? error.message : String(error),
@@ -55,6 +39,68 @@ export function serveProvider(workspace: Workspace, group: string, validate: () 
     if (!closed) channel.postMessage(reply);
   };
   return { capability, close() { closed = true; channel.close(); } };
+}
+
+function denied(): never {
+  throw new WorkspaceError('WORKSPACE_RELAY', 'Provider relay operation is not authorized.');
+}
+
+export function serveProvider(workspace: Workspace, group: string, validate: () => void, departed?: () => void,
+  onPublished?: () => void, authorizeSnapshot?: (id: string, changes: readonly BaseEntry[]) => void,
+  validateNotification = validate) {
+  return relay(data => {
+    if (data.op === 'published' || data.op === 'departed') validateNotification();
+    else validate();
+  }, async data => {
+    switch (data.op) {
+      case 'status': {
+        const status = await workspace.status();
+        const view = status.views[group];
+        return { ...status, views: view ? { [group]: view } : {} };
+      }
+      case 'departed': return departed?.();
+      case 'capture': return workspace.capture(group);
+      case 'checkpoint': return workspace.checkpoint(group);
+      case 'inspect':
+        if (data.paths.length > 256) throw new WorkspaceError('WORKSPACE_RESOURCE', 'Too many paths in one observation request.');
+        return workspace.inspect(group, data.paths);
+      case 'snapshot':
+        authorizeSnapshot?.(data.candidate, data.changes);
+        return workspace.snapshot(data.candidate, data.changes);
+      case 'switch':
+        if (!onPublished || !workspace.switchView) return denied();
+        return workspace.switchView(group, data.generation, data.expectedSeq, data.changes);
+      case 'published':
+        if (!onPublished) return denied();
+        // Enqueue only; the publishing expert never waits for consumer work.
+        setImmediate(onPublished);
+        return;
+      default: return denied();
+    }
+  });
+}
+
+export async function serveReviewProvider(workspace: Workspace, group: string, id: string, changes: readonly BaseEntry[],
+  validate: () => void, departed?: () => void) {
+  if (!workspace.snapshotRoot || !workspace.snapshotStatus || !workspace.inspectSnapshot) return denied();
+  validate();
+  const root = await workspace.snapshotRoot(id, changes);
+  validate();
+  const provider = relay(validate, async data => {
+    switch (data.op) {
+      case 'status': {
+        const status = await workspace.status();
+        const seen = await workspace.snapshotStatus!(id);
+        if (seen.cwd !== root.cwd || seen.rootIdentity !== root.rootIdentity)
+          throw new WorkspaceError('PROVIDER_LOST', 'The immutable review root changed.');
+        return { ...status, views: { [group]: { ...root, generation: 0, seq: 0, writableHandles: 0 } } };
+      }
+      case 'inspect': return workspace.inspectSnapshot!(id, data.paths);
+      case 'departed': return departed?.();
+      default: return denied();
+    }
+  });
+  return { root, ...provider };
 }
 
 export function connectProvider(capability: string, group: string) {
@@ -94,6 +140,11 @@ export function connectProvider(capability: string, group: string) {
       return request({ op: 'inspect', paths });
     },
     snapshot(candidate, changes) { return request({ op: 'snapshot', candidate, changes }); },
+    async switchView(id, generation, expectedSeq, changes) {
+      if (id !== group) throw new WorkspaceError('WORKSPACE_RELAY', 'Attempt is not authorized for this group.');
+      return request({ op: 'switch', generation, expectedSeq, changes });
+    },
+    notifyPublished() { return request({ op: 'published' }); },
     async close() {
       if (closed) return;
       closed = true;

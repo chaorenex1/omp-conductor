@@ -8,9 +8,16 @@ import { fileURLToPath } from 'node:url';
 const asset = path => fileURLToPath(new URL(`../${path}`, import.meta.url));
 const args = process.argv.slice(2);
 const options = args.slice(0, args.includes('--') ? args.indexOf('--') : args.length);
+const p1 = process.env.OMP_CONDUCTOR_P1 === '1';
+if (p1) process.env.OMP_CONDUCTOR_P0 = '1';
 const shared = process.env.OMP_CONDUCTOR_P0 === '1';
+const phase = p1 ? 'P1' : 'P0';
 const help = options.includes('--help') || options.includes('-h');
-if (help) console.log(`omp-conductor [OMP 参数]
+if (help) console.log(shared ? `omp-conductor [OMP options]
+Shared-workspace ${phase} development mode requires Bun ≥1.4.4, Windows x64, and the built WinFsp provider.
+Both execution modes use shared branch views. Keep the same OMP profile isolation setting when resuming.
+${p1 ? 'Eligible handoffs publish to the real worktree. Finish verifies the Git candidate without creating a commit. /team shows progress.'
+      : 'Handoffs create verified previews without updating the real worktree.'}` : `omp-conductor [OMP 参数]
 需要 Bun ≥1.4.4。启动时读取当前 OMP profile 全局设置 task.isolation.enabled：
   开启：原生隔离，需要 Git。交付至私有版本库，/export-team 绝对路径 导出到空目录。
   关闭：本地模式，直接修改项目目录。恢复未完成项目时开关须与原模式一致。
@@ -21,7 +28,7 @@ if (options.some(arg => /^--(?:native|(?:no-)?layerfs)(?:=|$)/.test(arg))) {
 }
 const flags = [
   '--trusted-extension', asset(shared ? 'src/shared-host.ts' : 'src/index.ts'),
-  '--append-system-prompt', asset(shared ? 'prompts/shared-main.md' : 'prompts/main.md'),
+  '--append-system-prompt', asset(p1 ? 'prompts/shared-main-p1.md' : shared ? 'prompts/shared-main.md' : 'prompts/main.md'),
 ];
 for (let i = 1; i < flags.length; i += 2) accessSync(flags[i]);
 if (options.some(a => /^--(?:system-prompt(?:-template)?|append-system-prompt|no-tools|tools|extension|trusted-extension|config|hook|no-extensions)(=|$)|^-e/.test(a))) {
@@ -29,7 +36,7 @@ if (options.some(a => /^--(?:system-prompt(?:-template)?|append-system-prompt|no
   process.exit(2);
 }
 if (shared && options.some(a => /^--(?:add-dir|acp|fork|restore|import-session|agent-name)(=|$)/.test(a))) {
-  console.error('Shared-workspace P0 does not accept additional directories or alternative session entry points.');
+  console.error(`Shared-workspace ${phase} does not accept additional directories or alternative session entry points.`);
   process.exit(2);
 }
 if (options.includes('-p') || options.includes('--print')) flags.push('--wait-async');
@@ -54,7 +61,7 @@ const runtime = ['--no-env-file', '--no-install', '--preload', asset('bin/bootst
   '--preload', asset(shared ? 'bin/shared-hooks.ts' : 'bin/observe.ts')];
 const cliUrl = import.meta.resolve('@oh-my-pi/pi-coding-agent/cli.js');
 if (shared && JSON.parse(readFileSync(new URL('../package.json', cliUrl), 'utf8')).version !== '19.8.14') {
-  console.error('Shared-workspace P0 requires the pinned OMP 19.8.14 host.');
+  console.error(`Shared-workspace ${phase} requires the pinned OMP 19.8.14 host.`);
   process.exit(2);
 }
 const cli = fileURLToPath(cliUrl);

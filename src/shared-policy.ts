@@ -14,6 +14,7 @@ const lspRead = { diagnostics: true, definition: true, references: true, hover: 
   type_definition: true, implementation: true, status: true, capabilities: true };
 const search = { glob: true, grep: true, find: true, ast_grep: true };
 export const workspaceTools = ['read', ...Object.keys(search), 'lsp', 'write', 'edit', 'ast_edit', 'bash'];
+export const workspaceWriteTools = { edit: true, ast_edit: true, bash: true };
 
 function rootRelative(root: string, raw: string) {
   if (!raw || raw.trim() !== raw || /^[~@!'"`]|[\u0000-\u001f]|:\/\/|^[\\/]{2}|^[A-Za-z]:(?![\\/])/.test(raw) ||
@@ -93,7 +94,7 @@ export async function nativeIntent(name: string, input: Record<string, unknown>,
     return { kind: 'write', paths: targets };
   }
   if (name === 'bash') {
-    if (input.name !== undefined || input.ready !== undefined) throw new Error('Named shell services are not tracked by shared-workspace P0.');
+    if (input.name !== undefined || input.ready !== undefined) throw new Error('Named shell services are not tracked by the shared workspace.');
     return { kind: 'write', paths: null };
   }
   if (name === 'read') {
@@ -119,5 +120,5 @@ export async function nativeIntent(name: string, input: Record<string, unknown>,
     if (input.file !== undefined && input.file !== '*') rootRelative(root, parseSearchPath(list(input.file)[0]!).basePath);
     return { kind: 'read', paths: null };
   }
-  throw new Error('This tool is not managed by shared-workspace P0.');
+  throw new Error('This tool is not managed by the shared workspace.');
 }

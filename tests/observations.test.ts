@@ -99,6 +99,34 @@ for (const ending of ['LF', 'CRLF']) live(`stale overwrite and overlapping edit 
   }, original);
 }, 10_000);
 
+live('a stale anchored edit between two saves uses canonical comparison and retains overlap evidence', async () => {
+  const content = 'head=old\r\nmiddle=old\r\nend=old\r\n';
+  await withView(async ({ workspace, store, cwd, a, b, reader }) => {
+    await observe(store, workspace, a, reader, source);
+    await observe(store, workspace, b, reader, source);
+    const path = join(cwd, source);
+    const current = 'head=new\r\nmiddle=old\r\nend=new\r\n';
+    await beginOperation(store, workspace, a, 'outer-save', [source]);
+    try {
+      await assertWriteObservation(store, workspace, a, 'write', { path: source, content: current }, [source]);
+      writeFileSync(path, current);
+    } finally { await endOperation(store, workspace, a, 'outer-save', true); }
+
+    await beginOperation(store, workspace, b, 'middle-save', [source]);
+    try {
+      const overlap = await assertWriteObservation(store, workspace, b, 'edit',
+        { path: source, old_string: 'head=old', new_string: 'head=other' }, [source], 'replace').catch((error: unknown) => error);
+      expect(overlap).toMatchObject({ code: 'STALE_WRITE', evidence: { conflicts: [{ kind: 'overlap', path: source,
+        contributors: [{ side: 'theirs', callId: 'outer-save' }] }] } });
+      await assertWriteObservation(store, workspace, b, 'edit',
+        { path: source, old_string: 'middle=old', new_string: 'middle=other' }, [source], 'replace');
+      expect(readFileSync(path, 'utf8')).toBe(current);
+      writeFileSync(path, current.replace('middle=old', 'middle=other'));
+    } finally { await endOperation(store, workspace, b, 'middle-save', true); }
+    expect(readFileSync(path, 'utf8')).toBe('head=new\r\nmiddle=other\r\nend=new\r\n');
+  }, content);
+}, 10_000);
+
 live('a range or match never authorizes an overwrite and only its actor can use the evidence', async () => {
   await withView(async ({ workspace, store, cwd, a, b, reader, grep }) => {
     const range = await observe(store, workspace, a, reader, `${source}:raw:1-1`);

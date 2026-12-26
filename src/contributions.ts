@@ -1,16 +1,24 @@
 import type { Database } from 'bun:sqlite';
+import { addAbortListener } from 'node:events';
+import { watch } from 'node:fs';
+import { basename } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { directoryMode } from './baseline-files.ts';
 import { digest } from './baseline-git.ts';
-import { baselineFileIds, checkedCapture, commitWindows, ContributionError, fragmentHistory, getCall, ledger, ledgerTransaction, markUnknown, matches,
-  mountedRoot, normalizedPaths, prepareWindows, putCall, snapshotDeltas, terminalWindowGroups, unfinished, verifyPreimages, verifyRoot,
+import type { Baseline, BaseEntry } from './baseline.ts';
+import { revisionTree } from './branch-state.ts';
+import { baselineFileIds, checkedCapture, commitWindows, ContributionError, fragmentHistory, getCall, hasHeldOperation, ledger, ledgerTransaction,
+  markUnknown, matches, mountedRoot, normalizedPaths, prepareWindows, putCall, readLedger, readNativeCheckpoint, snapshotDeltas,
+  terminalWindowGroups, unfinished, verifyPreimages, verifyRoot,
   windowsOverlap, writeState,
-  type LedgerTransaction, type OperationJob, type OperationRecord, type OperationResult } from './checkpoints.ts';
-import { contributionObjects, coversPath, overlayTree, proveReplay, type Fragment, type ReplayProof } from './contribution-replay.ts';
+  type DurableCheckpoint, type LedgerTransaction, type OperationJob, type OperationRecord, type OperationResult } from './checkpoints.ts';
+import { contributionObjects, coversPath, overlayTree, portableDelta, proveReplay, relatedPaths, treeHash,
+  type Fragment, type ReplayProof, type Tree } from './contribution-replay.ts';
 import type { Assignment, Board } from './model.ts';
-import { acquireOperation, releaseOperation, releaseOperationTransaction } from './operation-queue.ts';
+import { acquireBranchSlot, acquireOperation, branchWakeVersion, releaseOperation, releaseOperationTransaction } from './operation-queue.ts';
 import { logicalGroup, planTicket, requireActiveAttempt } from './plan.ts';
-import { runSubmissionChecks, type SubmissionCheckProof } from './submission-check.ts';
+import { controlLocation } from './store.ts';
+import { runSubmissionChecks, SubmissionCheckError, type SubmissionCheckProof } from './submission-check.ts';
 import type { Workspace } from './workspace.ts';
 import type { WorkspaceLease, WorkspaceStore } from './workspace-store.ts';
 
@@ -27,6 +35,7 @@ export interface ContributionSelection {
   runEpoch: number;
   generation: number;
   durableSeq: number;
+  draftOrder: string[];
   authors: { attemptId: string; authRev: number; version: number }[];
   selected: Fragment[];
   remaining: Fragment[];
@@ -35,9 +44,54 @@ export interface ContributionSelection {
   check?: SubmissionCheckProof;
   additionalChecks?: SubmissionCheckProof[];
 }
-export interface SelectionOptions { changeIds?: string[]; check?: (cwd: string) => void | Promise<void>; signal?: AbortSignal; }
+/** Internal proof for recording a real failed check against the still-current selection. */
+export class VerifiedSubmissionCheckFailure extends Error {
+  readonly code = 'CHECK_FAILED';
+  constructor(cause: SubmissionCheckError, readonly failure: NonNullable<SubmissionCheckError['failure']>,
+    readonly selection: ContributionSelection) {
+    super(cause.message, { cause });
+  }
+}
 
-interface SelectionRun { pinned?: string[]; joint?: boolean; checkedTree?: string; checks?: SubmissionCheckProof[]; }
+export interface SelectionOptions {
+  changeIds?: string[];
+  check?: (cwd: string) => void | Promise<void>;
+  signal?: AbortSignal;
+  retryBudget?: SelectionRetryBudget;
+}
+
+export class SelectionRetryBudget {
+  #retries = 2;
+  #queued = false;
+  #previewed = false;
+
+  get canRetry(): boolean { return this.#retries > 0 && !this.#queued; }
+  get hasPreview(): boolean { return this.#previewed; }
+
+  markPreview(): void { this.#previewed = true; }
+
+  retry(): boolean {
+    if (!this.canRetry) return false;
+    this.#retries--;
+    return true;
+  }
+
+  safePoint(): boolean {
+    if (this.#queued) return false;
+    this.#queued = true;
+    return true;
+  }
+}
+
+interface SelectionRun {
+  pinned?: string[];
+  revisions?: Map<string, number>;
+  joint?: boolean;
+  checkedTree?: string;
+  checks?: SubmissionCheckProof[];
+  finalize?: (wait: boolean) => Promise<ContributionSelection>;
+  budget: SelectionRetryBudget;
+}
 
 function keys(attempt: Assignment, callId?: string) {
   if (!attempt.group || !attempt.attemptId || (callId !== undefined && !callId.trim())) {
@@ -193,6 +247,80 @@ export async function flushOperations(store: WorkspaceStore, workspace: Workspac
   assertAttemptDrained(store, attempt);
 }
 
+export function branchBusy(store: WorkspaceStore, groupId: string, lease?: WorkspaceLease): ContributionError {
+  return ledger(store, groupId, tx => {
+    const version = branchWakeVersion(tx.board, tx.db, groupId);
+    return new ContributionError('BUSY', `Group ${groupId} could not reach a stable safe point.`, {
+      groupId, mainRev: tx.board.workspace!.head, head: tx.group.head, workRev: tx.group.workRev,
+      blockers: unfinished(tx).map(call => ({ callId: call.callId, attemptId: call.attempt.attemptId, paths: call.paths })),
+      fence: tx.state.fence?.kind,
+      wakeOn: { type: 'branch-available', goalId: tx.key.goalId, groupId, after: version },
+    });
+  }, lease);
+}
+
+export interface BranchFence {
+  token: string;
+  head: string;
+  workRev: number;
+  checkpoint?: DurableCheckpoint;
+  release(keepFence?: boolean): void;
+}
+
+export async function acquireBranchFence(store: WorkspaceStore, workspace: Workspace, groupId: string,
+  options: { wait?: boolean; signal?: AbortSignal; lease?: WorkspaceLease } = {}): Promise<BranchFence> {
+  const { lease, signal } = options;
+  const releaseQueue = await acquireBranchSlot(store, groupId, { ...options, onWait: () => settleWindows(store, workspace, groupId, lease) });
+  if (!releaseQueue) throw branchBusy(store, groupId, lease);
+  const token = crypto.randomUUID();
+  const release = (keepFence = false) => {
+    try {
+      if (!keepFence) ledger(store, groupId, tx => {
+        if (tx.state.fence?.token === token) {
+          delete tx.state.fence;
+          writeState(tx);
+        }
+      }, lease);
+    } finally { releaseQueue(!keepFence); }
+  };
+  try {
+    signal?.throwIfAborted();
+    const pinned = ledger(store, groupId, tx => {
+      if (tx.state.issue) throw new ContributionError('AUDIT_UNKNOWN', 'The branch contains an unattributed change.', tx.state.issue);
+      if (tx.state.fence || unfinished(tx).length) return;
+      const root = tx.group.view?.epoch === tx.epoch ? mountedRoot(tx) : undefined;
+      const { head, workRev } = tx.group;
+      const checkpoint = tx.state.checkpoint;
+      if (root && !checkpoint) throw new ContributionError('AUDIT_UNKNOWN', 'The mounted branch has no confirmed checkpoint.');
+      tx.state.fence = { token, epoch: tx.epoch, kind: 'advance', generation: root?.generation };
+      writeState(tx);
+      return { head, workRev, epoch: tx.epoch, checkpoint, root };
+    }, lease);
+    if (!pinned) throw branchBusy(store, groupId, lease);
+    if (pinned.root) {
+      const capture = await checkedCapture(workspace, groupId, pinned.epoch, pinned.root, false);
+      if (capture.seq !== pinned.checkpoint!.seq) {
+        const files = snapshotDeltas(store.baseline(), pinned.checkpoint, capture);
+        const issue = ledger(store, groupId, tx => {
+          if (tx.state.fence?.token !== token) throw new ContributionError('STALE_SELECTION', 'The safe point was superseded.');
+          return markUnknown(tx, capture, files);
+        }, lease);
+        throw new ContributionError('AUDIT_UNKNOWN', 'The mounted view contains an unconfirmed change sequence.', issue);
+      }
+      if (capture.id !== pinned.checkpoint!.id) {
+        throw new ContributionError('AUDIT_UNKNOWN', 'The mounted view differs from its confirmed checkpoint.');
+      }
+    }
+    signal?.throwIfAborted();
+    const { head, workRev, checkpoint } = pinned;
+    return { token, head, workRev, checkpoint, release };
+  } catch (error) {
+    release();
+    throw isWritersPending(error) || (error instanceof ContributionError && error.code === 'BUSY') ?
+      branchBusy(store, groupId, lease) : error;
+  }
+}
+
 function mergeJob(previous: OperationJob | undefined, next: OperationJob, fallbackOwner?: string): OperationJob {
   const generations = new Map(Object.entries(previous?.generations ?? {}));
   for (const [id, generation] of Object.entries(next.generations ?? {})) {
@@ -259,37 +387,104 @@ export async function endOperation(store: WorkspaceStore, workspace: Workspace, 
   return ledger(store, groupId, tx => getCall(tx, attemptId, callId)?.result ?? { status: 'pending', changes: [], anomalies: [] });
 }
 
-function selectionAuthors(board: Board, selected: readonly Fragment[]): ContributionSelection['authors'] {
+const foregroundAttributionMs = 1_500;
+
+/** Await attribution of this already-terminal foreground call; never re-enter its native tool. */
+export async function awaitOperationAttribution(store: WorkspaceStore, attempt: Assignment, callId: string,
+  signal?: AbortSignal): Promise<OperationResult> {
+  const { groupId, attemptId } = keys(attempt, callId);
+  const read = (stop: boolean) => store.read((board, db) => {
+    const tx = readLedger(board, db, groupId);
+    const call = tx && getCall(tx, attemptId, callId);
+    if (!tx || !call) throw new ContributionError('UNKNOWN_OPERATION', 'No admitted operation has this key.');
+    assertCallOwner(call, attempt);
+    mountedRoot(tx, attempt);
+    if (call.phase === 'abandoned') throw new ContributionError('STALE_WORKSPACE', 'This operation was abandoned during recovery.');
+    if (call.phase === 'settled') return call.result!;
+    if (stop || call.phase !== 'terminal' || hasHeldOperation(tx)) {
+      return { status: 'pending', changes: [], anomalies: [] } satisfies OperationResult;
+    }
+  });
+  const initial = read(signal?.aborted === true);
+  if (initial) return initial;
+
+  const { file, directory } = controlLocation(store.view().workspace!.root);
+  const dbName = basename(file);
+  const walName = `${dbName}-wal`;
+  // SQLite connections in other experts commit to the same WAL. Notifications are hints;
+  // only the settled row establishes that this call's attribution and events committed.
+  let wake = Promise.withResolvers<void>();
+  let watchError: Error | undefined;
+  const watcher = watch(directory, (_type, filename) => {
+    if (filename === dbName || filename === walName || filename === null) wake.resolve();
+  });
+  watcher.on('error', error => { watchError = error; wake.resolve(); });
+  const deadline = AbortSignal.timeout(foregroundAttributionMs);
+  const stop = signal ? AbortSignal.any([deadline, signal]) : deadline;
+  using cancellation = addAbortListener(stop, () => wake.resolve());
+  try {
+    for (;;) {
+      // Recheck after registering the watcher and once on timeout to cover coalesced notifications.
+      const result = read(stop.aborted);
+      if (result) return result;
+      if (watchError) throw watchError;
+      await wake.promise;
+      wake = Promise.withResolvers<void>();
+    }
+  } finally { watcher.close(); }
+}
+
+function selectionClaim(board: Board, attempt: Assignment, verifyOnly: boolean) {
+  const claim = requireActiveAttempt(board, attempt, attempt.sid ?? '', !verifyOnly);
+  if (verifyOnly) {
+    const ticket = planTicket(board, claim.id);
+    if (ticket.access !== 'produce' || claim.phase !== 'work' || ticket.version !== claim.version) {
+      throw new ContributionError('STALE_SELECTION', 'The bound production duty or spec version changed.');
+    }
+  }
+  return claim;
+}
+
+function selectionAuthors(board: Board, selected: readonly Fragment[], verifyOnly = false): ContributionSelection['authors'] {
   const authors: ContributionSelection['authors'] = [];
   for (const id of new Set(selected.map(change => change.attemptId))) {
     const active = board.tickets.find(ticket => ticket.active?.attemptId === id)?.active;
     if (!active) throw new ContributionError('NEEDS_CONFIRMATION', `Selected author ${id} no longer has the original production attempt.`);
-    const claim = requireActiveAttempt(board, active, active.sid ?? '', true);
+    const claim = selectionClaim(board, active, verifyOnly);
     authors.push({ attemptId: claim.attemptId, authRev: claim.authRev, version: claim.version });
   }
   return authors;
 }
 
-export function assertSelectionBoard(board: Board, attempt: Assignment, selection: ContributionSelection) {
-  const claim = requireActiveAttempt(board, attempt, attempt.sid ?? '', true);
+function assertSelectionBinding(board: Board, attempt: Assignment, selection: SelectionBinding, verifyOnly: boolean) {
+  const claim = selectionClaim(board, attempt, verifyOnly);
   const group = logicalGroup(board, claim.group);
   if (group.checkpointId !== selection.checkpointId || group.workRev !== selection.workRev ||
-    group.head !== selection.head || board.workspace!.head !== selection.main ||
+    group.head !== selection.head || group.syncedRev !== selection.head || board.workspace!.head !== selection.main ||
     board.workspace!.runEpoch !== selection.runEpoch || group.mountGeneration !== selection.generation ||
-    !isDeepStrictEqual(selection.authors, selectionAuthors(board, selection.selected))) {
+    !isDeepStrictEqual(selection.authors, selectionAuthors(board, selection.selected, verifyOnly))) {
     throw new ContributionError('STALE_SELECTION', 'The checkpoint, mainline, group head or view generation changed; select again.');
   }
 }
 
-export function assertSelectionTransaction(board: Board, db: Database, attempt: Assignment, selection: ContributionSelection) {
-  assertSelectionBoard(board, attempt, selection);
-  const row = db.query(`SELECT 1 FROM workspace_proof_calls WHERE goal_id=? AND group_id=?
-    AND phase IN ('running','held','terminal') LIMIT 1`).get(board.workspace!.goalId, attempt.group!);
-  const record = db.query<{ payload: string }, [string, string]>(
-    'SELECT payload FROM workspace_proof_state WHERE goal_id=? AND group_id=?',
-  ).get(board.workspace!.goalId, attempt.group!);
-  const state: { fence?: unknown; issue?: unknown } | undefined = record && JSON.parse(record.payload);
-  if (row || !state || state.fence || state.issue) {
+export function assertSelectionBoard(board: Board, attempt: Assignment, selection: ContributionSelection) {
+  assertSelectionBinding(board, attempt, selection, false);
+}
+
+/** Verify-only settlement is for an already applied, protected write, not authorization to enter production. */
+export function assertSelectionTransaction(board: Board, db: Database, attempt: Assignment, selection: ContributionSelection,
+  fenceToken?: string, verifyOnly = false) {
+  assertSelectionLedger(ledgerTransaction(board, db, attempt.group!), attempt, selection, fenceToken, verifyOnly);
+}
+
+function assertSelectionLedger(tx: LedgerTransaction, attempt: Assignment, selection: SelectionBinding,
+  fenceToken?: string, verifyOnly = false) {
+  assertSelectionBinding(tx.board, attempt, selection, verifyOnly);
+  mountedRoot(tx, attempt);
+  const { checkpoint, fence } = tx.state;
+  if (checkpoint?.seq !== selection.durableSeq || fence?.token !== fenceToken ||
+    (fenceToken && (fence?.kind !== 'advance' || fence.epoch !== tx.epoch || fence.generation !== tx.group.mountGeneration)) ||
+    (verifyOnly && !fenceToken) || tx.state.issue || unfinished(tx).length) {
     throw new ContributionError('STALE_SELECTION', 'New operations or an audit issue appeared before receipt publication.');
   }
 }
@@ -307,15 +502,170 @@ export async function selectContribution(store: WorkspaceStore, workspace: Works
   paths?: string[], options: SelectionOptions = {}): Promise<ContributionSelection> {
   if (paths && options.changeIds) throw new ContributionError('INVALID_SELECTION', 'Choose either paths or explicit fragment IDs.');
   const scope = paths?.length ? normalizedPaths(paths) : paths;
-  const run: SelectionRun = { pinned: options.changeIds?.slice() };
-  for (let retry = 0; ; retry++) {
+  const run: SelectionRun = { pinned: options.changeIds?.slice(), budget: options.retryBudget ?? new SelectionRetryBudget() };
+  for (;;) {
     try {
       return await selectAtCheckpoint(store, workspace, attempt, scope, options, run);
     } catch (error) {
-      if (!(error instanceof ContributionError) || error.code !== 'STALE_SELECTION' || run.joint) throw error;
-      if (retry === 2) throw new ContributionError('WORKSPACE_BUSY', 'The group checkpoint changed repeatedly during the selection.', error);
+      // No preview exists until the initial writers have drained; do not spend the contention budget on admission.
+      if (!selectionContention(error) || run.joint || !run.revisions) throw error;
+      if (run.budget.retry()) continue;
+      if (run.finalize && run.budget.safePoint()) {
+        try {
+          return await run.finalize(true);
+        } catch (finalError) {
+          if (!selectionContention(finalError)) throw finalError;
+        }
+      }
+      throw branchBusy(store, keys(attempt).groupId);
     }
   }
+}
+
+function selectionContention(error: unknown): boolean {
+  return error instanceof ContributionError && ['STALE_SELECTION', 'BUSY', 'WORKSPACE_BUSY', 'WRITERS_PENDING'].includes(error.code);
+}
+
+type SelectionBinding = Omit<ContributionSelection, 'cwd' | 'check' | 'additionalChecks'>;
+type Confirmation = SelectionBinding & { confirmations: string[] };
+
+function readConfirmation(tx: LedgerTransaction, id: string): Confirmation | undefined {
+  const row = tx.db.query<{ payload: string }, [string, string, string]>(`SELECT payload FROM workspace_proof_selections
+    WHERE goal_id=? AND group_id=? AND selection_id=?`).get(tx.key.goalId, tx.key.groupId, id);
+  return row ? JSON.parse(row.payload) : undefined;
+}
+
+export function assertSelectionSnapshot(store: WorkspaceStore, groupId: string, id: string, changes: readonly BaseEntry[]): void {
+  ledger(store, groupId, tx => {
+    const proof = readConfirmation(tx, id);
+    if (!proof || proof.runEpoch !== tx.epoch || proof.generation !== tx.group.mountGeneration ||
+      proof.authors.some(author => !proof.confirmations.includes(author.attemptId)) ||
+      !isDeepStrictEqual(proof.changes, JSON.parse(JSON.stringify(changes)))) {
+      throw new ContributionError('INVALID_SELECTION', 'That immutable snapshot is not an authorized candidate for this branch.');
+    }
+  });
+}
+
+function saveConfirmation(tx: LedgerTransaction, binding: SelectionBinding, attemptId: string) {
+  const confirmations = readConfirmation(tx, binding.id)?.confirmations ?? [];
+  if (binding.authors.some(author => author.attemptId === attemptId) && !confirmations.includes(attemptId)) confirmations.push(attemptId);
+  tx.db.run(`INSERT INTO workspace_proof_selections VALUES (?,?,?,?) ON CONFLICT(goal_id,group_id,selection_id)
+    DO UPDATE SET payload=excluded.payload`, [tx.key.goalId, tx.key.groupId, binding.id, JSON.stringify({ ...binding, confirmations })]);
+  return binding.authors.map(author => author.attemptId).filter(author => !confirmations.includes(author));
+}
+
+/** Sign only an existing joint proposal from the exact durable checkpoint. */
+export function confirmContributionSelection(board: Board, db: Database, attempt: Assignment,
+  selectionId: string, changeIds: readonly string[]) {
+  const { groupId, attemptId } = keys(attempt);
+  const tx = ledgerTransaction(board, db, groupId);
+  mountedRoot(tx, writeClaim(tx, attempt));
+  const binding = readConfirmation(tx, selectionId);
+  if (!binding || binding.authors.length < 2 || !binding.authors.some(author => author.attemptId === attemptId)) {
+    throw new ContributionError('INVALID_SELECTION', 'No joint selection with that ID belongs to this author.');
+  }
+  const ids = new Set(changeIds);
+  if (ids.size !== changeIds.length || ids.size !== binding.selected.length || binding.selected.some(fragment => !ids.has(fragment.id))) {
+    throw new ContributionError('INVALID_SELECTION', 'Confirm the exact fragment list for the joint selection.');
+  }
+  assertSelectionLedger(tx, attempt, binding);
+  const pending = new Map(fragmentHistory(tx).map(fragment => [fragment.id, fragment]));
+  if (binding.selected.some(fragment => !isDeepStrictEqual(fragment, pending.get(fragment.id)))) {
+    throw new ContributionError('STALE_SELECTION', 'A selected fragment changed; ask for a fresh joint selection.');
+  }
+  return { selectionId, missing: saveConfirmation(tx, binding, attemptId) };
+}
+
+function bindSelection(groupId: string, checkpoint: DurableCheckpoint, main: string, authors: ContributionSelection['authors'],
+  selected: Fragment[], remaining: Fragment[], changes: ReplayProof['changes'], proof: ReplayProof, draftOrder: string[]): SelectionBinding {
+  const { epoch: runEpoch, head, generation, workRev, seq: durableSeq, id: checkpointId } = checkpoint;
+  const id = digest(JSON.stringify([groupId, runEpoch, generation, main, head, checkpointId, workRev,
+    selected.map(change => [change.id, change.revision]), authors, proof.candidateTree]));
+  return { id, checkpointId, head, main, workRev, runEpoch, generation, durableSeq, draftOrder, authors, selected, remaining, changes, proof };
+}
+
+function resultWithChecks(binding: SelectionBinding, cwd: string, checks: SubmissionCheckProof[] | undefined): ContributionSelection {
+  const result: ContributionSelection = { ...binding, cwd };
+  if (checks?.[0]) {
+    result.check = checks[0];
+    if (checks.length > 1) result.additionalChecks = checks.slice(1);
+  }
+  return result;
+}
+
+function extendSelection(tx: LedgerTransaction, binding: SelectionBinding, baseline: Baseline,
+  previousWork?: Tree) {
+  const checkpoint = tx.state.checkpoint!;
+  if (checkpoint.id === binding.checkpointId && checkpoint.workRev === binding.workRev) return binding;
+  if (binding.authors.length > 1) throw new ContributionError('NEEDS_CONFIRMATION', 'The branch changed after the joint selection was confirmed.');
+  const selected = new Map(binding.selected.map(fragment => [fragment.id, fragment]));
+  const prior = new Map([...binding.selected, ...binding.remaining].map(fragment => [fragment.id, fragment]));
+  const pending = fragmentHistory(tx);
+  const suffix = pending.slice(prior.size);
+  if (pending.length < prior.size || binding.draftOrder.some((id, i) => pending[i]?.id !== id ||
+    !isDeepStrictEqual(pending[i], prior.get(id)))) {
+    if (pending.filter(fragment => selected.has(fragment.id)).length !== selected.size ||
+      pending.some(fragment => selected.has(fragment.id) && !isDeepStrictEqual(fragment, selected.get(fragment.id)))) {
+      throw new ContributionError('STALE_FRAGMENT', 'A selected fragment changed; review the latest fragment before confirming again.');
+    }
+    throw new ContributionError('STALE_SELECTION', 'Existing drafts changed while preparing the candidate.');
+  }
+  const paths = binding.selected.flatMap(fragment => fragment.files.map(file => file.path));
+  if (suffix.some(fragment => fragment.status === 'unknown' ||
+    fragment.files.some(file => paths.some(path => relatedPaths(path, file.path))))) {
+    throw new ContributionError('STALE_SELECTION', 'The changed paths overlap the selected input or have no verified author.');
+  }
+  const entries = selectionEntries(tx, baseline, binding.selected, checkpoint);
+  const previous = previousWork ? undefined : readNativeCheckpoint(tx.db, tx.key, binding.checkpointId);
+  if (!previousWork && !previous) throw new ContributionError('AUDIT_UNKNOWN', 'The selection preimage is missing.');
+  const work = previousWork ?? overlayTree(entries, previous!.changes);
+  const latest = overlayTree(entries, checkpoint.changes);
+  const extra = proveReplay(work, latest, suffix, new Set(), contributionObjects(baseline.root));
+  const proof = { ...binding.proof, workTree: extra.workTree, remainder: [...binding.proof.remainder, ...extra.remainder] };
+  return bindSelection(tx.key.groupId, checkpoint, binding.main, binding.authors, binding.selected,
+    [...binding.remaining, ...suffix], binding.changes, proof, pending.map(fragment => fragment.id));
+}
+
+function assertSelectionInput(tx: LedgerTransaction, attempt: Assignment, binding: SelectionBinding) {
+  const claim = writeClaim(tx, attempt);
+  mountedRoot(tx, claim);
+  if (tx.epoch !== binding.runEpoch || tx.group.mountGeneration !== binding.generation ||
+    tx.group.head !== binding.head || tx.board.workspace!.head !== binding.main ||
+    !isDeepStrictEqual(binding.authors, selectionAuthors(tx.board, binding.selected))) {
+    throw new ContributionError('STALE_SELECTION', 'The selection input or authorization changed before the safe point.');
+  }
+}
+
+export function refreshSelection(store: WorkspaceStore, attempt: Assignment, selection: ContributionSelection,
+  fence: BranchFence): ContributionSelection {
+  const baseline = store.baseline();
+  return ledger(store, keys(attempt).groupId, tx => {
+    if (tx.state.fence?.token !== fence.token) throw new ContributionError('STALE_SELECTION', 'The branch safe point was released.');
+    assertSelectionInput(tx, attempt, selection);
+    const updated = extendSelection(tx, selection, baseline);
+    if (updated !== selection) saveConfirmation(tx, updated, attempt.attemptId!);
+    const result = updated === selection ? selection : { ...selection, ...updated };
+    assertSelectionTransaction(tx.board, tx.db, attempt, result, fence.token);
+    return result;
+  });
+}
+
+function selectionEntries(tx: LedgerTransaction, baseline: Baseline, selected: readonly Fragment[], checkpoint: DurableCheckpoint) {
+  const rebuilt = new Set<string>();
+  for (const piece of selected) for (const { path, after } of piece.files) {
+    if (after?.mode === directoryMode && after.baseFileId && after.fileId !== after.baseFileId) rebuilt.add(`${path}/`);
+  }
+  if (!rebuilt.size) return baseline.entries;
+  const paths = new Set<string>();
+  for (const entry of baseline.entries) for (const prefix of rebuilt) if (entry.path.startsWith(prefix)) {
+    paths.add(entry.path);
+    break;
+  }
+  const ids = baselineFileIds(tx, checkpoint, paths);
+  return baseline.entries.map(entry => {
+    const fileId = ids.get(entry.path);
+    return fileId ? { ...entry, fileId } : entry;
+  });
 }
 
 async function selectAtCheckpoint(store: WorkspaceStore, workspace: Workspace, attempt: Assignment,
@@ -323,21 +673,24 @@ async function selectAtCheckpoint(store: WorkspaceStore, workspace: Workspace, a
   signal?.throwIfAborted();
   const { groupId, attemptId } = keys(attempt);
   await settleWindows(store, workspace, groupId);
-  const callId = `selection/${crypto.randomUUID()}`;
   const baseline = store.baseline();
   const before = ledger(store, groupId, tx => {
     const claim = writeClaim(tx, attempt);
     busy(tx);
     requireSettled(unfinished(tx));
     const checkpoint = tx.state.checkpoint;
-    if (!checkpoint || checkpoint.head !== tx.group.head || (tx.group.head !== baseline.tree && tx.group.head !== baseline.head)) {
+    if (!checkpoint || checkpoint.head !== tx.group.head) {
       throw new ContributionError('STALE_WORKSPACE', 'No verified checkpoint against the group input is available.');
     }
-    const all = fragmentHistory(tx);
     const main = tx.board.workspace!.head!;
+    if (checkpoint.head !== main || tx.group.syncedRev !== main) {
+      throw new ContributionError('NEEDS_SYNC', 'Synchronize the group with main before preparing publication.', { head: checkpoint.head, main });
+    }
+    mountedRoot(tx, claim);
+    const all = fragmentHistory(tx);
     const known = new Set(run.pinned ?? []);
     if (run.pinned && (known.size !== run.pinned.length || all.filter(change => known.has(change.id)).length !== known.size)) {
-      throw new ContributionError('INVALID_SELECTION', 'Expected unique, known fragment IDs.');
+      throw new ContributionError(run.revisions ? 'STALE_FRAGMENT' : 'INVALID_SELECTION', 'Expected unique, pending fragment IDs.');
     }
     const pieces = run.pinned ? all.filter(change => known.has(change.id)) : all.filter(change => change.attemptId === attemptId &&
       change.status !== 'generated' && (!scope || change.files.some(file => scope.some(path => coversPath(path, file.path)))));
@@ -353,64 +706,81 @@ async function selectAtCheckpoint(store: WorkspaceStore, workspace: Workspace, a
       const required = all.find(piece => piece.id === dependency);
       throw new ContributionError('NEEDS_INPUT', `Fragment ${change.id} requires ${dependency} from ${required?.member ?? 'unknown author'}.`, required);
     }
-    return { claim, checkpoint, main, root: mountedRoot(tx, claim), all, pieces, ids, authors: selectionAuthors(tx.board, pieces) };
+    if (run.revisions && pieces.some(piece => run.revisions!.get(piece.id) !== piece.revision)) {
+      throw new ContributionError('STALE_FRAGMENT', 'A selected fragment changed; review the latest fragment before confirming again.');
+    }
+    return { checkpoint, main, all, pieces, ids, phase: tx.board.workspace!.phase, authors: selectionAuthors(tx.board, pieces),
+      base: revisionTree(tx.db, baseline, checkpoint.head), entries: selectionEntries(tx, baseline, pieces, checkpoint) };
   });
   const objects = contributionObjects(baseline.root);
-  const rebuilt = new Set<string>();
-  for (const piece of before.pieces) for (const { path, after } of piece.files) {
-    if (after?.mode === directoryMode && after.baseFileId && after.fileId !== after.baseFileId) rebuilt.add(`${path}/`);
+  const { entries } = before;
+  if (entries !== baseline.entries) for (const [i, entry] of entries.entries()) {
+    if (before.base.get(entry.path) === baseline.entries[i]) before.base.set(entry.path, entry);
   }
-  let entries = baseline.entries;
-  if (rebuilt.size) {
-    const paths = new Set<string>();
-    for (const entry of entries) for (const prefix of rebuilt) if (entry.path.startsWith(prefix)) {
-      paths.add(entry.path);
-      break;
-    }
-    const ids = ledger(store, groupId, tx => baselineFileIds(tx, before.checkpoint, paths));
-    entries = entries.map(entry => {
-      const fileId = ids.get(entry.path);
-      return fileId ? { ...entry, fileId } : entry;
-    });
-  }
-  const base = overlayTree(entries, []);
+  run.budget.markPreview();
   const work = overlayTree(entries, before.checkpoint.changes);
-  const proof = proveReplay(base, work, before.all, before.ids, objects);
+  const proof = proveReplay(before.base, work, before.all, before.ids, objects, before.phase === 'P1' ? { retainSelected: true } : undefined);
   const selected = before.pieces, remaining = before.all.filter(change => !before.ids.has(change.id));
   run.pinned ??= selected.map(change => change.id);
+  run.revisions ??= new Map(selected.map(change => [change.id, change.revision]));
   run.joint = before.authors.length > 1;
-  const id = digest(JSON.stringify([groupId, before.claim.runEpoch, before.root.generation, before.main,
-    before.checkpoint.head, before.checkpoint.id, selected.map(change => [change.id, change.revision]), before.authors, proof.candidateTree]));
-  const binding = { id, checkpointId: before.checkpoint.id, head: before.checkpoint.head, main: before.main,
-    workRev: before.checkpoint.workRev, runEpoch: before.claim.runEpoch, generation: before.root.generation,
-    durableSeq: before.checkpoint.seq, authors: before.authors, selected, remaining, changes: proof.changes, proof };
+  const changes = before.checkpoint.head === baseline.tree ? proof.changes :
+    portableDelta(overlayTree(entries, []), overlayTree([...before.base.values()], proof.changes, before.base));
+  // Checks and publication reopen this exact V0-relative view, including corrections that omit a restored V0 entry.
+  if (before.phase === 'P1') proof.candidateTree = treeHash(overlayTree(baseline.entries, changes));
+  const preview = bindSelection(groupId, before.checkpoint, before.main, before.authors, selected, remaining, changes, proof,
+    before.all.map(fragment => fragment.id));
   const authors = before.authors.map(author => author.attemptId);
   const confirmation = ledger(store, groupId, tx => {
-    assertSelectionBoard(tx.board, attempt, { ...binding, cwd: '' });
+    assertSelectionInput(tx, attempt, preview);
     busy(tx);
     requireSettled(unfinished(tx));
-    const stored = tx.db.query<{ payload: string }, [string, string, string]>(`SELECT payload FROM workspace_proof_selections
-      WHERE goal_id=? AND group_id=? AND selection_id=?`).get(tx.key.goalId, groupId, id);
-    const record: { confirmations: string[] } | undefined = stored && JSON.parse(stored.payload);
-    const confirmations = record?.confirmations ?? [];
-    if (authors.includes(attemptId) && !confirmations.includes(attemptId)) confirmations.push(attemptId);
-    tx.db.run(`INSERT INTO workspace_proof_selections VALUES (?,?,?,?) ON CONFLICT(goal_id,group_id,selection_id)
-      DO UPDATE SET payload=excluded.payload`, [tx.key.goalId, groupId, id, JSON.stringify({ ...binding, confirmations })]);
-    const missing = authors.filter(author => !confirmations.includes(author));
+    const binding = extendSelection(tx, preview, baseline, work);
+    const missing = saveConfirmation(tx, binding, attemptId);
     const ticket = planTicket(tx.board, attempt.id);
     const checkTickets = ticket.submissionCheck === undefined ? [] : [ticket];
     if (authors.length > 1) for (const coauthor of tx.board.tickets) {
       if (coauthor !== ticket && coauthor.submissionCheck !== undefined && coauthor.active?.attemptId &&
         authors.includes(coauthor.active.attemptId)) checkTickets.push(coauthor);
     }
-    return { missing, checkTickets };
+    return { binding, missing, checkTickets, phase: tx.board.workspace!.phase };
   });
+  const { binding } = confirmation;
+  const { id } = binding;
   if (confirmation.missing.length) throw new ContributionError('NEEDS_CONFIRMATION', 'Every author must confirm the same checkpoint and fragment list.', {
     id, selected: selected.map(change => change.id), missing: confirmation.missing,
   });
   const cwd = await workspace.snapshot(id, binding.changes);
   if ((check || confirmation.checkTickets.length) && run.checkedTree !== proof.candidateTree) {
-    if (confirmation.checkTickets.length) run.checks = await runSubmissionChecks(confirmation.checkTickets, cwd, proof.candidateTree, signal);
+    ledger(store, groupId, tx => {
+      assertSelectionInput(tx, attempt, binding);
+      if (tx.group.workRev !== binding.workRev) {
+        const current = new Map(fragmentHistory(tx).map(fragment => [fragment.id, fragment]));
+        if (binding.selected.some(fragment => !isDeepStrictEqual(fragment, current.get(fragment.id)))) {
+          throw new ContributionError('STALE_FRAGMENT', 'The selected fragments changed before the candidate check.');
+        }
+      }
+    });
+    if (confirmation.checkTickets.length) {
+      try {
+        run.checks = await runSubmissionChecks(confirmation.checkTickets, cwd, proof.candidateTree, signal);
+      } catch (error) {
+        if (confirmation.phase !== 'P1' || !(error instanceof SubmissionCheckError) || !error.failure) throw error;
+        if (await workspace.snapshot(id, binding.changes) !== cwd) {
+          throw new ContributionError('STALE_WORKSPACE', 'The snapshot root changed during the failed check.');
+        }
+        const selection = ledger(store, groupId, tx => {
+          assertSelectionInput(tx, attempt, binding);
+          busy(tx);
+          requireSettled(unfinished(tx));
+          const updated = extendSelection(tx, binding, baseline, binding === preview ? work : undefined);
+          const result = { ...updated, cwd };
+          assertSelectionTransaction(tx.board, tx.db, attempt, result);
+          return result;
+        });
+        throw new VerifiedSubmissionCheckFailure(error, error.failure, selection);
+      }
+    }
     await check?.(cwd);
     // The provider revalidates the frozen view's own fault latch on reacquisition.
     if (await workspace.snapshot(id, binding.changes) !== cwd) {
@@ -418,29 +788,20 @@ async function selectAtCheckpoint(store: WorkspaceStore, workspace: Workspace, a
     }
     run.checkedTree = proof.candidateTree;
   }
-  // Check the live root at a short safe point after computing the immutable candidate. Never hold it while running a check.
-  await acquireOperation(store, attempt, callId, null, signal, () => settleWindows(store, workspace, groupId));
-  try {
-    const result: ContributionSelection = { ...binding, cwd };
-    if (run.checks?.[0]) {
-      result.check = run.checks[0];
-      if (run.checks.length > 1) result.additionalChecks = run.checks.slice(1);
-    }
-    assertSelectionCurrent(store, attempt, result);
-    const capture = await checkedCapture(workspace, groupId, result.runEpoch, before.root, false);
-    const deltas = snapshotDeltas(baseline, before.checkpoint, capture);
-    if (deltas.length) {
-      const issue = ledger(store, groupId, tx => {
-        assertSelectionBoard(tx.board, attempt, result);
-        requireSettled(unfinished(tx));
-        return markUnknown(tx, capture, deltas);
+  // Candidate checks always run without a write fence. Only validation and an unrelated suffix proof run under it.
+  const checks = run.checks;
+  const finalize = run.finalize = async (wait: boolean) => {
+    const fence = await acquireBranchFence(store, workspace, groupId, { wait, signal });
+    try {
+      const latest = ledger(store, groupId, tx => {
+        assertSelectionInput(tx, attempt, binding);
+        const updated = extendSelection(tx, binding, baseline, binding === preview ? work : undefined);
+        if (updated !== binding) saveConfirmation(tx, updated, attemptId);
+        assertSelectionLedger(tx, attempt, updated, fence.token);
+        return updated;
       });
-      throw new ContributionError('AUDIT_UNKNOWN', 'The mounted view differs from the confirmed checkpoint.', issue);
-    }
-    await verifyRoot(workspace, groupId, result.runEpoch, before.root);
-    assertSelectionCurrent(store, attempt, result);
-    return result;
-  } finally {
-    releaseOperation(store, attempt, callId);
-  }
+      return resultWithChecks(latest, cwd, checks);
+    } finally { fence.release(); }
+  };
+  return finalize(false);
 }

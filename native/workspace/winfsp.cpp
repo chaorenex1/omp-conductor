@@ -144,7 +144,7 @@ template<class F> NTSTATUS attempt(F run) noexcept {
 
 constexpr uint64_t volumeRootId = 1;
 constexpr uint64_t rootFileId = 1;
-constexpr size_t viewBits = 48;
+constexpr size_t viewBits = identityBits;
 constexpr size_t viewSecretBytes = 16;
 constexpr std::wstring_view viewPrefix = L"view-";
 constexpr UINT32 mutationAccess = FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_ATTRIBUTES |
@@ -157,7 +157,8 @@ struct BranchRoot {
     BranchHealth health;
 
     BranchRoot(std::shared_ptr<View> view, uint64_t prefix) : view(std::move(view)), prefix(prefix) {}
-    Info info() const { return view->stat(""); }
+    std::shared_ptr<View> current() const { return std::atomic_load(&view); }
+    void install(std::shared_ptr<View> next) noexcept { std::atomic_store(&view, std::move(next)); }
 };
 struct Path {
     std::shared_ptr<BranchRoot> branch;
@@ -166,6 +167,7 @@ struct Path {
 };
 struct Open {
     std::shared_ptr<BranchRoot> branch;
+    std::shared_ptr<View> view; // Keep the exact tree opened, not the current branch contents.
     Handle file;
     uint64_t fileId = 0;
 };
@@ -291,7 +293,7 @@ struct Mount::State {
             std::copy(path.mountName.begin(), path.mountName.end(), dest + used);
             used += path.mountName.size();
             if (!path.inner.empty()) {
-                const auto canonical = path.branch->view->canonicalPath(handle.file);
+                const auto canonical = handle.view->canonicalPath(handle.file);
                 dest[used++] = L'\\';
                 const auto written = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, canonical.data(),
                     static_cast<int>(canonical.size()), dest + used, static_cast<int>(capacity - used));
@@ -304,7 +306,7 @@ struct Mount::State {
         return STATUS_SUCCESS;
     }
     static Info synthetic() { return {"", volumeRootId, 0, 0, directoryMode}; }
-    static Info info(const Open& handle) { return handle.branch ? handle.branch->view->stat(handle.file) : synthetic(); }
+    static Info info(const Open& handle) { return handle.view ? handle.view->stat(handle.file) : synthetic(); }
     static uint64_t prefix(const Open& handle) { return handle.branch ? handle.branch->prefix : 0; }
     void attributes(const Info& info, uint64_t prefix, bool readOnly, FSP_FSCTL_FILE_INFO* out) const {
         if (info.fileId >> viewBits) throw Error(Code::resource, "Workspace file identity exceeds the volume's address space.");
@@ -319,7 +321,7 @@ struct Mount::State {
         out->IndexNumber = prefix | info.fileId;
     }
     void attributes(const Open& handle, FSP_FSCTL_FILE_INFO* out) const {
-        attributes(info(handle), prefix(handle), handle.branch && handle.branch->view->readOnly(), out);
+        attributes(info(handle), prefix(handle), handle.view && handle.view->readOnly(), out);
     }
     NTSTATUS security(PSECURITY_DESCRIPTOR result, SIZE_T* size) const {
         if (!size) return STATUS_SUCCESS;
@@ -361,10 +363,11 @@ struct Mount::State {
             std::shared_lock lock(state.lock);
             if (state.closing) return STATUS_VOLUME_DISMOUNTED;
             auto path = state.path(name);
-            auto info = path.branch ? path.branch->view->stat(path.inner) : synthetic();
+            const auto view = path.branch ? path.branch->current() : nullptr;
+            auto info = view ? view->stat(path.inner) : synthetic();
             if (attr) {
                 FSP_FSCTL_FILE_INFO file;
-                state.attributes(info, 0, path.branch && path.branch->view->readOnly(), &file);
+                state.attributes(info, 0, view && view->readOnly(), &file);
                 *attr = file.FileAttributes;
             }
             return state.security(sd, size);
@@ -382,13 +385,13 @@ struct Mount::State {
             const auto path = state.path(name);
             const auto writer = (access & mutationAccess) != 0 || (options & FILE_DELETE_ON_CLOSE) != 0;
             if (!path.branch && (create || writer)) return STATUS_ACCESS_DENIED;
-            if (path.branch && (create || writer) && path.branch->view->readOnly()) return STATUS_MEDIA_WRITE_PROTECTED;
             if (path.branch && path.inner.empty() && (create || (access & DELETE) || (options & FILE_DELETE_ON_CLOSE)))
                 return STATUS_ACCESS_DENIED;
             auto handle = std::make_unique<Open>();
             handle->branch = path.branch;
             if (path.branch) {
-                auto& view = *path.branch->view;
+                handle->view = path.branch->current();
+                auto& view = *handle->view;
                 handle->file = create ? view.create(path.inner, options & FILE_DIRECTORY_FILE ? directoryMode : fileMode, allocation)
                                       : view.open(path.inner, writer);
             }
@@ -399,7 +402,7 @@ struct Mount::State {
             const auto normalized = normalizedName(path, *handle, openInfo);
             if (!NT_SUCCESS(normalized)) return normalized;
             handle->fileId = out->IndexNumber & ((uint64_t(1) << viewBits) - 1);
-            if (options & FILE_DELETE_ON_CLOSE) path.branch->view->prepareDelete(handle->file, path.inner, true);
+            if (options & FILE_DELETE_ON_CLOSE) handle->view->prepareDelete(handle->file, path.inner, true);
             ++state.handles;
             *context = handle.release();
             return STATUS_SUCCESS;
@@ -425,7 +428,7 @@ struct Mount::State {
             std::shared_lock lock(state.lock);
             const auto resolved = state.path(name);
             if (!handle.branch || handle.branch != resolved.branch) return STATUS_ACCESS_DENIED;
-            handle.branch->view->finishDelete(handle.file, resolved.inner);
+            handle.view->finishDelete(handle.file, resolved.inner);
             return STATUS_SUCCESS;
         });
         if (!NT_SUCCESS(status) && handle.branch) handle.branch->health.record(IoOperation::remove, status, handle.fileId);
@@ -439,7 +442,7 @@ struct Mount::State {
         auto& open = opened(context);
         if (!open.branch) return STATUS_FILE_IS_A_DIRECTORY;
         const auto status = attempt([&]() -> NTSTATUS {
-            *count = static_cast<ULONG>(open.branch->view->read(open.file, offset, bytes, length));
+            *count = static_cast<ULONG>(open.view->read(open.file, offset, bytes, length));
             return !*count && length ? STATUS_END_OF_FILE : STATUS_SUCCESS;
         });
         if (ioError(status) || status == STATUS_INSUFFICIENT_RESOURCES)
@@ -452,15 +455,15 @@ struct Mount::State {
         auto& open = opened(context);
         if (!open.branch) return STATUS_FILE_IS_A_DIRECTORY;
         const auto status = attempt([&]() -> NTSTATUS {
-            *count = static_cast<ULONG>(open.branch->view->write(open.file, offset, bytes, length, append, constrained));
+            *count = static_cast<ULONG>(open.view->write(open.file, offset, bytes, length, append, constrained));
             get(fs).attributes(open, out);
             return STATUS_SUCCESS;
         });
         if (ioError(status)) open.branch->health.record(IoOperation::write, status, open.fileId, offset, length);
         return status;
     }
-    static NTSTATUS flushBranch(BranchRoot& branch, uint64_t fileId) noexcept {
-        const auto status = attempt([&]() -> NTSTATUS { branch.view->flush(); return STATUS_SUCCESS; });
+    static NTSTATUS flushBranch(BranchRoot& branch, View& view, uint64_t fileId) noexcept {
+        const auto status = attempt([&]() -> NTSTATUS { view.flush(); return STATUS_SUCCESS; });
         if (!NT_SUCCESS(status)) branch.health.record(IoOperation::flush, status, fileId);
         return status;
     }
@@ -470,7 +473,7 @@ struct Mount::State {
             if (context) {
                 auto& open = opened(context);
                 if (open.branch) {
-                    const auto status = flushBranch(*open.branch, open.fileId);
+                    const auto status = flushBranch(*open.branch, *open.view, open.fileId);
                     if (!NT_SUCCESS(status)) return status;
                 }
                 state.attributes(open, out);
@@ -479,7 +482,7 @@ struct Mount::State {
             std::shared_lock lock(state.lock);
             NTSTATUS result = STATUS_SUCCESS;
             for (const auto& [_, branch] : state.branches) {
-                const auto status = flushBranch(*branch, 0);
+                const auto status = flushBranch(*branch, *branch->current(), 0);
                 if (NT_SUCCESS(result) && !NT_SUCCESS(status)) result = status;
             }
             return result;
@@ -502,7 +505,7 @@ struct Mount::State {
         return attempt([&]() -> NTSTATUS {
             auto& open = opened(context);
             if (!open.branch) return STATUS_FILE_IS_A_DIRECTORY;
-            if (!allocation || size < info(open).size) open.branch->view->truncate(open.file, size);
+            if (!allocation || size < info(open).size) open.view->truncate(open.file, size);
             get(fs).attributes(open, out);
             return STATUS_SUCCESS;
         });
@@ -516,9 +519,9 @@ struct Mount::State {
             if (pending) {
                 const auto resolved = state.path(name);
                 if (open.branch != resolved.branch) return STATUS_ACCESS_DENIED;
-                open.branch->view->prepareDelete(open.file, resolved.inner);
+                open.view->prepareDelete(open.file, resolved.inner);
             } else {
-                open.branch->view->cancelDelete(open.file);
+                open.view->cancelDelete(open.file);
             }
             return STATUS_SUCCESS;
         });
@@ -532,7 +535,7 @@ struct Mount::State {
             const auto before = state.path(oldName);
             const auto after = state.path(newName);
             if (before.branch != open.branch || before.branch != after.branch) return STATUS_NOT_SAME_DEVICE;
-            open.branch->view->rename(open.file, before.inner, after.inner, replace);
+            open.view->rename(open.file, before.inner, after.inner, replace);
             return STATUS_SUCCESS;
         });
     }
@@ -559,26 +562,28 @@ struct Mount::State {
                 if (!marker && pattern && std::wcslen(pattern) == viewPrefix.size() + 2 * viewSecretBytes) {
                     std::shared_lock lock(state.lock);
                     const auto found = state.branches.find(viewKey(pattern));
-                    if (found != state.branches.end() &&
-                        !emit(found->first, found->second->info(), found->second->prefix, found->second->view->readOnly()))
-                        return STATUS_SUCCESS;
+                    if (found != state.branches.end()) {
+                        const auto view = found->second->current();
+                        if (!emit(found->first, view->stat(""), found->second->prefix, view->readOnly()))
+                            return STATUS_SUCCESS;
+                    }
                 }
             } else {
                 const auto parent = info(open);
                 if (parent.mode != directoryMode) return STATUS_NOT_A_DIRECTORY;
-                const bool readonly = open.branch->view->readOnly();
+                const bool readonly = open.view->readOnly();
                 const auto prefix = open.branch->prefix;
                 const std::wstring_view after = marker ? marker : L"";
                 if (after.empty() && !emit(L".", parent, prefix, readonly)) return STATUS_SUCCESS;
                 if (after.empty() || same(after, L".")) {
                     const bool branchRoot = parent.fileId == rootFileId;
-                    const auto ancestor = branchRoot ? synthetic() : open.branch->view->parent(open.file);
+                    const auto ancestor = branchRoot ? synthetic() : open.view->parent(open.file);
                     if (!emit(L"..", ancestor, branchRoot ? 0 : prefix, !branchRoot && readonly)) return STATUS_SUCCESS;
                 }
                 auto last = after.empty() || same(after, L".") || same(after, L"..") ? std::string{} : narrow(after);
                 constexpr size_t pageSize = 64;
                 for (;;) {
-                    auto page = open.branch->view->list(open.file, last, pageSize);
+                    auto page = open.view->list(open.file, last, pageSize);
                     for (const auto& entry : page)
                         if (!emit(widen(entry.name), entry, prefix, readonly)) return STATUS_SUCCESS;
                     if (page.size() < pageSize) break;
@@ -630,6 +635,9 @@ Mount::Mount(std::string instance) : state_(std::make_unique<State>(std::move(in
     params.MaxComponentLength = 255 * sizeof(wchar_t);
     params.VolumeSerialNumber = state.serial;
     params.VolumeCreationTime = state.time;
+    // A kernel data cache shared by opens of one pathname cannot represent
+    // the historical and current tree simultaneously.
+    params.FileInfoTimeout = 0;
     params.CasePreservedNames = params.UnicodeOnDisk = params.PersistentAcls = TRUE;
     params.UmFileContextIsUserContext2 = params.FlushAndPurgeOnCleanup = params.PassQueryDirectoryPattern = TRUE;
     params.SupportsPosixUnlinkRename = TRUE;
@@ -668,6 +676,22 @@ Root Mount::add(std::shared_ptr<View> view) {
     return {narrow(path), state.identity(path, prefix | rootFileId), {branch, &branch->health}};
 }
 
+std::pair<std::shared_ptr<View>, Checkpoint> Mount::switchView(const Root& root, Engine& engine, std::string_view group,
+        uint64_t generation, uint64_t expectedSeq, const std::vector<Entry>& changes) {
+    auto& state = *state_;
+    std::shared_ptr<BranchRoot> branch;
+    {
+        std::shared_lock lock(state.lock);
+        const auto path = widen(root.cwd);
+        const auto found = state.branches.find(path.substr(state.drive.size() + 1));
+        if (found == state.branches.end()) throw Failure("PROVIDER_LOST", "The mounted root no longer exists.");
+        branch = found->second;
+    }
+    auto result = engine.switchView(group, generation, expectedSeq, changes);
+    branch->install(result.first);
+    return result;
+}
+
 void Mount::close() {
     auto& state = *state_;
     state.operational();
@@ -675,7 +699,7 @@ void Mount::close() {
         std::unique_lock lock(state.lock);
         if (state.handles) throw Failure("VIEWS_BUSY", "Workspace still has open handles or active mappings; leave it mounted and retry after release.");
         for (const auto& [_, branch] : state.branches)
-            check(State::flushBranch(*branch, 0), "WORKSPACE_IO_FAULT", "Cannot flush workspace before unmount");
+            check(State::flushBranch(*branch, *branch->current(), 0), "WORKSPACE_IO_FAULT", "Cannot flush workspace before unmount");
         state.closing = true;
     }
     state.unmount();

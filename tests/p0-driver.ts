@@ -21,7 +21,9 @@ export type Step = { name: string; args: Record<string, unknown>; label?: string
 export const call = (name: string, args: Step['args'] = {}, label?: string): Step => ({ name, args, label });
 export type Json = Record<string, unknown>;
 export type ToolResult = Step & { id: string; actor: string; text: string; error?: boolean };
-export type Turn = { actor: string; index: number; previous?: ToolResult; text: string; tools: string[] };
+type WireFunction = { name: string; description?: string; parameters?: unknown };
+export type Turn = { actor: string; index: number; previous?: ToolResult; text: string; tools: string[];
+  wire: { instructions: string[]; functions: WireFunction[] } };
 export const read = (path: string) => call('read', { path });
 export const write = (path: string, content: string) => call('write', { path, content });
 export const edit = (path: string, old_string: string, new_string: string) => call('edit', { path, old_string, new_string });
@@ -96,8 +98,8 @@ export class Fixture {
   readonly env: Record<string, string> = {};
   readonly node: string;
   readonly workerThreads: number;
-  constructor(readonly evidence: Evidence, config: { isolated?: boolean; workerThreads?: number; approval?: boolean; history?: boolean; lsp?: boolean } = {}) {
-    const { isolated = true, workerThreads = 0, approval = false, history = true, lsp = false } = config;
+  constructor(readonly evidence: Evidence, config: { isolated?: boolean; workerThreads?: number; approval?: boolean; history?: boolean; dirty?: boolean; lsp?: boolean } = {}) {
+    const { isolated = true, workerThreads = 0, approval = false, history = true, dirty = true, lsp = false } = config;
     this.workerThreads = workerThreads;
     const temp = join(this.dir, 'tmp');
     for (const path of [join(this.cwd, 'src'), this.profile, temp]) mkdirSync(path, { recursive: true });
@@ -169,10 +171,12 @@ if (process.argv[2] === 'hold') {
       this.git('config', 'user.email', 'fixture@localhost');
       this.git('add', '.');
       this.git('commit', '-qm', 'p0 baseline');
-      writeFileSync(join(this.cwd, 'user.txt'), 'user-staged\n');
-      this.git('add', 'user.txt');
-      writeFileSync(join(this.cwd, 'user.txt'), 'user-unstaged\n');
-      writeFileSync(join(this.cwd, 'untracked.txt'), 'user-untracked\n');
+      if (dirty) {
+        writeFileSync(join(this.cwd, 'user.txt'), 'user-staged\n');
+        this.git('add', 'user.txt');
+        writeFileSync(join(this.cwd, 'user.txt'), 'user-unstaged\n');
+        writeFileSync(join(this.cwd, 'untracked.txt'), 'user-untracked\n');
+      }
     } else {
       writeFileSync(join(this.dir, '.gitconfig'), '[user]\n\tname = Conductor P0 fixture\n\temail = fixture@localhost\n[init]\n\tdefaultBranch = real-fixture\n');
     }
@@ -222,7 +226,7 @@ if (process.argv[2] === 'hold') {
 
 type Chat = {
   messages?: { role: string; content: unknown; tool_call_id?: string; tool_calls?: { id?: string }[] }[];
-  tools?: { function?: { name: string; parameters?: unknown } }[];
+  tools?: { function?: WireFunction }[];
   tool_choice?: unknown;
 };
 type Entry = { actor: string; index: number; step: Step };
@@ -276,7 +280,7 @@ export class Driver {
     }
     this.signal();
   }
-  async until<T>(label: string, check: () => T | undefined, timeoutMs = 13000): Promise<T> {
+  async until<T>(label: string, check: () => T | undefined, timeoutMs = this.fixture.env.OMP_CONDUCTOR_P1 === '1' ? 30000 : 13000): Promise<T> {
     const gate = Promise.withResolvers<T>();
     const advance = () => {
       try {
@@ -291,13 +295,19 @@ export class Driver {
     finally { clearTimeout(timer); this.#advance.removeEventListener('advance', advance); }
   }
   get(label: string) { return this.results.get(label); }
+  // A quality retry invokes a new native session for the same scripted role.
+  // Keep call IDs monotone across both sessions; only reopen its script.
+  reopen(actor: string) {
+    assert(this.completed.delete(actor), `Cannot reopen ${actor} before its model script ended`);
+  }
   need(label: string): ToolResult {
     const result = this.get(label);
     assert(result, `Missing genuine native/tool result ${label}`);
     return result;
   }
   private async chat(body: Chat) {
-    const tools = body.tools?.flatMap(t => t.function?.name ?? []) ?? [];
+    const functions = body.tools?.flatMap(t => t.function ?? []) ?? [];
+    const tools = functions.map(entry => entry.name);
     const messages = body.messages ?? [];
     const systems = messages.filter(m => m.role === 'system' || m.role === 'developer').map(m => text(m.content));
     // The native executor sends these best-effort label requests beside each
@@ -307,7 +317,9 @@ export class Driver {
       this.fixture.evidence.note('task-label-request', { roles: messages.map(message => message.role) });
       return completion('task_label', undefined, '<title>Check the shared workspace fixture</title>');
     }
-    const payload = messages.filter(m => m.role === 'user').map(m => text(m.content)).join('\n');
+    const payload = messages.filter(m => m.role === 'user').map(({ content }) => Array.isArray(content)
+      ? content.flatMap(part => part?.type === 'text' && typeof part.text === 'string' ? [part.text] : []).join('\n')
+      : text(content)).join('\n');
     const callIds = messages.flatMap(message => [
       ...(message.tool_call_id ? [message.tool_call_id] : []),
       ...(message.tool_calls ?? []).flatMap(call => call.id ?? []),
@@ -354,7 +366,7 @@ export class Driver {
     this.signal();
     const id = `${actor}_${index}`;
     if (this.completed.has(actor)) return completion(id, undefined, `P0 finished ${actor}`);
-    const step = await this.next({ actor, index, previous, text: payload, tools });
+    const step = await this.next({ actor, index, previous, text: payload, tools, wire: { instructions: systems, functions } });
     if (step) {
       assert(tools.includes(step.name), `${actor} at ${index} cannot call ${step.name}; active tools: ${tools.join(', ')}`);
       assert(!this.calls.has(id), `duplicate scripted call ${id}`);
@@ -379,7 +391,7 @@ export async function rpc(driver: Driver, prompt: string, options: { approval?: 
   const stderr = new Response(proc.stderr).text();
   let ready = false, done = false;
   const timer = setTimeout(() => { driver.fail('Official RPC entry exceeded its deadline'); proc.kill(); },
-    fixture.workerThreads ? 70000 : 46000);
+    fixture.workerThreads || fixture.env.OMP_CONDUCTOR_P1 === '1' ? 70000 : 46000);
   try {
     let pending = '';
     for await (const chunk of proc.stdout.pipeThrough(new TextDecoderStream())) {
@@ -419,15 +431,16 @@ export async function rpc(driver: Driver, prompt: string, options: { approval?: 
   }
 }
 
-export async function terminal(driver: Driver, prompt: string, plain: boolean, interact: (keys: (input: string) => void, painted: (label: string, value: string) => Promise<unknown>) => Promise<void>) {
+export async function terminal(driver: Driver, prompt: string, plain: boolean, interact: (keys: (input: string) => void, painted: (label: string, value: string, afterInput?: boolean) => Promise<unknown>) => Promise<void>,
+  { cols = 144, rows = 48 } = {}) {
   const { fixture } = driver;
   const pty = new PtySession();
   const [application, ...args] = fixture.args(plain);
-  const cols = 144, rows = 48;
   writeFileSync(join(fixture.evidence.dir, 'terminal.cast'), JSON.stringify({ version: 2, width: cols, height: rows, env: { TERM: 'xterm-256color' } }) + '\n');
-  let painted = '';
+  let painted = '', inputOffset = 0;
   const running = pty.startArgv({ application, args: [...args, prompt], cwd: fixture.cwd,
-    env: { ...fixture.env, ...(plain ? {} : { OMP_CONDUCTOR_P0: '1' }) }, cols, rows, timeoutMs: 60000 }, (error, chunk) => {
+    env: { ...fixture.env, ...(plain ? {} : { OMP_CONDUCTOR_P0: '1' }) }, cols, rows,
+    timeoutMs: fixture.env.OMP_CONDUCTOR_P1 === '1' ? 75000 : 60000 }, (error, chunk) => {
     if (error) { driver.fail(error); return; }
     fixture.evidence.capture('o', chunk);
     painted += chunk;
@@ -436,9 +449,10 @@ export async function terminal(driver: Driver, prompt: string, plain: boolean, i
   let active = true;
   const stopped = running.then(result => { fixture.evidence.note('pty-exit', { ...result }); return result; })
     .finally(() => { active = false; });
-  const send = (key: string) => { fixture.evidence.capture('i', key); pty.write(key); };
+  const send = (key: string) => { fixture.evidence.capture('i', key); inputOffset = painted.length; pty.write(key); };
   try {
-    await Promise.race([interact(send, (label, value) => driver.until(label, () => stripVTControlCharacters(painted).includes(value) ? true : undefined)),
+    await Promise.race([interact(send, (label, value, afterInput = false) =>
+      driver.until(label, () => stripVTControlCharacters(afterInput ? painted.slice(inputOffset) : painted).includes(value) ? true : undefined)),
       stopped.then(status => { throw Error(`PTY exited before its required assertions: ${JSON.stringify(status)}`); })]);
     send('\x04');
     const result = await stopped;

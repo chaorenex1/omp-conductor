@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import type { SharedAssignment } from './plan.ts';
 
 const templates = new Map<string, string>();
 
@@ -41,4 +42,9 @@ export function specialistPrompt(
   if (!native) sections.push(prompt('collaboration/handoff-todo'));
   sections.push(prompt('collaboration/handoff'));
   return sections.join('\n\n');
+}
+
+export function sharedExpertPrompt(attempt: SharedAssignment, access: 'inspect' | 'produce'): string {
+  const duty = attempt.review ? 'review' : access;
+  return `${prompt(`templates/shared-${duty}-p1`)}\n\n${prompt('tools/shared-p1')}`;
 }

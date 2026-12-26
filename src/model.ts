@@ -1,4 +1,6 @@
-import type { AttemptState, GoalPlan, LogicalGroup, MilestoneRef, PlanArtifact, PlanEdge, PlanOutput } from './plan.ts';
+import type { PinnedInput } from './agreements.ts';
+import type { TeamControl } from './control.ts';
+import type { AttemptState, GoalPlan, LogicalGroup, MilestoneRef, PlanArtifact, PlanEdge, PlanOutput, PlanReview } from './plan.ts';
 import type { WorkspaceState } from './workspace-store.ts';
 
 export type Status = 'pending' | 'ready' | 'running' | 'blocked' | 'submitted' | 'reviewing' | 'approved' | 'verifying' | 'rework' | 'escalated' | 'done' | 'cancelled';
@@ -108,7 +110,9 @@ export interface Assignment {
   roleSource?: Spec['roleSource'];
   roleLabel?: string;
   conditionRevisions?: Record<string, number>;
-  inputVersions?: MilestoneRef[];
+  inputVersions?: PinnedInput[];
+  controlRevision?: number;
+  review?: PlanReview;
   reservedUntil?: number;
 }
 export interface Report {
@@ -130,7 +134,9 @@ export interface Ticket extends Spec {
   history: RecordEntry[];
   groupId?: string;
   readySeq?: number;
+  pendingCancellation?: string;
   planArtifacts?: Record<string, PlanArtifact>;
+  review?: PlanReview;
   submissionCheckDigest?: string;
 }
 export interface Coordinator {
@@ -181,6 +187,7 @@ export interface Board {
   groups?: LogicalGroup[];
   goalPlan?: GoalPlan;
   planSeq?: number;
+  control?: TeamControl;
   workspace?: WorkspaceState;
   goal: string;
   paused: boolean;

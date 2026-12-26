@@ -25,6 +25,7 @@ export type Baseline = {
   index: { fingerprint: string | null; entries: SourceEntry[] };
   workingTree: { tree: string; exclusions: Exclusion[]; origins: UserSource[] };
   worktreeCapabilities?: WorktreeCapabilities;
+  diskIdentities?: Record<string, string>;
   initialization?: InitializationReceipt;
 };
 
@@ -59,7 +60,8 @@ export function prepareBaseline(root: string, approval?: string): Baseline {
   const tracked = [...rawSources.values()];
   // HEAD and the index keep independent content objects, even when the disk matches HEAD again.
   const write = objectWriter(state.root);
-  const work = scanWorkingTree(state.root, tracked, { write });
+  const identities = process.platform === 'win32' ? new Map<string, string>() : undefined;
+  const work = scanWorkingTree(state.root, tracked, { write, identities });
   const redactions = new Map(work.exclusions.filter(isRedactedExclusion).map(row => [row.path, row]));
   for (const { path } of tracked) {
     let scope = path;
@@ -100,19 +102,22 @@ export function prepareBaseline(root: string, approval?: string): Baseline {
     return row;
   }).sort(order);
   const workTree = digest(JSON.stringify(entries));
-  const afterWork = scanWorkingTree(state.root, tracked);
+  const afterIdentities = identities && new Map<string, string>();
+  const afterWork = scanWorkingTree(state.root, tracked, { identities: afterIdentities });
   const capabilities = worktreeCapabilities(state.root);
   const afterState = inspectRepository(state.root);
   const afterIndex = optionalFile(repository.indexPath);
   if (state.rootIdentity !== afterState.rootIdentity || afterState.head !== head || afterState.targetRef !== state.targetRef ||
     JSON.stringify(afterState.repository) !== JSON.stringify(repository) ||
     (afterIndex ? digest(afterIndex) : null) !== indexFingerprint ||
-    JSON.stringify(afterWork.entries) !== JSON.stringify(work.entries) || JSON.stringify(afterWork.exclusions) !== JSON.stringify(work.exclusions)) {
+    JSON.stringify(afterWork.entries) !== JSON.stringify(work.entries) || JSON.stringify(afterWork.exclusions) !== JSON.stringify(work.exclusions) ||
+    (identities && entries.some(({ path }) => identities.get(path) !== afterIdentities!.get(path)))) {
     throw new Error('Git index, reference or working input changed during baseline capture; analyze the project again');
   }
   const exclusions = [...work.exclusions.filter(exclusion => !isRedactedExclusion(exclusion) && visible(exclusion)), ...hidden].sort(order);
   return { root: state.root, rootIdentity: state.rootIdentity, repository, targetRef: state.targetRef, head, tree: workTree, entries,
     headTree: { tree, entries: original }, index: { fingerprint: indexFingerprint, entries: staged },
     workingTree: { tree: workTree, exclusions, origins }, worktreeCapabilities: capabilities,
+    ...(identities ? { diskIdentities: Object.fromEntries(entries.map(({ path }) => [path, identities.get(path)!])) } : {}),
     ...(initialization ? { initialization } : {}) };
 }

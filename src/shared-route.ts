@@ -24,8 +24,16 @@ interface Grant {
   terminal?: (result: SingleResult | undefined) => void;
   revalidate?: () => void;
 }
+interface RouteDelivery {
+  route: Route;
+  used: boolean;
+  admittedSid?: string;
+  startupFailure?: unknown;
+  refused?: boolean;
+}
 interface RouteState {
-  delivery: AsyncLocalStorage<{ route: Route; used: boolean }>;
+  delivery: AsyncLocalStorage<RouteDelivery>;
+  starting: Map<string, RouteDelivery>;
   delegated: Map<string, Grant>;
   pending: Map<string, Grant & { callId: string }>;
   approvedInitialization?: string;
@@ -37,9 +45,17 @@ interface RouteState {
 const routeKey = Symbol.for('omp-conductor.shared.routing');
 const host = globalThis as typeof globalThis & { [routeKey]?: RouteState };
 const state: RouteState = (host[routeKey] ??= {
-  delivery: new AsyncLocalStorage(), delegated: new Map(), pending: new Map(), expertJobMode: 'block',
+  delivery: new AsyncLocalStorage(), starting: new Map(), delegated: new Map(), pending: new Map(), expertJobMode: 'block',
 });
-const { delivery, delegated, pending } = state;
+const { delivery, starting, delegated, pending } = state;
+
+async function deliver<T>(route: Route, run: () => Promise<T>) {
+  const item: RouteDelivery = { route, used: false };
+  if (starting.has(route.member)) throw new Error('A native workspace session is already starting for this member.');
+  starting.set(route.member, item);
+  try { return await delivery.run(item, run); }
+  finally { starting.delete(route.member); }
+}
 
 export function setExpertJobMode(mode: TaskPendingJobs) { state.expertJobMode = mode; }
 export function getExpertJobMode() { return state.expertJobMode; }
@@ -55,11 +71,13 @@ export function setInitializationApproval(approval: string | undefined) {
 export function initializationApproval() { return state.approvedInitialization; }
 
 // Register only the native task invocation produced by our approved tool body.
-export function delegateRoutes(routes: Route[], terminal?: (route: Route, result: SingleResult | undefined) => void, revalidate?: () => void) {
+export function delegateRoutes(routes: Route[], terminal?: (route: Route, result: SingleResult | undefined) => void, revalidate?: (route: Route) => void) {
   for (const route of routes) {
     if (delegated.has(route.member) || pending.has(route.member)) throw new Error('Duplicate workspace spawn grant.');
   }
-  for (const route of routes) delegated.set(route.member, { route, terminal: terminal && (result => terminal(route, result)), revalidate });
+  for (const route of routes) delegated.set(route.member, {
+    route, terminal: terminal && (result => terminal(route, result)), revalidate: revalidate && (() => revalidate(route)),
+  });
   return (member?: string) => {
     for (const route of routes) if (!member || route.member === member) {
       if (delegated.get(route.member)?.route === route) delegated.delete(route.member);
@@ -94,7 +112,7 @@ function checkOptions(options: Options, route: Route, anchored: boolean) {
 export async function routeSubprocess(run: typeof Executor.runSubprocess, options: Options) {
   const grant = pending.get(options.id);
   if (!grant || grant.callId !== options.parentToolCallId || options.conductorRoute !== undefined) {
-    throw new Error('Unrouted native task execution is disabled in shared-workspace P0.');
+    throw new Error('Unrouted native task execution is disabled in a shared workspace.');
   }
   pending.delete(options.id);
   const { route } = grant;
@@ -115,7 +133,7 @@ export async function routeSubprocess(run: typeof Executor.runSubprocess, option
       keepAlive: false, enableMCP: false, noContextFiles: true, contextFiles: [], workspaceTree: undefined,
       preloadedExtensionPaths: [sharedExtension], preloadedPreparedExtensions: undefined, preloadedCustomToolPaths: [], customTools: undefined,
       extensionRoots: () => ({ mode: 'explicit-only', explicit: [sharedExtension], configured: [], configuredLevel: 'user' }) };
-    result = await delivery.run({ route, used: false }, () => run(routed));
+    result = await deliver(route, () => run(routed));
     return result;
   } finally {
     if (cleanup) void cleanup.then(() => grant.terminal?.(result), () => grant.terminal?.(undefined));
@@ -128,7 +146,7 @@ export function routeWorker(run: typeof Executor.runSubagentRunRequest, request:
   const route = options.conductorRoute;
   if (!route) throw new Error('Worker cannot start a session without a workspace route.');
   checkOptions(options, route, true);
-  return delivery.run({ route, used: false }, () => run(request));
+  return deliver(route, () => run(request));
 }
 
 // A persisted/detached entry has no fresh executor context. Same name, role
@@ -136,10 +154,42 @@ export function routeWorker(run: typeof Executor.runSubagentRunRequest, request:
 export function consumeRoute(ctx: ExtensionContext) {
   const item = delivery.getStore();
   const a = ctx.agent;
-  if (!item || item.used || a.kind !== 'sub' || a.id !== item.route.member || a.parentId !== item.route.parent ||
+  if (!item || item.used || item.refused || a.kind !== 'sub' || a.id !== item.route.member || a.parentId !== item.route.parent ||
       a.name !== item.route.role || a.depth !== (item.route.kind === 'coordinator' ? 1 : 2) || ctx.cwd !== item.route.cwd) {
     throw new Error('Unverified or resumed subagent session is not authorized for workspace tools.');
   }
   item.used = true;
   return item.route;
+}
+
+// OMP isolates extension load and session_start failures and may otherwise
+// prompt with its native tool list even when the trusted extension never ran.
+export function guardRouteStartup(member: string) {
+  // Observation only: losing the async context must not turn off the guard,
+  // and only the original async context may claim or complete the admission.
+  const item = starting.get(member);
+  if (!item) return;
+  return (sid: string) => {
+    if (item.admittedSid === sid) return;
+    item.refused = true;
+    const failure = item.startupFailure;
+    const reason = failure === undefined ? 'The trusted workspace extension did not finish startup.'
+      : failure instanceof Error ? failure.message : String(failure);
+    throw new Error(`Workspace session admission failed for ${member}: ${reason}`);
+  };
+}
+
+export function completeRouteStartup(ctx: ExtensionContext) {
+  const item = delivery.getStore();
+  if (!item?.used || item.route.member !== ctx.agent.id || item.refused) {
+    throw new Error('The native session stopped waiting for workspace admission.');
+  }
+  item.admittedSid = ctx.sessionManager.getSessionId();
+}
+
+export function failRouteStartup(ctx: ExtensionContext, error: unknown) {
+  const item = starting.get(ctx.agent.id);
+  if (!item || item.route.cwd !== ctx.cwd || item.route.parent !== ctx.agent.parentId) return;
+  item.startupFailure = error;
+  item.admittedSid = undefined;
 }

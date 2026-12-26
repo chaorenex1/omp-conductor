@@ -45,6 +45,8 @@ public:
     const Root& root() const;
     void verify(const Root& root) const;
     Root add(std::shared_ptr<View> view);
+    std::pair<std::shared_ptr<View>, Checkpoint> switchView(const Root& root, Engine& engine, std::string_view group,
+        uint64_t generation, uint64_t expectedSeq, const std::vector<Entry>& changes);
     void close();
 
 private:

@@ -156,7 +156,12 @@ struct Repo {
     const std::filesystem::path checkpointDir;
     const std::string baselineId;
     Base root{{}, {"", "", 0, directoryMode, 1, 0}, {}};
+    std::vector<const Base*> baselineIds;
     uint64_t nextId = 2;
+    static constexpr uint64_t firstDynamicId = uint64_t(1) << 32;
+    static constexpr uint64_t identityLimit = uint64_t(1) << identityBits;
+    std::mutex identityLock;
+    uint64_t nextDynamicId = 0, reservedThrough = 0;
 
     Repo(std::filesystem::path objectDir, std::filesystem::path checkpointDir, std::string baselineId)
         : objects(std::move(objectDir)), checkpointDir(std::move(checkpointDir)), baselineId(std::move(baselineId)) {}
@@ -188,10 +193,54 @@ struct Repo {
     }
 
     void assignIdentities(Base& dir) {
-        for (auto& item : dir.children) {
-            item.second->entry.fileId = nextId++;
-            if (item.second->entry.mode == directoryMode) assignIdentities(*item.second);
+        for (auto& [_, child] : dir.children) {
+            auto& entry = child->entry;
+            if (entry.path.empty()) entry.path = dir.entry.path.empty() ? child->name.raw : dir.entry.path + '/' + child->name.raw;
+            entry.fileId = nextId++;
+            baselineIds.push_back(child.get());
+            if (entry.mode == directoryMode) assignIdentities(*child);
         }
+    }
+
+    // Reserve disjoint ranges durably before use. A restart must not reuse IDs
+    // that another branch may already have imported, even after a discarded tail.
+    uint64_t allocateIdentity() {
+        std::lock_guard guard(identityLock);
+        if (nextDynamicId == reservedThrough) {
+            const auto path = checkpointDir / "identities.next";
+            const auto lease = lockJournal(path);
+            const auto start = readIdentityReservation(path);
+            if (start == identityLimit) fail(Code::resource, "workspace file identity space is exhausted");
+            if (start < nextDynamicId) fail(Code::corrupt, "workspace file identity reservation moved backward");
+            const auto until = std::min(identityLimit, start + 4096);
+            std::string data = "OMPI01";
+            number(data, until);
+            data += hashOf(data);
+            persist(path, data, true);
+            nextDynamicId = start;
+            reservedThrough = until;
+        }
+        return nextDynamicId++;
+    }
+
+    static uint64_t readIdentityReservation(const std::filesystem::path& path) {
+        if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND)
+            return firstDynamicId;
+        const auto data = readManifest(path);
+        Decode input{data};
+        input.expect("OMPI01");
+        const auto next = input.number();
+        const auto payload = std::string_view(data).substr(0, data.size() - input.data.size());
+        if (next < firstDynamicId || next > identityLimit || hashOf(payload) != input.take(64))
+            fail(Code::corrupt, "invalid workspace file identity reservation");
+        input.done();
+        return next;
+    }
+
+    void requireIssuedIdentity(uint64_t id) {
+        if (id < firstDynamicId) return;
+        std::lock_guard guard(identityLock);
+        if (id >= nextDynamicId) fail(Code::corrupt, "workspace delta references an unallocated file identity");
     }
 
     void persist(const std::filesystem::path& path, std::string_view data, bool replace) const {
@@ -268,7 +317,7 @@ struct Branch {
     DiskFile lease{INVALID_HANDLE_VALUE};
     std::atomic_size_t privateBlocks{0};
     const std::shared_ptr<Node> root;
-    bool retired = false;
+    bool retired = false, sealed = false;
     mutable std::shared_mutex tree;
     std::mutex order;
     std::atomic_uint64_t seq{0};
@@ -291,7 +340,7 @@ struct Branch {
     }
     void mutableView() const {
         active();
-        if (readonly) fail(Code::readOnly, "workspace snapshot is read-only");
+        if (readonly || sealed) fail(Code::readOnly, "this workspace tree version is read-only");
     }
     void markPending() {
         std::lock_guard guard(order);
@@ -437,10 +486,13 @@ struct Ref {
 };
 static Ref ref(Node* node) { return {node ? node->base : nullptr, node}; }
 
-static Ref resolve(Node& root, const Path& path) {
+static Ref resolve(Node& root, const Path& path, bool exact = false) {
     auto dir = ref(&root);
     for (const auto& name : path) {
-        if (dir.mode() != directoryMode) fail(Code::notDirectory, "workspace parent is not a directory");
+        if (dir.mode() != directoryMode) {
+            if (exact) return {};
+            fail(Code::notDirectory, "workspace parent is not a directory");
+        }
         Ref child;
         bool overlay = false;
         if (dir.live) {
@@ -453,7 +505,10 @@ static Ref resolve(Node& root, const Path& path) {
             if (const auto base = dir.base->children.find(name.key); base != dir.base->children.end())
                 child.base = base->second.get();
         }
-        if (!child) fail(Code::notFound, "workspace path not found: " + name.raw);
+        if (!child || (exact && child.name().raw != name.raw)) {
+            if (exact) return {};
+            fail(Code::notFound, "workspace path not found: " + name.raw);
+        }
         dir = child;
     }
     return dir;
@@ -645,6 +700,10 @@ static void diff(Branch& branch, const Base* before, Ref after, std::string& pat
     }
     const auto baseId = before ? before->entry.fileId : 0;
     if (!after) {
+        // A case-only rename shares a Windows slot with the live spelling,
+        // whose later edits must not advance this exact name's removal.
+        if (const auto gone = branch.namespaceRevisions.find(path); gone != branch.namespaceRevisions.end())
+            removal = gone->second;
         out.push_back({Entry{path, {}, 0, 0, baseId, removal, baseId}, true});
         for (const auto& item : before->children) diff(branch, item.second.get(), {}, path, out, removal);
     } else {
@@ -659,7 +718,7 @@ static void diff(Branch& branch, const Base* before, Ref after, std::string& pat
                 diff(branch, item.second.get(), {}, path, out, after.revision());
         } else {
             const bool rematerialize = rebuild || !sameShape;
-            if (!path.empty() && (rematerialize || after.revision()))
+            if (rematerialize || after.revision())
                 out.push_back({Entry{path, {}, 0, directoryMode, after.id(), after.revision(), baseId}, rematerialize});
             if (after.base == before && before && !rematerialize) {
                 if (after.live) for (const auto& [key, removedAt] : after.live->changed) {
@@ -738,13 +797,17 @@ static Checkpoint fixed(Branch& branch, bool includeChanges, bool publishTail) {
     if (includeChanges) {
         std::map<std::string_view, uint64_t> revisions;
         for (const auto& [name, revision] : branch.namespaceRevisions) revisions.emplace(name, revision);
-        for (const auto& record : records) if (record.entry.revision) {
+        for (const auto& record : records) if (!record.entry.path.empty() && record.entry.revision) {
             auto& seen = revisions[record.entry.path];
             seen = std::max(seen, record.entry.revision);
         }
         result.revisions.reserve(revisions.size());
         for (const auto& [name, revision] : revisions) result.revisions.push_back({std::string(name), revision});
-        for (auto& record : records) if (record.net) result.changes.push_back(std::move(record.entry));
+        for (auto& record : records) if (record.net) {
+            auto& entry = record.entry;
+            if (const auto found = revisions.find(entry.path); found != revisions.end()) entry.revision = found->second;
+            result.changes.push_back(std::move(entry));
+        }
     }
     return result;
 }
@@ -754,7 +817,7 @@ struct RestoreEntry {
     Path parts;
 };
 
-static void applyEntries(Branch& branch, const std::vector<Entry>& entries) {
+static void applyEntries(Branch& branch, const std::vector<Entry>& entries, bool switching = false) {
     std::vector<RestoreEntry> steps;
     steps.reserve(entries.size());
     std::set<std::string_view> exact;
@@ -763,6 +826,12 @@ static void applyEntries(Branch& branch, const std::vector<Entry>& entries) {
         auto path = parse(entry.path);
         if (path.empty() || !exact.insert(entry.path).second)
             fail(Code::corrupt, "invalid or duplicate workspace delta path: " + entry.path);
+        if (entry.mode && (entry.fileId == 1 || entry.fileId >= Repo::identityLimit))
+            fail(Code::corrupt, "invalid workspace delta file identity: " + entry.path);
+        if (entry.mode && entry.fileId) {
+            branch.nextId = std::max(branch.nextId, entry.fileId + 1);
+            if (switching) branch.repo->requireIssuedIdentity(entry.fileId);
+        }
         steps.push_back({&entry, std::move(path)});
     }
     std::sort(steps.begin(), steps.end(), [](const RestoreEntry& a, const RestoreEntry& b) {
@@ -771,13 +840,14 @@ static void applyEntries(Branch& branch, const std::vector<Entry>& entries) {
         return a.entry->mode ? a.parts.size() < b.parts.size() : a.parts.size() > b.parts.size();
     });
     std::map<std::string_view, uint64_t> verified;
+    std::map<uint64_t, std::string_view> claims;
     for (const auto& step : steps) {
         const auto& entry = *step.entry;
         const auto dir = branch.lookup(step.parts, step.parts.size() - 1);
         const auto& name = step.parts.back();
         const auto prev = branch.child(dir, name);
         auto& slot = dir->changed[name.key];
-        slot = std::max(slot, entry.revision);
+        if (!switching) slot = std::max(slot, entry.revision);
         Branch::changedAt(*dir, branch.seq.load());
         if (!entry.mode) {
             if (!prev || prev->name.raw != name.raw) fail(Code::corrupt, "delta deletes an absent workspace path: " + entry.path);
@@ -790,18 +860,71 @@ static void applyEntries(Branch& branch, const std::vector<Entry>& entries) {
             else if (previous->second != entry.size) fail(Code::corrupt, "inconsistent workspace object lengths");
         }
         if (prev && prev->name.raw != name.raw) fail(Code::invalidPath, "case-colliding workspace delta: " + entry.path);
-        const auto same = prev && prev->mode == entry.mode && (!entry.fileId || prev->id == entry.fileId);
-        if (entry.fileId >= branch.nextId) {
-            if (entry.fileId == UINT64_MAX) fail(Code::corrupt, "workspace file identity is out of range");
-            branch.nextId = entry.fileId + 1;
-        }
-        auto node = same ? prev : std::make_shared<Node>(nullptr, name,
-            entry.fileId ? entry.fileId : branch.nextId++, entry.mode, branch.privateBlocks);
+        auto id = entry.fileId;
+        if (!id && prev && ((prev->mode == directoryMode) == (entry.mode == directoryMode))) id = prev->id;
+        if (!id) id = switching ? branch.repo->allocateIdentity() : branch.nextId;
+        if (id >= Repo::identityLimit) fail(Code::resource, "workspace file identity space is exhausted");
+        branch.nextId = std::max(branch.nextId, id + 1);
+        if (switching && !claims.emplace(id, entry.path).second)
+            fail(Code::corrupt, "workspace delta repeats file identity: " + entry.path);
+        const auto same = prev && prev->mode == entry.mode && prev->id == id;
+        auto node = same ? prev : std::make_shared<Node>(nullptr, name, id, entry.mode, branch.privateBlocks);
         node->parent = dir;
         node->size = node->visible = node->objectSize = entry.size;
         node->object = entry.object;
-        node->revision = entry.revision;
+        node->revision = switching ? 0 : entry.revision;
         dir->children[name.key] = std::move(node);
+    }
+    if (switching) for (const auto& [id, path] : claims) {
+        if (id < 2 || id >= branch.repo->nextId) continue;
+        const auto& base = branch.repo->baselineIds[id - 2]->entry;
+        const auto moved = resolve(*branch.root, parse(path), true);
+        if ((moved.mode() == directoryMode) != (base.mode == directoryMode))
+            fail(Code::corrupt, "workspace delta changes the type of a baseline identity: " + std::string(path));
+        if (path == base.path) continue;
+        const auto original = resolve(*branch.root, parse(base.path), true);
+        if (original && original.id() == id)
+            fail(Code::corrupt, "workspace delta aliases a baseline file identity: " + std::string(path));
+    }
+}
+
+static void inheritRevisions(Branch& target, Branch& previous, const std::vector<Entry>& changes) {
+    std::vector<Record> old;
+    std::string path;
+    diff(previous, &previous.repo->root, ref(previous.root.get()), path, old);
+    target.namespaceRevisions = previous.namespaceRevisions;
+    target.root->revision = previous.root->revision;
+    const auto seq = target.seq.load();
+    std::set<std::string_view> paths;
+    for (const auto& item : old) if (!item.entry.path.empty()) paths.insert(item.entry.path);
+    for (const auto& entry : changes) paths.insert(entry.path);
+    for (const auto name : paths) {
+        auto parts = parse(name);
+        const auto before = resolve(*previous.root, parts, true);
+        const auto after = resolve(*target.root, parts, true);
+        if (!before && !after) continue;
+        const auto same = before && after && before.id() == after.id() && before.mode() == after.mode() &&
+            before.size() == after.size() && (before.live ? before.live->object : before.base->entry.object) ==
+                                           (after.live ? after.live->object : after.base->entry.object);
+        if (!same) target.namespaceRevisions[std::string(name)] = seq;
+        if (after) {
+            const auto revision = same ? before.revision() : seq;
+            if (revision) {
+                const auto node = target.lookup(parts, parts.size());
+                node->revision = revision;
+                Branch::changedAt(*node, seq);
+            }
+        }
+        if (!before || !after || before.id() != after.id() ||
+            ((before.mode() == directoryMode) != (after.mode() == directoryMode))) {
+            parts.pop_back();
+            const auto parent = resolve(*target.root, parts, true);
+            if (parent && parent.mode() == directoryMode && parent.revision() != seq) {
+                const auto dir = target.lookup(parts, parts.size());
+                dir->revision = seq;
+                Branch::changedAt(*dir, seq);
+            }
+        }
     }
 }
 
@@ -832,10 +955,17 @@ static uint64_t restore(Branch& branch, const Tail& tail, std::string_view id, b
         entry.mode = static_cast<uint32_t>(mode);
         entry.fileId = input.number();
         entry.revision = input.number();
-        input.flag();
+        const auto net = input.flag();
         if (!entry.fileId || entry.fileId >= nextId || entry.revision > seq)
             fail(Code::corrupt, "workspace checkpoint file version is invalid");
-        entries.push_back(std::move(entry));
+        if (entry.path.empty()) {
+            if (i || net || entry.mode != directoryMode || entry.fileId != branch.root->id || !entry.revision)
+                fail(Code::corrupt, "invalid root metadata in workspace checkpoint");
+            entryType(entry, false);
+            branch.root->revision = entry.revision;
+        } else {
+            entries.push_back(std::move(entry));
+        }
     }
     const auto namespaceCount = input.number();
     if (namespaceCount > input.data.size() / 17) fail(Code::corrupt, "invalid workspace namespace revision count");
@@ -943,11 +1073,12 @@ Handle View::create(std::string_view path, uint32_t mode, uint64_t allocationSiz
     if (parent->deleting()) fail(Code::deletePending, "workspace parent is pending deletion");
     const auto& name = parts.back();
     if (branch_->child(parent, name)) fail(Code::exists, "workspace path already exists: " + std::string(path));
-    auto node = std::make_shared<Node>(nullptr, name, branch_->nextId, mode, branch_->privateBlocks);
+    const auto id = branch_->repo->allocateIdentity();
+    auto node = std::make_shared<Node>(nullptr, name, id, mode, branch_->privateBlocks);
     node->parent = parent;
     branch_->markPending();
     parent->children[name.key] = node;
-    ++branch_->nextId;
+    branch_->nextId = std::max(branch_->nextId, id + 1);
     parent->revision = branch_->update(*node, 0, 0, 0, true);
     parent->changed.at(name.key) = parent->revision;
     Handle handle;
@@ -1209,7 +1340,7 @@ void View::rename(const Handle& handle, std::string_view from, std::string_view 
 void View::flush() {
     std::unique_lock guard(branch_->tree);
     branch_->active();
-    if (!branch_->readonly && branch_->tail.dirty) fixed(*branch_, false, true);
+    if (!branch_->readonly && !branch_->sealed && branch_->tail.dirty) fixed(*branch_, false, true);
 }
 
 static Checkpoint stableCapture(Branch& branch, bool publishTail) {
@@ -1239,6 +1370,7 @@ Engine::Engine(std::filesystem::path objectDir, std::filesystem::path checkpoint
     if (error) fail(Code::io, "creating workspace checkpoint directory: " + error.message());
     for (const auto& entry : entries) repo_->insert(entry);
     repo_->assignIdentities(repo_->root);
+    repo_->nextDynamicId = repo_->reservedThrough = Repo::readIdentityReservation(repo_->checkpointDir / "identities.next");
 }
 
 Engine::~Engine() {
@@ -1288,6 +1420,46 @@ std::shared_ptr<View> Engine::openView(std::string_view groupId, uint64_t genera
     }
     slot = view;
     return view;
+}
+
+std::pair<std::shared_ptr<View>, Checkpoint> Engine::switchView(std::string_view groupId, uint64_t generation,
+        uint64_t expectedSeq, const std::vector<Entry>& changes) {
+    std::lock_guard guard(views_->lock);
+    const auto slot = views_->groups.find(groupId);
+    if (slot == views_->groups.end()) fail(Code::notFound, "no mounted workspace matches this group");
+    const auto previous = slot->second->branch_;
+    if (previous->generation != generation) fail(Code::staleGeneration, "workspace generation changed");
+    if (expectedSeq >= (uint64_t(1) << 53) - 1) fail(Code::resource, "workspace sequence space is exhausted");
+
+    const auto check = [&] {
+        previous->mutableView();
+        if (previous->seq.load() != expectedSeq) fail(Code::stale, "workspace sequence advanced before the switch");
+        if (previous->writers.load() || previous->pendingDeletes.load())
+            fail(Code::writersPending, "workspace has writable handles or pending deletions");
+    };
+    {
+        std::shared_lock checkTree(previous->tree);
+        check();
+    }
+    auto next = std::make_shared<Branch>(repo_, groupId, generation, previous->restoreId);
+    next->seq = expectedSeq + 1;
+    applyEntries(*next, changes, true);
+    auto view = std::shared_ptr<View>(new View(next));
+
+    std::unique_lock fence(previous->tree);
+    check();
+    next->nextId = std::max(next->nextId, previous->nextId);
+    inheritRevisions(*next, *previous, changes);
+    auto receipt = fixed(*next, true, false);
+    next->tail = Tail{generation, receipt.seq, receipt.id, false};
+    next->publishedReceipt = receipt.id;
+    repo_->recordReceipt(receipt.id);
+    repo_->writeTail(next->tailPath, next->tail);
+    // No fallible work between publishing the journal and the new live view.
+    next->lease = std::move(previous->lease);
+    previous->sealed = true;
+    slot->second = view;
+    return {std::move(view), std::move(receipt)};
 }
 
 std::shared_ptr<View> Engine::openSnapshot(std::string_view id, const std::vector<Entry>& changes) {

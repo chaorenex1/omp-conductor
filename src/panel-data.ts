@@ -5,12 +5,14 @@ import type { Assignment, Board, GroupLease, RecordEntry, Revision, TeamPlan, Ti
 
 export const panelTabs = ['团队概览', '任务组', 'TODO 看板', '工单视图', '分支与版本', '验收记录', '团队消息', '决策记录', '运行汇报'] as const;
 export type Tone = 'accent' | 'muted' | 'warning' | 'success' | 'error';
+export interface PanelLink { tab: number; key: string; label: string }
 export interface PanelRow {
   key: string;
   title: string;
   subtitle?: string;
   tone?: Tone;
   detail: () => string[];
+  links?: () => PanelLink[];
 }
 export interface PanelPage { rows: PanelRow[]; empty: string }
 

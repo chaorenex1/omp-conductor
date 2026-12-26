@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { ExtensionContext } from '@oh-my-pi/pi-coding-agent';
 import { AsyncJobManager } from '@oh-my-pi/pi-coding-agent/async/job-manager';
 import { type } from '@oh-my-pi/omptype';
@@ -56,6 +57,49 @@ if (!Bun.isMainThread) {
       await expect(routeSubprocess(final, opts)).resolves.toMatchObject({ id: route.member });
       await expect(routeSubprocess(final, opts)).rejects.toThrow('Unrouted');
     } finally { revoke(); }
+  });
+
+  test('the native runner stops before prompting if a routed P1 session has no trusted admission', () => {
+    const preload = fileURLToPath(new URL('../bin/shared-hooks.ts', import.meta.url));
+    const routes = new URL('../src/shared-route.ts', import.meta.url).href;
+    execFileSync(process.execPath, ['--no-env-file', '--no-install', '--preload', preload, '--eval', `
+      import assert from 'node:assert/strict';
+      import { AsyncResource } from 'node:async_hooks';
+      import { ExtensionRunner } from '@oh-my-pi/pi-coding-agent/extensibility/extensions/runner';
+      import { completeRouteStartup, consumeRoute, delegateRoutes, failRouteStartup, grantSpawn, routeSubprocess } from ${JSON.stringify(routes)};
+      const parent = { agent: { id: 'Main' }, cwd: 'root', sessionManager: { getSessionId: () => 'parent' } };
+      const detached = new AsyncResource('outside-route');
+      for (const disposition of ['missing', 'rejected', 'admitted']) {
+        const member = 'Coordinator-' + disposition;
+        const route = { kind: 'coordinator', member, parent: 'Main', parentSid: 'parent', parentCwd: 'root', role: 'task',
+          cwd: 'root', goalId: 'goal', expectedEpoch: 1, resume: false, jobMode: 'block' };
+        const revoke = delegateRoutes([route]);
+        try {
+          grantSpawn(parent, { invocationKind: 'task', spawnKey: member, agent: 'task', parentToolCallId: disposition });
+          await routeSubprocess(async () => {
+            const agent = { kind: 'sub', id: member, name: 'task', depth: 1, parentId: 'Main' };
+            const sessionManager = { getSessionId: () => member, getCwd: () => 'root' };
+            const context = { agent, cwd: 'root', sessionManager };
+            const runner = detached.runInAsyncScope(() =>
+              new ExtensionRunner([], {}, 'root', sessionManager, {}, undefined, undefined, undefined, undefined, agent));
+            if (disposition !== 'missing') {
+              consumeRoute(context);
+              if (disposition === 'admitted') completeRouteStartup(context);
+              else failRouteStartup(context, new Error('The assigned mount generation changed.'));
+            }
+            const start = runner.emit({ type: 'session_start' });
+            if (disposition === 'admitted') await start;
+            else {
+              await assert.rejects(start, disposition === 'rejected' ? /mount generation changed/ : /trusted workspace extension did not finish/);
+              if (disposition === 'missing') assert.throws(() => consumeRoute(context), /Unverified/);
+              assert.throws(() => completeRouteStartup(context), /stopped waiting/);
+            }
+            return { id: member };
+          }, { id: member, parentAgentId: 'Main', agent: { name: 'task', source: 'bundled' },
+            parentToolCallId: disposition, taskDepth: 0, cwd: 'root' });
+        } finally { revoke(); }
+      }
+    `], { env: { ...process.env, OMP_CONDUCTOR_P1: '1' }, stdio: 'pipe' });
   });
 
   test('a queued coordinator launch rechecks recovery authority before constructing a child', async () => {

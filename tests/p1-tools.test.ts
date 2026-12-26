@@ -1,0 +1,455 @@
+import { expect, test } from 'bun:test';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { ExtensionAPI, ExtensionContext, ToolDefinition } from '@oh-my-pi/pi-coding-agent';
+import * as zod from '@oh-my-pi/omptype/zod';
+import { recordOutputs, syncOutputs } from '../src/agreements.ts';
+import { prepareBaseline } from '../src/baseline.ts';
+import { directoryIdentity, git } from '../src/baseline-git.ts';
+import { saveRevision } from '../src/branch-state.ts';
+import { ContributionError, recoverGroup } from '../src/checkpoints.ts';
+import { recordCollaborationInput } from '../src/collaboration.ts';
+import { contributionObjects, overlayTree, treeDeltas } from '../src/contribution-replay.ts';
+import { receiveFeedback, recordQualityFailure } from '../src/control.ts';
+import { beginOperation, endOperation, selectContribution } from '../src/contributions.ts';
+import { bindAttempt, closeAttempt, logicalGroup, reservePlan, startAttempt, type SharedAssignment } from '../src/plan.ts';
+import { registerPlanTools } from '../src/plan-tools.ts';
+import { registerProjectTool } from '../src/shared-project.ts';
+import { mountWorkspace, type Workspace } from '../src/workspace.ts';
+import { openWorkspaceStore, type WorkspaceLease, type WorkspaceStore } from '../src/workspace-store.ts';
+
+const lead = 'tools-coordinator';
+const roles = { builder: 'Fixture builder' };
+const fixturePaths = ['first.txt', 'second.txt', 'carry.txt'];
+type Tool = ToolDefinition<zod.ZodLikeSchema<unknown>>;
+
+function openP1(root: string) {
+  const previous = process.env.OMP_CONDUCTOR_P1;
+  process.env.OMP_CONDUCTOR_P1 = '1';
+  try { return openWorkspaceStore(root, 'isolated'); }
+  finally {
+    if (previous === undefined) delete process.env.OMP_CONDUCTOR_P1;
+    else process.env.OMP_CONDUCTOR_P1 = previous;
+  }
+}
+
+async function fixture(run: (input: ReturnType<typeof registerFixture>) => Promise<void>, native = false) {
+  const root = mkdtempSync(join(tmpdir(), 'conductor-p1-tools-'));
+  let store: WorkspaceStore | undefined;
+  let workspace: Workspace | undefined;
+  try {
+    git(root, ['init', '-b', 'fixture']).check();
+    for (const path of fixturePaths) writeFileSync(join(root, path), `${path}\n`);
+    git(root, ['add', '--', ...fixturePaths]).check();
+    git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'Initial']).check();
+    store = openP1(root);
+    store.start('Verify tool authority and receipts');
+    const lease = store.claimCoordinator(lead);
+    const baseline = prepareBaseline(root);
+    store.setBaseline(baseline, lease);
+    if (native) {
+      workspace = await mountWorkspace(baseline, lease.runEpoch);
+      const { pid, instance } = await workspace.status();
+      store.mutate(board => { board.workspace!.provider = { state: 'mounted', pid, instance }; }, lease);
+    }
+    await run(registerFixture(root, store, lease, workspace));
+  } finally {
+    try { await workspace?.close(); }
+    finally { store?.close(); rmSync(root, { recursive: true, force: true }); }
+  }
+}
+
+function registerFixture(root: string, store: WorkspaceStore, lease: WorkspaceLease, workspace?: Workspace) {
+  const tools = new Map<string, Tool>();
+  const pi = { zod, registerTool(tool: Tool) { tools.set(tool.name, tool); } } as unknown as ExtensionAPI;
+  const actors = new Map<string, SharedAssignment>();
+  let nextRead: (() => void) | undefined;
+  registerPlanTools(pi, {
+    p1Enabled: true, store: () => store, roles: () => roles, lease: () => lease, workspace: () => workspace,
+    authorize(ctx, access) {
+      const actorSid = ctx.agent.id;
+      if (access === 'read' && nextRead) {
+        const atRead = nextRead;
+        nextRead = undefined;
+        atRead();
+      }
+      if (access === 'write' && actorSid !== lead) throw new Error('Only the current coordinator can change the plan.');
+      return { actorSid, attempt: actors.get(actorSid) };
+    },
+  });
+  registerProjectTool(pi, () => ({ root, store, lease, provider: workspace }), true);
+  for (const name of ['group', 'project']) {
+    const schema = tools.get(name)!.parameters.toJsonSchema();
+    expect(schema).toMatchObject({ type: 'object' });
+    expect(schema).not.toHaveProperty('anyOf');
+    expect(schema).not.toHaveProperty('oneOf');
+  }
+  function run(name: string, call: string, input: unknown, actor = lead) {
+    const tool = tools.get(name)!;
+    return tool.execute(call, tool.parameters.parse(input), undefined, undefined,
+      { agent: { id: actor }, cwd: root } as ExtensionContext);
+  }
+  async function execute(name: string, call: string, input: unknown, actor = lead) {
+    return (await run(name, call, input, actor)).details;
+  }
+  async function create(groupId: string, taskSummary: string, access: 'inspect' | 'produce' = 'inspect', phase: 'work' | 'review' = 'work') {
+    const result = await execute('ticket', `create-${taskSummary}`, { action: 'create', spec: { groupId, title: taskSummary,
+      brief: `Private duty context: ${taskSummary}`, role: 'builder', taskSummary, access, phase,
+      criteria: ['Evidence exists'], resources: access === 'produce' ? fixturePaths : [] } });
+    return zod.object({ id: zod.string() }).parse(result).id;
+  }
+  function start(ids: string[], cwd = root, rootIdentity = directoryIdentity(root)) {
+    return store.mutate((board, db) => reservePlan(board, db, ids, lease.session, roles).map(reservation => {
+      const sid = `session-${reservation.attemptId}`;
+      const attempt = bindAttempt(board, startAttempt(board, reservation, cwd, rootIdentity), sid);
+      actors.set(sid, attempt);
+      return attempt;
+    }), lease);
+  }
+  return { run, execute, create, start, store, root, lease, workspace, onNextRead(callback: () => void) { nextRead = callback; } };
+}
+
+test('registered P1 board pages only the authenticated inbox and acknowledges it explicitly', () => fixture(async ({ execute, create, start, store }) => {
+  await execute('group', 'alpha-group', { action: 'create', name: 'alpha' });
+  await execute('group', 'beta-group', { action: 'create', name: 'beta' });
+  const alpha = await create('alpha', 'AlphaRead');
+  const beta = await create('beta', 'BetaPrivate');
+  const [reader, peer] = start([alpha, beta]);
+  const view = await execute('board', 'view', {}, reader!.sid);
+  expect(view).toMatchObject({ tickets: [{ id: alpha }], groups: [{ groupId: 'alpha' }] });
+  expect(JSON.stringify(view)).not.toContain('BetaPrivate');
+  const team = await execute('team_todo', 'other', { groupId: 'beta' }, reader!.sid);
+  expect(team).toMatchObject({ duties: [{ id: beta, member: peer!.member }] });
+  expect(JSON.stringify(team)).not.toContain('Private duty context: BetaPrivate');
+  store.mutate((board, db) => {
+    for (const groupId of ['alpha', 'beta']) for (let i = 1; i <= 2; i++) recordCollaborationInput(board, db, {
+      kind: 'ready', groupId, key: `input-${i}`, summary: `${groupId} input ${i}`,
+    });
+  });
+  const page = await execute('board', 'page', { view: 'inputs', limit: 1 }, reader!.sid) as { nextCursor: number };
+  expect(page).toMatchObject({ items: [{ summary: 'alpha input 1' }], readCursor: 0, unread: 2 });
+  expect(await execute('board', 'next', { view: 'inputs', cursor: page.nextCursor }, reader!.sid))
+    .toMatchObject({ items: [{ summary: 'alpha input 2' }], readCursor: 0, unread: 2 });
+  await expect(execute('board', 'unscoped', { view: 'inputs', groupId: 'beta' }, reader!.sid)).rejects.toThrow(/another branch/);
+  await expect(execute('group', 'wrong-actor', { action: 'ack', cursor: page.nextCursor }, peer!.sid)).rejects.toThrow(/contiguous/);
+  expect(await execute('group', 'ack', { action: 'ack', cursor: page.nextCursor }, reader!.sid))
+    .toMatchObject({ readCursor: page.nextCursor });
+  expect(await execute('board', 'unread', { limit: 10 }, reader!.sid))
+    .toMatchObject({ items: [{ summary: 'alpha input 2' }], readCursor: page.nextCursor, unread: 1 });
+}));
+
+test('registered P1 decisions and cancellation enforce revision, role, and replay', () => fixture(async ({ execute, create, start, store, lease }) => {
+  await execute('group', 'alpha-group', { action: 'create', name: 'alpha' });
+  await execute('group', 'beta-group', { action: 'create', name: 'beta' });
+  const expertId = await create('alpha', 'InspectAlpha');
+  const abandoned = await create('beta', 'Abandoned');
+  const [expert] = start([expertId]);
+  const proposal = { action: 'propose', kind: 'question', groupIds: ['beta'], proposal: 'Should beta handle the missing case?' };
+  const opened = await execute('group', 'question', proposal, expert!.sid) as { issue: { issueId: string; version: number } };
+  expect(await execute('group', 'question', proposal, expert!.sid)).toEqual(opened);
+  const confirm = { action: 'confirm', issueId: opened.issue.issueId, expectedVersion: 1, decision: 'accept', reason: 'Beta owns it.' };
+  expect(await execute('group', 'expert-confirms', confirm, expert!.sid)).toMatchObject({ state: 'blocked', message: expect.stringMatching(/coordinator/) });
+  expect(await execute('group', 'decide', confirm)).toMatchObject({ issue: { version: 2, decision: { verdict: 'accept' } } });
+  expect(await execute('board', 'receipt', { action: 'receipt', attemptId: expert!.attemptId, key: 'question' }, expert!.sid))
+    .toMatchObject({ receipt: { state: 'succeeded', result: { issue: { issueId: opened.issue.issueId, version: 1 } } } });
+  store.mutate(board => receiveFeedback(board, { text: 'Preserve the current inspection.' }), lease);
+  const decision = { action: 'decide', feedbackIds: [1], expectedGoalRev: 0, disposition: 'decline', reason: 'Already in scope.' };
+  expect(await execute('project', 'stale-feedback', { ...decision, expectedGoalRev: 1 })).toMatchObject({ state: 'blocked' });
+  const recorded = await execute('project', 'feedback', decision);
+  expect(recorded).toMatchObject({ state: 'accepted', feedback: [{ feedbackId: 1, text: 'Preserve the current inspection.' }] });
+  expect(await execute('project', 'feedback', decision)).toEqual(recorded);
+  const cancel = { action: 'cancel', id: abandoned, version: 1, reason: 'Superseded by the existing inspection.' };
+  await expect(execute('ticket', 'expert-cancel', cancel, expert!.sid)).rejects.toThrow(/coordinator/);
+  const cancelled = await execute('ticket', 'cancel', cancel);
+  expect(cancelled).toMatchObject({ state: 'cancelled', ticketId: abandoned, retiredChanges: [] });
+  expect(await execute('ticket', 'cancel', cancel)).toEqual(cancelled);
+  expect(await execute('project', 'journal', { action: 'reconcile' })).toEqual({ state: 'clear', pending: null });
+}));
+
+test('registered group review pins an immutable root and launcher-configured checks', () => fixture(async ({ execute, create, store }) => {
+  const previous = process.env.OMP_CONDUCTOR_P0_CHECKS;
+  process.env.OMP_CONDUCTOR_P0_CHECKS = JSON.stringify({ candidate: [process.execPath, '--version'] });
+  try {
+    await execute('group', 'reviewed', { action: 'create', name: 'reviewed', criteria: ['Evidence exists'] });
+    await execute('group', 'independent', { action: 'create', name: 'independent' });
+    const review = await create('independent', 'IndependentReview', 'inspect', 'review');
+    const request = { action: 'review', groupId: 'reviewed', planRev: 1, ticketId: review,
+      criteria: ['Evidence exists'], producerTicketIds: [], checks: [{ criterion: 'Evidence exists', check: 'candidate' }] };
+    await expect(execute('group', 'invalid', { ...request, snapshotId: 'model-selected-tree' })).rejects.toThrow();
+    const result = await execute('group', 'pin-review', request);
+    const pinned = store.view().tickets.find(ticket => ticket.id === review)?.review;
+    expect(result).toMatchObject({ state: 'checking', snapshotId: pinned?.snapshotId, tree: store.view().workspace?.head,
+      checks: [{ criterion: 'Evidence exists', check: 'candidate' }] });
+    expect(await execute('group', 'pin-review', request)).toEqual(result);
+    const revision = store.view().workspace!.goalRev;
+    const submit = { action: 'submit', groupId: 'reviewed', planRev: 1 };
+    const blocked = await execute('group', 'submit-early', submit);
+    expect(blocked).toMatchObject({ state: 'blocked', revision });
+    expect(await execute('board', 'submit-receipt', { action: 'receipt', attemptId: 'coordinator', key: 'submit-early' }))
+      .toMatchObject({ receipt: { publishedRevision: revision, result: blocked } });
+    expect(await execute('group', 'submit-early', submit)).toEqual(blocked);
+  } finally {
+    if (previous === undefined) delete process.env.OMP_CONDUCTOR_P0_CHECKS;
+    else process.env.OMP_CONDUCTOR_P0_CHECKS = previous;
+  }
+}));
+
+test('board and team duty projections agree when a promise moves to a published successor', () => fixture(async ({ execute, start, store, lease }) => {
+  for (const name of ['client', 'replacement']) await execute('group', `group-${name}`, { action: 'create', name });
+  await execute('group', 'group-backend', { action: 'create', name: 'backend', promises: [{
+    promiseId: 'implementation', output: 'I', consumerGroupIds: ['client'], contactDuty: 'T1',
+    neededAt: 'Before client wiring', acceptance: 'Implementation published',
+  }] });
+  const spec = { title: 'Implement', brief: 'Publish the promised implementation.', role: 'builder', taskSummary: 'Implement',
+    access: 'produce', criteria: ['Evidence exists'], resources: ['first.txt'] };
+  const original = await execute('ticket', 'create-original', { action: 'create', spec: {
+    ...spec, groupId: 'backend', outputs: [{ name: 'I', paths: ['first.txt'], allowedGroups: ['client'] }],
+  } });
+  const originalId = zod.object({ id: zod.string() }).parse(original).id;
+  const [previous] = start([originalId]);
+  store.mutate(board => closeAttempt(board, previous!, 'interrupt', 'Reassign the unfinished promise.'), lease);
+  const successor = await execute('ticket', 'create-successor', { action: 'create', spec: {
+    ...spec, groupId: 'replacement', taskSummary: 'Replace', successorOf: originalId,
+    outputs: [{ name: 'I2', paths: ['first.txt'], allowedGroups: ['client'] }],
+  } });
+  const successorId = zod.object({ id: zod.string() }).parse(successor).id;
+  const planRev = logicalGroup(store.view(), 'backend').planRev;
+  expect(await execute('group', 'transfer', { action: 'transfer', groupId: 'backend', promiseId: 'implementation',
+    planRev, successorTicketId: successorId, successorOutput: 'I2', reason: 'New owner' })).toMatchObject({ state: 'accepted' });
+  const [author] = start([successorId]);
+  const rev = 'replacement-publication';
+  const baseline = store.baseline();
+  const originalTree = overlayTree(baseline.entries, []);
+  const bytes = Buffer.from('New provider content');
+  const candidate = overlayTree(baseline.entries, [{ ...originalTree.get('first.txt')!,
+    object: contributionObjects(baseline.root).write(bytes), size: bytes.length }]);
+  store.mutate((board, db) => {
+    saveRevision(db, baseline, rev, candidate);
+    const previousRev = board.workspace!.head!;
+    board.workspace!.head = rev;
+    const replacement = logicalGroup(board, 'replacement');
+    replacement.head = replacement.syncedRev = rev;
+    board.publications = [{ batchId: 'replacement-batch', publishedRev: rev, previousRev, sourceGroup: 'replacement',
+      paths: ['first.txt'], attemptIds: [author!.attemptId], treeRef: rev, files: treeDeltas(originalTree, candidate), fragments: [], diskReceipts: [] }];
+    recordOutputs(board, author!, ['I2'], ['first.txt'], ['Fixture proof'], { db, batchId: 'replacement-batch', tree: rev, candidate });
+    const client = logicalGroup(board, 'client');
+    client.head = client.syncedRev = rev;
+    syncOutputs(board, 'client', db);
+  }, lease);
+  const transferred = { promiseId: 'implementation', providerTicketId: successorId, providerGroupId: 'replacement',
+    output: 'I2', outstanding: [], artifact: { generation: 1, sourceHead: rev } };
+  for (const tool of ['board', 'team_todo']) {
+    expect(await execute(tool, `${tool}-outgoing`, { groupId: 'backend' })).toMatchObject({ groups: [{ promises: [transferred] }] });
+    expect(await execute(tool, `${tool}-incoming`, { groupId: 'client' })).toMatchObject({ groups: [{ incoming: [transferred] }] });
+  }
+}));
+
+test('board keeps its summary and inbox on one snapshot while another connection publishes an input', () => fixture(async ({
+  execute, store, lease, root, onNextRead,
+}) => {
+  await execute('group', 'create-alpha', { action: 'create', name: 'alpha' });
+  const previous = store.view().workspace!.head!;
+  store.mutate((board, db) => recordCollaborationInput(board, db, {
+    kind: 'ready', groupId: 'alpha', key: 'old-input', summary: 'Current in old revision', targetRev: previous,
+  }), lease);
+  const writer = openP1(root);
+  const next = 'new-main-revision';
+  try {
+    onNextRead(() => writer.mutate((board, db) => {
+      board.workspace!.head = next;
+      recordCollaborationInput(board, db, { kind: 'ready', groupId: 'alpha', key: 'new-input', summary: 'Published during the read', targetRev: next });
+    }, lease));
+    expect(await execute('board', 'racing-read', {})).toMatchObject({ workspace: { head: previous },
+      collaboration: { items: [{ targetRev: previous }] } });
+    expect(await execute('board', 'later-read', {})).toMatchObject({ workspace: { head: next },
+      collaboration: { items: [{ targetRev: previous }, { targetRev: next }] } });
+  } finally { writer.close(); }
+}));
+
+test('oversized board JSON remains parseable while scoped detail pages recover exact evidence', () => fixture(async ({
+  run, execute, create, start, store, lease,
+}) => {
+  for (const name of ['source', 'consumer']) await execute('group', `create-${name}`, { action: 'create', name });
+  const ticketId = await create('consumer', 'ConsumerRead');
+  const privateId = await create('source', 'PrivateSource');
+  const [consumer] = start([ticketId]);
+  const small = await execute('board', 'small', { groupId: 'consumer', id: ticketId });
+  expect(small).toMatchObject({ tickets: [{ id: ticketId, brief: 'Private duty context: ConsumerRead' }] });
+  expect(small).not.toHaveProperty('continuation');
+  const summary = '证据"\\\n😀'.repeat(5000);
+  const head = store.view().workspace!.head!;
+  store.mutate((board, db) => recordCollaborationInput(board, db, {
+    kind: 'ready', groupId: 'consumer', key: 'long-input', summary, targetRev: head,
+  }), lease);
+  async function boardJson(call: string, input: unknown) {
+    const result = await run('board', call, input);
+    const content = result.content[0];
+    if (content?.type !== 'text') throw new Error('Board did not produce a text result.');
+    expect(Buffer.byteLength(content.text)).toBeLessThanOrEqual(24 * 1024);
+    const parsed: unknown = JSON.parse(content.text);
+    expect(parsed).toEqual(JSON.parse(JSON.stringify(result.details)));
+    return parsed;
+  }
+  const compact = await boardJson('large', {});
+  expect(compact).toMatchObject({ workspace: { head }, groups: [{ groupId: 'source', syncedRev: head }, { groupId: 'consumer', syncedRev: head }],
+    tickets: expect.arrayContaining([expect.objectContaining({ id: privateId }), expect.objectContaining({ id: ticketId })]),
+    continuation: { fields: expect.arrayContaining(['collaboration']) } });
+  const { continuation: { next: { detailVersion } } } = zod.object({
+    continuation: zod.object({ next: zod.object({ detailVersion: zod.string() }) }),
+  }).parse(compact);
+  expect(await boardJson('structured-detail', { detailPath: ['groups', 1, 'syncedRev'], detailVersion }))
+    .toMatchObject({ value: head, next: null });
+  const eventPage = await boardJson('large-event-page', { view: 'inputs', groupId: 'consumer', limit: 5 });
+  expect(eventPage).toMatchObject({ items: [{ kind: 'ready', targetRev: head }], nextCursor: expect.any(Number),
+    continuation: { fields: expect.arrayContaining(['items']) } });
+  const detailPath = ['collaboration', 'items', 0, 'summary'];
+  await expect(execute('board', 'missing-detail-version', { detailPath, detailOffset: 1 })).rejects.toThrow(/requires its returned version/);
+  const page = zod.object({ format: zod.literal('json'), chunk: zod.string(),
+    next: zod.object({ detailVersion: zod.string(), detailOffset: zod.number() }).nullable() });
+  const chunks: string[] = [];
+  let next = { detailVersion, detailOffset: 0 };
+  for (;;) {
+    const result = page.parse(await boardJson(`detail-${next.detailOffset}`, { detailPath, ...next }));
+    chunks.push(result.chunk);
+    if (!result.next) break;
+    expect(result.next.detailOffset).toBeGreaterThan(next.detailOffset);
+    next = result.next;
+  }
+  expect(JSON.parse(chunks.join(''))).toBe(summary);
+  await expect(execute('board', 'private-detail', { groupId: 'source', id: privateId,
+    detailPath: ['tickets', 0, 'brief'] }, consumer!.sid)).rejects.toThrow(/No public board detail/);
+  store.mutate((board, db) => recordCollaborationInput(board, db, {
+    kind: 'blocked', groupId: 'consumer', key: 'new-input', summary: 'New input arrived', targetRev: head,
+  }), lease);
+  await expect(execute('board', 'stale-detail', { detailPath, detailVersion, detailOffset: next.detailOffset }))
+    .rejects.toThrow(/Board detail changed/);
+}));
+
+test('ticket diagnose creates and pins an inspection atomically under the current production failure', () => fixture(async ({
+  execute, create, start, store, lease,
+}) => {
+  await execute('group', 'create-team', { action: 'create', name: 'team' });
+  const ticket = await create('team', 'Produce', 'produce');
+  for (let i = 1; i <= 2; i++) {
+    const [producer] = start([ticket]);
+    store.mutate((board, db) => recordQualityFailure(board, { ticketId: ticket, attemptId: producer!.attemptId,
+      receiptId: `verified-failure-${i}`, criterion: 'Evidence exists', evidence: [`factual-check-${i}`],
+    }, db), lease);
+  }
+  const spec = { groupId: 'team', title: 'Diagnose failure', brief: 'Investigate the repeated failure independently.',
+    role: 'builder', taskSummary: 'Diagnose', access: 'inspect', criteria: ['Identify root cause'], resources: [] };
+  const count = store.view().tickets.length;
+  expect(await execute('ticket', 'stale-diagnosis', { action: 'diagnose', id: ticket, version: 2, spec }))
+    .toMatchObject({ state: 'blocked' });
+  expect(store.view().tickets).toHaveLength(count);
+  const body = { action: 'diagnose', id: ticket, version: 1, spec };
+  const created = await execute('ticket', 'diagnosis', body);
+  const diagnosticId = zod.object({ id: zod.string() }).parse(created).id;
+  expect(created).toMatchObject({ diagnosis: { failure: 'verified-failure-2', diagnosticTicketId: diagnosticId, diagnosticVersion: 1 } });
+  expect(await execute('ticket', 'diagnosis', body)).toEqual(created);
+  expect(await execute('ticket', 'raise-diagnostic-grant', { action: 'revise', id: diagnosticId, version: 1,
+    spec: { ...spec, access: 'produce', resources: ['first.txt'] } })).toMatchObject({ state: 'blocked' });
+  const [diagnostic] = start([diagnosticId]);
+  store.mutate(board => closeAttempt(board, diagnostic!, 'submit', 'Root cause isolated.', ['independent-fixture-report']), lease);
+  expect(await execute('project', 'repair-plan', { action: 'rework', ticketId: ticket, version: 1,
+    plan: 'Address the verified cause', changes: 'Remove the invalid path', verification: 'Re-run the configured check' }))
+    .toMatchObject({ state: 'accepted', diagnosis: { diagnosticTicketId: diagnosticId, resolution: { attemptId: diagnostic!.attemptId } } });
+}));
+
+const native = test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_P1 !== '1');
+native('registered confirmation cannot sign an absent author or stale joint selection', () => fixture(async ({ execute, create, start, store, root, workspace }) => {
+  await execute('group', 'workers', { action: 'create', name: 'workers' });
+  const ids = await Promise.all(['First', 'Second', 'Third'].map(title => create('workers', title, 'produce')));
+  const provider = workspace!;
+  const { cwd, rootIdentity } = await recoverGroup(store, provider, 'workers');
+  const [a, b, c] = start(ids, cwd, rootIdentity) as [SharedAssignment, SharedAssignment, SharedAssignment];
+  async function save(attempt: SharedAssignment, path: string, value: string) {
+    await beginOperation(store, provider, attempt, path, [path]);
+    writeFileSync(join(cwd, path), value);
+    return (await endOperation(store, provider, attempt, path, true)).changes[0]!.id;
+  }
+  const changeIds = [await save(a, 'first.txt', 'First change'), await save(b, 'second.txt', 'Second change')];
+  async function joint(): Promise<string> {
+    try { await selectContribution(store, provider, a, undefined, { changeIds }); }
+    catch (error) {
+      if (error instanceof ContributionError && error.code === 'NEEDS_CONFIRMATION') return zod.object({ id: zod.string() }).parse(error.evidence).id;
+      throw error;
+    }
+    throw new Error('A joint proposal must wait for the other author.');
+  }
+  const selectionId = await joint();
+  const confirm = { action: 'confirmChanges', selectionId, changeIds };
+  expect(await execute('group', 'not-author', confirm, c.sid)).toMatchObject({ state: 'blocked', code: 'INVALID_SELECTION' });
+  expect(await execute('group', 'bad-list', { ...confirm, changeIds: [changeIds[1]] }, b.sid))
+    .toMatchObject({ state: 'blocked', code: 'INVALID_SELECTION' });
+  await save(a, 'carry.txt', 'Later unrelated draft');
+  expect(await execute('group', 'stale', confirm, b.sid)).toMatchObject({ state: 'blocked', code: 'STALE_SELECTION' });
+  const fresh = await joint();
+  expect(fresh).not.toBe(selectionId);
+  const exact = { ...confirm, selectionId: fresh };
+  const confirmation = await execute('group', 'joint-sign', exact, b.sid);
+  expect(confirmation).toMatchObject({ state: 'accepted', confirmation: { selectionId: fresh, missing: [] } });
+  expect(await execute('group', 'joint-sign', exact, b.sid)).toEqual(confirmation);
+  expect(readFileSync(join(root, 'first.txt'), 'utf8')).toBe('first.txt\n');
+  const selected = await selectContribution(store, provider, a, undefined, { changeIds });
+  expect(readFileSync(join(selected.cwd, 'first.txt'), 'utf8')).toBe('First change');
+  expect(readFileSync(join(selected.cwd, 'second.txt'), 'utf8')).toBe('Second change');
+  expect(readFileSync(join(selected.cwd, 'carry.txt'), 'utf8')).toBe('carry.txt\n');
+}, true), 10_000);
+
+native('registered project finish verifies no change without closing the goal or changing Git', () => fixture(async ({ execute, store, root, lease }) => {
+  const parent = git(root, ['rev-parse', 'HEAD']).text();
+  const tree = git(root, ['rev-parse', 'HEAD^{tree}']).text();
+  const indexPath = store.baseline().repository.indexPath;
+  const index = readFileSync(indexPath);
+  await execute('project', 'plan', { action: 'revise', revision: 0, goal: { text: 'Verify the clean input', conditions: [] } });
+  const finish = await execute('project', 'freeze', { action: 'finish', message: 'Verify clean input' });
+  expect(finish).toMatchObject({ state: 'verified', disposition: 'no_change', delivered: false, binding: { parent, tree } });
+  expect(git(root, ['rev-parse', 'HEAD']).text()).toBe(parent);
+  expect(readFileSync(indexPath)).toEqual(index);
+  expect(store.view().closed).toBe(false);
+  expect(await execute('project', 'freeze', { action: 'finish', message: 'Verify clean input' })).toEqual(finish);
+  await expect(execute('project', 'freeze', { action: 'finish', message: 'Different input' })).rejects.toThrow(/KEY_REUSED/);
+  store.mutate(board => receiveFeedback(board, { text: 'Inspect another input before delivery.' }), lease);
+  const stale = { state: 'stale', binding: { parent, tree }, failure: { code: 'STALE_FREEZE' } };
+  expect(await execute('board', 'stale-board', {})).toMatchObject({ freeze: stale });
+  expect(await execute('project', 'stale-status', { action: 'status' })).toMatchObject({ freeze: stale });
+  expect(await execute('project', 'freeze', { action: 'finish', message: 'Verify clean input' })).toEqual(finish);
+  expect(await execute('board', 'freeze-receipt', { action: 'receipt', attemptId: 'coordinator', key: 'freeze' }))
+    .toMatchObject({ receipt: { state: 'succeeded', result: finish } });
+}, true), 10_000);
+
+native('registered failed-draft retirement restores only the failed author’s draft and releases the same ticket', () => fixture(async ({
+  execute, create, start, store, root, workspace, lease,
+}) => {
+  await execute('group', 'worker-group', { action: 'create', name: 'workers' });
+  const id = await create('workers', 'FailedProducer', 'produce');
+  const peerId = await create('workers', 'KeepDraft', 'produce');
+  const provider = workspace!;
+  const { cwd, rootIdentity } = await recoverGroup(store, provider, 'workers');
+  const [producer, peer] = start([id, peerId], cwd, rootIdentity) as [SharedAssignment, SharedAssignment];
+  async function save(attempt: SharedAssignment, path: string, text: string) {
+    await beginOperation(store, provider, attempt, path, [path]);
+    writeFileSync(join(cwd, path), text);
+    return (await endOperation(store, provider, attempt, path, true)).changes[0]!.id;
+  }
+  const failedDraft = await save(producer, 'first.txt', 'Unusable candidate');
+  await save(peer, 'second.txt', 'Retain the peer edit');
+  store.mutate((board, db) => recordQualityFailure(board, { ticketId: id, attemptId: producer.attemptId,
+    receiptId: 'verified-failure', criterion: 'Evidence exists', evidence: ['failed configured check proof'],
+  }, db), lease);
+  expect(await execute('board', 'waiting', { id })).toMatchObject({
+    blockers: [{ id, blockers: expect.arrayContaining([expect.objectContaining({ reason: expect.stringMatching(/draft/i) })]) }],
+  });
+  const input = { action: 'retireFailedDrafts', ticketId: id, version: 1, attemptId: producer.attemptId, reason: 'Replace failed approach' };
+  expect(await execute('project', 'wrong-attempt', { ...input, attemptId: peer.attemptId })).toMatchObject({ state: 'blocked' });
+  const retired = await execute('project', 'retirement', input);
+  expect(retired).toMatchObject({ state: 'retired', ticketId: id, retiredChanges: [failedDraft] });
+  expect(await execute('project', 'retirement', input)).toEqual(retired);
+  expect(readFileSync(join(cwd, 'first.txt'), 'utf8')).toBe('first.txt\n');
+  expect(readFileSync(join(cwd, 'second.txt'), 'utf8')).toBe('Retain the peer edit');
+  expect(readFileSync(join(root, 'second.txt'), 'utf8')).toBe('second.txt\n');
+  expect(await execute('board', 'runnable', { id })).toMatchObject({ ready: expect.arrayContaining([id]),
+    tickets: [{ id, history: [{ attemptId: producer.attemptId, state: 'interrupted' }] }] });
+}, true), 10_000);
