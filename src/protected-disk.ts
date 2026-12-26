@@ -4,6 +4,7 @@ import { directoryMode, fileMode, findBaselineExclusion, objectWriter, possibleS
 import { checkPath, fold, isControl } from './baseline-git.ts';
 import type { FileDelta } from './contribution-replay.ts';
 import { NtfsHandles, type NtfsInheritedDirectory, type NtfsObject } from './protected-ntfs.ts';
+import { posixProtection } from './posix-worktree.ts';
 import { DiskProtectionError, ntfsProtection } from './worktree-capabilities.ts';
 
 export { DiskProtectionError };
@@ -242,8 +243,39 @@ function withWorktree<T>(baseline: Baseline, options: DiskOptions, createdDirect
   }
 }
 
+function rejectUnprotectedPosix(files: readonly FileDelta[], purpose: string) {
+  if (process.platform !== 'linux' && process.platform !== 'darwin') return;
+  const destinations = new Map<string, string>();
+  for (const { path, before, after } of files) {
+    if (after?.fileId !== undefined && after.fileId !== before?.fileId) destinations.set(after.fileId, path);
+  }
+  const moves = new Map<string, string>();
+  const movedTo = new Set<string>();
+  for (const { path, before, after } of files) {
+    if (before?.fileId === undefined || before.fileId === after?.fileId) continue;
+    const destination = destinations.get(before.fileId);
+    if (destination !== undefined && destination !== path) {
+      moves.set(path, destination);
+      movedTo.add(destination);
+    }
+  }
+  const blockers = files.flatMap(({ path, before, after }) => {
+    const operation = before ? after ? 'replace' : 'delete' : 'create';
+    const to = moves.get(path);
+    const reasons = [];
+    if (to !== undefined) reasons.push(`move ${path} -> ${to}: ${posixProtection.move.gap}`);
+    if (operation === 'replace' || (operation === 'delete' ? to === undefined : !movedTo.has(path))) {
+      reasons.push(`${operation} ${path}: ${posixProtection[operation].gap}`);
+    }
+    return reasons;
+  });
+  throw new DiskProtectionError('UNSUPPORTED', `Original worktree ${purpose} is not protected on ${process.platform}. ` +
+    (blockers.length ? blockers.join(' ') : 'No verified real-worktree lease for name bindings, contents, and settlement.'));
+}
+
 /** Inspect only selected original paths without authorizing or performing any project file writes. */
 export async function inspectDisk(baseline: Baseline, files: readonly FileDelta[], options: DiskOptions = {}): Promise<DiskInspection> {
+  rejectUnprotectedPosix(files, 'inspection');
   let plans: Map<string, Plan>;
   try { plans = inputPlans(baseline, files); }
   catch (error) { throw new DiskProtectionError('UNSUPPORTED', errorMessage(error), { cause: error }); }
@@ -339,6 +371,7 @@ export type PublicationDiskInspection = {
 /** Collect the entire journaled write set under the real-worktree mutex, without trusting current bytes as attribution. */
 export function inspectPublicationDisk(baseline: Baseline, files: readonly FileDelta[], items: readonly DiskItem[],
   options: DiskOptions = {}): PublicationDiskInspection {
+  rejectUnprotectedPosix(files, 'recovery');
   const plans = inputPlans(baseline, files);
   if (plans.size !== items.length) throw new DiskProtectionError('STALE', 'Publication write set does not match its journal');
   const creates = new Set([...plans.values()].filter(plan => plan.directory && plan.operation === 'create').map(plan => plan.path));
@@ -442,6 +475,7 @@ export function inspectPublicationDisk(baseline: Baseline, files: readonly FileD
 
 /** Hold verified NTFS names, content, and real-worktree serialization through the caller's control transaction. */
 export async function protectDisk(baseline: Baseline, files: readonly FileDelta[], options: DiskOptions = {}): Promise<DiskWindow> {
+  rejectUnprotectedPosix(files, 'publication');
   let plans: Plan[];
   try { plans = planFiles(baseline, files); }
   catch (error) { throw new DiskProtectionError('UNSUPPORTED', errorMessage(error), { cause: error }); }

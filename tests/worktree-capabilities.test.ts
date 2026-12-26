@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { constants, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { worktreeCapabilities } from '../src/worktree-capabilities.ts';
 
@@ -11,6 +11,7 @@ async function fixture(run: (scratch: string) => void | Promise<void>) {
 }
 
 const windows = test.skipIf(process.platform !== 'win32');
+const posix = test.skipIf(!['linux', 'darwin'].includes(process.platform));
 
 test('registration never treats a read-only probe as a write lease', () => fixture(root => {
   const original = join(root, 'original.txt');
@@ -22,6 +23,56 @@ test('registration never treats a read-only probe as a write lease', () => fixtu
   expect(readdirSync(root)).toEqual(['original.txt']);
   expect(readFileSync(original, 'utf8')).toBe('original\n');
 }));
+
+posix('observes directory IDs and actual kernel lookups without declaring a lease', () => fixture(scratch => {
+  const root = join(scratch, 'Caf\u00e9');
+  mkdirSync(root);
+  const result = worktreeCapabilities(root);
+  const stat = lstatSync(root, { bigint: true });
+  const entry = result.parentChain.at(-1);
+  expect(result.issue).toBeNull();
+  expect(result.volume?.fileSystem).toBeTruthy();
+  expect(result.volume?.serial).toMatch(new RegExp(`^${stat.dev.toString(16)}:[a-f0-9]{16}$`));
+  expect(entry).toMatchObject({ path: root, fileId: stat.ino.toString(16), volumeSerial: result.volume?.serial });
+  expect(entry?.mountIdentity).toBeTruthy();
+  for (const operation of result.operations) {
+    expect(operation.parentIdentity).toBe(`${entry?.mountIdentity}:${entry?.fileId}`);
+    expect(operation.gap).toBeTruthy();
+    expect(operation.validUntil).toBeNull();
+    expect(operation.lossSignal).toContain('mount-changed');
+  }
+
+  const aliases = ['Cafe\u0301', 'caf\u00e9'];
+  expect(result.posixNames?.samples).toEqual(aliases.map(name => {
+    const alias = lstatSync(join(scratch, name), { bigint: true, throwIfNoEntry: false });
+    return { name, result: !alias ? 'absent' : alias.ino === stat.ino ? 'same-directory' : 'different-directory' };
+  }));
+  expect(readdirSync(scratch)).toHaveLength(1);
+}));
+
+posix('does not follow symlinked ancestors or treat non-directories as observed parents', () => fixture(scratch => {
+  const parent = join(scratch, 'parent');
+  const alias = join(scratch, 'alias');
+  mkdirSync(join(parent, 'project'), { recursive: true });
+  symlinkSync(parent, alias);
+  writeFileSync(join(scratch, 'file'), 'not a directory');
+  for (const path of [alias, join(scratch, 'file'), join(scratch, 'missing')]) {
+    const result = worktreeCapabilities(join(path, 'project'));
+    expect(result.issue).toMatchObject({ path, signal: 'path-lookup' });
+    expect([constants.errno.ENOENT, constants.errno.ELOOP, constants.errno.ENOTDIR]).toContain(result.issue?.errno ?? -1);
+    expect(result.volume).toBeNull();
+    expect(result.parentChain.at(-1)?.path).toBe(scratch);
+    expect(result.operations.every(op => op.parentIdentity === null && !op.supported)).toBeTrue();
+  }
+}));
+
+test.skipIf(process.platform !== 'linux')('records a stable crossing onto a different Linux mount', () => {
+  const result = worktreeCapabilities('/proc');
+  expect(result.issue).toBeNull();
+  expect(result.volume?.fileSystem).toBe('proc');
+  expect(result.parentChain).toHaveLength(2);
+  expect(result.parentChain[0].mountIdentity).not.toBe(result.parentChain[1].mountIdentity);
+});
 
 windows('does not create a missing worktree or report a parent identity for it', () => fixture(scratch => {
   const root = join(scratch, 'missing');

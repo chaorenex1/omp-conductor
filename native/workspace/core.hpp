@@ -94,6 +94,8 @@ public:
     size_t write(Handle& handle, uint64_t offset, const void* data, size_t length,
                  bool append = false, bool constrained = false);
     void truncate(Handle& handle, uint64_t size);
+    // Metadata changes do not require a writable data handle.
+    void chmod(Handle& handle, uint32_t mode);
     void remove(const Handle& handle, std::string_view path);
     void prepareDelete(const Handle& handle, std::string_view path, bool deleteOnClose = false);
     void cancelDelete(const Handle& handle);
@@ -116,8 +118,10 @@ private:
 class Engine {
 public:
     Engine(std::filesystem::path objectDir, std::filesystem::path checkpointDir,
-           std::string baselineId, const std::vector<Entry>& entries);
+           std::string baselineId, const std::vector<Entry>& entries,
+           const std::filesystem::path& projectDirectory = {});
     ~Engine();
+    bool caseSensitiveNames() const noexcept;
     std::shared_ptr<View> openView(std::string_view groupId, uint64_t generation,
                                    std::string_view restore = {}, bool discardUnconfirmed = false);
     std::pair<std::shared_ptr<View>, Checkpoint> switchView(std::string_view groupId, uint64_t generation,

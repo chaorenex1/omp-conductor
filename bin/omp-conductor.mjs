@@ -3,11 +3,13 @@ import { spawn } from 'node:child_process';
 import { accessSync, readFileSync, realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { sweep } from './workspaces.mjs';
+import { backend, driver, enabled, source, target } from './workspace-component.mjs';
 import { fileURLToPath } from 'node:url';
 
 const asset = path => fileURLToPath(new URL(`../${path}`, import.meta.url));
 const args = process.argv.slice(2);
 const options = args.slice(0, args.includes('--') ? args.indexOf('--') : args.length);
+if (!source && enabled) process.env.OMP_CONDUCTOR_P2 = '1';
 const p2 = process.env.OMP_CONDUCTOR_P2 === '1';
 if (p2) process.env.OMP_CONDUCTOR_P1 = '1';
 const p1 = process.env.OMP_CONDUCTOR_P1 === '1';
@@ -16,12 +18,12 @@ const shared = process.env.OMP_CONDUCTOR_P0 === '1';
 const phase = p2 ? 'P2' : p1 ? 'P1' : 'P0';
 const help = options.includes('--help') || options.includes('-h');
 if (help) console.log(shared ? `omp-conductor [OMP options]
-Shared-workspace ${phase} development mode requires Bun ≥1.4.4, Windows x64, and the built WinFsp provider.
+Shared workspace ${phase} · ${target} · ${backend}. Requires Bun ≥1.4.4, Git and ${driver}.
 Both execution modes use shared branch views. Keep the same OMP profile isolation setting when resuming.
 ${p2 ? 'Handoffs write to the real worktree. Finish commits verified team changes to the local branch only. /team shows progress; /reconcile checks interrupted work; /export-team exports the verified tree.'
       : p1 ? 'Eligible handoffs publish to the real worktree. Finish verifies the Git candidate without creating a commit. /team shows progress.'
       : 'Handoffs create verified previews without updating the real worktree.'}` : `omp-conductor [OMP 参数]
-需要 Bun ≥1.4.4。启动时读取当前 OMP profile 全局设置 task.isolation.enabled：
+传统工作区协议 · ${target}。需要 Bun ≥1.4.4。启动时读取当前 OMP profile 全局设置 task.isolation.enabled：
   开启：原生隔离，需要 Git。交付至私有版本库，/export-team 绝对路径 导出到空目录。
   关闭：本地模式，直接修改项目目录。恢复未完成项目时开关须与原模式一致。
 /team 查看团队。隔离模式不自动安装依赖，不支持符号链接、嵌套仓库和稀疏检出。`);
@@ -29,6 +31,11 @@ if (options.some(arg => /^--(?:native|(?:no-)?layerfs)(?:=|$)/.test(arg))) {
   console.error('已移除模式参数。请在 OMP 全局设置中选择 task.isolation.enabled 后重新启动。');
   process.exit(2);
 }
+if (p1 && !enabled) {
+  console.error(`Shared-workspace publication is not qualified on ${target}. No protected worktree writes or Git delivery are enabled.`);
+  process.exit(2);
+}
+if (!help && !shared && !source) console.error(`Conductor · ${target} · 传统工作区协议，未启用共享工作区。`);
 const flags = [
   '--trusted-extension', asset(shared ? 'src/shared-host.ts' : 'src/index.ts'),
   '--append-system-prompt', asset(p1 ? 'prompts/shared-main-p1.md' : shared ? 'prompts/shared-main.md' : 'prompts/main.md'),
@@ -75,5 +82,5 @@ child.on('error', error => {
 });
 child.on('exit', (code, signal) => {
   process.exitCode = code ?? (signal === 'SIGINT' ? 130 : 1);
-  if (!help && !shared) sweep(root, false);
+  if (!help && !shared && code === 0) sweep(root, false);
 });

@@ -1,4 +1,5 @@
 import { dlopen, ptr, type Library } from 'bun:ffi';
+import { inspectPosixProcess, type ProcessState } from './posix-process-identity.ts';
 
 const api = {
   OpenProcess: { args: ['u32', 'i32', 'u32'], returns: 'u64' },
@@ -10,8 +11,9 @@ const api = {
 let kernel: Library<typeof api> | undefined;
 let ownIdentity: string | undefined;
 
-function inspect(pid: number) {
-  if (process.platform !== 'win32' || process.arch !== 'x64' || !Number.isSafeInteger(pid) || pid < 1 || pid > 0xffffffff) return;
+function inspect(pid: number): ProcessState | undefined {
+  if (process.platform !== 'win32') return inspectPosixProcess(pid);
+  if (process.arch !== 'x64' || !Number.isSafeInteger(pid) || pid < 1 || pid > 0xffffffff) return;
   const win = (kernel ??= dlopen('kernel32.dll', api)).symbols;
   const processHandle = win.OpenProcess(0x101000, 0, pid); // SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
   if (!processHandle) return win.GetLastError() === 87 ? { stopped: true } : undefined;
@@ -28,7 +30,7 @@ function inspect(pid: number) {
 export function processIdentity(pid: number): string {
   if (pid === process.pid && ownIdentity) return ownIdentity;
   const state = inspect(pid);
-  if (!state?.identity || state.stopped) throw new Error(`Cannot establish live Windows process identity for PID ${pid}.`);
+  if (!state?.identity || state.stopped) throw new Error(`Cannot establish live ${process.platform === 'win32' ? 'Windows' : process.platform} process identity for PID ${pid}.`);
   if (pid === process.pid) ownIdentity = state.identity;
   return state.identity;
 }

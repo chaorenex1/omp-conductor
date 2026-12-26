@@ -1,6 +1,11 @@
+#ifdef _WIN32
 #include "winfsp.hpp"
-
+#include <windows.h>
 #include <bcrypt.h>
+#else
+#include "mount.hpp"
+#include "posix-control.hpp"
+#endif
 #include <array>
 #include <cstdio>
 #include <cstring>
@@ -8,7 +13,15 @@
 
 namespace {
 using namespace workspace;
-using namespace workspace::winfsp;
+using namespace workspace::mount;
+
+#ifdef _WIN32
+constexpr auto backend = "winfsp";
+#elif defined(__APPLE__)
+constexpr auto backend = "macfuse";
+#else
+constexpr auto backend = "fuse3";
+#endif
 
 constexpr uint32_t protocol = 5;
 constexpr uint32_t maxFrame = 128 * 1024 * 1024;
@@ -49,9 +62,15 @@ public:
     }
     std::array<uint8_t, 32> digestRemaining() const {
         std::array<uint8_t, 32> digest;
-        if (!NT_SUCCESS(BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0,
+#ifdef _WIN32
+        if (!BCRYPT_SUCCESS(BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0,
                 const_cast<PUCHAR>(bytes_.data() + offset_), static_cast<ULONG>(bytes_.size() - offset_),
                 digest.data(), static_cast<ULONG>(digest.size()))))
+#elif defined(__APPLE__)
+        if (!CC_SHA256(bytes_.data() + offset_, static_cast<CC_LONG>(bytes_.size() - offset_), digest.data()))
+#else
+        if (!SHA256(bytes_.data() + offset_, bytes_.size() - offset_, digest.data()))
+#endif
             throw Failure("WORKSPACE_IO", "Cannot identify the immutable candidate manifest.");
         return digest;
     }
@@ -120,26 +139,14 @@ private:
     std::vector<uint8_t> bytes_;
 };
 
-class Pipe {
+#ifdef _WIN32
+class ControlPipe {
 public:
-    Pipe() : input_(GetStdHandle(STD_INPUT_HANDLE)), output_(GetStdHandle(STD_OUTPUT_HANDLE)) {
+    ControlPipe() : input_(GetStdHandle(STD_INPUT_HANDLE)), output_(GetStdHandle(STD_OUTPUT_HANDLE)) {
         if (GetFileType(input_) != FILE_TYPE_PIPE || GetFileType(output_) != FILE_TYPE_PIPE)
             throw ProtocolError("Workspace control requires private inherited pipes.");
     }
-    bool receive(std::vector<uint8_t>& frame) const {
-        uint32_t bytes;
-        if (!read(&bytes, sizeof bytes, true)) return false;
-        if (bytes < envelopeSize || bytes > maxFrame) throw ProtocolError("Invalid workspace control frame length.");
-        frame.resize(bytes);
-        read(frame.data(), bytes, false);
-        return true;
-    }
-    void send(const Output& message) const {
-        const auto length = static_cast<uint32_t>(message.bytes().size());
-        write(&length, sizeof length);
-        write(message.bytes().data(), length);
-    }
-private:
+protected:
     bool read(void* data, DWORD size, bool allowEnd) const {
         auto* bytes = static_cast<uint8_t*>(data);
         for (DWORD read = 0; size; size -= read, bytes += read) {
@@ -198,6 +205,25 @@ File acquireLease(const std::filesystem::path& path) {
     return file;
 }
 
+#endif
+
+class Pipe : private ControlPipe {
+public:
+    bool receive(std::vector<uint8_t>& frame) const {
+        uint32_t bytes;
+        if (!read(&bytes, sizeof bytes, true)) return false;
+        if (bytes < envelopeSize || bytes > maxFrame) throw ProtocolError("Invalid workspace control frame length.");
+        frame.resize(bytes);
+        read(frame.data(), bytes, false);
+        return true;
+    }
+    void send(const Output& message) const {
+        const auto length = static_cast<uint32_t>(message.bytes().size());
+        write(&length, sizeof length);
+        write(message.bytes().data(), length);
+    }
+};
+
 struct MountedView {
     uint64_t generation;
     std::string restore;
@@ -218,23 +244,37 @@ public:
         : instance_(std::move(instance)) {
         if (!project.is_absolute()) throw Failure("WORKSPACE_ROOT", "Workspace project path must be absolute.");
         dirs_.push_back(pinDirectory(project));
-        dirs_.push_back(pinDirectory(project / L".omp"));
-        const auto control = project / L".omp" / L"conductor";
+        dirs_.push_back(pinDirectory(project / ".omp"));
+        const auto control = project / ".omp" / "conductor";
         dirs_.push_back(pinDirectory(control));
-        dirs_.push_back(acquireLease(control / L"workspace.lock"));
-        const auto objects = control / L"objects";
-        const auto checkpoints = control / L"checkpoints";
+        dirs_.push_back(acquireLease(control / "workspace.lock"));
+        const auto objects = control / "objects";
+        const auto checkpoints = control / "checkpoints";
         dirs_.push_back(pinDirectory(objects));
+#ifdef _WIN32
         if (!CreateDirectoryW(checkpoints.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS)
+#else
+        if (mkdir(checkpoints.c_str(), 0700) && errno != EEXIST)
+#endif
             throw Failure("WORKSPACE_ROOT", "Cannot create the workspace checkpoint directory.");
         dirs_.push_back(pinDirectory(checkpoints));
-        engine_ = std::make_unique<Engine>(objects, checkpoints, std::move(baseline), entries);
+        verifyControl();
+        engine_ = std::make_unique<Engine>(objects, checkpoints, std::move(baseline), entries, project);
+#ifdef _WIN32
         mount_ = std::make_unique<Mount>(instance_);
+#else
+        mount_ = std::make_unique<Mount>(instance_, engine_->caseSensitiveNames());
+#endif
+    }
+    void verifyControl() const {
+#ifndef _WIN32
+        for (const auto& file : dirs_) file.verify();
+#endif
     }
     void status(Output& response) const {
         mount_->verify(mount_->root());
         response.text(instance_);
-        response.text("winfsp");
+        response.text(backend);
         response.root(mount_->root());
         response.number(static_cast<uint32_t>(groups_.size()));
         for (const auto& [id, view] : groups_) {
@@ -274,6 +314,12 @@ public:
         const auto group = input.text();
         input.done();
         auto& view = mountedView(group);
+#ifndef _WIN32
+        // RELEASE is asynchronous, even after the final process has exited.
+        // The core still checks writer count under its tree lock.
+        mount_->drainWriters(view);
+        requireHealthy(groups_.at(group).root);
+#endif
         writeCheckpoint(response, durable ? view.checkpoint() : view.capture());
     }
     void switchView(Input& input, Output& response) {
@@ -415,17 +461,24 @@ int run() {
             last = id;
             if (!provider && command != Command::hello) throw ProtocolError("Workspace control is not authenticated.");
             Output response(id, requestEpoch, true);
+            if (provider && command != Command::close) provider->verifyControl();
             switch (command) {
             case Command::hello: {
                 if (provider) throw ProtocolError("Workspace control already initialized.");
+#ifdef _WIN32
                 std::array<wchar_t, 80> credential{};
                 const auto length = GetEnvironmentVariableW(L"OMP_WORKSPACE_PIPE_KEY", credential.data(), static_cast<DWORD>(credential.size()));
                 SetEnvironmentVariableW(L"OMP_WORKSPACE_PIPE_KEY", nullptr);
                 if (length != 36 || input.text() != narrow({credential.data(), length}))
+#else
+                const char* env = std::getenv("OMP_WORKSPACE_PIPE_KEY");
+                const std::string credential = env ? env : "";
+                if (unsetenv("OMP_WORKSPACE_PIPE_KEY") || credential.size() != 36 || input.text() != credential)
+#endif
                     throw ProtocolError("Workspace control credential does not match.");
                 const auto instance = input.text();
                 if (instance.size() != 36) throw ProtocolError("Invalid workspace instance identifier.");
-                const auto project = widen(input.text());
+                const auto project = std::filesystem::u8path(input.text());
                 const auto baseline = input.text();
                 const auto entries = input.entries();
                 input.done();
@@ -451,6 +504,7 @@ int run() {
                 return 0;
             default: throw ProtocolError("Unsupported workspace control command.");
             }
+            provider->verifyControl();
             pipe.send(response);
         } catch (const Failure& failure) {
             error(failure.code, failure.what());
@@ -471,7 +525,7 @@ int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::strcmp(argv[1], "--probe") == 0) {
             const auto version = probe();
-            std::printf("OMP-WORKSPACE %u winfsp %u\n", protocol, version);
+            std::printf("OMP-WORKSPACE %u %s %u\n", protocol, backend, version);
             return 0;
         }
         if (argc != 1) throw ProtocolError("Unknown workspace provider argument.");

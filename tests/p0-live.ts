@@ -1,5 +1,6 @@
 // Opt-in, never part of `bun test tests`. P0 evidence only: no automatic publication or final Git delivery.
-// Windows x64, installed WinFsp Core, built provider: bun tests/p0-live.ts [shared|fault|pty|init|workers|lsp|check] [evidence-root]
+// bun tests/p0-live.ts [shared|fault|pty|init|workers|lsp|check] [evidence-root] [isolated|local]
+// shared/workers/lsp also support a built Linux FUSE3 or Darwin macFUSE provider; the other scenarios require Windows x64.
 import { strict as assert } from 'node:assert';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -9,6 +10,7 @@ import { both, call, compileEntry, Driver, edit, Evidence, Fixture, json, onlyA,
   terminal, variant, write, x, y, type Json, type Step, type ToolResult, type Turn } from './p0-driver.ts';
 import { OfflineLspUnavailable, prepareTypeScriptLsp } from './p0-typescript.ts';
 
+const backendName: Partial<Record<NodeJS.Platform, string>> = { win32: 'winfsp', linux: 'fuse3', darwin: 'macfuse' };
 const prompt = 'P0-fixture-command: run the disposable workspace evidence script.';
 const goal = 'P0 workspace evidence: verify shared and independent roots against a real temporary Git project.';
 const parallel = 'src/parallel.tmp';
@@ -100,11 +102,13 @@ function proof(driver: Driver, actor: string) {
 function provider(driver: Driver, label: string) {
   const status = result(driver, label);
   const mount = object(status.provider);
-  assert.equal(mount.backend, 'winfsp');
+  assert.equal(mount.backend, backendName[process.platform]);
+  assert.equal(object(status.workspace).mode, driver.fixture.evidence.mode);
   assert(isAbsolute(string(mount.mountRoot)), 'provider did not report an absolute mount root');
   number(mount.pid);
   number(mount.epoch);
-  string(mount.instance);
+  const instance = string(mount.instance);
+  assert(string(mount.rootIdentity).startsWith(`${instance}:`));
   return mount;
 }
 
@@ -873,36 +877,44 @@ async function ptyComparison(root: string) {
   }
 }
 
-if (import.meta.main) {
-  const mode = process.argv[2] ?? 'shared';
-  assert(['shared', 'fault', 'pty', 'init', 'workers', 'lsp', 'check'].includes(mode), `Unknown P0 evidence scenario: ${mode}`);
-  const root = resolve(process.argv[3] ?? join(tmpdir(), 'omp-conductor-p0-evidence'));
-  console.log(`P0 ${mode} evidence root: ${root}`);
-  if (process.platform !== 'win32' || process.arch !== 'x64') {
-    const evidence = new Evidence(root, mode, 'isolated');
-    evidence.saveStatus('not-executed', 'P0 requires Windows x64 and WinFsp Core');
-    throw Error('P0 evidence not executed: requires Windows x64 and WinFsp Core');
+export async function runP0Live(scenario: string, root: string, mode: Evidence['mode'], installedLauncher?: string) {
+  assert(['shared', 'fault', 'pty', 'init', 'workers', 'lsp', 'check'].includes(scenario), `Unknown P0 evidence scenario: ${scenario}`);
+  assert(mode === 'isolated' || mode === 'local', `Unknown P0 execution mode: ${mode}`);
+  const windows = process.platform === 'win32';
+  const supported = windows ? process.arch === 'x64' : !!backendName[process.platform] &&
+    (process.arch === 'x64' || process.arch === 'arm64') && ['shared', 'workers', 'lsp'].includes(scenario);
+  if (scenario === 'pty' && supported) {
+    assert(!installedLauncher, 'The P0 PTY comparison is a source-build diagnostic.');
+    await ptyComparison(root);
+    return;
   }
-  if (mode === 'pty') await ptyComparison(root);
-  else {
-    const evidence = new Evidence(root, mode, 'isolated');
-    const provider = resolve(import.meta.dir, '../native/workspace/build/omp-workspace.exe');
-    if (!existsSync(provider)) {
-      evidence.saveStatus('not-executed', 'Build native/workspace/build.cmd and install WinFsp Core first');
-      throw Error('P0 evidence not executed: real native provider was not built');
-    }
+  const evidence = new Evidence(root, scenario, mode, installedLauncher);
+  console.log(`P0 ${scenario} ${mode}: ${evidence.dir}`);
+  if (!supported || (!installedLauncher &&
+      !existsSync(resolve(import.meta.dir, '../native/workspace/build', windows ? 'omp-workspace.exe' : 'omp-workspace')))) {
+    const reason = !supported ? `No P0 ${scenario} scenario for ${process.platform}-${process.arch}.` :
+      `Build the native provider with bun run build:workspace and supply ${backendName[process.platform]} prerequisites.`;
+    evidence.saveStatus('not-executed', reason);
+    throw Error(reason);
+  }
+  try {
+    const fixture = new Fixture(evidence, { isolated: mode === 'isolated', history: scenario !== 'init',
+      workerThreads: scenario === 'workers' ? 2 : 0, lsp: scenario === 'lsp' });
     try {
-      const fixture = new Fixture(evidence, { history: mode !== 'init', workerThreads: mode === 'workers' ? 2 : 0, lsp: mode === 'lsp' });
-      if (mode === 'lsp') await prepareTypeScriptLsp(fixture);
-      if (mode === 'init') await initialize(fixture);
-      else if (mode === 'check') await checkedSelection(fixture);
-      else if (mode === 'shared' || mode === 'fault' || mode === 'workers' || mode === 'lsp') await shared(fixture, mode);
-      fixture.clean();
-      evidence.saveStatus('observed');
-      console.log(`P0 ${mode} observed; see ${evidence.dir}`);
-    } catch (error) {
-      evidence.saveStatus(error instanceof OfflineLspUnavailable ? 'not-executed' : 'failed', String(error));
-      throw error;
-    }
+      if (scenario === 'lsp') await prepareTypeScriptLsp(fixture);
+      if (scenario === 'init') await initialize(fixture);
+      else if (scenario === 'check') await checkedSelection(fixture);
+      else if (scenario === 'shared' || scenario === 'fault' || scenario === 'workers' || scenario === 'lsp') await shared(fixture, scenario);
+    } finally { fixture.clean(); }
+    evidence.saveStatus('observed');
+    console.log(`P0 ${scenario} observed.`);
+  } catch (error) {
+    evidence.saveStatus(error instanceof OfflineLspUnavailable ? 'not-executed' : 'failed', String(error));
+    throw error;
   }
+}
+
+if (import.meta.main) {
+  await runP0Live(process.argv[2] ?? 'shared', resolve(process.argv[3] ?? join(tmpdir(), 'omp-conductor-p0-evidence')),
+    (process.argv[4] ?? 'isolated') as Evidence['mode']);
 }

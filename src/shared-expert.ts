@@ -22,7 +22,7 @@ import { assertHealthyView } from './shared-provider.ts';
 import { workspaceReceiptDetails } from './shared-receipt.ts';
 import { pinnedReviewContext, runPinnedCheck } from './shared-review.ts';
 import { SubmissionCheckError, submissionCheckDefinition } from './submission-check.ts';
-import { WorkspaceError, type Workspace } from './workspace.ts';
+import { workspaceBackend, WorkspaceError, type Workspace } from './workspace.ts';
 import type { WorkspaceIntent, WorkspaceReceipt, WorkspaceStore } from './workspace-store.ts';
 
 const localTools = ['team_todo', 'wait', 'yield'];
@@ -67,7 +67,7 @@ export class SharedExpert {
     if (cwd !== attempt.cwd || directoryIdentity(cwd) !== this.diskIdentity) throw new Error('Workspace path identity changed.');
     const status = await this.workspace.status();
     const view = status.views[attempt.group];
-    if (status.backend !== 'winfsp' || status.epoch !== attempt.runEpoch || !view || view.cwd !== attempt.cwd ||
+    if (status.backend !== workspaceBackend || status.epoch !== attempt.runEpoch || !view || view.cwd !== attempt.cwd ||
         view.rootIdentity !== attempt.rootIdentity || view.generation !== attempt.generation) {
       throw new Error('PROVIDER_LOST: the current provider does not own the bound workspace root.');
     }

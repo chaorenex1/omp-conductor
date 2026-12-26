@@ -11,13 +11,13 @@ import { directoryMode, objectWriter } from './baseline-files.ts';
 import { checkPath, isControl } from './baseline-git.ts';
 import { ContributionError, fragmentHistory, getCall, ledger, unfinished, type LedgerTransaction } from './checkpoints.ts';
 import { recordCollaborationReads } from './collaboration.ts';
-import { contributionObjects, describeDelta, type FileDelta, type Fragment, type Span, type Tree } from './contribution-replay.ts';
+import { contributionObjects, describeDelta, pathKey as key, type FileDelta, type Fragment, type Span, type Tree } from './contribution-replay.ts';
 import { mainlineSteps } from './external-input.ts';
 import { externalLineage } from './external-lineage.ts';
 import { mergeTrees, type MergeConflict, type MergeContributor } from './merge.ts';
 import type { Assignment } from './model.ts';
 import { requireActiveAttempt } from './plan.ts';
-import { WorkspaceError, type Workspace, type WorkspaceFileObservation } from './workspace.ts';
+import { workspaceBackend, WorkspaceError, type Workspace, type WorkspaceFileObservation } from './workspace.ts';
 import type { WorkspaceStore } from './workspace-store.ts';
 
 const maxProofBytes = 2 * 1024 * 1024;
@@ -55,9 +55,6 @@ class ObservationError extends Error {
   }
 }
 
-// JS Unicode case folding is not the Windows ordinal name comparison. Use exact
-// spelling beyond ASCII, with live identifiers checked independently of spelling.
-const key = (path: string) => path.replace(/[A-Z]/g, c => c.toLowerCase());
 const parent = (path: string) => path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : undefined;
 const boundTo = (a: Binding, b: Binding) => a.fileId === b.fileId && a.basename === b.basename;
 const fileVersion = (a: File, b: File) => boundTo(a, b) && a.revision === b.revision && a.size === b.size && a.mode === b.mode;
@@ -134,7 +131,7 @@ async function metadata(workspace: ObservationWorkspace, scope: Scope, paths: re
 async function stamp(workspace: ObservationWorkspace, scope: Scope): Promise<ViewStamp> {
   const status = await workspace.status();
   const live = status.views[scope.group];
-  if (status.backend !== 'winfsp' || status.epoch !== scope.epoch || !live || live.generation !== scope.generation ||
+  if (status.backend !== workspaceBackend || status.epoch !== scope.epoch || !live || live.generation !== scope.generation ||
       live.rootIdentity !== scope.root || live.cwd !== scope.cwd) {
     throw new ObservationError('STALE_WORKSPACE', 'The provider no longer owns the observed workspace view.');
   }

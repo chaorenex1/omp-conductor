@@ -124,6 +124,9 @@ if (!Bun.isMainThread) {
       mkdirSync(join(root, 'src'));
       writeFileSync(join(root, 'src', 'x.txt'), 'initial\n');
       const ticket = { id: 'T1', resources: ['src'] } as Ticket;
+      if (process.platform !== 'win32') {
+        await expect(nativeIntent('write', { path: 'SRC/x.txt' }, root, ticket)).rejects.toThrow('outside duty T1');
+      }
       await expect(nativeIntent('edit', { path: 'src/x.txt', old_string: 'initial', new_string: 'next' }, root, ticket, 'replace'))
         .resolves.toEqual({ kind: 'write', paths: ['src/x.txt'] });
       await expect(nativeIntent('edit', { input: '*** Begin Patch\n*** Update File: src/x.txt\n*** Move to: private.txt\n@@\n-initial\n+next\n*** End Patch' }, root, ticket, 'apply_patch'))

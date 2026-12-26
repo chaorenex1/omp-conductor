@@ -21,6 +21,7 @@ import { registerRecoveryCommands } from './shared-recovery.ts';
 import { assertHealthyView, connectProvider } from './shared-provider.ts';
 import { completeRouteStartup, consumeRoute, failRouteStartup, grantSpawn } from './shared-route.ts';
 import { openWorkspaceStore, type WorkspaceStore } from './workspace-store.ts';
+import { workspaceBackend } from './workspace.ts';
 
 type Session = { store: WorkspaceStore; sid: string; cwd: string; member: string } & (
   { kind: 'main' } | { kind: 'coordinator'; owner: WorkspaceOwner } | { kind: 'expert'; expert: SharedExpert }
@@ -212,7 +213,7 @@ export default function registerSharedHost(pi: ExtensionAPI) {
         remote = connectProvider(route.provider, route.attempt.group);
         const status = await remote.status();
         const view = status.views[route.attempt.group];
-        if (status.backend !== 'winfsp' || status.epoch !== route.attempt.runEpoch || !view || view.cwd !== cwd ||
+        if (status.backend !== workspaceBackend || status.epoch !== route.attempt.runEpoch || !view || view.cwd !== cwd ||
             view.rootIdentity !== route.attempt.rootIdentity || view.generation !== route.attempt.generation) {
           throw new Error('The native worker did not enter the authorized mount generation.');
         }
@@ -239,7 +240,7 @@ export default function registerSharedHost(pi: ExtensionAPI) {
           (produces || !Object.hasOwn(workspaceWriteTools, name))),
           ...(p1 ? ['group', ...(admitted.expert.attempt.review ? ['review_check'] : [])] : [])];
       await pi.setActiveTools(tools);
-      ctx.ui.setStatus('conductor', `Conductor · Shared WinFsp ${p2 ? 'P2' : p1 ? 'P1' : 'P0'} · ${admitted.kind}`);
+      ctx.ui.setStatus('conductor', `Conductor · Shared ${workspaceBackend} ${p2 ? 'P2' : p1 ? 'P1' : 'P0'} · ${admitted.kind}`);
       disableApproval = registerSharedApproval(ctx, route);
       disableGate = installToolGate(sid, ctx.agent, gate);
       session = admitted;

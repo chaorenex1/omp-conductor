@@ -1,5 +1,6 @@
 #include "winfsp.hpp"
 
+#include <winfsp/winfsp.h>
 #include <sddl.h>
 #include <bcrypt.h>
 #include <algorithm>
@@ -11,7 +12,7 @@
 #include <mutex>
 #include <shared_mutex>
 
-namespace workspace::winfsp {
+namespace workspace::mount {
 class BranchHealth {
 public:
     void record(IoOperation operation, NTSTATUS status, uint64_t fileId, uint64_t offset = 0, uint32_t length = 0) noexcept {
@@ -705,4 +706,4 @@ void Mount::close() {
     state.unmount();
 }
 
-} // namespace workspace::winfsp
+} // namespace workspace::mount

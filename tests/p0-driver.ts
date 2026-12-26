@@ -8,7 +8,6 @@ import { stripVTControlCharacters } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { PtySession } from '@oh-my-pi/pi-natives';
 
-const launcher = resolve(import.meta.dir, '../bin/omp-conductor.mjs');
 export const x = 'src/x.txt';
 export const y = 'src/y.txt';
 export const outside = 'src/outside.txt';
@@ -57,10 +56,11 @@ export class Evidence {
   readonly dir: string;
   readonly trace: Json[] = [];
   readonly #streams = new Map<string, unknown[]>();
-  constructor(root: string, scenario: string, mode: 'isolated' | 'local') {
+  constructor(root: string, scenario: string, readonly mode: 'isolated' | 'local',
+    readonly launcher = resolve(import.meta.dir, '../bin/omp-conductor.mjs')) {
     this.dir = join(root, process.platform, mode, scenario, randomUUID());
     mkdirSync(this.dir, { recursive: true });
-    this.note('entry', { scenario, mode, node: process.version, bun: Bun.version, launcher });
+    this.note('entry', { scenario, mode, node: process.version, bun: Bun.version, launcher: this.launcher });
   }
   note(event: string, fields: Json = {}) {
     const row = { seq: this.trace.length + 1, time: new Date().toISOString(), event, ...fields };
@@ -98,7 +98,10 @@ export class Fixture {
   readonly env: Record<string, string> = {};
   readonly node: string;
   readonly workerThreads: number;
-  constructor(readonly evidence: Evidence, config: { isolated?: boolean; workerThreads?: number; approval?: boolean; history?: boolean; dirty?: boolean; lsp?: boolean } = {}) {
+  constructor(readonly evidence: Evidence, private readonly config: {
+    isolated?: boolean; workerThreads?: number; approval?: boolean; history?: boolean; dirty?: boolean; lsp?: boolean;
+    launcherDefaults?: boolean;
+  } = {}) {
     const { isolated = true, workerThreads = 0, approval = false, history = true, dirty = true, lsp = false } = config;
     this.workerThreads = workerThreads;
     const temp = join(this.dir, 'tmp');
@@ -218,8 +221,18 @@ if (process.argv[2] === 'hold') {
       objectCount: sizes.length, objectBytes: sizes.reduce((sum, size) => sum + size, 0), provider });
   }
   args(plain = false) {
-    const entry = plain ? [process.execPath, '--no-env-file', '--no-install', fileURLToPath(import.meta.resolve('@oh-my-pi/pi-coding-agent/cli.js'))] : [this.node, launcher];
+    const entry = plain ? [process.execPath, '--no-env-file', '--no-install', fileURLToPath(import.meta.resolve('@oh-my-pi/pi-coding-agent/cli.js'))]
+      : [this.node, this.evidence.launcher];
     return [...entry, '--cwd', this.cwd, '--no-title', '--no-session', '--no-context-files', '--model', 'p0/driver', '--thinking', 'off'];
+  }
+  launchEnv(plain = false) {
+    if (plain) return this.env;
+    // Existing scripts use the expected phase to select assertions and timeouts.
+    // A default-install run must not send any phase flag to the actual launcher.
+    if (this.config.launcherDefaults) {
+      return Object.fromEntries(Object.entries(this.env).filter(([key]) => !/^OMP_CONDUCTOR_P[012]$/.test(key)));
+    }
+    return this.env.OMP_CONDUCTOR_P2 === '1' ? this.env : { ...this.env, OMP_CONDUCTOR_P0: '1' };
   }
   clean() {
     execFileSync(this.node, ['-e', 'require("node:fs").rmSync(process.argv[1],{recursive:true,maxRetries:12,retryDelay:100})', this.dir],
@@ -390,14 +403,10 @@ function sharedDeliveryEnabled(env: Fixture['env']) {
   return env.OMP_CONDUCTOR_P1 === '1' || env.OMP_CONDUCTOR_P2 === '1';
 }
 
-function launcherEnv(env: Fixture['env'], plain = false) {
-  return plain || env.OMP_CONDUCTOR_P2 === '1' ? env : { ...env, OMP_CONDUCTOR_P0: '1' };
-}
-
 export async function rpc(driver: Driver, prompt: string, options: { approval?: (f: Json) => string | undefined } = {}) {
   const { fixture } = driver;
   const proc = Bun.spawn([...fixture.args(), '--mode', 'rpc'], { cwd: fixture.cwd,
-    env: launcherEnv(fixture.env), stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' });
+    env: fixture.launchEnv(), stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' });
   const send = (frame: Json) => { proc.stdin.write(JSON.stringify(frame) + '\n'); proc.stdin.flush(); };
   const stderr = new Response(proc.stderr).text();
   let ready = false, done = false;
@@ -450,7 +459,7 @@ export async function terminal(driver: Driver, prompt: string, plain: boolean, i
   writeFileSync(join(fixture.evidence.dir, 'terminal.cast'), JSON.stringify({ version: 2, width: cols, height: rows, env: { TERM: 'xterm-256color' } }) + '\n');
   let painted = '', inputOffset = 0;
   const running = pty.startArgv({ application, args: [...args, prompt], cwd: fixture.cwd,
-    env: launcherEnv(fixture.env, plain), cols, rows,
+    env: fixture.launchEnv(plain), cols, rows,
     timeoutMs: sharedDeliveryEnabled(fixture.env) ? 75000 : 60000 }, (error, chunk) => {
     if (error) { driver.fail(error); return; }
     fixture.evidence.capture('o', chunk);

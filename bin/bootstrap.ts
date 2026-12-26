@@ -4,6 +4,8 @@ import { nativeSeed, sweep } from './workspaces.mjs';
 import { setInitializationApproval } from '../src/shared-route.ts';
 import { assertWorkspaceAvailable } from '../src/workspace.ts';
 import { assertWorkspaceProtocol } from '../src/workspace-store.ts';
+import { assertLegacyProtocol } from '../src/store.ts';
+import { worktreeCapabilities } from '../src/worktree-capabilities.ts';
 
 // Keep OMP's CLI in charge of profile selection, argument parsing and the TUI.
 // Load the settings SDK only after profile bootstrap, at the launch command boundary.
@@ -26,9 +28,17 @@ plugin({
             }
             assertWorkspaceProtocol(root, mode);
             await assertWorkspaceAvailable();
+            if (process.env.OMP_CONDUCTOR_P1 === '1') {
+              const { issue, volume } = worktreeCapabilities(root);
+              if (issue || volume?.fileSystem !== 'NTFS')
+                throw new Error(`Protected workspace publication requires a verifiable NTFS root. ${issue?.reason ?? volume?.fileSystem ?? ''}`);
+            }
             setInitializationApproval(process.env.OMP_CONDUCTOR_P0_INIT_APPROVAL);
             delete process.env.OMP_CONDUCTOR_P0_INIT_APPROVAL;
-          } else if (isolated) {
+          } else {
+            assertLegacyProtocol(root);
+          }
+          if (process.env.OMP_CONDUCTOR_P0 !== '1' && isolated) {
             sweep(root);
             const seed = nativeSeed(root);
             if (seed) {

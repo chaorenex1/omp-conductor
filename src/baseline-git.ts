@@ -85,7 +85,11 @@ export function inspectRepository(path: string): RepositoryState {
   const rootIdentity = directoryIdentity(root);
   const probe = git(root, ['rev-parse', '--absolute-git-dir']);
   if (probe.code !== 0) {
-    if (probe.code !== 128 || !/^fatal: not a git repository \(or any of the parent directories\): \.git\s*$/.test(probe.detail)) probe.check();
+    // Git distinguishes reaching / from stopping at a mount boundary (e.g.
+    // tmpfs). Only its two C-locale absence diagnostics permit the marker scan.
+    const absent = probe.detail === 'fatal: not a git repository (or any of the parent directories): .git' ||
+      /^fatal: not a git repository \(or any parent up to mount point \/[^\r\n]*\)\r?\nStopping at filesystem boundary \(GIT_DISCOVERY_ACROSS_FILESYSTEM not set\)\.$/.test(probe.detail);
+    if (probe.code !== 128 || !absent) probe.check();
     // Git can silently climb past an invalid .git, including one in an ancestor.
     for (let dir = root;; dir = dirname(dir)) {
       if (stat(join(dir, '.git')) || (stat(join(dir, 'HEAD')) && stat(join(dir, 'objects')) && stat(join(dir, 'refs')))) {

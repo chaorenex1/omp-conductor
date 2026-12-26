@@ -354,6 +354,12 @@ export function inspectControlFile(file: string, check: (row: ControlGoal) => vo
   }
 }
 
+// The legacy launcher can sweep retained directories or seed a private Git
+// parent before its extension starts. Classify existing data before either.
+export function assertLegacyProtocol(cwd: string) {
+  inspectControlFile(controlLocation(cwd).file, legacyBoard);
+}
+
 export function openControlDb(cwd: string, check: (row: ControlGoal) => void) {
   const { root, directory, file } = controlLocation(cwd);
   inspectControlFile(file, check);

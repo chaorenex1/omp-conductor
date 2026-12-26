@@ -7,6 +7,7 @@ import { expandDelimitedPathEntries, parseSearchPath, splitDelimitedPathEntry } 
 import { toPathList } from '@oh-my-pi/pi-coding-agent/utils/render-utils';
 import type { EditMode } from '@oh-my-pi/pi-coding-agent/tools/details/edit';
 import { checkPath, isControl } from './baseline-git.ts';
+import { coversPath } from './contribution-replay.ts';
 import type { Ticket } from './model.ts';
 
 export type ToolIntent = { kind: 'read' | 'write'; paths: string[] | null } | { kind: 'message'; member: string };
@@ -20,7 +21,7 @@ function rootRelative(root: string, raw: string) {
   if (!raw || raw.trim() !== raw || /^[~@!'"`]|[\u0000-\u001f]|:\/\/|^[\\/]{2}|^[A-Za-z]:(?![\\/])/.test(raw) ||
       /[:]/.test(raw.replace(/^[A-Za-z]:/, '')) || raw.split(/[\\/]/).some(part =>
         part !== '..' && part !== '.' && /[. ]$/.test(part))) {
-    throw new Error('Use a native Windows path inside the assigned workspace, without aliases or stream selectors.');
+    throw new Error('Use a native path inside the assigned workspace, without aliases or stream selectors.');
   }
   const full = resolve(root, raw);
   const local = relative(root, full);
@@ -50,11 +51,8 @@ function list(raw: unknown): string[] {
 
 function scoped(root: string, raw: string[], ticket: Ticket) {
   const checked = [...new Set(raw.map(path => rootRelative(root, path)))];
-  const scope = ticket.resources.map(path => path.toLowerCase());
-  if (!checked.length || checked.includes('.') || checked.some(path => {
-    const key = path.toLowerCase();
-    return !scope.some(parent => key === parent || key.startsWith(`${parent}/`));
-  })) throw new Error(`The final native write path is outside duty ${ticket.id}.`);
+  if (!checked.length || checked.includes('.') || checked.some(path => !ticket.resources.some(parent => coversPath(parent, path))))
+    throw new Error(`The final native write path is outside duty ${ticket.id}.`);
   return checked;
 }
 

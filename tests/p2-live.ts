@@ -1,7 +1,7 @@
 // Opt-in real launcher evidence. Windows x64, WinFsp Core, and native/workspace/build.cmd required.
 // bun tests/p2-live.ts <scenario> [evidence-root] [isolated|local]
 import { strict as assert } from 'node:assert';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { Evidence, Fixture } from './p0-driver.ts';
@@ -10,35 +10,48 @@ import { pagination } from './p1-live-pagination.ts';
 import { panelNavigation } from './p1-live-pty.ts';
 import { finishNet } from './p2-live-finish.ts';
 
-if (import.meta.main) {
-  const scenarios = {
-    pagination, mixed: external, 'external-controls': externalControls, pty: panelNavigation,
-    clean: (f: Fixture) => finishNet(f, 'clean'),
-    'no-change': (f: Fixture) => finishNet(f, 'no-change'),
-    overlap: (f: Fixture) => finishNet(f, 'overlap'),
-  };
-  const scenario = process.argv[2] ?? 'pagination';
+const scenarios = {
+  pagination, mixed: external, 'external-controls': externalControls, pty: panelNavigation,
+  clean: (f: Fixture) => finishNet(f, 'clean'),
+  'no-change': (f: Fixture) => finishNet(f, 'no-change'),
+  overlap: (f: Fixture) => finishNet(f, 'overlap'),
+};
+export const p2Scenarios = Object.keys(scenarios);
+
+export async function runP2Live(scenario: string, root: string, mode: Evidence['mode'], installedLauncher?: string) {
   assert(Object.hasOwn(scenarios, scenario), `Unknown P2 live scenario: ${scenario}`);
-  const mode = process.argv[4] ?? 'isolated';
   assert(mode === 'isolated' || mode === 'local', `Unknown P2 execution mode: ${mode}`);
-  const evidence = new Evidence(resolve(process.argv[3] ?? join(tmpdir(), 'omp-conductor-p2-evidence')), scenario, mode);
+  const evidence = new Evidence(root, scenario, mode, installedLauncher);
   console.log(`P2 ${scenario} ${mode}: ${evidence.dir}`);
   if (process.platform !== 'win32' || process.arch !== 'x64' ||
-      !existsSync(resolve(import.meta.dir, '../native/workspace/build/omp-workspace.exe'))) {
-    const reason = 'P2 live acceptance needs Windows x64, WinFsp Core, and native/workspace/build.cmd.';
+      (!installedLauncher && !existsSync(resolve(import.meta.dir, '../native/workspace/build/omp-workspace.exe')))) {
+    const reason = 'P2 live acceptance needs Windows x64, WinFsp Core, and a built native provider.';
     evidence.saveStatus('not-executed', reason);
     throw Error(reason);
   }
-  const fixture = new Fixture(evidence, { dirty: false, isolated: mode === 'isolated' });
+  const fixture = new Fixture(evidence, { dirty: false, isolated: mode === 'isolated', launcherDefaults: !!installedLauncher });
   fixture.env.OMP_CONDUCTOR_P2 = '1';
-  evidence.note('launcher-opt-in', { OMP_CONDUCTOR_P2: fixture.env.OMP_CONDUCTOR_P2 });
+  const phaseFlags = Object.keys(fixture.launchEnv()).filter(key => /^OMP_CONDUCTOR_P[012]$/.test(key));
+  evidence.note('launcher-phase', { phaseFlags, installed: !!installedLauncher });
   try {
-    await scenarios[scenario as keyof typeof scenarios](fixture).finally(() => fixture.clean());
+    if (installedLauncher) assert.deepEqual(phaseFlags, []);
+    await scenarios[scenario as keyof typeof scenarios](fixture);
+    if (installedLauncher) {
+      const board = JSON.parse(readFileSync(join(evidence.dir, 'board.json'), 'utf8')) as { provider?: unknown; workspace?: { mode: string } }[];
+      const statuses = board.flatMap(row => row.provider && row.workspace ? [row.workspace.mode] : []);
+      assert(statuses.length > 0, 'No real project status was observed for the installed launcher');
+      assert(statuses.every(actual => actual === mode), `Installed launcher ran with mode(s) ${statuses.join(', ')}, expected ${mode}`);
+    }
     evidence.saveStatus('observed', scenario === 'pagination'
       ? 'T-A82 exact candidate review, real Git receipt and replay of the same requests from the actual tree' : undefined);
     console.log(`P2 ${scenario} observed.`);
   } catch (error) {
     evidence.saveStatus('failed', error instanceof Error ? error.stack : String(error));
     throw error;
-  }
+  } finally { fixture.clean(); }
+}
+
+if (import.meta.main) {
+  await runP2Live(process.argv[2] ?? 'pagination', resolve(process.argv[3] ?? join(tmpdir(), 'omp-conductor-p2-evidence')),
+    (process.argv[4] ?? 'isolated') as Evidence['mode']);
 }

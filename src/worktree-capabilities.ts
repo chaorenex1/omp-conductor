@@ -1,5 +1,6 @@
 import { dlopen } from 'bun:ffi';
 import { dirname, parse, resolve, toNamespacedPath } from 'node:path';
+import { PosixProbeError, PosixWorktree, posixLeaseBounds, posixLossSignals, posixProtection, type PosixNameSample } from './posix-worktree.ts';
 
 const SHARE_READ_WRITE = 0x3;
 const LIST_DIRECTORY_AND_READ_ATTRIBUTES = 0x81;
@@ -22,8 +23,8 @@ function openKernel() {
 }
 
 type Volume = { serial: string; fileSystem: string; flags: number };
-type Directory = { path: string; fileId: string; volumeSerial: string };
-type Issue = { path: string; reason: string; win32?: number; reparseTag?: number };
+type Directory = { path: string; fileId: string; volumeSerial: string; mountIdentity?: string };
+type Issue = { path: string; reason: string; win32?: number; reparseTag?: number; errno?: number; signal?: typeof posixLossSignals[number] };
 
 const requirements = {
   create: 'File CREATE_NEW (directory CreateDirectoryW) can reject a competing name; parent binding and the created object would still have to stay protected.',
@@ -59,6 +60,7 @@ export type WorktreeCapabilities = {
   parentChain: Directory[];
   issue: Issue | null;
   leaseBounds?: string;
+  posixNames?: { method: 'kernel-relative-no-follow'; samples: PosixNameSample[] };
   operations: {
     operation: typeof operations[number];
     parentIdentity: string | null;
@@ -66,8 +68,9 @@ export type WorktreeCapabilities = {
     mechanism: string;
     coveredWriters: string[];
     validUntil: 'probe-handle-close' | null;
-    lossSignal: typeof lossSignals;
+    lossSignal: typeof lossSignals | typeof posixLossSignals;
     evidence: string;
+    gap?: string;
     supported: false;
   }[];
 };
@@ -122,24 +125,47 @@ function windowsProbe(root: string, parentChain: Directory[]) {
   }
 }
 
+function posixProbe(root: string, parentChain: Directory[]) {
+  try {
+    const directories = new PosixWorktree(root, dir => parentChain.push(dir));
+    try {
+      const volume = directories.volume();
+      const names = directories.nameSamples();
+      directories.verify();
+      return { volume, names };
+    } finally { directories.close(); }
+  } catch (error) {
+    const issue: Issue = error instanceof PosixProbeError
+      ? { path: error.path, reason: error.message, errno: error.errno, signal: error.signal }
+      : { path: root, reason: String(error), signal: 'probe-unavailable' };
+    return { issue };
+  }
+}
+
 /** Read-only registration of observations on the real tree, never a write authorization or a retained lease. */
 export function worktreeCapabilities(root: string): WorktreeCapabilities {
   root = resolve(root);
   const platform = process.platform;
   const parentChain: Directory[] = [];
-  const { issue, volume }: { issue?: Issue; volume?: Volume } = platform === 'win32'
+  const posix = platform === 'linux' || platform === 'darwin';
+  const { issue, volume, names }: { issue?: Issue; volume?: Volume; names?: PosixNameSample[] } = platform === 'win32'
     ? windowsProbe(root, parentChain)
-    : { issue: { path: root, reason: `No real-worktree protection probe on ${platform}` } };
+    : posix ? posixProbe(root, parentChain)
+      : { issue: { path: root, reason: `No real-worktree protection probe on ${platform}` } };
   const parent = parentChain.at(-1);
-  const parentIdentity = parent?.path === root ? `${parent.volumeSerial}:${parent.fileId}` : null;
+  const parentIdentity = parent?.path === root && (!posix || !issue) ? `${parent.mountIdentity ?? parent.volumeSerial}:${parent.fileId}` : null;
   return {
     root, platform, volume: volume ?? null, parentChain, issue: issue ?? null,
-    ...(volume?.fileSystem === 'NTFS' && { leaseBounds: ntfsLeaseBounds }),
+    ...(posix ? { leaseBounds: posixLeaseBounds } : volume?.fileSystem === 'NTFS' ? { leaseBounds: ntfsLeaseBounds } : {}),
+    ...(names && { posixNames: { method: 'kernel-relative-no-follow', samples: names } }),
     operations: operations.map(operation => ({
       operation, parentIdentity, expectedObject: operation === 'create' ? 'must-be-absent' : 'unverified',
-      mechanism: requirements[operation], coveredWriters: [],
-      validUntil: parentIdentity ? 'probe-handle-close' : null, lossSignal: lossSignals,
-      evidence: issue ? 'probe-incomplete' : 'ancestor handles acquired without FILE_SHARE_DELETE and released before return',
+      mechanism: posix ? posixProtection[operation].mechanism : requirements[operation], coveredWriters: [],
+      validUntil: !posix && parentIdentity ? 'probe-handle-close' : null, lossSignal: posix ? posixLossSignals : lossSignals,
+      evidence: issue ? 'probe-incomplete' : posix
+        ? 'No-follow dirfds sampled against volume, name, and parent; no write primitive or continuous lease was tested on this worktree'
+        : 'ancestor handles acquired without FILE_SHARE_DELETE and released before return',
+      ...(posix && { gap: posixProtection[operation].gap }),
       supported: false,
     })),
   };

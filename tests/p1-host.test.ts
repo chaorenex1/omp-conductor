@@ -21,7 +21,7 @@ import { NativeJobAudit, reconcileBashJobs } from '../src/shared-jobs.ts';
 import { runPinnedCheck } from '../src/shared-review.ts';
 import { consumerWake } from '../src/shared-wakes.ts';
 import { syncConsumers, syncStatus } from '../src/sync.ts';
-import { mountWorkspace, type Workspace, type WorkspaceStatus } from '../src/workspace.ts';
+import { mountWorkspace, workspaceBackend, type Workspace, type WorkspaceStatus } from '../src/workspace.ts';
 import { openWorkspaceStore, type WorkspaceIntent, type WorkspaceStore } from '../src/workspace-store.ts';
 
 function handoffTool(expert: SharedExpert) {
@@ -69,7 +69,7 @@ test('registered P1 handoff survives a released run without reacquiring native a
     let running = true;
     const workspace = { async status() {
       if (!running) throw new Error('The native view has already closed.');
-      return { instance: 'inspect', epoch: lease.runEpoch, pid: process.pid, backend: 'winfsp',
+      return { instance: 'inspect', epoch: lease.runEpoch, pid: process.pid, backend: workspaceBackend!,
         mountRoot: root, rootIdentity, views: { [attempt.group]: { cwd: root, rootIdentity, generation: attempt.generation!, seq: 0, writableHandles: 0 } } };
     } } satisfies Pick<Workspace, 'status'>;
     const expert = new SharedExpert(store, workspace as Workspace, attempt, ctx, rootIdentity);

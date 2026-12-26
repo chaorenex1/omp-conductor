@@ -48,7 +48,8 @@ export interface ContributionObjects { read(entry: TreeEntry): Buffer; write(byt
 const hash = /^[0-9a-f]{64}$/;
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 // Non-ASCII authorization uses the exact spelling; JavaScript does not implement CompareStringOrdinal.
-const pathKey = (path: string) => path.replace(/[A-Z]/g, letter => letter.toLowerCase());
+export const pathKey = (path: string) => process.platform === 'win32'
+  ? path.replace(/[A-Z]/g, letter => letter.toLowerCase()) : path;
 export function coversPath(scope: string, path: string): boolean {
   const a = pathKey(scope), b = pathKey(path);
   return a === b || b.startsWith(`${a}/`);

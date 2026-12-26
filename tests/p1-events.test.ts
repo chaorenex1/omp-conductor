@@ -17,7 +17,7 @@ import { assertWriteObservation, beginReadObservation, recordReadObservation } f
 import { bindAttempt, createPlanGroup, createPlanTicket, reservePlan, startAttempt, type SharedAssignment } from '../src/plan.ts';
 import type { Publication } from '../src/publication-state.ts';
 import { ntfsProtection } from '../src/worktree-capabilities.ts';
-import type { Workspace, WorkspaceCheckpoint, WorkspaceEntry } from '../src/workspace.ts';
+import { workspaceBackend, type Workspace, type WorkspaceCheckpoint, type WorkspaceEntry } from '../src/workspace.ts';
 import { openWorkspaceStore, type WorkspaceStore } from '../src/workspace-store.ts';
 
 const roots: string[] = [];
@@ -311,7 +311,7 @@ test('native stale replacements and anchored edits attribute the already-publish
   const workspace = {
     async status() {
       const { workspace, groups } = store.view();
-      return { backend: 'winfsp', pid: process.pid, mountRoot: root, rootIdentity: baseline.rootIdentity, epoch: workspace!.runEpoch,
+      return { backend: workspaceBackend!, pid: process.pid, mountRoot: root, rootIdentity: baseline.rootIdentity, epoch: workspace!.runEpoch,
         instance: 'observed-publication', views: { [author.group]: { ...groups!.find(group => group.groupId === author.group)!.view!,
           seq: Number(liveFile.revision), writableHandles: 0 } } };
     },

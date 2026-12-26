@@ -16,7 +16,7 @@ import {
 import { registerPlanTools } from '../src/plan-tools.ts';
 import { registerHandoff, SharedExpert } from '../src/shared-expert.ts';
 import { openWorkspaceStore } from '../src/workspace-store.ts';
-import type { Workspace } from '../src/workspace.ts';
+import { workspaceBackend, type Workspace } from '../src/workspace.ts';
 
 const roles = { builder: 'Host builder' };
 const lead = 'coordinator-session';
@@ -334,7 +334,7 @@ function toolFixture() {
     const ctx = { cwd: root, agent: { id: attempt.member, name: attempt.role, kind: 'sub', depth: 2, parentId: 'coordinator' },
       sessionManager: { getSessionId: () => actorSid }, getAsyncJobSnapshot: () => undefined } as unknown as ExtensionContext;
     // Only provider health is substituted; the actual handoff, operation ledger, and control transaction run.
-    const provider = { status: async () => ({ backend: 'winfsp' as const, epoch: lease.runEpoch, instance: 'test-isolated',
+    const provider = { status: async () => ({ backend: workspaceBackend!, epoch: lease.runEpoch, instance: 'test-isolated',
       pid: process.pid, mountRoot: root, rootIdentity: diskIdentity,
       views: { [attempt.group]: { cwd: root, rootIdentity: diskIdentity, generation: attempt.generation!, seq: 0, writableHandles: 0 } } }) } satisfies Pick<Workspace, 'status'>;
     expert = new SharedExpert(store, provider as Workspace, attempt, ctx, diskIdentity);

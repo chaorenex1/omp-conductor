@@ -1,18 +1,18 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { closeSync, existsSync, fstatSync, lstatSync, openSync, readSync } from 'node:fs';
-import { join } from 'node:path';
+import { closeSync, fstatSync, lstatSync, openSync, readSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { backend as workspaceBackend, driver, protocol, providerPath, WorkspaceError } from '../bin/workspace-component.mjs';
+export { workspaceBackend, WorkspaceError };
 import type { Readable } from 'node:stream';
 import type { BaseEntry, Baseline } from './baseline.ts';
 import { digest, directoryIdentity } from './baseline-git.ts';
 import { safeControl } from './baseline-files.ts';
 import { processIdentity } from './process-identity.ts';
 
-const protocol = 5;
 const maxFrame = 128 * 1024 * 1024;
 const envelopeSize = 17;
 const maxInspectPaths = 256;
 const controlTimeout = 30_000;
-const exe = join(import.meta.dir, '..', 'native', 'workspace', 'build', 'omp-workspace.exe');
 const Command = {
   hello: 1, open: 2, status: 3, checkpoint: 4, snapshot: 5, close: 6, capture: 7, inspect: 8,
   switchView: 9, snapshotStatus: 10, inspectSnapshot: 11,
@@ -42,7 +42,7 @@ export type WorkspaceStatus = {
   instance: string;
   epoch: number;
   pid: number;
-  backend: 'winfsp';
+  backend: 'winfsp' | 'fuse3' | 'macfuse';
   mountRoot: string;
   rootIdentity: string;
   views: Record<string, MountedRoot & { generation: number; seq: number; writableHandles: number; ioFault?: WorkspaceIoFault }>;
@@ -63,34 +63,20 @@ export interface Workspace {
   close(): Promise<void>;
 }
 
-export class WorkspaceError extends Error {
-  constructor(readonly code: string, message: string) { super(message); }
-}
-
-function developmentProvider() {
-  if (process.platform !== 'win32' || process.arch !== 'x64') {
-    throw new WorkspaceError('WORKSPACE_PLATFORM', 'P0 shared workspaces require Windows x64 with WinFsp 2.x. No other backend is enabled.');
-  }
-  if (!existsSync(exe)) {
-    throw new WorkspaceError('WORKSPACE_PROVIDER_MISSING', 'Build the P0 provider with native\\workspace\\build.cmd before enabling shared workspaces.');
-  }
-  return exe;
-}
-
 /** Read-only prerequisite check; does not launch a mounted workspace or open project data. */
 export async function assertWorkspaceAvailable(): Promise<void> {
-  const provider = Bun.spawn([developmentProvider(), '--probe'], {
+  const provider = Bun.spawn([providerPath(), '--probe'], {
     stdout: 'pipe', stderr: 'pipe', windowsHide: true, signal: AbortSignal.timeout(5000),
   });
   const [exit, stdout, stderr] = await Promise.all([provider.exited, new Response(provider.stdout).text(), new Response(provider.stderr).text()]);
   if (exit !== 0) {
     const error = /^([A-Z_]+): (.+)/.exec(stderr.trim());
     throw new WorkspaceError(error?.[1] ?? 'WORKSPACE_PROVIDER_UNAVAILABLE',
-      error?.[2] ?? `Workspace provider could not start (exit ${exit}); rebuild it and check installed WinFsp Core.`);
+      error?.[2] ?? `Workspace provider could not start (exit ${exit}); check ${driver}. ${stderr.trim().slice(0, 500)}`);
   }
-  const probe = /^OMP-WORKSPACE (\d+) winfsp [1-9]\d*$/.exec(stdout.trim());
-  if (Number(probe?.[1]) !== protocol) {
-    throw new WorkspaceError('WORKSPACE_PROTOCOL', 'The workspace provider has an incompatible protocol; rebuild it.');
+  const probe = /^OMP-WORKSPACE (\d+) (\w+) [1-9]\d*$/.exec(stdout.trim());
+  if (Number(probe?.[1]) !== protocol || probe?.[2] !== workspaceBackend) {
+    throw new WorkspaceError('WORKSPACE_PROTOCOL', 'Incompatible workspace provider protocol or backend; install the matching component.');
   }
 }
 
@@ -340,9 +326,12 @@ class Control implements Workspace {
     const instance = response.text();
     const backend = response.text();
     const root = response.root();
-    if (instance !== this.instance || backend !== 'winfsp' || !/^[A-Z]:\\$/i.test(root.cwd) ||
-      !root.rootIdentity.startsWith(`${instance}:`) || (this.initial && this.initial.rootIdentity !== root.rootIdentity)) {
-      throw new Error('Workspace handshake did not identify the expected WinFsp mount.');
+    const validMount = backend === 'winfsp' ? /^[A-Z]:\\$/i.test(root.cwd) :
+      isAbsolute(root.cwd) && root.cwd !== '/' && resolve(root.cwd) === root.cwd;
+    if (instance !== this.instance || backend !== workspaceBackend || !validMount ||
+      !root.rootIdentity.startsWith(`${instance}:`) || (this.initial &&
+        (this.initial.rootIdentity !== root.rootIdentity || this.initial.mountRoot !== root.cwd))) {
+      throw new Error('Workspace handshake did not identify the expected native mount.');
     }
     const views: WorkspaceStatus['views'] = Object.create(null);
     const count = response.word();
@@ -363,8 +352,9 @@ class Control implements Workspace {
 
   private decodeRoot(response: Reader, mount: string): MountedRoot {
     const root = response.root();
-    if (!root.cwd.startsWith(mount) || !/^view-[0-9a-f]{32}$/.test(root.cwd.slice(mount.length)) ||
-      !root.rootIdentity.startsWith(`${this.instance}:`)) throw new Error('Workspace root does not belong to its WinFsp mount.');
+    if (dirname(root.cwd) !== mount || !/^view-[0-9a-f]{32}$/.test(basename(root.cwd)) ||
+      join(mount, basename(root.cwd)) !== root.cwd || !root.rootIdentity.startsWith(`${this.instance}:`))
+      throw new Error('Workspace root does not belong to its native mount.');
     return root;
   }
 
@@ -448,7 +438,7 @@ class Control implements Workspace {
 
 /** Mount a single native volume for this project and execution epoch. */
 export async function mountWorkspace(baseline: Baseline, epoch: number, registration?: MountRegistration): Promise<Workspace> {
-  const providerExe = developmentProvider();
+  const providerExe = providerPath();
   if (!unsigned(epoch, 'run epoch')) throw new RangeError('Workspace run epoch must be positive.');
   if (directoryIdentity(baseline.root) !== baseline.rootIdentity) {
     throw new WorkspaceError('WORKSPACE_ROOT', 'The real project directory identity changed after baseline capture.');
@@ -456,7 +446,8 @@ export async function mountWorkspace(baseline: Baseline, epoch: number, registra
   const key = crypto.randomUUID();
   const instance = registration?.instance ?? crypto.randomUUID();
   const provider = spawn(providerExe, [], {
-    env: { SystemRoot: process.env.SystemRoot, OMP_WORKSPACE_PIPE_KEY: key },
+    env: { ...(process.platform === 'win32' ? { SystemRoot: process.env.SystemRoot } : { PATH: '/usr/bin:/bin:/usr/sbin:/sbin' }),
+      OMP_WORKSPACE_PIPE_KEY: key },
     stdio: 'pipe', windowsHide: true,
   });
   const control = new Control(provider, epoch, instance);

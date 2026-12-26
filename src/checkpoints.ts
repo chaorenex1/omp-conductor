@@ -13,7 +13,7 @@ import { contributionObjects, coversPath, describeDelta, fragmentFiles, fragment
 import type { Assignment, Board } from './model.ts';
 import { logicalGroup, type LogicalGroup } from './plan.ts';
 import { recoveredSourceSeed } from './publication-state.ts';
-import { stoppedWorkspaceTail, type Workspace, type WorkspaceCheckpoint } from './workspace.ts';
+import { stoppedWorkspaceTail, workspaceBackend, type Workspace, type WorkspaceCheckpoint } from './workspace.ts';
 import type { WorkspaceLease, WorkspaceState, WorkspaceStore } from './workspace-store.ts';
 
 type CallPhase = 'running' | 'held' | 'terminal' | 'settled' | 'abandoned';
@@ -99,8 +99,7 @@ export class ContributionError extends Error {
 }
 
 export function ledgerTransaction(board: Board, db: Database, groupId: string): LedgerTransaction {
-  if (!board.workspace?.head || (board.workspace.phase !== 'P1' && board.workspace.mode !== 'isolated') ||
-    !board.workspace.runEpoch || !board.workspace.coordinator) {
+  if (!board.workspace?.head || !board.workspace.runEpoch || !board.workspace.coordinator) {
     throw new ContributionError('STALE_WORKSPACE', 'A shared workspace run with a fixed baseline is required.');
   }
   const group = logicalGroup(board, groupId);
@@ -296,7 +295,7 @@ export function mountedRoot(tx: LedgerTransaction, attempt?: Assignment): Native
 export async function verifyRoot(workspace: Workspace, groupId: string, epoch: number, expected: NativeRoot) {
   const status = await workspace.status();
   const live = status.views[groupId];
-  if (status.backend !== 'winfsp' || status.epoch !== epoch || !live || live.generation !== expected.generation ||
+  if (status.backend !== workspaceBackend || status.epoch !== epoch || !live || live.generation !== expected.generation ||
     live.cwd !== expected.cwd || live.rootIdentity !== expected.rootIdentity || live.seq < expected.seq) {
     throw new ContributionError('STALE_WORKSPACE', `The provider no longer owns the current view for ${groupId}.`);
   }
@@ -514,7 +513,7 @@ export async function recoverGroup(store: WorkspaceStore, workspace: Workspace, 
   const disk = store.baseline();
   const start = ledger(store, groupId, tx => {
     const { group, state, epoch, board } = tx;
-    if (status.backend !== 'winfsp' || status.epoch !== epoch) throw new ContributionError('STALE_WORKSPACE', 'Provider run changed.');
+    if (status.backend !== workspaceBackend || status.epoch !== epoch) throw new ContributionError('STALE_WORKSPACE', 'Provider run changed.');
     if (group.state === 'discarded') throw new ContributionError('STALE_WORKSPACE', 'A discarded group cannot be mounted.');
     if (state.fence?.epoch === epoch) throw new ContributionError('WORKSPACE_BUSY', 'A workspace checkpoint or recovery is in flight.');
     const live = status.views[groupId];

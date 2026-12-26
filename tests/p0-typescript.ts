@@ -1,6 +1,7 @@
 import { strict as assert } from 'node:assert';
 import { createRequire } from 'node:module';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Fixture } from './p0-driver.ts';
@@ -13,10 +14,11 @@ export class OfflineLspUnavailable extends Error {}
 
 export async function prepareTypeScriptLsp(fixture: Fixture) {
   const shim = Bun.which('npm');
+  const windows = process.platform === 'win32';
   const cache = process.env.npm_config_cache ?? process.env.NPM_CONFIG_CACHE ??
-    (process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, 'npm-cache') : undefined);
+    (windows ? (process.env.LOCALAPPDATA && join(process.env.LOCALAPPDATA, 'npm-cache')) : join(homedir(), '.npm'));
   if (!shim || !cache) throw new OfflineLspUnavailable('The local npm archive cache is unavailable. No download was attempted.');
-  const fromNpm = createRequire(join(dirname(shim), 'node_modules/npm/bin/npm-cli.js'));
+  const fromNpm = createRequire(windows ? join(dirname(shim), 'node_modules/npm/bin/npm-cli.js') : realpathSync(shim));
   const npmCache: { get(cache: string, key: string): Promise<{ data: Buffer; integrity: string }> } = fromNpm('cacache');
   let archive: { data: Buffer; integrity: string };
   try {

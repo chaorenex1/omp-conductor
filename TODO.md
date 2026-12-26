@@ -2,7 +2,24 @@
 
 `[x]` 已实现或通过对应场景验收；`[ ]` 尚待实施或验收。
 
-## C+ 原生工作空间
+## 共享工作区与安装包
+
+启动命令仍为 `omp-conductor`。需要 Node.js、Bun ≥1.4.4、Git 和包内锁定的 OMP。只读取当前 OMP profile 的全局 `task.isolation.enabled`；恢复时保持原模式，不用项目配置切换后端。
+
+| 安装平台 | 新目标 | 条件与限制 |
+| --- | --- | --- |
+| Windows x64 | 共享工作区，两种模式均启用 | 需 WinFsp 2.x Core 和可验证的本地 NTFS 项目。组件缺失、协议或架构错误、无法保护文件或父目录时停止，不自动安装或改走旧流程。 |
+| Linux x64 / arm64 | 传统工作区 | FUSE3 仅供验证共享视图。目录描述符、排他创建和禁止覆盖的改名不能持续保护真实目录，不开放共享协议自动落盘。 |
+| macOS x64 / arm64 | 传统工作区 | macFUSE 适配面向 APFS，尚无真机验收和真实目录持续保护证明。需用户自行安装、批准驱动，程序不代为授权。 |
+| 其他系统或架构 | 传统工作区 | 不加载其他架构的原生组件。 |
+
+**共享协议：** 同组共用分支，跨组草稿隔离。保存不是交件；通过检查的 `handoff(ready)` 和 `handoff(submit)` 会更新真实工作树，暂不提交 Git。`project finish` 核实团队净变化及用户暂存和未暂存改动，提交到原本地分支，无净变化不造空提交，不推送。无法保护的操作（包括移动或删除真实目录）在写前拒绝。挂载不是安全沙箱。
+
+`/team` 查看进度，`/reconcile` 核对中断的操作，`/export-team [--goal=ID] <空目录绝对路径>` 导出已验证的树。旧协议在途目标先用原版本收口，归档保留原格式只读查阅和导出。未知格式不自动迁移或清理。
+
+**源码与打包：** 源码入口默认保留传统流程。`bun run build:workspace` 构建本机组件并探测驱动。将各目标的 `native/workspace/dist/<平台>-<架构>` 目录汇集后运行 `npm pack`，缺少已启用平台的组件或清单不匹配时拒绝打包。包含 POSIX 组件时在保留执行位的文件系统上打包。Windows 构建需 Visual Studio x64 C++ 工具和 WinFsp Developer；Linux 需 C++17、pkg-config、libfuse3-dev、libssl-dev、fusermount3 和可访问的 `/dev/fuse`；macOS 需 Xcode 命令行工具和 macFUSE 开发头。只在开发环境用 `OMP_CONDUCTOR_P0=1` 验证共享预览，不等同于正式交付。
+
+## C+ 传统工作空间
 
 **目标：** 复用 OMP 的隔离开关、文件与 Shell 工具。Conductor 管理派工、版本和验收，不修改 OMP 源码。用户在主会话指挥团队，通过 `/team` 查看进度。
 
@@ -87,7 +104,7 @@
 
 ### 多平台启动命令
 
-先将 `omp` 和 Node.js 加入 `PATH`。全局安装 `npm install -g @chaorenex1/omp-conductor` 后，在目标项目目录运行 `omp-conductor`，无需切换到安装目录。也可免安装运行 `npx --yes @chaorenex1/omp-conductor`。
+先将 Node.js、Bun 和 Git 加入 `PATH`。全局安装 `npm install -g @chaorenex1/omp-conductor` 后，在目标项目目录运行 `omp-conductor`，无需切换到安装目录。也可免安装运行 `npx --yes @chaorenex1/omp-conductor`。具体能力以所安装版本为准。
 
 | 平台 | 源码目录启动 | 从任意项目目录启动（替换为实际安装路径） |
 | --- | --- | --- |

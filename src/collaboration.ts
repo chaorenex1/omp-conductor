@@ -2,7 +2,7 @@ import type { Database } from 'bun:sqlite';
 import { privatePath } from './baseline-files.ts';
 import { checkPath, digest, isControl } from './baseline-git.ts';
 import { ContributionError, fragmentHistory, ledgerTransaction, workspaceSaves } from './checkpoints.ts';
-import { coversPath, describeDelta, type ContributionObjects, type FileDelta, type Fragment, type Span, type TreeEntry } from './contribution-replay.ts';
+import { coversPath, describeDelta, pathKey, type ContributionObjects, type FileDelta, type Fragment, type Span, type TreeEntry } from './contribution-replay.ts';
 import { mainlineSteps, type ExternalInput } from './external-input.ts';
 import type { MergeConflict } from './merge.ts';
 import type { Assignment, Board } from './model.ts';
@@ -47,7 +47,6 @@ type Cursor = { read_seq: number; delivered_seq: number };
 
 const distinct = <T>(items: Iterable<T>) => [...new Set(items)];
 const eventId = (...items: unknown[]) => digest(JSON.stringify(items));
-const pathKey = (path: string) => path.replace(/[A-Z]/g, letter => letter.toLowerCase());
 const due = 'Contact the affected authors, compare against the current target, and retry only after resolving the affected range.';
 const isP1 = (board: Board) => board.workspace?.phase === 'P1';
 

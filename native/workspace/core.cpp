@@ -1,4 +1,5 @@
 #include "core-storage.hpp"
+#include "core-names.hpp"
 
 #include <cstring>
 #include <deque>
@@ -6,54 +7,6 @@
 #include <shared_mutex>
 
 namespace workspace::detail {
-
-struct Names {
-    using is_transparent = void;
-    bool operator()(std::wstring_view a, std::wstring_view b) const noexcept {
-        if (a.empty() || b.empty()) return a.empty() && !b.empty();
-        return CompareStringOrdinal(a.data(), static_cast<int>(a.size()), b.data(), static_cast<int>(b.size()), TRUE)
-            == CSTR_LESS_THAN;
-    }
-};
-
-struct Name { std::string raw; std::wstring key; };
-using Path = std::vector<Name>;
-
-static Name component(std::string_view raw) {
-    if (raw.empty() || raw.size() > 1020 || raw.back() == '.' || raw.back() == ' ' ||
-        raw.find_first_of("\\:*?\"<>|/") != std::string_view::npos ||
-        std::any_of(raw.begin(), raw.end(), [](unsigned char ch) { return ch < 32; }))
-        fail(Code::invalidPath, "unsupported workspace path component: " + std::string(raw));
-    wchar_t wide[255];
-    const auto size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, raw.data(), static_cast<int>(raw.size()), wide, 255);
-    if (!size) fail(Code::invalidPath, "workspace name is not representable on Windows");
-    const std::wstring key(wide, size);
-    auto stem = std::wstring_view(key).substr(0, key.find(L'.'));
-    while (!stem.empty() && stem.back() == L' ') stem.remove_suffix(1);
-    const auto equal = [](std::wstring_view a, std::wstring_view b) { return !Names{}(a, b) && !Names{}(b, a); };
-    if (equal(stem, L"CON") || equal(stem, L"PRN") || equal(stem, L"AUX") || equal(stem, L"NUL") ||
-        equal(stem, L"CONIN$") || equal(stem, L"CONOUT$") ||
-        (stem.size() == 4 && (equal(stem.substr(0, 3), L"COM") || equal(stem.substr(0, 3), L"LPT")) &&
-         std::wstring_view(L"123456789\u00b9\u00b2\u00b3").find(stem.back()) != std::wstring_view::npos))
-        fail(Code::invalidPath, "reserved Windows device name: " + std::string(raw));
-    return {std::string(raw), key};
-}
-
-static Path parse(std::string_view path) {
-    Path parts;
-    if (path.empty()) return parts;
-    for (;;) {
-        const auto slash = path.find('/');
-        parts.push_back(component(path.substr(0, slash)));
-        if (slash == std::string_view::npos) break;
-        path.remove_prefix(slash + 1);
-    }
-    const auto equal = [](std::wstring_view a, std::wstring_view b) { return !Names{}(a, b) && !Names{}(b, a); };
-    for (const auto& part : parts) if (equal(part.key, L".git")) fail(Code::accessDenied, "Git metadata is not in workspace views");
-    if (parts.size() >= 2 && equal(parts[0].key, L".omp") && equal(parts[1].key, L"conductor"))
-        fail(Code::accessDenied, "control data is not in workspace views");
-    return parts;
-}
 
 static void entryType(const Entry& entry, bool deletion) {
     if ((entry.mode == directoryMode || (deletion && !entry.mode)) && entry.object.empty() && !entry.size) return;
@@ -64,19 +17,19 @@ static void entryType(const Entry& entry, bool deletion) {
 struct Base {
     Name name;
     Entry entry;
-    std::map<std::wstring, std::unique_ptr<Base>, Names> children;
+    std::map<NameKey, std::unique_ptr<Base>, Names> children;
 };
 
 struct Mutation {
     uint64_t revision, writer, first, last;
-    bool structural;
+    bool structural, metadata;
 };
 using Block = std::array<unsigned char, blockSize>;
 struct Node {
     const Base* base;
     Name name;
     const uint64_t id;
-    const uint32_t mode;
+    uint32_t mode;
     std::weak_ptr<Node> parent;
     bool linked = true, deleteDisposition = false;
     uint64_t deleteOnCloseOwner = 0;
@@ -87,9 +40,9 @@ struct Node {
     std::map<uint64_t, Block> blocks;
     std::deque<Mutation> history;
     uint64_t truncatedHistory = 0;
-    std::map<std::wstring, std::shared_ptr<Node>, Names> children;
+    std::map<NameKey, std::shared_ptr<Node>, Names> children;
     // Entries combine dirty descendants with each slot's last namespace change.
-    std::map<std::wstring, uint64_t, Names> changed;
+    std::map<NameKey, uint64_t, Names> changed;
     mutable std::mutex lock;
     std::atomic_size_t& blockCount;
 
@@ -152,8 +105,9 @@ struct Decode {
 };
 
 struct Repo {
+    const NamePolicy names;
     Objects objects;
-    const std::filesystem::path checkpointDir;
+    const StoreDirectory checkpointDir;
     const std::string baselineId;
     Base root{{}, {"", "", 0, directoryMode, 1, 0}, {}};
     std::vector<const Base*> baselineIds;
@@ -163,12 +117,14 @@ struct Repo {
     std::mutex identityLock;
     uint64_t nextDynamicId = 0, reservedThrough = 0;
 
-    Repo(std::filesystem::path objectDir, std::filesystem::path checkpointDir, std::string baselineId)
-        : objects(std::move(objectDir)), checkpointDir(std::move(checkpointDir)), baselineId(std::move(baselineId)) {}
+    Repo(std::filesystem::path objectDir, const std::filesystem::path& checkpointDir, std::string baselineId,
+         const std::filesystem::path& projectDirectory)
+        : names(projectDirectory.empty() ? checkpointDir.parent_path() : projectDirectory),
+          objects(std::move(objectDir)), checkpointDir(checkpointDir, true), baselineId(std::move(baselineId)) {}
 
     void insert(const Entry& entry) {
         entryType(entry, false);
-        auto parts = parse(entry.path);
+        auto parts = names.parse(entry.path);
         if (parts.empty()) fail(Code::corrupt, "baseline cannot redefine the root");
         Base* dir = &root;
         for (size_t i = 0; i < parts.size(); ++i) {
@@ -182,7 +138,7 @@ struct Repo {
                 dir = dir->children.emplace(name.key, std::make_unique<Base>(Base{name, std::move(value), {}})).first->second.get();
             } else {
                 dir = child->second.get();
-                if (name.raw != dir->name.raw) fail(Code::invalidPath, "case-colliding baseline path: " + entry.path);
+                if (name.raw != dir->name.raw) fail(Code::invalidPath, "equivalent names in baseline path: " + entry.path);
                 if (last) {
                     if (!dir->entry.path.empty() || entry.mode != directoryMode)
                         fail(Code::corrupt, "duplicate or conflicting baseline path: " + entry.path);
@@ -207,30 +163,28 @@ struct Repo {
     uint64_t allocateIdentity() {
         std::lock_guard guard(identityLock);
         if (nextDynamicId == reservedThrough) {
-            const auto path = checkpointDir / "identities.next";
-            const auto lease = lockJournal(path);
-            const auto start = readIdentityReservation(path);
+            const auto lease = lockJournal(checkpointDir, "identities.next");
+            const auto start = readIdentityReservation();
             if (start == identityLimit) fail(Code::resource, "workspace file identity space is exhausted");
             if (start < nextDynamicId) fail(Code::corrupt, "workspace file identity reservation moved backward");
             const auto until = std::min(identityLimit, start + 4096);
             std::string data = "OMPI01";
             number(data, until);
             data += hashOf(data);
-            persist(path, data, true);
+            persist("identities.next", data, true);
             nextDynamicId = start;
             reservedThrough = until;
         }
         return nextDynamicId++;
     }
 
-    static uint64_t readIdentityReservation(const std::filesystem::path& path) {
-        if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND)
-            return firstDynamicId;
-        const auto data = readManifest(path);
-        Decode input{data};
+    uint64_t readIdentityReservation() const {
+        const auto data = readManifestIfPresent(checkpointDir, "identities.next");
+        if (!data) return firstDynamicId;
+        Decode input{*data};
         input.expect("OMPI01");
         const auto next = input.number();
-        const auto payload = std::string_view(data).substr(0, data.size() - input.data.size());
+        const auto payload = std::string_view(*data).substr(0, data->size() - input.data.size());
         if (next < firstDynamicId || next > identityLimit || hashOf(payload) != input.take(64))
             fail(Code::corrupt, "invalid workspace file identity reservation");
         input.done();
@@ -243,21 +197,20 @@ struct Repo {
         if (id >= nextDynamicId) fail(Code::corrupt, "workspace delta references an unallocated file identity");
     }
 
-    void persist(const std::filesystem::path& path, std::string_view data, bool replace) const {
+    void persist(const std::string& name, std::string_view data, bool replace) const {
         if (data.size() > maxManifest) fail(Code::resource, "workspace manifest exceeds size limit");
         DurableFile output(checkpointDir);
         output.write(data.data(), data.size());
-        if (!output.publish(path, replace) && readManifest(path) != data)
+        if (!output.publish(name, replace) && readManifest(checkpointDir, name.c_str()) != data)
             fail(Code::corrupt, "existing immutable workspace checkpoint does not match its identity");
     }
 
-    Tail loadTail(const std::filesystem::path& path) const {
-        const auto flags = GetFileAttributesW(path.c_str());
-        if (flags == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND) return {};
-        const auto bytes = readManifest(path);
-        if (bytes.size() < 64) fail(Code::corrupt, "incomplete workspace tail journal");
-        const auto payload = std::string_view(bytes).substr(0, bytes.size() - 64);
-        if (hashOf(payload) != std::string_view(bytes).substr(payload.size())) fail(Code::corrupt, "damaged workspace tail journal");
+    Tail loadTail(const std::string& name) const {
+        const auto bytes = readManifestIfPresent(checkpointDir, name.c_str());
+        if (!bytes) return {};
+        if (bytes->size() < 64) fail(Code::corrupt, "incomplete workspace tail journal");
+        const auto payload = std::string_view(*bytes).substr(0, bytes->size() - 64);
+        if (hashOf(payload) != std::string_view(*bytes).substr(payload.size())) fail(Code::corrupt, "damaged workspace tail journal");
         Decode input{payload};
         input.expect("OMPT01");
         Tail tail;
@@ -278,22 +231,21 @@ struct Repo {
         data.push_back(static_cast<char>(tail.dirty));
     }
 
-    void writeTail(const std::filesystem::path& path, const Tail& tail) const {
+    void writeTail(const std::string& name, const Tail& tail) const {
         std::string data = "OMPT01";
         encodeTail(data, tail);
         data += hashOf(data);
-        persist(path, data, true);
+        persist(name, data, true);
     }
 
     void recordReceipt(const std::string& id) const {
-        persist(checkpointDir / (id + ".receipt"), id, false);
+        persist(id + ".receipt", id, false);
     }
 
     void requireReceipt(const std::string& id) const {
-        const auto path = checkpointDir / (id + ".receipt");
-        if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND)
-            fail(Code::unconfirmed, "workspace checkpoint was not published for confirmation: " + id);
-        if (readManifest(path) != id) fail(Code::corrupt, "invalid workspace checkpoint publication receipt: " + id);
+        const auto receipt = readManifestIfPresent(checkpointDir, (id + ".receipt").c_str());
+        if (!receipt) fail(Code::unconfirmed, "workspace checkpoint was not published for confirmation: " + id);
+        if (*receipt != id) fail(Code::corrupt, "invalid workspace checkpoint publication receipt: " + id);
     }
 
     void archiveTail(const Tail& tail, std::string_view group, uint64_t generation, std::string_view confirmed) const {
@@ -303,7 +255,7 @@ struct Repo {
         encodeTail(data, tail);
         number(data, generation);
         text(data, confirmed);
-        persist(checkpointDir / (hashOf(data) + ".discarded-tail"), data, false);
+        persist(hashOf(data) + ".discarded-tail", data, false);
     }
 };
 
@@ -313,11 +265,12 @@ struct Branch {
     const uint64_t generation;
     const std::string restoreId;
     const bool readonly;
-    const std::filesystem::path tailPath;
-    DiskFile lease{INVALID_HANDLE_VALUE};
+    const std::string tailPath;
+    DiskFile lease;
     std::atomic_size_t privateBlocks{0};
     const std::shared_ptr<Node> root;
     bool retired = false, sealed = false;
+    std::atomic_bool journalUncertain{false};
     mutable std::shared_mutex tree;
     std::mutex order;
     std::atomic_uint64_t seq{0};
@@ -330,24 +283,33 @@ struct Branch {
 
     Branch(std::shared_ptr<Repo> store, std::string_view group, uint64_t generation, std::string_view restore)
         : repo(std::move(store)), group(group), generation(generation), restoreId(restore), readonly(!generation),
-          tailPath(readonly ? std::filesystem::path{} :
-              repo->checkpointDir / (hashOf(repo->baselineId + '\0' + this->group) + ".tail")),
+          tailPath(readonly ? std::string{} : hashOf(repo->baselineId + '\0' + this->group) + ".tail"),
           root(std::make_shared<Node>(&repo->root, Name{}, repo->root.entry.fileId, directoryMode, privateBlocks)),
           nextId(repo->nextId) {}
 
     void active() const {
         if (retired) fail(Code::staleGeneration, "workspace view generation has retired");
+        if (journalUncertain.load()) fail(Code::unconfirmed, "workspace journal durability is uncertain; stop the provider and recover");
     }
     void mutableView() const {
         active();
         if (readonly || sealed) fail(Code::readOnly, "this workspace tree version is read-only");
     }
+    void publishTail(const Tail& next) {
+        try {
+            repo->writeTail(tailPath, next);
+        } catch (const Error& e) {
+            if (e.code == Code::unconfirmed) journalUncertain = true;
+            throw;
+        }
+    }
     void markPending() {
         std::lock_guard guard(order);
+        active();
         if (tail.dirty) return;
         auto pending = tail;
         pending.dirty = true;
-        repo->writeTail(tailPath, pending);
+        publishTail(pending);
         tail.dirty = true;
     }
     static void changedAt(Node& node, uint64_t seq) {
@@ -359,12 +321,12 @@ struct Branch {
             current = parent.get();
         }
     }
-    uint64_t update(Node& node, uint64_t writer, uint64_t first, uint64_t last, bool structural) {
+    uint64_t update(Node& node, uint64_t writer, uint64_t first, uint64_t last, bool structural, bool metadata = false) {
         std::lock_guard guard(order);
         const auto rev = ++seq;
         node.revision = rev;
         if (node.mode != directoryMode) {
-            node.history.push_back({rev, writer, first, last, structural});
+            node.history.push_back({rev, writer, first, last, structural, metadata});
             constexpr size_t historyLimit = 256;
             if (node.history.size() > historyLimit) {
                 node.truncatedHistory = node.history.front().revision;
@@ -516,7 +478,7 @@ static Ref resolve(Node& root, const Path& path, bool exact = false) {
 
 // The callback can terminate enumeration without looking beyond its requested page.
 template<class Visit>
-static void children(Ref dir, std::wstring_view marker, Visit visit) {
+static void children(Ref dir, KeyView marker, Visit visit) {
     static const decltype(Base::children) noBase;
     static const decltype(Node::children) noOverlay;
     const auto& base = dir.base ? dir.base->children : noBase;
@@ -596,8 +558,7 @@ static bool isText(std::string_view bytes) {
     if (std::any_of(bytes.begin(), bytes.end(), [](unsigned char c) {
         return c < 32 && c != '\t' && c != '\r' && c != '\n';
     })) return false;
-    return bytes.empty() ||
-        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(), static_cast<int>(bytes.size()), nullptr, 0) != 0;
+    return validUtf8(bytes);
 }
 
 static size_t scalarWidth(unsigned char leading) {
@@ -657,7 +618,7 @@ static void reconcileWrite(Branch& branch, OpenFile& open, uint64_t first, uint6
     if (open.observed < node.truncatedHistory) fail(Code::stale, "file write history expired; reread the workspace file");
     bool concurrent = false;
     for (const auto& edit : node.history) {
-        if (edit.revision <= open.observed || edit.writer == open.token) continue;
+        if (edit.revision <= open.observed || edit.writer == open.token || edit.metadata) continue;
         if (structural || edit.structural || (first < edit.last && edit.first < last))
             fail(Code::stale, "stale workspace write intersects a newer edit or a changed file extent");
         concurrent = true;
@@ -700,7 +661,7 @@ static void diff(Branch& branch, const Base* before, Ref after, std::string& pat
     }
     const auto baseId = before ? before->entry.fileId : 0;
     if (!after) {
-        // A case-only rename shares a Windows slot with the live spelling,
+        // An equivalent-name rename shares a slot with the live spelling,
         // whose later edits must not advance this exact name's removal.
         if (const auto gone = branch.namespaceRevisions.find(path); gone != branch.namespaceRevisions.end())
             removal = gone->second;
@@ -781,12 +742,12 @@ static Checkpoint fixed(Branch& branch, bool includeChanges, bool publishTail) {
     if (id.empty() || branch.tail.seq != seq) {
         const auto data = encode(branch, seq, records);
         id = hashOf(data);
-        branch.repo->persist(branch.repo->checkpointDir / (id + ".checkpoint"), data, false);
+        branch.repo->persist(id + ".checkpoint", data, false);
     }
     const bool deletePending = branch.pendingDeletes.load() != 0;
     if (publishTail && (id != branch.tail.id || branch.tail.dirty != deletePending)) {
         Tail next{branch.generation, seq, id, deletePending};
-        branch.repo->writeTail(branch.tailPath, next);
+        branch.publishTail(next);
         branch.tail = std::move(next);
     }
     if (includeChanges && publishTail && branch.publishedReceipt != id) {
@@ -823,7 +784,7 @@ static void applyEntries(Branch& branch, const std::vector<Entry>& entries, bool
     std::set<std::string_view> exact;
     for (const auto& entry : entries) {
         entryType(entry, true);
-        auto path = parse(entry.path);
+        auto path = branch.repo->names.parse(entry.path);
         if (path.empty() || !exact.insert(entry.path).second)
             fail(Code::corrupt, "invalid or duplicate workspace delta path: " + entry.path);
         if (entry.mode && (entry.fileId == 1 || entry.fileId >= Repo::identityLimit))
@@ -859,7 +820,7 @@ static void applyEntries(Branch& branch, const std::vector<Entry>& entries, bool
             if (inserted) branch.repo->objects.verify(entry.object, entry.size);
             else if (previous->second != entry.size) fail(Code::corrupt, "inconsistent workspace object lengths");
         }
-        if (prev && prev->name.raw != name.raw) fail(Code::invalidPath, "case-colliding workspace delta: " + entry.path);
+        if (prev && prev->name.raw != name.raw) fail(Code::invalidPath, "equivalent names in workspace delta: " + entry.path);
         auto id = entry.fileId;
         if (!id && prev && ((prev->mode == directoryMode) == (entry.mode == directoryMode))) id = prev->id;
         if (!id) id = switching ? branch.repo->allocateIdentity() : branch.nextId;
@@ -867,9 +828,10 @@ static void applyEntries(Branch& branch, const std::vector<Entry>& entries, bool
         branch.nextId = std::max(branch.nextId, id + 1);
         if (switching && !claims.emplace(id, entry.path).second)
             fail(Code::corrupt, "workspace delta repeats file identity: " + entry.path);
-        const auto same = prev && prev->mode == entry.mode && prev->id == id;
+        const auto same = prev && prev->id == id && ((prev->mode == directoryMode) == (entry.mode == directoryMode));
         auto node = same ? prev : std::make_shared<Node>(nullptr, name, id, entry.mode, branch.privateBlocks);
         node->parent = dir;
+        node->mode = entry.mode;
         node->size = node->visible = node->objectSize = entry.size;
         node->object = entry.object;
         node->revision = switching ? 0 : entry.revision;
@@ -878,11 +840,11 @@ static void applyEntries(Branch& branch, const std::vector<Entry>& entries, bool
     if (switching) for (const auto& [id, path] : claims) {
         if (id < 2 || id >= branch.repo->nextId) continue;
         const auto& base = branch.repo->baselineIds[id - 2]->entry;
-        const auto moved = resolve(*branch.root, parse(path), true);
+        const auto moved = resolve(*branch.root, branch.repo->names.parse(path), true);
         if ((moved.mode() == directoryMode) != (base.mode == directoryMode))
             fail(Code::corrupt, "workspace delta changes the type of a baseline identity: " + std::string(path));
         if (path == base.path) continue;
-        const auto original = resolve(*branch.root, parse(base.path), true);
+        const auto original = resolve(*branch.root, branch.repo->names.parse(base.path), true);
         if (original && original.id() == id)
             fail(Code::corrupt, "workspace delta aliases a baseline file identity: " + std::string(path));
     }
@@ -899,7 +861,7 @@ static void inheritRevisions(Branch& target, Branch& previous, const std::vector
     for (const auto& item : old) if (!item.entry.path.empty()) paths.insert(item.entry.path);
     for (const auto& entry : changes) paths.insert(entry.path);
     for (const auto name : paths) {
-        auto parts = parse(name);
+        auto parts = target.repo->names.parse(name);
         const auto before = resolve(*previous.root, parts, true);
         const auto after = resolve(*target.root, parts, true);
         if (!before && !after) continue;
@@ -930,7 +892,7 @@ static void inheritRevisions(Branch& target, Branch& previous, const std::vector
 
 static uint64_t restore(Branch& branch, const Tail& tail, std::string_view id, bool exact) {
     const std::string receipt(id);
-    const auto data = readManifest(branch.repo->checkpointDir / (receipt + ".checkpoint"));
+    const auto data = readManifest(branch.repo->checkpointDir, (receipt + ".checkpoint").c_str());
     if (hashOf(data) != id) fail(Code::corrupt, "workspace checkpoint checksum mismatch: " + receipt);
     Decode input{data};
     input.expect("OMPC02");
@@ -972,7 +934,7 @@ static uint64_t restore(Branch& branch, const Tail& tail, std::string_view id, b
     for (uint64_t i = 0; i < namespaceCount; ++i) {
         auto path = input.text();
         const auto revision = input.number();
-        if (parse(path).empty() || !revision || revision > seq ||
+        if (branch.repo->names.parse(path).empty() || !revision || revision > seq ||
             !branch.namespaceRevisions.emplace(std::move(path), revision).second)
             fail(Code::corrupt, "invalid workspace namespace revision");
     }
@@ -997,7 +959,7 @@ void Handle::releaseWriter() noexcept { if (file_) file_->release(); }
 View::View(std::shared_ptr<Branch> branch) : branch_(std::move(branch)) {}
 
 Info View::stat(std::string_view path) const {
-    const auto parts = parse(path);
+    const auto parts = branch_->repo->names.parse(path);
     std::shared_lock guard(branch_->tree);
     branch_->active();
     const auto found = resolve(*branch_->root, parts);
@@ -1033,7 +995,7 @@ std::string View::canonicalPath(const Handle& handle) const {
 }
 
 std::vector<Info> View::list(const Handle& handle, std::string_view marker, size_t limit) const {
-    const auto key = marker.empty() ? std::wstring{} : component(marker).key;
+    const auto key = marker.empty() ? NameKey{} : branch_->repo->names.component(marker).key;
     std::shared_lock guard(branch_->tree);
     branch_->active();
     const auto dir = require(*branch_, handle.file_.get());
@@ -1052,7 +1014,7 @@ std::vector<Info> View::list(const Handle& handle, std::string_view marker, size
 }
 
 Handle View::open(std::string_view path, bool writable) const {
-    const auto parts = parse(path);
+    const auto parts = branch_->repo->names.parse(path);
     std::unique_lock guard(branch_->tree);
     if (writable) branch_->mutableView(); else branch_->active();
     auto node = branch_->lookup(parts, parts.size());
@@ -1063,7 +1025,7 @@ Handle View::open(std::string_view path, bool writable) const {
 }
 
 Handle View::create(std::string_view path, uint32_t mode, uint64_t allocationSize) {
-    const auto parts = parse(path);
+    const auto parts = branch_->repo->names.parse(path);
     if (parts.empty()) fail(Code::exists, "workspace root already exists");
     if ((mode != directoryMode && mode != fileMode && mode != executableMode) || allocationSize > maxFileSize)
         fail(Code::invalidPath, "unsupported workspace create parameters");
@@ -1214,6 +1176,23 @@ void View::truncate(Handle& handle, uint64_t size) {
     open.observed = branch_->update(*node, open.token, std::min(old, size), std::max(old, size), true);
 }
 
+void View::chmod(Handle& handle, uint32_t mode) {
+    if (mode != fileMode && mode != executableMode)
+        fail(Code::invalidPath, "workspace mode must be a regular or executable file");
+    std::unique_lock guard(branch_->tree);
+    branch_->mutableView();
+    const auto node = require(*branch_, handle.file_.get());
+    if (node->mode == directoryMode) fail(Code::isDirectory, "workspace handle refers to a directory");
+    if (!node->linked) fail(Code::stale, "workspace file was removed or replaced");
+    if (node->deleting()) fail(Code::deletePending, "workspace entry is pending deletion");
+    if (node->mode == mode) return;
+    auto& open = *handle.file_;
+    canChangeName(open, *node);
+    branch_->markPending();
+    node->mode = mode;
+    open.observed = branch_->update(*node, open.token, 0, 0, false, true);
+}
+
 static void validateDeletion(const OpenFile& open, Node& node) {
     canChangeName(open, node);
     if (node.mode == directoryMode && !emptyDirectory(node)) fail(Code::notEmpty, "workspace directory is not empty");
@@ -1235,7 +1214,7 @@ static void unlink(Branch& branch, const std::shared_ptr<Node>& node, Node& pare
 }
 
 void View::remove(const Handle& handle, std::string_view path) {
-    const auto parts = parse(path);
+    const auto parts = branch_->repo->names.parse(path);
     if (parts.empty()) fail(Code::accessDenied, "workspace root cannot be removed");
     std::unique_lock guard(branch_->tree);
     branch_->mutableView();
@@ -1249,7 +1228,7 @@ void View::remove(const Handle& handle, std::string_view path) {
 }
 
 void View::prepareDelete(const Handle& handle, std::string_view path, bool deleteOnClose) {
-    const auto parts = parse(path);
+    const auto parts = branch_->repo->names.parse(path);
     if (parts.empty()) fail(Code::accessDenied, "workspace root cannot be removed");
     std::unique_lock guard(branch_->tree);
     branch_->mutableView();
@@ -1276,7 +1255,7 @@ void View::cancelDelete(const Handle& handle) {
 }
 
 void View::finishDelete(const Handle& handle, std::string_view path) {
-    const auto parts = parse(path);
+    const auto parts = branch_->repo->names.parse(path);
     if (parts.empty()) fail(Code::accessDenied, "workspace root cannot be removed");
     std::unique_lock guard(branch_->tree);
     branch_->mutableView();
@@ -1288,7 +1267,8 @@ void View::finishDelete(const Handle& handle, std::string_view path) {
 }
 
 void View::rename(const Handle& handle, std::string_view from, std::string_view to, bool replace) {
-    const auto source = parse(from), destination = parse(to);
+    const auto& names = branch_->repo->names;
+    const auto source = names.parse(from), destination = names.parse(to);
     if (source.empty() || destination.empty()) fail(Code::accessDenied, "workspace root cannot be moved or replaced");
     std::unique_lock guard(branch_->tree);
     branch_->mutableView();
@@ -1298,7 +1278,7 @@ void View::rename(const Handle& handle, std::string_view from, std::string_view 
     if (node->pendingInTree || dest->deleting()) fail(Code::deletePending, "workspace rename intersects a pending deletion");
     auto name = destination.back();
     if (node->mode == directoryMode && destination.size() == 1 &&
-        !Names{}(name.key, L".omp") && !Names{}(L".omp", name.key) && branch_->child(node, {"conductor", L"conductor"}))
+        equivalent(name.key, ompKey) && branch_->child(node, names.component("conductor")))
         fail(Code::accessDenied, "workspace directory would move into the control-data namespace");
     named(node, parent, source.back(), *branch_);
     canChangeName(*handle.file_, *node);
@@ -1361,17 +1341,17 @@ Usage View::usage() const {
 }
 
 Engine::Engine(std::filesystem::path objectDir, std::filesystem::path checkpointDir,
-               std::string baselineId, const std::vector<Entry>& entries)
-    : repo_(std::make_shared<Repo>(std::move(objectDir), std::move(checkpointDir), std::move(baselineId))),
-      views_(std::make_unique<Views>()) {
-    if (!isHash(repo_->baselineId)) fail(Code::invalidPath, "invalid workspace baseline identity");
-    std::error_code error;
-    std::filesystem::create_directories(repo_->checkpointDir, error);
-    if (error) fail(Code::io, "creating workspace checkpoint directory: " + error.message());
+               std::string baselineId, const std::vector<Entry>& entries,
+               const std::filesystem::path& projectDirectory)
+    : views_(std::make_unique<Views>()) {
+    if (!isHash(baselineId)) fail(Code::invalidPath, "invalid workspace baseline identity");
+    repo_ = std::make_shared<Repo>(std::move(objectDir), checkpointDir, std::move(baselineId), projectDirectory);
     for (const auto& entry : entries) repo_->insert(entry);
     repo_->assignIdentities(repo_->root);
-    repo_->nextDynamicId = repo_->reservedThrough = Repo::readIdentityReservation(repo_->checkpointDir / "identities.next");
+    repo_->nextDynamicId = repo_->reservedThrough = repo_->readIdentityReservation();
 }
+
+bool Engine::caseSensitiveNames() const noexcept { return repo_->names.caseSensitive(); }
 
 Engine::~Engine() {
     for (const auto& item : views_->groups) {
@@ -1394,12 +1374,13 @@ std::shared_ptr<View> Engine::openView(std::string_view groupId, uint64_t genera
     if (old) {
         if (discardUnconfirmed) fail(Code::staleGeneration, "workspace provider must close before discarding an uncertain tail");
         oldTree = std::unique_lock(old->branch_->tree);
+        old->branch_->active();
         if (generation == old->branch_->generation &&
             (restoreId.empty() || restoreId == old->branch_->restoreId ||
              (!old->branch_->tail.dirty && restoreId == old->branch_->tail.id))) return old;
     }
     auto branch = std::make_shared<Branch>(repo_, groupId, generation, restoreId);
-    if (!old) branch->lease = lockJournal(branch->tailPath);
+    if (!old) branch->lease = lockJournal(repo_->checkpointDir, branch->tailPath);
     const auto tail = repo_->loadTail(branch->tailPath);
     if (generation <= tail.generation) fail(Code::staleGeneration, "workspace view requires a new generation");
     if (!tail.generation && !restoreId.empty())
@@ -1412,7 +1393,8 @@ std::shared_ptr<View> Engine::openView(std::string_view groupId, uint64_t genera
     const auto seq = restoreId.empty() ? 0 : restore(*branch, tail, restoreId, !uncertain);
     if (uncertain) repo_->archiveTail(tail, groupId, generation, restoreId);
     branch->tail = Tail{generation, seq, std::string(restoreId), false};
-    repo_->writeTail(branch->tailPath, branch->tail);
+    if (old) old->branch_->publishTail(branch->tail);
+    else branch->publishTail(branch->tail);
     auto view = std::shared_ptr<View>(new View(std::move(branch)));
     if (old) {
         view->branch_->lease = std::move(old->branch_->lease);
@@ -1454,7 +1436,7 @@ std::pair<std::shared_ptr<View>, Checkpoint> Engine::switchView(std::string_view
     next->tail = Tail{generation, receipt.seq, receipt.id, false};
     next->publishedReceipt = receipt.id;
     repo_->recordReceipt(receipt.id);
-    repo_->writeTail(next->tailPath, next->tail);
+    previous->publishTail(next->tail);
     // No fallible work between publishing the journal and the new live view.
     next->lease = std::move(previous->lease);
     previous->sealed = true;
