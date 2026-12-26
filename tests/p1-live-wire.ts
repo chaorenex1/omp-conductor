@@ -48,12 +48,17 @@ export function assertWireRole(f: Fixture, turn: Turn) {
   const schema = (name: string) => {
     const definition = wire.functions.find(tool => tool.name === name);
     assert(definition, `${actor} is missing ${name} wire definition`);
+    assert.equal(definition.strict, false, `${actor} ${name} must opt out of provider argument completion`);
     recorded.push(definition);
     const root = object(definition.parameters);
     assert.equal(root.type, 'object', `${name} must have an object wire envelope`);
     return { root, props: object(root.properties) };
   };
-  const board = schema('board').props;
+  const overview = schema('board').props;
+  for (const key of ['view', 'cursor', 'limit', 'detailPath', 'detailVersion', 'detailOffset']) {
+    assert(!Object.hasOwn(overview, key), `${actor} startup read exposes ${key}`);
+  }
+  const board = schema('board_query').props;
   assert.deepEqual(object(board.view).enum, ['changes', 'diff', 'inputs', 'disputes']);
   assert.equal(object(board.cursor).type, 'integer');
   assert.equal(object(board.limit).maximum, 50);

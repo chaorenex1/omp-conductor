@@ -68,7 +68,8 @@ export const ticket = (actor: string, groupId: string, resources: string[], fiel
     taskSummary: `Fixture${actor}`, role: 'task', roleSource: 'temporary', roleLabel: 'Fixture expert',
     access: 'produce', criteria: ['Verify the scoped fixture files.'], resources, ...fields },
 }, `ticket-${actor}`);
-export const board = (label: string, fields: Json = {}) => call('board', fields, label);
+export const board = (label: string, fields: Json = {}) =>
+  call(Object.keys(fields).some(key => key !== 'id' && key !== 'groupId') ? 'board_query' : 'board', fields, label);
 export const ids = (d: Driver, ...actors: string[]) => actors.map(actor => string(result(d, `ticket-${actor}`).id));
 export const dispatch = (d: Driver, label: string, ...actors: string[]) => call('task', { ids: ids(d, ...actors) }, label);
 export const wait = (label: string) => call('wait', {}, label);

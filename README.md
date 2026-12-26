@@ -6,7 +6,7 @@
 
 ## 安装
 
-[从 npm 安装](https://www.npmjs.com/package/@chaorenex1/omp-conductor)的 `0.3.0` 同时包含 Windows x64 和 Linux x64 工作区程序，不用自行编译，也不用单独全局安装 `omp`。系统仍需提供对应的文件系统驱动。
+[从 npm 安装](https://www.npmjs.com/package/@chaorenex1/omp-conductor)的 `0.3.1` 同时包含 Windows x64 和 Linux x64 工作区程序，不用自行编译，也不用单独全局安装 `omp`。系统仍需提供对应的文件系统驱动。
 
 两个平台都需要 [Node.js](https://nodejs.org/zh-cn/download)（推荐 22 或 24 LTS，含 npm）、[Bun](https://bun.sh/docs/installation) ≥ 1.4.4 和 Git。以下示例假定已安装 x64 版 Node.js；如果已有符合要求的 Bun，可以跳过安装 Bun 的命令。
 

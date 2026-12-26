@@ -140,7 +140,7 @@ async function shared(fixture: Fixture, mode: 'shared' | 'fault' | 'workers' | '
   const held = new Map<string, number>();
   let shellAtFault: number | undefined;
   const firstKey = 'A-publish-own-draft';
-  const recoverReceipt = (attemptId: string, label: string) => call('board', { action: 'receipt', attemptId, key: firstKey }, label);
+  const recoverReceipt = (attemptId: string, label: string) => call('board_query', { action: 'receipt', attemptId, key: firstKey }, label);
   const verifyReceipt = (data: Json, first: Json) => {
     const receipt = object(data.receipt);
     assert.equal(receipt.state, 'succeeded');
@@ -150,7 +150,7 @@ async function shared(fixture: Fixture, mode: 'shared' | 'fault' | 'workers' | '
     }
   };
   const restoreActors = lsp ? ['Restore', 'RestoreFront'] : ['Restore'];
-  const groupDetail = (groupId: string, label: string) => call('board', { groupId, detailPath: ['groups', 0] }, label);
+  const groupDetail = (groupId: string, label: string) => call('board_query', { groupId, detailPath: ['groups', 0] }, label);
   const prep = [project('analyze'), project('prepare'), group('backend'), group('frontend'),
     ticket('A', 'backend', 'produce', [x, variant, parallel]), ticket('B', 'backend', 'produce', [x, y]),
     ticket('C', 'frontend', 'produce', [x, frontendVariant, parallel]),
@@ -245,7 +245,7 @@ async function shared(fixture: Fixture, mode: 'shared' | 'fault' | 'workers' | '
       const activeAfter = yield* snapshot(fixture, board('A-after-publication'));
       assert(rows(branch(activeAfter, 'backend').active).some(member => member.attemptId === attemptA.attemptId && member.state === 'active'),
         'A must retain production authority after ready');
-      const changes = yield* snapshot(fixture, call('board', { view: 'changes', groupId: 'backend', cursor: 0 }, 'A-publication-ledger'));
+      const changes = yield* snapshot(fixture, call('board_query', { view: 'changes', groupId: 'backend', cursor: 0 }, 'A-publication-ledger'));
       const event = object(rows(changes.items).find(item => item.kind === 'published' && item.batchId === batch.batchId));
       const authors = rows(event.contributors);
       assert(authors.length > 0 && authors.every(author => author.attemptId === attemptA.attemptId));
@@ -549,7 +549,7 @@ require(tsc);
         'check-group-close'));
       assert.equal(done.state, 'done', JSON.stringify(done));
       const batch = result(d, correctedKey);
-      const persisted = object((yield* snapshot(fixture, call('board', { action: 'receipt', attemptId: batch.attemptId, key: correctedKey },
+      const persisted = object((yield* snapshot(fixture, call('board_query', { action: 'receipt', attemptId: batch.attemptId, key: correctedKey },
         'check-succeeded-receipt'))).receipt);
       assert.equal(persisted.state, 'succeeded');
       assert.equal(object(persisted.result).batchId, batch.batchId);
@@ -606,7 +606,7 @@ require(tsc);
       assert.deepEqual(rows(failedCheck.possiblePrerequisites).map(row => row.ticketId), [ids(d, 'B')[0]]);
       assertFiles(fixture, 'check-drafts-after-failure', sharedRoot, { [use]: dependent, [helper]: draft });
       assertRealUntouched('check-real-after-failure');
-      const history = object((yield* snapshot(fixture, call('board', { action: 'receipt', attemptId: attemptA, key: failed.args.opKey },
+      const history = object((yield* snapshot(fixture, call('board_query', { action: 'receipt', attemptId: attemptA, key: failed.args.opKey },
         'check-aborted-receipt'))).receipt);
       assert.equal(history.state, 'aborted');
       assert.equal(history.kind, 'contribution');
@@ -680,7 +680,7 @@ async function initialize(fixture: Fixture) {
     if (index === 0) return project('prepare', { approval }, 'approved-prepare');
     if (index === 1) {
       assert.equal(result(approved, 'approved-prepare').state, 'prepared');
-      return call('board', { action: 'receipt', attemptId: 'coordinator', key: `initialize:${approval}` }, 'initialization-receipt');
+      return call('board_query', { action: 'receipt', attemptId: 'coordinator', key: `initialize:${approval}` }, 'initialization-receipt');
     }
     if (index === 2) {
       const receipt = object(result(approved, 'initialization-receipt').receipt);

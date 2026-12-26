@@ -22,7 +22,7 @@ export type Step = { name: string; args: Record<string, unknown>; label?: string
 export const call = (name: string, args: Step['args'] = {}, label?: string): Step => ({ name, args, label });
 export type Json = Record<string, unknown>;
 export type ToolResult = Step & { id: string; actor: string; text: string; error?: boolean };
-type WireFunction = { name: string; description?: string; parameters?: unknown };
+type WireFunction = { name: string; description?: string; parameters?: unknown; strict?: boolean };
 export type Turn = { actor: string; index: number; previous?: ToolResult; text: string; tools: string[];
   wire: { instructions: string[]; functions: WireFunction[] } };
 export const read = (path: string) => call('read', { path });
@@ -283,7 +283,8 @@ export class Driver {
     } });
     writeFileSync(join(fixture.profile, 'models.yml'), JSON.stringify({ providers: { p0: {
       baseUrl: `${this.server.url}v1`, api: 'openai-completions', auth: 'none',
-      compat: { wrapToolResultJson: true }, models: [{ id: 'driver', name: 'P0 scripted input', contextWindow: 128000, maxTokens: 4096, supportsTools: true }],
+      compat: { wrapToolResultJson: true, supportsStrictMode: true },
+      models: [{ id: 'driver', name: 'P0 scripted input', contextWindow: 128000, maxTokens: 4096, supportsTools: true }],
     } } }));
   }
   signal() { this.#advance.dispatchEvent(new Event('advance')); }

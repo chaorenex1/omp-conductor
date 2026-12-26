@@ -108,6 +108,9 @@ test('registered board pages only the authenticated inbox and acknowledges it ex
   const view = await execute('board', 'view', {}, reader!.sid);
   expect(view).toMatchObject({ tickets: [{ id: alpha }], groups: [{ groupId: 'alpha' }] });
   expect(JSON.stringify(view)).not.toContain('BetaPrivate');
+  expect(await execute('board', 'filled-view', { action: 'view', id: '', groupId: '' }, reader!.sid)).toEqual(view);
+  expect(await execute('board_query', 'own-detail', { groupId: '', detailPath: ['tickets'] }, reader!.sid))
+    .toMatchObject({ value: [{ id: alpha }] });
   const team = await execute('team_todo', 'other', { groupId: 'beta' }, reader!.sid);
   expect(team).toMatchObject({ duties: [{ id: beta, member: peer!.member }] });
   expect(JSON.stringify(team)).not.toContain('Private duty context: BetaPrivate');
@@ -116,15 +119,15 @@ test('registered board pages only the authenticated inbox and acknowledges it ex
       kind: 'ready', groupId, key: `input-${i}`, summary: `${groupId} input ${i}`,
     });
   });
-  const page = await execute('board', 'page', { view: 'inputs', limit: 1 }, reader!.sid) as { nextCursor: number };
+  const page = await execute('board_query', 'page', { view: 'inputs', limit: 1 }, reader!.sid) as { nextCursor: number };
   expect(page).toMatchObject({ items: [{ summary: 'alpha input 1' }], readCursor: 0, unread: 2 });
-  expect(await execute('board', 'next', { view: 'inputs', cursor: page.nextCursor }, reader!.sid))
+  expect(await execute('board_query', 'next', { view: 'inputs', cursor: page.nextCursor }, reader!.sid))
     .toMatchObject({ items: [{ summary: 'alpha input 2' }], readCursor: 0, unread: 2 });
-  await expect(execute('board', 'unscoped', { view: 'inputs', groupId: 'beta' }, reader!.sid)).rejects.toThrow(/another branch/);
+  await expect(execute('board_query', 'unscoped', { view: 'inputs', groupId: 'beta' }, reader!.sid)).rejects.toThrow(/another branch/);
   await expect(execute('group', 'wrong-actor', { action: 'ack', cursor: page.nextCursor }, peer!.sid)).rejects.toThrow(/contiguous/);
   expect(await execute('group', 'ack', { action: 'ack', cursor: page.nextCursor }, reader!.sid))
     .toMatchObject({ readCursor: page.nextCursor });
-  expect(await execute('board', 'unread', { limit: 10 }, reader!.sid))
+  expect(await execute('board_query', 'unread', { limit: 10 }, reader!.sid))
     .toMatchObject({ items: [{ summary: 'alpha input 2' }], readCursor: page.nextCursor, unread: 1 });
 }));
 
@@ -140,7 +143,7 @@ test('registered decisions and cancellation enforce revision, role, and replay',
   const confirm = { action: 'confirm', issueId: opened.issue.issueId, expectedVersion: 1, decision: 'accept', reason: 'Beta owns it.' };
   expect(await execute('group', 'expert-confirms', confirm, expert!.sid)).toMatchObject({ state: 'blocked', message: expect.stringMatching(/coordinator/) });
   expect(await execute('group', 'decide', confirm)).toMatchObject({ issue: { version: 2, decision: { verdict: 'accept' } } });
-  expect(await execute('board', 'receipt', { action: 'receipt', attemptId: expert!.attemptId, key: 'question' }, expert!.sid))
+  expect(await execute('board_query', 'receipt', { action: 'receipt', attemptId: expert!.attemptId, key: 'question' }, expert!.sid))
     .toMatchObject({ receipt: { state: 'succeeded', result: { issue: { issueId: opened.issue.issueId, version: 1 } } } });
   store.mutate(board => receiveFeedback(board, { text: 'Preserve the current inspection.' }), lease);
   const decision = { action: 'decide', feedbackIds: [1], expectedGoalRev: 0, disposition: 'decline', reason: 'Already in scope.' };
@@ -175,7 +178,7 @@ test('registered group review pins an immutable root and launcher-configured che
     const submit = { action: 'submit', groupId: 'reviewed', planRev: 1 };
     const blocked = await execute('group', 'submit-early', submit);
     expect(blocked).toMatchObject({ state: 'blocked', revision });
-    expect(await execute('board', 'submit-receipt', { action: 'receipt', attemptId: 'coordinator', key: 'submit-early' }))
+    expect(await execute('board_query', 'submit-receipt', { action: 'receipt', attemptId: 'coordinator', key: 'submit-early' }))
       .toMatchObject({ receipt: { publishedRevision: revision, result: blocked } });
     expect(await execute('group', 'submit-early', submit)).toEqual(blocked);
   } finally {
@@ -271,8 +274,8 @@ test('oversized board JSON remains parseable while scoped detail pages recover e
   store.mutate((board, db) => recordCollaborationInput(board, db, {
     kind: 'ready', groupId: 'consumer', key: 'long-input', summary, targetRev: head,
   }), lease);
-  async function boardJson(call: string, input: unknown) {
-    const result = await run('board', call, input);
+  async function boardJson(call: string, input?: unknown) {
+    const result = await run(input === undefined ? 'board' : 'board_query', call, input ?? {});
     const content = result.content[0];
     if (content?.type !== 'text') throw new Error('Board did not produce a text result.');
     expect(Buffer.byteLength(content.text)).toBeLessThanOrEqual(24 * 1024);
@@ -280,7 +283,7 @@ test('oversized board JSON remains parseable while scoped detail pages recover e
     expect(parsed).toEqual(JSON.parse(JSON.stringify(result.details)));
     return parsed;
   }
-  const compact = await boardJson('large', {});
+  const compact = await boardJson('large');
   expect(compact).toMatchObject({ workspace: { head }, groups: [{ groupId: 'source', syncedRev: head }, { groupId: 'consumer', syncedRev: head }],
     tickets: expect.arrayContaining([expect.objectContaining({ id: privateId }), expect.objectContaining({ id: ticketId })]),
     continuation: { fields: expect.arrayContaining(['collaboration']) } });
@@ -293,7 +296,10 @@ test('oversized board JSON remains parseable while scoped detail pages recover e
   expect(eventPage).toMatchObject({ items: [{ kind: 'ready', targetRev: head }], nextCursor: expect.any(Number),
     continuation: { fields: expect.arrayContaining(['items']) } });
   const detailPath = ['collaboration', 'items', 0, 'summary'];
-  await expect(execute('board', 'missing-detail-version', { detailPath, detailOffset: 1 })).rejects.toThrow(/requires its returned version/);
+  await expect(execute('board_query', 'empty-version', { detailPath, detailVersion: '' })).rejects.toThrow();
+  await expect(execute('board_query', 'invented-version', { detailPath: [], detailOffset: 0, detailVersion: '0'.repeat(64) }))
+    .rejects.toThrow(/Board detail changed/);
+  await expect(execute('board_query', 'missing-detail-version', { detailPath, detailOffset: 1 })).rejects.toThrow(/requires its returned version/);
   const page = zod.object({ format: zod.literal('json'), chunk: zod.string(),
     next: zod.object({ detailVersion: zod.string(), detailOffset: zod.number() }).nullable() });
   const chunks: string[] = [];
@@ -306,12 +312,12 @@ test('oversized board JSON remains parseable while scoped detail pages recover e
     next = result.next;
   }
   expect(JSON.parse(chunks.join(''))).toBe(summary);
-  await expect(execute('board', 'private-detail', { groupId: 'source', id: privateId,
+  await expect(execute('board_query', 'private-detail', { groupId: 'source', id: privateId,
     detailPath: ['tickets', 0, 'brief'] }, consumer!.sid)).rejects.toThrow(/No public board detail/);
   store.mutate((board, db) => recordCollaborationInput(board, db, {
     kind: 'blocked', groupId: 'consumer', key: 'new-input', summary: 'New input arrived', targetRev: head,
   }), lease);
-  await expect(execute('board', 'stale-detail', { detailPath, detailVersion, detailOffset: next.detailOffset }))
+  await expect(execute('board_query', 'stale-detail', { detailPath, detailVersion, detailOffset: next.detailOffset }))
     .rejects.toThrow(/Board detail changed/);
 }));
 
@@ -404,7 +410,7 @@ native('registered project finish closes a verified unchanged goal without chang
   expect(await execute('project', 'archived-status', { action: 'status' })).toMatchObject({ delivery: archived, freeze });
   expect(await execute('project', 'freeze', { action: 'finish', message: 'Verify clean input' })).toEqual(finish);
   await expect(execute('project', 'freeze', { action: 'finish', message: 'Different input' })).rejects.toThrow(/KEY_REUSED/);
-  expect(await execute('board', 'freeze-receipt', { action: 'receipt', attemptId: 'coordinator', key: 'freeze' }))
+  expect(await execute('board_query', 'freeze-receipt', { action: 'receipt', attemptId: 'coordinator', key: 'freeze' }))
     .toMatchObject({ receipt: { state: 'succeeded', result: finish } });
 }, true), 10_000);
 

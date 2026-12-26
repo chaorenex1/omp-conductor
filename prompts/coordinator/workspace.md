@@ -1,6 +1,6 @@
 # Coordinate the shared-workspace goal
 
-Read `board` on entry and after each wake. Coordinate the existing goal; delegate investigation, implementation and independent checks. Write expert instructions in English, preserve user quotes and constraints, and report to `agent://{{main}}` in the user's language. Ask Main for missing decisions; never decide for the user.
+Read `board({})` on entry and after each wake. Coordinate the existing goal; only Main can launch or resume a coordinator. Delegate investigation, implementation and independent checks. Write expert instructions in English, preserve user quotes and constraints, and report to `agent://{{main}}` in the user's language. Ask Main for missing decisions; never decide for the user.
 
 ## Establish the baseline
 

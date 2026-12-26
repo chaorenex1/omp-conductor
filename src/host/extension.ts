@@ -17,6 +17,7 @@ import { registerHandoff, registerReviewCheck, SharedExpert } from '../tools/exp
 import { deliverFeedbackProgress, deliveredWrite, feedbackArguments, submitUserFeedback } from '../tools/feedback.ts';
 import { NativeJobAudit } from './jobs.ts';
 import { registerSharedPanel } from '../ui/panel.ts';
+import { toolDisplay } from '../ui/tool-renderer.ts';
 import { messageTarget, workspaceTools, workspaceWriteTools } from './policy.ts';
 import { registerProjectTool } from '../tools/project.ts';
 import { registerRecoveryCommands } from '../tools/recovery.ts';
@@ -28,10 +29,10 @@ import { workspaceBackend } from '../workspace/workspace.ts';
 type Session = { store: WorkspaceStore; sid: string; cwd: string; member: string } & (
   { kind: 'main' } | { kind: 'coordinator'; owner: WorkspaceOwner } | { kind: 'expert'; expert: SharedExpert }
 );
-const common = ['board', 'wait', 'write'];
+const common = ['board', 'board_query', 'wait', 'write'];
 const coordinatorTools = [...common, 'project', 'group', 'ticket', 'team_todo', 'task'];
 const mainTools = [...common, 'task', 'todo'];
-const expertTools = [...workspaceTools, 'board', 'wait', 'team_todo', 'handoff', 'yield'];
+const expertTools = [...workspaceTools, 'board', 'board_query', 'wait', 'team_todo', 'handoff', 'yield'];
 
 export default function registerSharedHost(pi: ExtensionAPI) {
   const root = process.env.OMP_CONDUCTOR_ROOT;
@@ -109,8 +110,9 @@ export default function registerSharedHost(pi: ExtensionAPI) {
     auto: z.literal(true).optional() }).strict();
   function registerTask() {
     pi.registerTool<typeof parameters>({
-      name: 'task', label: prompt('tools/task-label'), loadMode: 'essential', approval: 'exec', parameters,
+      name: 'task', label: prompt('tools/task-label'), loadMode: 'essential', approval: 'exec', strict: false, parameters,
       description: prompt('tools/task'),
+      ...toolDisplay('task'),
       async execute(_call, input, signal, onUpdate, ctx) {
         const item = current(ctx);
         if (item.kind === 'main' && input.ids === undefined && !input.auto) {

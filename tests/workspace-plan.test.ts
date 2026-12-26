@@ -372,7 +372,9 @@ test('the workspace board and inbox are readable before the first goal', async (
   expect(await execute('board', 'unstarted', {})).toMatchObject({
     goal: '', groups: [], tickets: [], ready: [], coverage: [], collaboration: { items: [], unread: 0 },
   });
-  expect(await execute('board', 'unstarted-inbox', { view: 'inputs' }))
+  expect(await execute('board', 'filled-overview', { action: 'view', id: '', groupId: '' }))
+    .toEqual(await execute('board', 'plain-overview', {}));
+  expect(await execute('board_query', 'unstarted-inbox', { view: 'inputs' }))
     .toEqual({ items: [], nextCursor: 0, readCursor: 0, unread: 0 });
 });
 
@@ -516,7 +518,7 @@ test('registered planning tools enforce the coordinator lease, replay receipts, 
   const created = await execute('ticket', 'ticket-create', input);
   expect(await execute('ticket', 'ticket-create', input)).toEqual(created);
   await expect(execute('ticket', 'ticket-create', { ...input, spec: { ...input.spec, title: 'Other request' } })).rejects.toThrow(/KEY_REUSED/);
-  expect(await execute('board', 'receipt-read', { action: 'receipt', attemptId: 'coordinator', key: 'ticket-create' })).toMatchObject({
+  expect(await execute('board_query', 'receipt-read', { action: 'receipt', attemptId: 'coordinator', key: 'ticket-create' })).toMatchObject({
     receipt: { state: 'succeeded', result: { id: 'T1' } },
   });
   store.mutate((board, db) => {
@@ -538,7 +540,7 @@ test('registered planning tools enforce the coordinator lease, replay receipts, 
   expect(await execute('team_todo', 'cross-group', { groupId: 'frontend' })).toMatchObject({
     groups: [{ groupId: 'frontend', milestones: ['Integrate paging control'], incoming: [{ providerGroupId: 'backend', promiseId: 'PageContract' }] }],
   });
-  await expect(execute('board', 'unauthorized-receipt', { action: 'receipt', attemptId: 'coordinator', key: 'promise' }, 'expert-binding'))
+  await expect(execute('board_query', 'unauthorized-receipt', { action: 'receipt', attemptId: 'coordinator', key: 'promise' }, 'expert-binding'))
     .rejects.toThrow(/denied/);
   const pending = await execute('ticket', 'verify-create', { action: 'create', spec: { ...spec('frontend', inspect), phase: 'verify' } });
   expect(pending).toMatchObject({ id: 'T2' });

@@ -11,6 +11,7 @@ import { freezeStatus } from '../delivery/freeze.ts';
 import { reviseGoalPlan } from '../planning/plan.ts';
 import { goalPlanSchema, planToolBlocker } from './plan-tools.ts';
 import { prompt } from '../resources/prompts.ts';
+import { toolDisplay } from '../ui/tool-renderer.ts';
 import { publicationRecovery } from '../publication/publication-state.ts';
 import type { WorkspaceIntent, WorkspaceLease, WorkspaceStore } from '../storage/workspace-store.ts';
 import { assertWorkspaceAvailable, type Workspace } from '../workspace/workspace.ts';
@@ -71,8 +72,9 @@ export function registerProjectTool(pi: ExtensionAPI, authority: () => ProjectAu
     changes: z.string().optional(), verification: z.string().optional(), strategy: strategy.optional(),
   }).strict();
   pi.registerTool<typeof parameters>({
-    name: 'project', label: prompt('tools/project-label'), loadMode: 'essential', approval: 'write', parameters,
+    name: 'project', label: prompt('tools/project-label'), loadMode: 'essential', approval: 'write', strict: false, parameters,
     description: prompt('tools/project'),
+    ...toolDisplay('project'),
     async execute(call, args, signal) {
       const input = projectAction.parse(args);
       const current = authority();

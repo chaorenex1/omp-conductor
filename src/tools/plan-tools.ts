@@ -1,6 +1,6 @@
 import guidance from '../../prompts/guidance.json';
 import type { Database } from 'bun:sqlite';
-import type { ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent';
+import type { ExtensionAPI, ExtensionContext, ToolDefinition } from '@oh-my-pi/pi-coding-agent';
 import {
   agreementProjection, confirmAgreement, consumeOutput, groupsProjection, proposeAgreement, reassignAgreement, requestGroupReview,
   submitGroup, transferCommitment, withdrawOutput,
@@ -22,6 +22,7 @@ import {
   type LogicalGroup, type PlanBlocker, type SharedAssignment,
 } from '../planning/plan.ts';
 import { prompt } from '../resources/prompts.ts';
+import { toolDisplay } from '../ui/tool-renderer.ts';
 import { workspaceReceiptDetails } from './receipt.ts';
 import { designateSyncResolver, resolveSync } from '../collaboration/sync.ts';
 import type { Workspace } from '../workspace/workspace.ts';
@@ -190,8 +191,11 @@ export function registerPlanTools(pi: ExtensionAPI, options: PlanTools) {
   });
   const ticket = z.object({ action: z.enum(['create', 'revise', 'unblock', 'cancel', 'diagnose']),
     id: z.string().optional(), version: revision.optional(), spec: spec.optional(), reason: z.string().nullable().optional() }).strict();
-  const board = z.object({ action: z.enum(['view', 'receipt', 'changes', 'diff', 'inputs', 'disputes']).optional(),
-    id: z.string().optional(), groupId, attemptId: z.string().optional(), key: z.string().optional(),
+  // Keep continuation fields off the startup schema, even for providers that fill every optional property.
+  const selectors = { id: z.string().optional(), groupId };
+  const board = z.object({ action: z.literal('view').optional(), ...selectors }).strict();
+  const query = z.object({ action: z.enum(['view', 'receipt', 'changes', 'diff', 'inputs', 'disputes']).optional(),
+    ...selectors, attemptId: z.string().optional(), key: z.string().optional(),
     view: z.enum(['changes', 'diff', 'inputs', 'disputes']).optional(),
     cursor: z.number().int().nonnegative().optional(), limit: z.number().int().positive().max(50).optional(),
     detailPath: z.array(z.union([z.string(), z.number().int().nonnegative()])).optional(),
@@ -237,8 +241,9 @@ export function registerPlanTools(pi: ExtensionAPI, options: PlanTools) {
   }
 
   pi.registerTool<typeof group>({
-    name: 'group', label: prompt('tools/group-label'), loadMode: 'essential', approval: 'write', parameters: group,
+    name: 'group', label: prompt('tools/group-label'), loadMode: 'essential', approval: 'write', strict: false, parameters: group,
     description: prompt('tools/group'),
+    ...toolDisplay('group'),
     async execute(call, args, signal, _update, ctx) {
       const input = groupAction.parse(args);
       if (input.action !== 'create' && input.action !== 'revise' && input.action !== 'pause' &&
@@ -321,8 +326,9 @@ export function registerPlanTools(pi: ExtensionAPI, options: PlanTools) {
     },
   });
   pi.registerTool<typeof ticket>({
-    name: 'ticket', label: prompt('tools/ticket-label'), loadMode: 'essential', approval: 'write', parameters: ticket,
+    name: 'ticket', label: prompt('tools/ticket-label'), loadMode: 'essential', approval: 'write', strict: false, parameters: ticket,
     description: prompt('tools/ticket'),
+    ...toolDisplay('ticket'),
     async execute(call, input, signal, _update, ctx) {
       if (input.action === 'cancel') {
         const store = options.store(ctx);
@@ -356,58 +362,70 @@ export function registerPlanTools(pi: ExtensionAPI, options: PlanTools) {
       });
     },
   });
+  const readBoard: ToolDefinition<typeof query>['execute'] = async (_call, input, _signal, _update, ctx) => {
+    const { action, id, attemptId, key, view, cursor, limit, detailPath, detailOffset, detailVersion } = input;
+    const groupId = input.groupId || undefined;
+    const detail = { detailPath, detailOffset, detailVersion };
+    const store = options.store(ctx);
+    const initial = store.view();
+    if (action === 'receipt') {
+      const actor = options.authorize(ctx, 'read', initial);
+      const ws = initial.workspace;
+      if (!ws || !attemptId || !key) throw new Error('A recorded goal, attemptId and operation key are required for a receipt.');
+      const receipt = store.receipt({ goalId: ws.goalId, runEpoch: ws.runEpoch, actorSid: actor.actorSid }, attemptId, key);
+      const result = receipt ? { receipt: { attemptId, key, state: receipt.state, kind: receipt.kind,
+        result: workspaceReceiptDetails(store, receipt),
+        publishedRevision: receipt.publishedRevision } } : { receipt: null };
+      return boardResponse(result, detail);
+    }
+    const roles = options.roles();
+    const project = (state: Board, db?: Database) => {
+      const actor = options.authorize(ctx, 'read', state);
+      const assignedGroup = actorGroup(state, actor);
+      const canRead = (scope: string | undefined) => !assignedGroup || assignedGroup === scope;
+      if (groupId) logicalGroup(state, groupId);
+      const actionView = action !== 'view' ? action : undefined;
+      if (view && actionView && view !== actionView) throw new Error('Board action and view disagree.');
+      if (assignedGroup && !actor.attempt) throw new Error('An admitted attempt is required to view a branch.');
+      const page = { attempt: actor.attempt, groupId, view: view ?? actionView, cursor, limit };
+      if (page.view || cursor !== undefined || limit !== undefined) return boardResponse(collaborationPage(state, db, page), detail);
+      const scope = groupId ?? assignedGroup;
+      const selected = state.tickets.filter(ticket => (!id || ticket.id === id) && (!scope || ticket.groupId === scope) &&
+        (id || groupId || state.closed || ticket.status !== 'done' && ticket.status !== 'cancelled'));
+      const waits = publicWaits(state, roles, assignedGroup);
+      return boardResponse({ goal: state.goal, paused: state.paused, closed: state.closed, workspace: publicWorkspace(state), roles,
+        goalPlan: assignedGroup ? undefined : state.goalPlan, decisions: assignedGroup ? undefined : state.control?.decisions ?? state.decisions,
+        groups: (state.groups ?? []).filter(group => !scope || group.groupId === scope).map(group => canRead(group.groupId)
+          ? publicGroup(group, state) : { groupId: group.groupId, name: group.name, state: group.state }),
+        tickets: selected.map(ticket => canRead(ticket.groupId) ? publicTicket(ticket)
+          : { id: ticket.id, groupId: ticket.groupId, status: ticket.status, member: ticket.active?.member }),
+        ready: readyPlan(state, roles).filter(ticket => !scope || ticket.groupId === scope).map(ticket => ticket.id),
+        coverage: planCoverage(state), blockers: waits.filter(wait => selected.some(ticket => ticket.id === wait.id)),
+        collaboration: groupId && !canRead(groupId) ? undefined : collaborationPage(state, db, page),
+        groupProgress: scopedGroups(state, assignedGroup, groupId), controlMode: state.control?.mode,
+        feedback: assignedGroup ? undefined : feedbackStatus(state).filter(row => !row.replied),
+        freeze: assignedGroup ? undefined : freezeStatus(state), delivery: assignedGroup ? undefined : deliveryStatus(state),
+        recovery: assignedGroup ? undefined : state.publicationPending }, detail);
+    };
+    return initial.workspace ? store.read(project) : project(initial);
+  };
+
   pi.registerTool<typeof board>({
-    name: 'board', label: prompt('tools/board-label'), loadMode: 'essential', approval: 'read', parameters: board,
-    description: prompt('tools/board', { detailInstructions: prompt('events/board-detail-instructions') }),
-    async execute(_call, { action, id, groupId, attemptId, key, view, cursor, limit, detailPath, detailOffset, detailVersion }, _signal, _update, ctx) {
-      const detail = { detailPath, detailOffset, detailVersion };
-      const store = options.store(ctx);
-      const initial = store.view();
-      if (action === 'receipt') {
-        const actor = options.authorize(ctx, 'read', initial);
-        const ws = initial.workspace;
-        if (!ws || !attemptId || !key) throw new Error('A recorded goal, attemptId and operation key are required for a receipt.');
-        const receipt = store.receipt({ goalId: ws.goalId, runEpoch: ws.runEpoch, actorSid: actor.actorSid }, attemptId, key);
-        const result = receipt ? { receipt: { attemptId, key, state: receipt.state, kind: receipt.kind,
-          result: workspaceReceiptDetails(store, receipt),
-          publishedRevision: receipt.publishedRevision } } : { receipt: null };
-        return boardResponse(result, detail);
-      }
-      const roles = options.roles();
-      const project = (state: Board, db?: Database) => {
-        const actor = options.authorize(ctx, 'read', state);
-        const assignedGroup = actorGroup(state, actor);
-        const canRead = (scope: string | undefined) => !assignedGroup || assignedGroup === scope;
-        if (groupId) logicalGroup(state, groupId);
-        const actionView = action !== 'view' ? action : undefined;
-        if (view && actionView && view !== actionView) throw new Error('Board action and view disagree.');
-        if (assignedGroup && !actor.attempt) throw new Error('An admitted attempt is required to view a branch.');
-        const page = { attempt: actor.attempt, groupId, view: view ?? actionView, cursor, limit };
-        if (page.view || cursor !== undefined || limit !== undefined) return boardResponse(collaborationPage(state, db, page), detail);
-        const scope = groupId ?? assignedGroup;
-        const selected = state.tickets.filter(ticket => (!id || ticket.id === id) && (!scope || ticket.groupId === scope) &&
-          (id || groupId || state.closed || ticket.status !== 'done' && ticket.status !== 'cancelled'));
-        const waits = publicWaits(state, roles, assignedGroup);
-        return boardResponse({ goal: state.goal, paused: state.paused, closed: state.closed, workspace: publicWorkspace(state), roles,
-          goalPlan: assignedGroup ? undefined : state.goalPlan, decisions: assignedGroup ? undefined : state.control?.decisions ?? state.decisions,
-          groups: (state.groups ?? []).filter(group => !scope || group.groupId === scope).map(group => canRead(group.groupId)
-            ? publicGroup(group, state) : { groupId: group.groupId, name: group.name, state: group.state }),
-          tickets: selected.map(ticket => canRead(ticket.groupId) ? publicTicket(ticket)
-            : { id: ticket.id, groupId: ticket.groupId, status: ticket.status, member: ticket.active?.member }),
-          ready: readyPlan(state, roles).filter(ticket => !scope || ticket.groupId === scope).map(ticket => ticket.id),
-          coverage: planCoverage(state), blockers: waits.filter(wait => selected.some(ticket => ticket.id === wait.id)),
-          collaboration: groupId && !canRead(groupId) ? undefined : collaborationPage(state, db, page),
-          groupProgress: scopedGroups(state, assignedGroup, groupId), controlMode: state.control?.mode,
-          feedback: assignedGroup ? undefined : feedbackStatus(state).filter(row => !row.replied),
-          freeze: assignedGroup ? undefined : freezeStatus(state), delivery: assignedGroup ? undefined : deliveryStatus(state),
-          recovery: assignedGroup ? undefined : state.publicationPending }, detail);
-      };
-      return initial.workspace ? store.read(project) : project(initial);
-    },
+    name: 'board', label: prompt('tools/board-label'), loadMode: 'essential', approval: 'read', strict: false, parameters: board,
+    description: prompt('tools/board'),
+    ...toolDisplay('board'),
+    execute: readBoard,
+  });
+  pi.registerTool<typeof query>({
+    name: 'board_query', label: prompt('tools/board-query-label'), loadMode: 'essential', approval: 'read', strict: false, parameters: query,
+    description: prompt('tools/board-query', { detailInstructions: prompt('events/board-detail-instructions') }),
+    ...toolDisplay('board_query'),
+    execute: readBoard,
   });
   pi.registerTool<typeof todo>({
-    name: 'team_todo', label: prompt('tools/team-todo-label'), loadMode: 'essential', approval: 'read', parameters: todo,
+    name: 'team_todo', label: prompt('tools/team-todo-label'), loadMode: 'essential', approval: 'read', strict: false, parameters: todo,
     description: prompt('tools/team-todo'),
+    ...toolDisplay('team_todo'),
     async execute(_call, input, _signal, _update, ctx) {
       const state = options.store(ctx).view();
       const actor = options.authorize(ctx, 'read', state);

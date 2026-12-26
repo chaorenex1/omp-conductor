@@ -15,6 +15,7 @@ import type { Board } from '../planning/model.ts';
 import { assertWriteObservation, beginReadObservation, recordReadObservation } from '../workspace/observations.ts';
 import { closeAttempt, planTicket, requireActiveAttempt, type SharedAssignment } from '../planning/plan.ts';
 import { prompt } from '../resources/prompts.ts';
+import { toolDisplay } from '../ui/tool-renderer.ts';
 import { publishContribution } from '../publication/publication.ts';
 import type { ToolGate } from '../host/boundary.ts';
 import { reconcileBashJobs, type NativeJobAudit } from '../host/jobs.ts';
@@ -136,7 +137,7 @@ export class SharedExpert {
     const [call, raw, signal] = args;
     const input = raw as Record<string, unknown>;
     this.identity(this.ctx, board);
-    if (name === 'board' || name === 'handoff') return execute(...args);
+    if (name === 'board' || name === 'board_query' || name === 'handoff') return execute(...args);
     if (this.jobFailure) throw this.jobFailure;
     await this.reconcile();
     if (localTools.includes(name)) return execute(...args);
@@ -349,8 +350,9 @@ function handoffReceipt(store: WorkspaceStore, receipt: WorkspaceReceipt) {
 export function registerReviewCheck(pi: ExtensionAPI, expert: () => SharedExpert) {
   const parameters = pi.zod.object({ check: pi.zod.string() }).strict();
   pi.registerTool<typeof parameters>({
-    name: 'review_check', label: prompt('tools/review-check-label'), loadMode: 'essential', approval: 'exec', parameters,
+    name: 'review_check', label: prompt('tools/review-check-label'), loadMode: 'essential', approval: 'exec', strict: false, parameters,
     description: prompt('tools/review-check'),
+    ...toolDisplay('review_check'),
     execute(_call, { check }, signal, _update, ctx) { return expert().reviewCheck(check, ctx, signal); },
   });
 }
@@ -363,8 +365,9 @@ export function registerHandoff(pi: ExtensionAPI, expert: () => SharedExpert) {
     results: z.array(z.object({ criterion: z.string(), expected: z.string(), observed: z.string(), evidence: z.array(z.string()),
       producerTicketIds: z.array(z.string()).optional(), verdict: z.enum(['pass', 'reject']).optional() }).strict()).optional() }).strict();
   pi.registerTool<typeof parameters>({
-    name: 'handoff', label: prompt('tools/handoff-label'), loadMode: 'essential', approval: 'write', parameters,
+    name: 'handoff', label: prompt('tools/handoff-label'), loadMode: 'essential', approval: 'write', strict: false, parameters,
     description: prompt('tools/handoff'),
+    ...toolDisplay('handoff'),
     async execute(call, { opKey = call, ...payload }, signal, _update, ctx) {
       const session = expert();
       const { store, workspace, attempt } = session;

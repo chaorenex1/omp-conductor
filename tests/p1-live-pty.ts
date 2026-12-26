@@ -62,6 +62,11 @@ export async function panelNavigation(f: Fixture) {
         appendFileSync(join(f.evidence.dir, 'terminal-observed.txt'), `${label}: ${text}\n`);
       };
       await capture('initial main prompt complete before production', 'P0 finished Main', false);
+      await capture('coordinator dispatch card', '启动协调者', false);
+      await capture('async launch is not completion', '后台运行', false);
+      await capture('scoped board header', '团队看板', false);
+      await capture('active ticket in compact summary', '执行中', false);
+      await capture('ticket name in compact summary', 'Fixture A', false);
       assert(!d.completed.has('A') && !d.get('terminal-draft'));
       assertFiles(f, 'pty-real-before-live-publication', f.cwd, { [x]: 'request=old\nresponse=old\n' });
       send('/team\r');
