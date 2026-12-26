@@ -3,12 +3,12 @@ import { dlopen, ptr } from 'bun:ffi';
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { prepareBaseline } from '../src/baseline.ts';
-import { git } from '../src/baseline-git.ts';
-import { connectProvider, serveProvider, serveReviewProvider } from '../src/shared-provider.ts';
-import { assertWorkspaceAvailable, mountWorkspace, WorkspaceError, type Workspace, type WorkspaceCheckpoint } from '../src/workspace.ts';
+import { prepareBaseline } from '../src/baseline/baseline.ts';
+import { git } from '../src/baseline/baseline-git.ts';
+import { connectProvider, serveProvider, serveReviewProvider } from '../src/workspace/provider.ts';
+import { assertWorkspaceAvailable, mountWorkspace, WorkspaceError, type Workspace, type WorkspaceCheckpoint } from '../src/workspace/workspace.ts';
 
-const live = test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_P1 !== '1');
+const live = test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_LIVE !== '1');
 
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), 'conductor-p1-mount-'));

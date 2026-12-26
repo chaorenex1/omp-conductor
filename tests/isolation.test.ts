@@ -13,10 +13,10 @@ test('concurrent native workspaces get single-use, owner-bound receipts from the
     git(['init', '-q', '--template=']);
     git(['-c', 'user.name=Test', '-c', 'user.email=test@localhost', '-c', 'commit.gpgSign=false', 'commit', '-qm', 'base', '--allow-empty']);
     const cwd = join(import.meta.dir, '..');
-    const run = Bun.spawnSync([process.execPath, '--preload', join(cwd, 'bin/observe.ts'), '-e', `
+    const run = Bun.spawnSync([process.execPath, '--preload', join(cwd, 'tests/fixtures/observe.ts'), '-e', `
       import { nativeWorkspace } from '@oh-my-pi/pi-coding-agent/task/isolation-runner';
       import { parseIsolationBackend } from '@oh-my-pi/pi-coding-agent/task/worktree';
-      import { takeIsolation } from './src/isolation.ts';
+      import { takeIsolation } from './tests/fixtures/isolation.ts';
       import assert from 'node:assert/strict';
       const requests = ['rcopy', process.platform === 'darwin' ? 'projfs' : 'apfs'];
       const receipts = await Promise.all(requests.map(async requested => {

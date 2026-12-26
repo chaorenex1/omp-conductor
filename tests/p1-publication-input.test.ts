@@ -2,11 +2,11 @@ import { expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { git } from '../src/baseline-git.ts';
-import { prepareBaseline } from '../src/baseline.ts';
-import { contributionObjects, overlayTree, type FileDelta } from '../src/contribution-replay.ts';
+import { git } from '../src/baseline/baseline-git.ts';
+import { prepareBaseline } from '../src/baseline/baseline.ts';
+import { contributionObjects, overlayTree, type FileDelta } from '../src/collaboration/contribution-replay.ts';
 import { assertWorktreePublicationClear, checkPublicationInput, guardWorktreePublication, readPublicationGitInput,
-  retainPublicationGitInput } from '../src/publication-input.ts';
+  retainPublicationGitInput } from '../src/publication/publication-input.ts';
 
 test('two user layers that cancel on disk block overlapping edits, not a disjoint change in the same file', () => {
   const root = mkdtempSync(join(tmpdir(), 'conductor-p1-user-layers-'));

@@ -2,10 +2,10 @@ import { afterEach, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { acquireOperation, releaseOperation, releaseOperationTransaction } from '../src/operation-queue.ts';
-import { bindAttempt, closeAttempt, createPlanGroup, createPlanTicket, logicalGroup, pausePlanGroup, reservePlan, startAttempt } from '../src/plan.ts';
-import { openWorkspaceStore } from '../src/workspace-store.ts';
-import type { WorkspaceStore } from '../src/workspace-store.ts';
+import { acquireOperation, releaseOperation, releaseOperationTransaction } from '../src/workspace/operation-queue.ts';
+import { bindAttempt, closeAttempt, createPlanGroup, createPlanTicket, logicalGroup, pausePlanGroup, reservePlan, startAttempt } from '../src/planning/plan.ts';
+import { openWorkspaceStore } from '../src/storage/workspace-store.ts';
+import type { WorkspaceStore } from '../src/storage/workspace-store.ts';
 
 const roots: string[] = [];
 const handles = new Set<WorkspaceStore>();

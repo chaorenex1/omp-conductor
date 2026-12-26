@@ -2,10 +2,10 @@ import { expect, test } from 'bun:test';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { digest, git, identity, nul, stat } from '../src/baseline-git.ts';
-import { prepareBaseline, type Baseline } from '../src/baseline.ts';
-import { discardGitDelivery, executeGitDelivery, recoverGitDelivery, type DeliveryEntry, type GitCallbacks, type GitJournal } from '../src/delivery-git.ts';
-import type { FreezeBinding } from '../src/freeze.ts';
+import { digest, git, identity, nul, stat } from '../src/baseline/baseline-git.ts';
+import { prepareBaseline, type Baseline } from '../src/baseline/baseline.ts';
+import { discardGitDelivery, executeGitDelivery, recoverGitDelivery, type DeliveryEntry, type GitCallbacks, type GitJournal } from '../src/delivery/delivery-git.ts';
+import type { FreezeBinding } from '../src/delivery/freeze.ts';
 
 const base = 'staged=0\nunchanged one\nunstaged=0\nunchanged two\nteam=0\n';
 const team = base.replace('team=0', 'team=1');
@@ -267,7 +267,7 @@ test('a fresh process adopts only its journaled index.lock after hard exit follo
   const proof = observer(baseline, ['source.txt']);
   const child = Bun.spawnSync([process.execPath, '--no-env-file', '-e', `
     import { closeSync, fsyncSync, openSync, writeFileSync } from 'node:fs';
-    import { executeGitDelivery } from '../src/delivery-git.ts';
+    import { executeGitDelivery } from '../src/delivery/delivery-git.ts';
     executeGitDelivery(${JSON.stringify(baseline)}, ${JSON.stringify(plan.binding)}, ${JSON.stringify(message)},
       [{ path: 'source.txt', commit: { mode: 0o100644, bytes: Buffer.from(${JSON.stringify(team)}) },
         index: { mode: 0o100644, bytes: Buffer.from(${JSON.stringify(team)}) } }], {

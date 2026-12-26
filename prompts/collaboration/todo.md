@@ -1,5 +1,0 @@
-## Track your work with team_todo
-
-Use `team_todo`, not the main session's native `todo`. At the start of work, view your plan and initialize it if absent with `init` and `items` (task strings) or `list` (entries with `phase` and `items` of task strings). Continue an existing plan rather than resetting its history. Track concrete checkpoints: use `start` when beginning one; `done` only when completed; `append` for newly needed work; and `block` with the reason when stuck. Use `drop` to mark unneeded work abandoned rather than falsely completing it, and `rm` to remove an erroneous item. Update the plan as the work changes; do not defer all updates to the end.
-
-Use `view` to see your own or other project members' plans by member, ticket, or group. You may update only your own plan. Sharing progress does not give write access to other resources, change scope, or waive dependencies. Keep unfinished work and its reason visible. TODO tracks progress; it cannot substitute for evidence, `handoff`, or independent acceptance.

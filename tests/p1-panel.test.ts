@@ -3,29 +3,20 @@ import type { ExtensionAPI, ExtensionCommandContext } from '@oh-my-pi/pi-coding-
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { prepareBaseline } from '../src/baseline.ts';
-import { git } from '../src/baseline-git.ts';
-import { collaborationBoard, recordCollaborationInput, recordDisputes, recordExternalInput, recordSyncPending } from '../src/collaboration.ts';
-import { receiveFeedback } from '../src/control.ts';
-import type { Fragment } from '../src/contribution-replay.ts';
-import { freezeControlFingerprint } from '../src/freeze-binding.ts';
-import { submitGroup } from '../src/group-checks.ts';
-import { createPanelRenderer } from '../src/panel.ts';
-import { acceptProductionEvidence, bindAttempt, closeAttempt, createPlanGroup, createPlanTicket, reservePlan, reviseGoalPlan, startAttempt } from '../src/plan.ts';
-import { preparePublication, savePublicationPlan, type PublicationPlan } from '../src/publication-state.ts';
-import { registerSharedPanel, sharedPanelSource } from '../src/shared-panel.ts';
-import { createSharedPanelData, sharedDelivery } from '../src/shared-panel-data.ts';
-import { openWorkspaceStore, type WorkspaceStore } from '../src/workspace-store.ts';
-import { ntfsProtection } from '../src/worktree-capabilities.ts';
-
-function open(root: string) {
-  const old = process.env.OMP_CONDUCTOR_P1;
-  try { process.env.OMP_CONDUCTOR_P1 = '1'; return openWorkspaceStore(root, 'isolated'); }
-  finally {
-    if (old === undefined) delete process.env.OMP_CONDUCTOR_P1;
-    else process.env.OMP_CONDUCTOR_P1 = old;
-  }
-}
+import { prepareBaseline } from '../src/baseline/baseline.ts';
+import { git } from '../src/baseline/baseline-git.ts';
+import { collaborationBoard, recordCollaborationInput, recordDisputes, recordExternalInput, recordSyncPending } from '../src/collaboration/collaboration.ts';
+import { receiveFeedback } from '../src/planning/control.ts';
+import type { Fragment } from '../src/collaboration/contribution-replay.ts';
+import { freezeControlFingerprint } from '../src/delivery/freeze-binding.ts';
+import { submitGroup } from '../src/planning/group-checks.ts';
+import { createPanelRenderer } from '../src/ui/renderer.ts';
+import { acceptProductionEvidence, bindAttempt, closeAttempt, createPlanGroup, createPlanTicket, reservePlan, reviseGoalPlan, startAttempt } from '../src/planning/plan.ts';
+import { preparePublication, savePublicationPlan, type PublicationPlan } from '../src/publication/publication-state.ts';
+import { registerSharedPanel, sharedPanelSource } from '../src/ui/panel.ts';
+import { createSharedPanelData, sharedDelivery } from '../src/ui/panel-data.ts';
+import { openWorkspaceStore, type WorkspaceStore } from '../src/storage/workspace-store.ts';
+import { ntfsProtection } from '../src/publication/worktree-capabilities.ts';
 
 function fixture(check: (state: { writer: WorkspaceStore; reader: WorkspaceStore; start: string }) => void) {
   const root = mkdtempSync(join(tmpdir(), 'conductor-p1-panel-'));
@@ -36,12 +27,12 @@ function fixture(check: (state: { writer: WorkspaceStore; reader: WorkspaceStore
     writeFileSync(join(root, 'result.txt'), 'original\n');
     git(root, ['add', 'result.txt']).check();
     git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'start']).check();
-    writer = open(root);
+    writer = openWorkspaceStore(root, 'isolated');
     writer.start('Show collaboration without acknowledging');
     const lease = writer.claimCoordinator('panel-coordinator');
     const baseline = prepareBaseline(root);
     writer.setBaseline(baseline, lease);
-    reader = open(root);
+    reader = openWorkspaceStore(root, 'isolated');
     reader.read((_board, db) => db.exec('PRAGMA query_only=ON'));
     check({ writer, reader, start: baseline.head });
   } finally {
@@ -247,7 +238,7 @@ test('Git verification binds the actual parent and candidate only; pending and m
   expect(noChanges.detail).toContain(`Starting Git commit: ${start}`);
   expect(noChanges.detail).toContain('Actual Git parent at check: actual-parent');
   expect(noChanges.detail).toContain('Candidate Git tree: actual-checked-tree');
-  expect(noChanges.detail).toContain('Final Git commit: Not created (P1 verifies only)');
+  expect(noChanges.detail).toContain('Final Git commit: Not verified');
   expect(noChanges.detail.join('\n')).not.toContain('.env');
   snapshot.freeze.summary.paths.push('result.txt');
   expect(sharedDelivery(snapshot, start).state).toBe('Candidate verified; not delivered');

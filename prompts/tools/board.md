@@ -1,1 +1,5 @@
-Inspect the current goal, coordinator, OMP roles, tickets, dependencies, team checkpoints, feedback, decisions and acceptance evidence. In native mode, group state and revisions are in board.native. Use the full active member IDs when sending messages. Optionally filter tickets by id.
+Read groups, tickets, roles, coverage, ready ticket IDs, and blocking chains. Use `action: "receipt"` with the original `attemptId` and `key` to look up an operation.
+
+Page changes, diff, inputs, or disputes using `view`, `groupId`, `cursor`, and `limit` (at most 50). Pass `nextCursor` for the next page; reading a page does not acknowledge it.
+
+{{detailInstructions}}

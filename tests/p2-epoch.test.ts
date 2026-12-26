@@ -2,18 +2,15 @@ import { afterEach, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { epochRecoveryStatus, reconcileEpoch } from '../src/epoch-recovery.ts';
-import { processIdentity } from '../src/process-identity.ts';
-import { assertWorkspaceProtocol, openWorkspaceStore, type WorkspaceLease, type WorkspaceStore } from '../src/workspace-store.ts';
+import { epochRecoveryStatus, reconcileEpoch } from '../src/storage/epoch-recovery.ts';
+import { processIdentity } from '../src/storage/process-identity.ts';
+import { assertWorkspaceProtocol, openWorkspaceStore, type WorkspaceLease, type WorkspaceStore } from '../src/storage/workspace-store.ts';
 
 const windows = test.skipIf(process.platform !== 'win32' || process.arch !== 'x64');
 const handles = new Set<WorkspaceStore>();
 const roots = new Set<string>();
-const original = process.env.OMP_CONDUCTOR_P2;
 
 afterEach(() => {
-  if (original === undefined) delete process.env.OMP_CONDUCTOR_P2;
-  else process.env.OMP_CONDUCTOR_P2 = original;
   for (const store of handles) store.close();
   handles.clear();
   for (const root of roots) rmSync(root, { recursive: true, force: true });
@@ -27,7 +24,6 @@ function open(root: string) {
 }
 
 function fixture() {
-  process.env.OMP_CONDUCTOR_P2 = '1';
   const root = mkdtempSync(join(tmpdir(), 'omp-p2-epoch-'));
   roots.add(root);
   const store = open(root);
@@ -37,7 +33,7 @@ function fixture() {
 
 function departed(root: string, setup: string): WorkspaceLease {
   const command = Bun.spawnSync([process.execPath, '-e', `
-    import { openWorkspaceStore } from ${JSON.stringify(import.meta.resolve('../src/workspace-store.ts'))};
+    import { openWorkspaceStore } from ${JSON.stringify(import.meta.resolve('../src/storage/workspace-store.ts'))};
     const store = openWorkspaceStore(${JSON.stringify(root)}, 'local');
     const lease = store.claimCoordinator('previous-coordinator');
     const actor = { goalId: lease.goalId, runEpoch: lease.runEpoch, actorSid: lease.session };
@@ -45,21 +41,18 @@ function departed(root: string, setup: string): WorkspaceLease {
     ${setup}
     store.close();
     console.log(JSON.stringify(lease));
-  `], { env: { ...process.env, OMP_CONDUCTOR_P2: '1' } });
+  `]);
   if (command.exitCode !== 0) throw new Error(command.stderr.toString());
   return JSON.parse(command.stdout.toString());
 }
 
-windows('P2 is opt-in, keeps phase P1, and still uses normal released-owner resume', () => {
+windows('released-owner resume reopens the same full-workflow goal without recovery', () => {
   const { root, store } = fixture();
-  expect(store.view().workspace).toMatchObject({ p2: true, phase: 'P1' });
-  delete process.env.OMP_CONDUCTOR_P2;
-  expect(() => assertWorkspaceProtocol(root, 'local')).toThrow(/P2 launcher/);
-  process.env.OMP_CONDUCTOR_P2 = '1';
   const first = store.claimCoordinator('live');
   store.releaseCoordinator(first);
-  const next = store.claimCoordinator('fresh');
-  expect(next.runEpoch).toBe(first.runEpoch + 1);
+  assertWorkspaceProtocol(root, 'local');
+  const next = open(root).claimCoordinator('fresh');
+  expect(next).toEqual({ goalId: first.goalId, runEpoch: first.runEpoch + 1, session: 'fresh' });
 });
 
 windows('a surviving provider or coordinator blocks recovery before any resolver can act', async () => {
@@ -84,7 +77,7 @@ windows('pending initialization retains the original epoch and only the restrict
   const store = open(root);
   const stale = open(root);
   const actor = { goalId: prior.goalId, runEpoch: prior.runEpoch, actorSid: prior.session };
-  expect(() => store.takeoverCoordinator('new', prior)).toThrow(/Reconcile/);
+  expect(() => store.assertCoordinatorAdmission(prior)).toThrow(/Reconcile/);
   const pending = await reconcileEpoch(store, async lease => {
     expect(lease).toEqual(prior);
     expect(() => stale.assertLease(prior)).toThrow(/restricted/);

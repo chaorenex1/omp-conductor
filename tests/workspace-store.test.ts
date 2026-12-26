@@ -3,11 +3,15 @@ import { afterEach, expect, test } from 'bun:test';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { analyzeProject, prepareBaseline } from '../src/baseline.ts';
-import type { Assignment, Board, Ticket } from '../src/model.ts';
-import { openStore } from '../src/store.ts';
-import { assertWorkspaceProtocol, openWorkspaceStore } from '../src/workspace-store.ts';
-import type { WorkspaceIntent, WorkspaceLease, WorkspaceStore } from '../src/workspace-store.ts';
+import { directoryIdentity } from '../src/baseline/baseline-git.ts';
+import { analyzeProject, prepareBaseline } from '../src/baseline/baseline.ts';
+import { archivedGoals } from '../src/delivery/delivery-archive.ts';
+import { reconcileEpoch } from '../src/storage/epoch-recovery.ts';
+import type { Assignment, Board, Ticket } from '../src/planning/model.ts';
+import { processIdentity } from '../src/storage/process-identity.ts';
+import { openControlDb } from '../src/storage/control-db.ts';
+import { assertWorkspaceProtocol, openWorkspaceStore } from '../src/storage/workspace-store.ts';
+import type { WorkspaceIntent, WorkspaceLease, WorkspaceStore } from '../src/storage/workspace-store.ts';
 
 const roots: string[] = [];
 const handles = new Set<WorkspaceStore>();
@@ -41,7 +45,7 @@ function workspace() {
 
 function coordinatorIntent(store: WorkspaceStore, lease: WorkspaceLease, opKey: string): WorkspaceIntent {
   return { goalId: lease.goalId, runEpoch: lease.runEpoch, actorSid: lease.session, attemptId: 'coordinator',
-    opKey, expectedRevision: store.view().workspace!.goalRev, kind: 'publication' };
+    opKey, expectedRevision: store.view().workspace!.goalRev, kind: 'initialization' };
 }
 
 function ticketFixture(lease: WorkspaceLease, access: Ticket['access'], phase: Assignment['phase'], ordinal = 1) {
@@ -80,27 +84,63 @@ test('startup preflight creates no control state and rejects unknown and malform
     const before = readFileSync(file);
     expect(() => assertWorkspaceProtocol(root, 'isolated')).toThrow();
     expect(() => connect(root)).toThrow();
-    expect(() => openStore(root)).toThrow();
     expect(readFileSync(file)).toEqual(before);
     expect(existsSync(`${file}-wal`)).toBe(false);
   }
 });
 
+function insertHistoricalGoal(db: Database, goal: string, closed: boolean, workspace?: Board['workspace']) {
+  const snapshot = JSON.stringify({ board: { goal, closed, paused: false, decisions: [], tickets: [], workspace } });
+  db.run('INSERT INTO goals (format,snapshot) VALUES (?,?)', [workspace ? 2 : 1, snapshot]);
+  return snapshot;
+}
+
 test('the shared database rejects an active legacy goal without writing to it', () => {
   const root = temporaryRoot();
-  const legacy = openStore(root);
-  try {
-    legacy.start('Legacy');
-    expect(() => connect(root)).toThrow(/legacy goal/);
-    expect(legacy.view().goal).toBe('Legacy');
-  } finally {
-    legacy.close();
-  }
+  using db = openControlDb(root, () => {}).db;
+  const snapshot = insertHistoricalGoal(db, 'Legacy', false);
+  const diagnostic = 'Close the existing legacy goal with its original protocol first.';
+  expect(() => assertWorkspaceProtocol(root, 'isolated')).toThrow(diagnostic);
+  expect(() => connect(root)).toThrow(diagnostic);
+  expect(db.query('SELECT format,snapshot FROM goals').all()).toEqual([{ format: 1, snapshot }]);
 });
 
-test('a shared goal rejects the other protocol, the other mode, and a replaced project root', () => {
-  const { root, store } = workspace();
-  expect(() => openStore(root)).toThrow(/格式/);
+test.each(['preview', 'verification'] as const)('an unfinished %s goal cannot open as a full workflow', protocol => {
+  const root = temporaryRoot();
+  using db = openControlDb(root, () => {}).db;
+  const snapshot = insertHistoricalGoal(db, protocol, false, { protocol: 1, mode: 'isolated',
+    phase: protocol === 'verification' ? 'P1' : undefined, goalId: 'retired', runEpoch: 1, goalRev: 1,
+    root, rootIdentity: directoryIdentity(root) });
+  const diagnostic = 'The existing workspace goal uses a retired preview or verification protocol. Complete it with its original launcher before starting a new goal.';
+  expect(() => assertWorkspaceProtocol(root, 'isolated')).toThrow(diagnostic);
+  expect(() => connect(root)).toThrow(diagnostic);
+  expect(db.query('SELECT format,snapshot FROM goals').all()).toEqual([{ format: 2, snapshot }]);
+});
+
+test('settled historical goals remain listed after starting a new workspace', () => {
+  const root = temporaryRoot();
+  using db = openControlDb(root, () => {}).db;
+  const historicalWorkspace = { protocol: 1, mode: 'local', root, rootIdentity: directoryIdentity(root), runEpoch: 1, goalRev: 1 } as const;
+  insertHistoricalGoal(db, 'Legacy', true);
+  insertHistoricalGoal(db, 'Preview', true, { ...historicalWorkspace, goalId: 'preview' });
+  insertHistoricalGoal(db, 'Verification', true, { ...historicalWorkspace, goalId: 'verification', phase: 'P1' });
+  const archives = [
+    { id: 3, format: 2, goal: 'Verification', commitId: null },
+    { id: 2, format: 2, goal: 'Preview', commitId: null },
+    { id: 1, format: 1, goal: 'Legacy', commitId: null },
+  ];
+  expect(archivedGoals(root)).toEqual(archives);
+  assertWorkspaceProtocol(root, 'isolated');
+  const store = connect(root);
+  expect(store.view().workspace).toBeUndefined();
+  store.start('Current');
+  const lease = store.claimCoordinator('coordinator');
+  expect(connect(root).view()).toMatchObject({ goal: 'Current', workspace: { goalId: lease.goalId, mode: 'isolated' } });
+  expect(archivedGoals(root)).toEqual(archives);
+});
+
+test('a shared goal rejects the other mode and a replaced project root', () => {
+  const { root } = workspace();
   expect(() => openWorkspaceStore(root, 'local')).toThrow(/mode mismatch/);
   expect(connect(root).view().goal).toBe('Workspace goal');
 
@@ -153,7 +193,7 @@ test('a fixed baseline survives reopen and cannot be replaced by a different wor
   expect(() => reopened.baseline()).toThrow(/repository identity mismatch/);
 });
 
-test('startup and dispatch resolve the current Git file instead of trusting the old metadata directory', () => {
+test('dispatch rejects redirected Git metadata without blocking startup inspection', () => {
   const { root, store } = workspace();
   const git = fixtureGit(root);
   const metadata = join(dirname(root), 'original-git');
@@ -174,11 +214,12 @@ test('startup and dispatch resolve the current Git file instead of trusting the 
   expect(actual.repository?.gitDir).not.toBe(base.repository.gitDir);
   expect(actual.targetRef).toBe(base.targetRef);
   expect(existsSync(metadata)).toBe(true);
-  expect(() => assertWorkspaceProtocol(root, 'isolated')).toThrow(/repository mapping changed/);
+  assertWorkspaceProtocol(root, 'isolated');
+  expect(connect(root).baseline()).toEqual(base);
   expect(() => store.assertTarget(lease)).toThrow(/repository mapping changed/);
 });
 
-test('startup and dispatch reject a changed symbolic branch even at the same commit', () => {
+test('dispatch rejects a changed symbolic branch even at the same commit', () => {
   const { root, store } = workspace();
   const git = fixtureGit(root);
   git('init', '--initial-branch', 'main');
@@ -191,7 +232,7 @@ test('startup and dispatch reject a changed symbolic branch even at the same com
 
   git('branch', 'other');
   git('symbolic-ref', 'HEAD', 'refs/heads/other');
-  expect(() => assertWorkspaceProtocol(root, 'isolated')).toThrow(/target branch changed/);
+  assertWorkspaceProtocol(root, 'isolated');
   expect(() => store.assertTarget(lease)).toThrow(/target branch changed/);
   expect(store.view().workspace?.targetRef).toBe(base.targetRef);
   git('symbolic-ref', 'HEAD', base.targetRef);
@@ -210,7 +251,7 @@ test('an approved initial Git commit is recovered into the baseline and receipt 
   writeFileSync(join(root, 'source.txt'), 'initial content\n');
   const digest = analyzeProject(root).initialization!.digest;
   const lease = store.claimCoordinator('first');
-  const intent: WorkspaceIntent = { ...coordinatorIntent(store, lease, 'prepare'), kind: 'initialization' };
+  const intent = coordinatorIntent(store, lease, 'prepare');
   expect(store.beginIntent(intent, { digest }).receipt.state).toBe('pending');
   expect(() => store.beginIntent({ ...intent, opKey: 'second-init' }, { digest })).toThrow(/pending initialization/);
   const base = prepareBaseline(root, digest);
@@ -218,28 +259,26 @@ test('an approved initial Git commit is recovered into the baseline and receipt 
   expect(() => store.settleIntent(intent, 'succeeded', base.initialization)).toThrow(/verified baseline/);
   expect(() => store.setBaseline(base, lease)).toThrow(/receipt must be published/);
   expect(() => store.baseline()).toThrow(/not fixed/);
-  store.releaseCoordinator(lease);
+  expect(() => store.releaseCoordinator(lease)).toThrow(/pending Git operations/);
 
-  const successor = store.claimCoordinator('second');
-  const actor = { goalId: successor.goalId, runEpoch: successor.runEpoch, actorSid: successor.session };
-  const pending = store.pendingInitialization(actor)!;
+  const pending = store.pendingInitialization(intent)!;
   expect(pending).toMatchObject({ opKey: intent.opKey, state: 'pending', runEpoch: lease.runEpoch });
-  expect(() => store.pendingInitialization({ ...actor, actorSid: 'stranger' })).toThrow(/current coordinator/);
-  expect(() => store.setBaseline(base, lease, pending)).toThrow(/lease is not current/);
-  expect(() => store.setBaseline({ ...base, initialization: undefined }, successor, pending)).toThrow(/proof does not match/);
+  expect(() => store.pendingInitialization({ ...intent, actorSid: 'stranger' })).toThrow(/current coordinator/);
+  expect(() => store.setBaseline(base, { ...lease, session: 'stranger' }, pending)).toThrow(/lease is not current/);
+  expect(() => store.setBaseline({ ...base, initialization: undefined }, lease, pending)).toThrow(/proof does not match/);
   expect(() => store.baseline()).toThrow(/not fixed/);
-  expect(store.pendingInitialization(actor)?.state).toBe('pending');
+  expect(store.pendingInitialization(intent)?.state).toBe('pending');
 
-  store.setBaseline(base, successor, pending);
+  store.setBaseline(base, lease, pending);
   const reopened = connect(root);
-  expect(reopened.pendingInitialization(actor)).toBeNull();
+  expect(reopened.pendingInitialization(intent)).toBeNull();
   expect(reopened.baseline()).toEqual(base);
-  expect(reopened.receipt(actor, intent.attemptId, intent.opKey)).toMatchObject({
+  expect(reopened.receipt(intent, intent.attemptId, intent.opKey)).toMatchObject({
     state: 'succeeded', result: base.initialization, runEpoch: lease.runEpoch,
     publishedRevision: reopened.view().workspace!.goalRev,
   });
   const revision = reopened.view().workspace!.goalRev;
-  reopened.setBaseline(base, successor, pending);
+  reopened.setBaseline(base, lease, pending);
   expect(reopened.view().workspace!.goalRev).toBe(revision);
 });
 
@@ -251,22 +290,23 @@ test('released coordinator and stale handles cannot write, while a successor can
   const lease = store.claimCoordinator('first');
   const staleHandle = connect(root);
   expect(() => staleHandle.assertCoordinatorAdmission()).toThrow(/already has a coordinator/);
-  expect(() => staleHandle.assertCoordinatorAdmission(lease)).toThrow(/previous coordinator may still be active/);
+  expect(() => staleHandle.assertCoordinatorAdmission(lease)).toThrow(/Reconcile the previous coordinator run/);
   expect(() => staleHandle.claimCoordinator('second')).toThrow(/already has a coordinator/);
-  expect(() => staleHandle.takeoverCoordinator('second', lease)).toThrow(/may still be active/);
+  expect(() => staleHandle.claimCoordinator('second')).toThrow(/already has a coordinator/);
   const intent = coordinatorIntent(store, lease, 'prior');
-  expect(store.beginIntent(intent, { plan: 'first' }).created).toBe(true);
+  const payload = { digest: 'a'.repeat(64) };
+  expect(store.beginIntent(intent, payload).created).toBe(true);
   store.settleIntent(intent, 'aborted', { reason: 'not executed' });
-  store.mutate(board => { board.workspace!.provider = { state: 'starting' }; }, lease);
+  store.mutate(board => { board.workspace!.provider = { state: 'starting', instance: 'provider' }; }, lease);
   expect(() => store.releaseCoordinator(lease)).toThrow(/provider shutdown/);
-  store.mutate(board => { delete board.workspace!.provider; }, lease);
+  store.clearProvider(lease, 'provider');
   store.releaseCoordinator(lease);
   expect(() => staleHandle.mutate(board => { board.paused = true; })).toThrow(/released/);
 
   const successor = store.claimCoordinator('second');
   expect(successor.runEpoch).toBe(lease.runEpoch + 1);
   expect(() => staleHandle.mutate(board => { board.paused = true; })).toThrow(/run epoch changed/);
-  expect(() => store.beginIntent(intent, { plan: 'first' })).toThrow(/actor is not current/);
+  expect(() => store.beginIntent(intent, payload)).toThrow(/actor is not current/);
   expect(() => store.receipt(intent, 'coordinator', 'prior')).toThrow(/actor is not current/);
   expect(store.receipt({ ...successor, actorSid: successor.session }, 'coordinator', 'prior')).toMatchObject({
     state: 'aborted', runEpoch: lease.runEpoch, result: { reason: 'not executed' },
@@ -274,17 +314,23 @@ test('released coordinator and stale handles cannot write, while a successor can
   expect(store.view().paused).toBe(false);
 });
 
-function exitedCoordinator(root: string, state: { providerPid?: number; ticket?: Ticket }): WorkspaceLease {
+function exitedCoordinator(root: string, state: { provider?: { pid: number; identity: string }; ticket?: Ticket }): WorkspaceLease {
   const child = Bun.spawnSync([process.execPath, '-e', `
-    import { openWorkspaceStore } from ${JSON.stringify(import.meta.resolve('../src/workspace-store.ts'))};
+    import { openWorkspaceStore } from ${JSON.stringify(import.meta.resolve('../src/storage/workspace-store.ts'))};
     const store = openWorkspaceStore(${JSON.stringify(root)}, 'isolated');
     const lease = store.claimCoordinator('first');
-    const { providerPid, ticket } = ${JSON.stringify(state)};
+    const { provider, ticket } = ${JSON.stringify(state)};
     store.mutate(board => {
-      if (providerPid) board.workspace.provider = { state: 'mounted', pid: providerPid, instance: 'provider' };
+      if (provider) board.workspace.provider = { state: 'starting', ...provider, instance: 'provider' };
       if (ticket) {
-        ticket.active.runEpoch = lease.runEpoch;
+        const attempt = ticket.active;
+        attempt.runEpoch = lease.runEpoch;
+        board.workspace.head = 'base';
         board.tickets.push(ticket);
+        board.groups = [{ groupId: attempt.group, name: 'Group', head: 'base', workRev: 0, mountGeneration: attempt.generation,
+          charterRev: 1, planRev: 1, source: { branch: 'main', head: 'base' }, syncedRev: 'base', state: 'active', lastScheduled: 1,
+          members: [{ dutyId: 'T1/work', ticketId: ticket.id, attemptId: attempt.attemptId, member: attempt.member,
+            role: attempt.role, phase: attempt.phase, joinedSeq: 1 }] }];
       }
     }, lease);
     store.close();
@@ -294,26 +340,30 @@ function exitedCoordinator(root: string, state: { providerPid?: number; ticket?:
   return JSON.parse(child.stdout.toString()) as WorkspaceLease;
 }
 
-test('admission and takeover refuse a live provider after its coordinator has exited', () => {
+test('epoch reconciliation refuses a live provider after its coordinator has exited', async () => {
   const { root } = workspace();
-  const prior = exitedCoordinator(root, { providerPid: process.pid });
+  const prior = exitedCoordinator(root, { provider: { pid: process.pid, identity: processIdentity(process.pid) } });
   const store = connect(root);
-  expect(() => store.assertCoordinatorAdmission(prior)).toThrow(/provider may still be active/);
-  expect(() => store.takeoverCoordinator('second', prior)).toThrow(/provider may still be active/);
+  expect(() => store.assertCoordinatorAdmission(prior)).toThrow(/Reconcile the previous coordinator run/);
+  await expect(reconcileEpoch(store, async () => {
+    throw new Error('Resolver ran without provider shutdown proof.');
+  })).rejects.toThrow(/provider may still be active/);
   expect(store.view().workspace?.runEpoch).toBe(prior.runEpoch);
 });
 
-test('pre-spawn coordinator admission refuses unresolved active attempts without altering them', () => {
+test('pre-spawn admission preserves interrupted attempts until epoch reconciliation', async () => {
   const { root, store } = workspace();
   const priorState = store.view().workspace!;
   const { ticket } = ticketFixture({ ...priorState, session: 'first' }, 'produce', 'work');
   const prior = exitedCoordinator(root, { ticket });
-  const beforeAdmission = store.view();
-  expect(() => store.assertCoordinatorAdmission(prior)).toThrow('Resolve active attempts before claiming a new run.');
-  expect(store.view()).toEqual(beforeAdmission);
   const claimant = connect(root);
-  expect(() => claimant.takeoverCoordinator('second', prior)).toThrow('Resolve active attempts before claiming a new run.');
+  const beforeAdmission = claimant.view();
+  expect(() => claimant.assertCoordinatorAdmission(prior)).toThrow(/Reconcile the previous coordinator run/);
+  expect(() => claimant.claimCoordinator('second')).toThrow(/already has a coordinator/);
   expect(claimant.view()).toEqual(beforeAdmission);
+  await expect(reconcileEpoch(claimant, async () => null)).resolves.toMatchObject({ state: 'rotated', runEpoch: prior.runEpoch + 1 });
+  expect(claimant.view().tickets[0].active).toBeUndefined();
+  expect(claimant.view().tickets[0].history[0]).toMatchObject({ attemptId: ticket.active!.attemptId, state: 'interrupted' });
 });
 
 test('receipt replay after sealing does not reacquire writes or change the published revision', () => {
@@ -329,7 +379,11 @@ test('receipt replay after sealing does not reacquire writes or change the publi
   expect(store.beginIntent(intent, { z: true, a: 1 }).receipt.state).toBe('pending');
   expect(store.receipt(intent, intent.attemptId, intent.opKey)?.state).toBe('pending');
 
-  const terminal = store.settleIntent(intent, 'succeeded', { handoff: 'done' }, board => {
+  store.mutate(board => {
+    board.publicationPending = { batchId: 'batch', sourceGroup: attempt.group!, mainRev: 'base', state: 'applying' };
+  }, lease);
+  const terminal = store.settleContribution(intent, { handoff: 'done' }, board => {
+    delete board.publicationPending;
     const assigned = board.tickets[0];
     assigned.history.push({ ...assigned.active!, state: 'sealed' });
     delete assigned.active;
@@ -438,20 +492,14 @@ test('planning records the replay result atomically and leaves no receipt for a 
   expect(reopened.view().decisions).toEqual(['accepted']);
 });
 
-test('a losing publication cannot overwrite another receipt’s successful compare-and-swap', () => {
-  const { root, store } = workspace();
+test('generic intents cannot start publication or delivery outside their durable protocols', () => {
+  const { store } = workspace();
   const lease = store.claimCoordinator('coordinator');
-  const rival = connect(root);
-  const first = coordinatorIntent(store, lease, 'first');
-  const second = coordinatorIntent(rival, lease, 'second');
-  store.beginIntent(first, { action: 'first' });
-  rival.beginIntent(second, { action: 'second' });
-  store.settleIntent(first, 'succeeded', { done: true }, board => { board.decisions.push('first result'); });
-  expect(() => rival.settleIntent(second, 'succeeded', { done: true }, board => {
-    board.decisions.push('must not run');
-  })).toThrow(/revision changed/);
-  expect(rival.receipt(second, 'coordinator', 'second')?.state).toBe('pending');
-  expect(rival.view().decisions).toEqual(['first result']);
+  const intent = coordinatorIntent(store, lease, 'unsupported');
+  for (const kind of ['publication', 'delivery'] as const) {
+    expect(() => store.beginIntent({ ...intent, kind }, {})).toThrow(/write access denied/);
+    expect(store.receipt(intent, intent.attemptId, intent.opKey)).toBeNull();
+  }
 });
 
 test('scoped contribution settlement compares the branch input, not the unrelated Board revision', () => {
@@ -466,7 +514,13 @@ test('scoped contribution settlement compares the branch input, not the unrelate
     board.decisions.push('Unrelated decision');
     board.groups![0].workRev++;
   }, lease);
-  expect(() => store.settleIntent(intent, 'succeeded', { head: 'next' })).toThrow(/revision changed/);
+  expect(() => store.settleIntent(intent, 'succeeded', { head: 'next' })).toThrow(/protected publication protocol/);
+  expect(() => store.settleContribution(intent, { head: 'next' }, board => {
+    board.groups![0].head = 'next';
+  })).toThrow(/durable publication plan/);
+  store.mutate(board => {
+    board.publicationPending = { batchId: 'batch', sourceGroup: attempt.group!, mainRev: 'base', state: 'applying' };
+  }, lease);
   expect(() => store.settleContribution(intent, { head: 'next' }, board => {
     if (board.groups![0].workRev !== 0) throw new Error('Selection inputs changed.');
     board.groups![0].head = 'next';
@@ -479,6 +533,7 @@ test('scoped contribution settlement compares the branch input, not the unrelate
     const group = board.groups![0];
     if (group.workRev !== refreshedRevision) throw new Error('Selection inputs changed.');
     group.head = 'next';
+    delete board.publicationPending;
   });
   expect(receipt).toMatchObject({ state: 'succeeded', expectedRevision: intent.expectedRevision,
     publishedRevision: store.view().workspace!.goalRev });
@@ -501,62 +556,46 @@ test('only the original owner can abort a pending contribution after its write g
   };
   expect(() => store.settleContribution(intent, {}, publish)).toThrow(/write access denied/);
   expect(() => store.settleContribution({ ...intent, authRev: attempt.authRev! + 1 }, {}, publish)).toThrow(/write access denied/);
-  expect(() => store.settleIntent({ ...intent, actorSid: 'stranger' }, 'aborted', {})).toThrow(/Intent is not current/);
+  expect(() => store.settleIntent(intent, 'aborted', {})).toThrow(/protected publication protocol/);
+  const payload = { paths: ['src/a'] };
+  const abort = () => ({ state: 'aborted' as const, result: { reason: 'Write grant changed' } });
+  expect(() => store.updateContribution({ ...intent, actorSid: 'stranger' }, payload, false, abort)).toThrow(/Intent is not current/);
   const before = store.view().workspace!.goalRev;
-  expect(store.settleIntent(intent, 'aborted', { reason: 'Write grant changed' })).toMatchObject({
+  expect(store.updateContribution(intent, payload, false, abort)).toMatchObject({
     state: 'aborted', result: { reason: 'Write grant changed' },
   });
   expect(store.view().workspace!.goalRev).toBe(before);
   expect(store.view().groups![0].head).toBe('base');
 });
 
-test('concurrent callers of one key register one intent and publish one atomic revision', async () => {
+test('a foreign process can replay a receipt but cannot issue or settle an intent under a live lease', () => {
   const { root, store } = workspace();
   const lease = store.claimCoordinator('coordinator');
   const intent = coordinatorIntent(store, lease, 'shared-key');
-  const source = `
-    import { openWorkspaceStore } from ${JSON.stringify(import.meta.resolve('../src/workspace-store.ts'))};
+  const payload = { digest: 'a'.repeat(64) };
+  const original = store.beginIntent(intent, payload);
+  const child = Bun.spawnSync([process.execPath, '-e', `
+    import { openWorkspaceStore } from ${JSON.stringify(import.meta.resolve('../src/storage/workspace-store.ts'))};
     const store = openWorkspaceStore(${JSON.stringify(root)}, 'isolated');
     const intent = ${JSON.stringify(intent)};
-    console.log('ready');
-    await Bun.stdin.text();
-    try {
-      const { created } = store.beginIntent(intent, { scope: ['src/a'] });
-      const receipt = store.settleIntent(intent, 'succeeded', { head: 'one' }, board => {
-        board.decisions.push('published once');
-      });
-      console.log(JSON.stringify({ created, receipt }));
-    } finally { store.close(); }
-  `;
-  const children = [0, 1].map(() => Bun.spawn([process.execPath, '-e', source], {
-    stdin: 'pipe', stdout: 'pipe', stderr: 'pipe',
-  }));
-  const readers = children.map(child => child.stdout.getReader());
-  try {
-    await Promise.all(readers.map(async reader => {
-      const ready = await reader.read();
-      expect(new TextDecoder().decode(ready.value)).toBe('ready\n');
-    }));
-    for (const child of children) child.stdin.end();
-    const results = await Promise.all(children.map(async (child, index) => {
-      const decoder = new TextDecoder();
-      let stdout = '';
-      for (;;) {
-        const part = await readers[index].read();
-        if (part.done) break;
-        stdout += decoder.decode(part.value, { stream: true });
-      }
-      const [stderr, exit] = await Promise.all([new Response(child.stderr).text(), child.exited]);
-      expect({ exit, stderr }).toEqual({ exit: 0, stderr: '' });
-      return JSON.parse(stdout + decoder.decode());
-    }));
-    expect(results.map(result => result.created).sort()).toEqual([false, true]);
-    expect(results[0].receipt).toEqual(results[1].receipt);
-    expect(store.view().decisions).toEqual(['published once']);
-    expect(store.view().workspace!.goalRev).toBe(intent.expectedRevision + 1);
-  } finally {
-    for (const reader of readers) reader.releaseLock();
-    for (const child of children) child.kill();
-    await Promise.all(children.map(child => child.exited));
-  }
+    const payload = ${JSON.stringify(payload)};
+    const replay = store.beginIntent(intent, payload);
+    const diagnostics = [];
+    for (const run of [
+      () => store.beginIntent({ ...intent, opKey: 'foreign-key' }, payload),
+      () => store.settleIntent(intent, 'aborted', {}),
+    ]) {
+      try { run(); } catch (error) { diagnostics.push(error.message); }
+    }
+    console.log(JSON.stringify({ replay, diagnostics }));
+    store.close();
+  `]);
+  expect({ exit: child.exitCode, stderr: child.stderr.toString() }).toEqual({ exit: 0, stderr: '' });
+  expect(JSON.parse(child.stdout.toString())).toEqual({
+    replay: { created: false, receipt: original.receipt },
+    diagnostics: Array(2).fill('The lease belongs to a different coordinator process.'),
+  });
+  expect(store.receipt(intent, intent.attemptId, 'foreign-key')).toBeNull();
+  expect(store.receipt(intent, intent.attemptId, intent.opKey)).toEqual(original.receipt);
+  expect(store.settleIntent(intent, 'aborted', { reason: 'Not executed' }).state).toBe('aborted');
 });

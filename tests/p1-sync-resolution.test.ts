@@ -1,8 +1,8 @@
 import { expect, test } from 'bun:test';
-import { digest } from '../src/baseline-git.ts';
-import { describeDelta, type ContributionObjects, type Fragment, type Tree, type TreeEntry } from '../src/contribution-replay.ts';
-import { rebaseDrafts } from '../src/merge.ts';
-import { rebaseResolvedDrafts, type SyncChoice } from '../src/sync-resolution.ts';
+import { digest } from '../src/baseline/baseline-git.ts';
+import { describeDelta, type ContributionObjects, type Fragment, type Tree, type TreeEntry } from '../src/collaboration/contribution-replay.ts';
+import { rebaseDrafts } from '../src/collaboration/merge.ts';
+import { rebaseResolvedDrafts, type SyncChoice } from '../src/collaboration/sync-resolution.ts';
 
 function history() {
   const saved = new Map<string, Buffer>();

@@ -3,19 +3,20 @@ import { afterEach, expect, test } from 'bun:test';
 import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { git } from '../src/baseline-git.ts';
-import { objectWriter } from '../src/baseline-files.ts';
-import { prepareBaseline, type Baseline } from '../src/baseline.ts';
+import { git } from '../src/baseline/baseline-git.ts';
+import { objectWriter } from '../src/baseline/baseline-files.ts';
+import { prepareBaseline, type Baseline } from '../src/baseline/baseline.ts';
 import { checkedCapture, commitWindows, fragmentHistory, getCall, ledger, prepareWindows, putCall, recordCheckpoint,
-  recoverGroup, type OperationRecord } from '../src/checkpoints.ts';
+  recoverGroup, type OperationRecord } from '../src/workspace/checkpoints.ts';
 import { contributionObjects, describeDelta, fragmentFiles, fragmentPrerequisites, overlayTree, proveReplay,
-  treeDeltas, type ContributionObjects, type FileDelta, type Fragment } from '../src/contribution-replay.ts';
+  treeDeltas, type ContributionObjects, type FileDelta, type Fragment } from '../src/collaboration/contribution-replay.ts';
 import { assertAttemptDrained, assertAttemptDrainedTransaction, beginOperation, endOperation, reconcileTerminalOperations,
-  selectContribution } from '../src/contributions.ts';
-import { bindAttempt, createPlanGroup, createPlanTicket, reservePlan, startAttempt, type SharedAssignment } from '../src/plan.ts';
-import { connectProvider, serveProvider } from '../src/shared-provider.ts';
-import { mountWorkspace, type Workspace, type WorkspaceCheckpoint, type WorkspaceEntry } from '../src/workspace.ts';
-import { openWorkspaceStore, type WorkspaceLease, type WorkspaceStore } from '../src/workspace-store.ts';
+  selectContribution } from '../src/collaboration/contributions.ts';
+import { bindAttempt, createPlanGroup, createPlanTicket, reservePlan, startAttempt, type SharedAssignment } from '../src/planning/plan.ts';
+import { epochRecoveryStatus, reconcileEpoch } from '../src/storage/epoch-recovery.ts';
+import { connectProvider, serveProvider } from '../src/workspace/provider.ts';
+import { mountWorkspace, type Workspace, type WorkspaceCheckpoint, type WorkspaceEntry } from '../src/workspace/workspace.ts';
+import { openWorkspaceStore, type WorkspaceLease, type WorkspaceStore } from '../src/storage/workspace-store.ts';
 
 const roots: string[] = [];
 const stores = new Set<WorkspaceStore>();
@@ -338,7 +339,7 @@ test('a redacted baseline exclusion blocks recreated files and descendants witho
   expect(result.results.get(calls[2]!)?.changes.map(change => change.status)).toEqual(['eligible']);
 });
 
-test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_P0 !== '1')(
+test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_LIVE !== '1')(
   'WinFsp refuses pending writers and recovers only the SQLite-confirmed checkpoint after a split commit', async () => {
     const { root } = fixture();
     git(root, ['init', '-b', 'fixture']).check();
@@ -375,14 +376,33 @@ test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_P0 !== '1'
       provider = undefined;
       store.releaseCoordinator(first);
 
-      const second = store.claimCoordinator('second');
+      // A replacement coordinator cannot authorize its own discard. Leave the stopped
+      // run registered so that reconciliation can bind approval to the observed gap.
+      const child = Bun.spawnSync([process.execPath, '-e', `
+        import { openWorkspaceStore } from ${JSON.stringify(import.meta.resolve('../src/storage/workspace-store.ts'))};
+        import { mountWorkspace } from ${JSON.stringify(import.meta.resolve('../src/workspace/workspace.ts'))};
+        import { recoverGroup } from ${JSON.stringify(import.meta.resolve('../src/workspace/checkpoints.ts'))};
+        import assert from 'node:assert/strict';
+        const store = openWorkspaceStore(${JSON.stringify(root)}, 'isolated');
+        const lease = store.claimCoordinator('interrupted');
+        const provider = await mountWorkspace(store.baseline(), lease.runEpoch);
+        try {
+          await assert.rejects(recoverGroup(store, provider, 'workers'), { code: 'UNCONFIRMED_TAIL' });
+          await assert.rejects(recoverGroup(store, provider, 'workers', { discardUnconfirmed: true }), { code: 'UNCONFIRMED_TAIL' });
+        } finally { await provider.close(); store.close(); }
+      `]);
+      expect(child.exitCode, child.stderr.toString()).toBe(0);
+      const recovered = openWorkspaceStore(root, 'isolated');
+      stores.add(recovered);
+      const status = epochRecoveryStatus(recovered)!;
+      expect(status.discardApproval).toBeDefined();
+      await reconcileEpoch(recovered, async () => null, status.discardApproval);
+      const second = recovered.claimCoordinator('successor');
       provider = await mountWorkspace(baseline, second.runEpoch);
-      const unapproved = await recoverGroup(store, provider, 'workers').catch(error => error);
-      expect(unapproved).toMatchObject({ code: 'UNCONFIRMED_TAIL' });
-      const restored = await recoverGroup(store, provider, 'workers', { discardUnconfirmed: true });
+      const restored = await recoverGroup(recovered, provider, 'workers');
       expect(readFileSync(join(restored.cwd, 'source.txt'), 'utf8')).toBe('confirmed shared draft');
       expect(readFileSync(join(root, 'source.txt'), 'utf8')).toBe('original');
-      const group = store.view().groups![0]!;
+      const group = recovered.view().groups![0]!;
       expect(group.mountGeneration).toBeGreaterThan(1);
       expect(group.workRev).toBe(1);
       expect(group.checkpointId).toBe(durable.id);
@@ -394,7 +414,7 @@ test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_P0 !== '1'
   }, 10_000,
 );
 
-test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_P0 !== '1')(
+test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_LIVE !== '1')(
   'WinFsp candidate retains unchanged descendants below a rebuilt directory', () => withSnapshotAttempt(async ({ store, workspace, attempt, cwd }) => {
     const [oldDir, oldSub, oldFile] = await workspace.inspect('workers', ['d', 'd/sub', 'd/sub/x.txt']);
     const parent = join(cwd, 'd'), sub = join(parent, 'sub'), temporary = join(cwd, 'temporary-sub');
@@ -428,7 +448,7 @@ test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_P0 !== '1'
   }), 10_000,
 );
 
-test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_P0 !== '1')(
+test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_LIVE !== '1')(
   'WinFsp candidate health rejects a successful check that silently skipped a missing baseline object',
   () => withSnapshotAttempt(async ({ baseline, store, workspace, attempt, cwd }) => {
     await beginOperation(store, workspace, attempt, 'update-note', ['note.txt']);
@@ -448,7 +468,7 @@ test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_P0 !== '1'
   }), 10_000,
 );
 
-test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_P0 !== '1')(
+test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_LIVE !== '1')(
   'WinFsp coordinator drains an idle holder before another group claims a shared resource',
   () => withSnapshotAttempt(async ({ store, workspace, lease, attempt, cwd }) => {
     const roles = { builder: 'Fixture builder' };
@@ -497,7 +517,7 @@ test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_P0 !== '1'
   }, ['port:4200']), 10_000,
 );
 
-test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_P0 !== '1')(
+test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_LIVE !== '1')(
   'WinFsp publishes disjoint operation receipts and author-only snapshots without rewriting the shared root', async () => {
     const { root } = fixture();
     const original = 'top\nanchor\nbottom\n', onlyA = 'A changes top\nanchor\nbottom\n';

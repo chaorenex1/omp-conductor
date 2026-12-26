@@ -4,38 +4,29 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from '@oh-my-pi/pi-coding-agent';
 import * as zod from '@oh-my-pi/omptype/zod';
-import { recordOutputs, syncOutputs } from '../src/agreements.ts';
-import { prepareBaseline } from '../src/baseline.ts';
-import { directoryIdentity, git } from '../src/baseline-git.ts';
-import { saveRevision } from '../src/branch-state.ts';
-import { ContributionError, recoverGroup } from '../src/checkpoints.ts';
-import { recordCollaborationInput } from '../src/collaboration.ts';
-import { contributionObjects, overlayTree, treeDeltas } from '../src/contribution-replay.ts';
-import { receiveFeedback, recordQualityFailure } from '../src/control.ts';
-import { beginOperation, endOperation, selectContribution } from '../src/contributions.ts';
-import { bindAttempt, closeAttempt, logicalGroup, reservePlan, startAttempt, type SharedAssignment } from '../src/plan.ts';
-import { registerPlanTools } from '../src/plan-tools.ts';
-import { registerProjectTool } from '../src/shared-project.ts';
-import { mountWorkspace, type Workspace } from '../src/workspace.ts';
-import { openWorkspaceStore, type WorkspaceLease, type WorkspaceStore } from '../src/workspace-store.ts';
+import { recordOutputs, syncOutputs } from '../src/planning/agreements.ts';
+import { prepareBaseline } from '../src/baseline/baseline.ts';
+import { directoryIdentity, git } from '../src/baseline/baseline-git.ts';
+import { saveRevision } from '../src/workspace/branch-state.ts';
+import { ContributionError, recoverGroup } from '../src/workspace/checkpoints.ts';
+import { recordCollaborationInput } from '../src/collaboration/collaboration.ts';
+import { contributionObjects, overlayTree, treeDeltas } from '../src/collaboration/contribution-replay.ts';
+import { receiveFeedback, recordQualityFailure } from '../src/planning/control.ts';
+import { beginOperation, endOperation, selectContribution } from '../src/collaboration/contributions.ts';
+import { bindAttempt, closeAttempt, logicalGroup, reservePlan, startAttempt, type SharedAssignment } from '../src/planning/plan.ts';
+import { registerPlanTools } from '../src/tools/plan-tools.ts';
+import { registerProjectTool } from '../src/tools/project.ts';
+import { WorkspaceOwner } from '../src/host/dispatch.ts';
+import type { Workspace } from '../src/workspace/workspace.ts';
+import { openWorkspaceStore, type WorkspaceLease, type WorkspaceStore } from '../src/storage/workspace-store.ts';
 
 const lead = 'tools-coordinator';
 const roles = { builder: 'Fixture builder' };
 const fixturePaths = ['first.txt', 'second.txt', 'carry.txt'];
 type Tool = ToolDefinition<zod.ZodLikeSchema<unknown>>;
 
-function openP1(root: string) {
-  const previous = process.env.OMP_CONDUCTOR_P1;
-  process.env.OMP_CONDUCTOR_P1 = '1';
-  try { return openWorkspaceStore(root, 'isolated'); }
-  finally {
-    if (previous === undefined) delete process.env.OMP_CONDUCTOR_P1;
-    else process.env.OMP_CONDUCTOR_P1 = previous;
-  }
-}
-
 async function fixture(run: (input: ReturnType<typeof registerFixture>) => Promise<void>, native = false) {
-  const root = mkdtempSync(join(tmpdir(), 'conductor-p1-tools-'));
+  const root = mkdtempSync(join(tmpdir(), 'conductor-workspace-tools-'));
   let store: WorkspaceStore | undefined;
   let workspace: Workspace | undefined;
   try {
@@ -43,15 +34,13 @@ async function fixture(run: (input: ReturnType<typeof registerFixture>) => Promi
     for (const path of fixturePaths) writeFileSync(join(root, path), `${path}\n`);
     git(root, ['add', '--', ...fixturePaths]).check();
     git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'Initial']).check();
-    store = openP1(root);
+    store = openWorkspaceStore(root, 'isolated');
     store.start('Verify tool authority and receipts');
     const lease = store.claimCoordinator(lead);
     const baseline = prepareBaseline(root);
     store.setBaseline(baseline, lease);
     if (native) {
-      workspace = await mountWorkspace(baseline, lease.runEpoch);
-      const { pid, instance } = await workspace.status();
-      store.mutate(board => { board.workspace!.provider = { state: 'mounted', pid, instance }; }, lease);
+      workspace = await new WorkspaceOwner(store, root, lease, 'Coordinator', 'Main').ensureProvider();
     }
     await run(registerFixture(root, store, lease, workspace));
   } finally {
@@ -66,7 +55,7 @@ function registerFixture(root: string, store: WorkspaceStore, lease: WorkspaceLe
   const actors = new Map<string, SharedAssignment>();
   let nextRead: (() => void) | undefined;
   registerPlanTools(pi, {
-    p1Enabled: true, store: () => store, roles: () => roles, lease: () => lease, workspace: () => workspace,
+    store: () => store, roles: () => roles, lease: () => lease, workspace: () => workspace,
     authorize(ctx, access) {
       const actorSid = ctx.agent.id;
       if (access === 'read' && nextRead) {
@@ -78,7 +67,7 @@ function registerFixture(root: string, store: WorkspaceStore, lease: WorkspaceLe
       return { actorSid, attempt: actors.get(actorSid) };
     },
   });
-  registerProjectTool(pi, () => ({ root, store, lease, provider: workspace }), true);
+  registerProjectTool(pi, () => ({ root, store, lease, provider: workspace }));
   for (const name of ['group', 'project']) {
     const schema = tools.get(name)!.parameters.toJsonSchema();
     expect(schema).toMatchObject({ type: 'object' });
@@ -110,7 +99,7 @@ function registerFixture(root: string, store: WorkspaceStore, lease: WorkspaceLe
   return { run, execute, create, start, store, root, lease, workspace, onNextRead(callback: () => void) { nextRead = callback; } };
 }
 
-test('registered P1 board pages only the authenticated inbox and acknowledges it explicitly', () => fixture(async ({ execute, create, start, store }) => {
+test('registered board pages only the authenticated inbox and acknowledges it explicitly', () => fixture(async ({ execute, create, start, store }) => {
   await execute('group', 'alpha-group', { action: 'create', name: 'alpha' });
   await execute('group', 'beta-group', { action: 'create', name: 'beta' });
   const alpha = await create('alpha', 'AlphaRead');
@@ -139,7 +128,7 @@ test('registered P1 board pages only the authenticated inbox and acknowledges it
     .toMatchObject({ items: [{ summary: 'alpha input 2' }], readCursor: page.nextCursor, unread: 1 });
 }));
 
-test('registered P1 decisions and cancellation enforce revision, role, and replay', () => fixture(async ({ execute, create, start, store, lease }) => {
+test('registered decisions and cancellation enforce revision, role, and replay', () => fixture(async ({ execute, create, start, store, lease }) => {
   await execute('group', 'alpha-group', { action: 'create', name: 'alpha' });
   await execute('group', 'beta-group', { action: 'create', name: 'beta' });
   const expertId = await create('alpha', 'InspectAlpha');
@@ -164,7 +153,7 @@ test('registered P1 decisions and cancellation enforce revision, role, and repla
   const cancelled = await execute('ticket', 'cancel', cancel);
   expect(cancelled).toMatchObject({ state: 'cancelled', ticketId: abandoned, retiredChanges: [] });
   expect(await execute('ticket', 'cancel', cancel)).toEqual(cancelled);
-  expect(await execute('project', 'journal', { action: 'reconcile' })).toEqual({ state: 'clear', pending: null });
+  expect(await execute('project', 'journal', { action: 'reconcile' })).toMatchObject({ state: 'clear', pending: null, journalOnly: true });
 }));
 
 test('registered group review pins an immutable root and launcher-configured checks', () => fixture(async ({ execute, create, store }) => {
@@ -253,7 +242,7 @@ test('board keeps its summary and inbox on one snapshot while another connection
   store.mutate((board, db) => recordCollaborationInput(board, db, {
     kind: 'ready', groupId: 'alpha', key: 'old-input', summary: 'Current in old revision', targetRev: previous,
   }), lease);
-  const writer = openP1(root);
+  const writer = openWorkspaceStore(root, 'isolated');
   const next = 'new-main-revision';
   try {
     onNextRead(() => writer.mutate((board, db) => {
@@ -357,7 +346,7 @@ test('ticket diagnose creates and pins an inspection atomically under the curren
     .toMatchObject({ state: 'accepted', diagnosis: { diagnosticTicketId: diagnosticId, resolution: { attemptId: diagnostic!.attemptId } } });
 }));
 
-const native = test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_P1 !== '1');
+const native = test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_LIVE !== '1');
 native('registered confirmation cannot sign an absent author or stale joint selection', () => fixture(async ({ execute, create, start, store, root, workspace }) => {
   await execute('group', 'workers', { action: 'create', name: 'workers' });
   const ids = await Promise.all(['First', 'Second', 'Third'].map(title => create('workers', title, 'produce')));
@@ -398,24 +387,23 @@ native('registered confirmation cannot sign an absent author or stale joint sele
   expect(readFileSync(join(selected.cwd, 'carry.txt'), 'utf8')).toBe('carry.txt\n');
 }, true), 10_000);
 
-native('registered project finish verifies no change without closing the goal or changing Git', () => fixture(async ({ execute, store, root, lease }) => {
+native('registered project finish closes a verified unchanged goal without changing Git', () => fixture(async ({ execute, store, root }) => {
   const parent = git(root, ['rev-parse', 'HEAD']).text();
   const tree = git(root, ['rev-parse', 'HEAD^{tree}']).text();
   const indexPath = store.baseline().repository.indexPath;
   const index = readFileSync(indexPath);
   await execute('project', 'plan', { action: 'revise', revision: 0, goal: { text: 'Verify the clean input', conditions: [] } });
   const finish = await execute('project', 'freeze', { action: 'finish', message: 'Verify clean input' });
-  expect(finish).toMatchObject({ state: 'verified', disposition: 'no_change', delivered: false, binding: { parent, tree } });
+  const archived = { state: 'no_change', closed: true, commit: parent, parent, tree, pushed: false };
+  const freeze = { state: 'verified', disposition: 'no_change', delivered: true, binding: { parent, tree } };
+  expect(finish).toMatchObject({ ...archived, freeze });
   expect(git(root, ['rev-parse', 'HEAD']).text()).toBe(parent);
   expect(readFileSync(indexPath)).toEqual(index);
-  expect(store.view().closed).toBe(false);
+  expect(store.view().closed).toBe(true);
+  expect(await execute('board', 'archived-board', {})).toMatchObject({ closed: true, delivery: archived, freeze });
+  expect(await execute('project', 'archived-status', { action: 'status' })).toMatchObject({ delivery: archived, freeze });
   expect(await execute('project', 'freeze', { action: 'finish', message: 'Verify clean input' })).toEqual(finish);
   await expect(execute('project', 'freeze', { action: 'finish', message: 'Different input' })).rejects.toThrow(/KEY_REUSED/);
-  store.mutate(board => receiveFeedback(board, { text: 'Inspect another input before delivery.' }), lease);
-  const stale = { state: 'stale', binding: { parent, tree }, failure: { code: 'STALE_FREEZE' } };
-  expect(await execute('board', 'stale-board', {})).toMatchObject({ freeze: stale });
-  expect(await execute('project', 'stale-status', { action: 'status' })).toMatchObject({ freeze: stale });
-  expect(await execute('project', 'freeze', { action: 'finish', message: 'Verify clean input' })).toEqual(finish);
   expect(await execute('board', 'freeze-receipt', { action: 'receipt', attemptId: 'coordinator', key: 'freeze' }))
     .toMatchObject({ receipt: { state: 'succeeded', result: finish } });
 }, true), 10_000);

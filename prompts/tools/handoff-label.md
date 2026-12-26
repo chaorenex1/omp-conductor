@@ -1,0 +1,1 @@
+Seal a workspace duty

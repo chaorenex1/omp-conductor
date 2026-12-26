@@ -5,18 +5,18 @@ import * as zod from '@oh-my-pi/omptype/zod';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { prepareBaseline } from '../src/baseline.ts';
-import { directoryIdentity } from '../src/baseline-git.ts';
-import type { Board, Spec } from '../src/model.ts';
+import { prepareBaseline } from '../src/baseline/baseline.ts';
+import { directoryIdentity } from '../src/baseline/baseline-git.ts';
+import type { Board, Spec } from '../src/planning/model.ts';
 import {
-  assertPlanFinishable, bindAttempt, cancelPlanTicket, closeAttempt, createPlanGroup, createPlanTicket,
+  acceptProductionEvidence, assertPlanFinishable, bindAttempt, cancelPlanTicket, closeAttempt, createPlanGroup, createPlanTicket,
   pausePlanGroup, planCoverage, planWaits, readyPlan, recordPlanArtifact, requireActiveAttempt, reservePlan, reviseGoalPlan,
-  revisePlanGroup, revisePlanTicket, startAttempt,
-} from '../src/plan.ts';
-import { registerPlanTools } from '../src/plan-tools.ts';
-import { registerHandoff, SharedExpert } from '../src/shared-expert.ts';
-import { openWorkspaceStore } from '../src/workspace-store.ts';
-import { workspaceBackend, type Workspace } from '../src/workspace.ts';
+  revisePlanGroup, revisePlanTicket, startAttempt, type SharedAssignment,
+} from '../src/planning/plan.ts';
+import { registerPlanTools } from '../src/tools/plan-tools.ts';
+import { registerHandoff, SharedExpert } from '../src/tools/expert.ts';
+import { openWorkspaceStore, type WorkspaceLease, type WorkspaceStore } from '../src/storage/workspace-store.ts';
+import { workspaceBackend, type Workspace } from '../src/workspace/workspace.ts';
 
 const roles = { builder: 'Host builder' };
 const lead = 'coordinator-session';
@@ -87,6 +87,8 @@ test('a dispatch batch is all-or-nothing; each reservation binds once to its own
   expect(() => bindAttempt(board, starting, 'imposter')).toThrow(/not claimable/);
   expect(() => requireActiveAttempt(board, bound, 'another-session', true)).toThrow(/bound session/);
   closeAttempt(board, bound, 'submit', 'Pagination patch shaped', ['query-check.txt']);
+  expect(readyPlan(board, roles).map(t => t.id)).not.toContain(b.id);
+  acceptProductionEvidence(board, a.id);
   expect(readyPlan(board, roles).map(t => t.id)).toContain(b.id);
   expect(() => requireActiveAttempt(board, bound, 'session', true)).toThrow(/stale/);
   const [child] = reserve(b.id);
@@ -95,7 +97,7 @@ test('a dispatch batch is all-or-nothing; each reservation binds once to its own
   expect(() => bindAttempt(board, childStarting, 'session')).toThrow(/not claimable/);
 });
 
-test('explicit milestone dependencies wait for acceptance; legacy depends can use a same-group submission', () => {
+test('explicit start edges and depends both wait for acceptance and pin verified evidence', () => {
   const { board, reserve } = fixture();
   createPlanGroup(board, 'backend');
   const evidence = createPlanTicket(board, spec('backend', inspect), roles);
@@ -111,12 +113,13 @@ test('explicit milestone dependencies wait for acceptance; legacy depends can us
   expect(submit(upstream.id).status).toBe('submitted');
   expect(submit(downstream.id).status).toBe('submitted');
   const ready = readyPlan(board, roles).map(t => t.id);
-  expect(ready).toContain(legacy.id);
+  expect(ready).not.toContain(legacy.id);
   expect(ready).not.toContain(explicitStart.id);
   submit(evidence.id);
   expect(upstream.status).toBe('done');
   expect(downstream.status).toBe('done');
-  expect(readyPlan(board, roles).map(t => t.id)).toContain(explicitStart.id);
+  const expectedInput = { ticketId: upstream.id, ticketVersion: upstream.version, producerAttemptId: upstream.history.at(-1)!.attemptId };
+  for (const attempt of reserve(explicitStart.id, legacy.id)) expect(attempt.inputVersions).toEqual([expectedInput]);
 });
 
 test('cancelling a named-output integrator cannot strand live collaborators', () => {
@@ -144,7 +147,7 @@ test('named-output collaborators must point directly at an actual integrator, re
   expect(board.tickets.find(t => t.id === integrator.id)?.planArtifacts?.contract).toMatchObject({ state: 'available' });
 });
 
-test('a completed successor covers the revised condition without rewriting its predecessor evidence', () => {
+test('revising one condition invalidates the shared attempt until successors cover its entire duty', () => {
   const { board, reserve } = fixture();
   const unchanged = { id: 'Layout', text: 'Keep the layout.' };
   reviseGoalPlan(board, 0, { text: board.goal, conditions: [{ id: 'Compat', text: 'Recognize blank input.' }, unchanged] });
@@ -157,13 +160,17 @@ test('a completed successor covers the revised condition without rewriting its p
   };
   submit(prior.id);
   reviseGoalPlan(board, 1, { text: board.goal, conditions: [{ id: 'Compat', text: 'Null input is now supported.' }, unchanged] });
-  expect(planCoverage(board)).toMatchObject([{ state: 'planned' }, { state: 'complete' }]);
+  expect(planCoverage(board)).toMatchObject([{ state: 'planned' }, { state: 'planned' }]);
   const successor = createPlanTicket(board, spec('backend', { ...inspect, covers: ['Compat'], successorOf: prior.id }), roles);
   submit(successor.id);
   expect(planCoverage(board)).toMatchObject([
-    { state: 'complete', tickets: [{ id: prior.id, status: 'done', responsible: false }, { id: successor.id, status: 'done', responsible: true }] },
-    { state: 'complete', tickets: [{ id: prior.id, status: 'done', responsible: true }] },
+    { state: 'complete', tickets: [{ id: prior.id, responsible: false }, { id: successor.id, status: 'done', responsible: true }] },
+    { state: 'planned', tickets: [{ id: prior.id, responsible: true }] },
   ]);
+  expect(() => assertPlanFinishable(board)).toThrow(/cannot be closed/);
+  const layout = createPlanTicket(board, spec('backend', { ...inspect, covers: ['Layout'], successorOf: prior.id }), roles);
+  submit(layout.id);
+  assertPlanFinishable(board);
   expect(prior.history[0]).toMatchObject({ conditionRevisions: { Compat: 1, Layout: 1 } });
   expect(successor.history[0]).toMatchObject({ conditionRevisions: { Compat: 2 } });
 });
@@ -298,6 +305,26 @@ test('only an unlaunched reservation expires; unknown startup holds the duty unt
   expect(bindAttempt(board, starting, 'confirmed-session')).toMatchObject({ attemptId: fresh!.attemptId, sid: 'confirmed-session' });
 });
 
+function planningTools(root: string, store: WorkspaceStore, lease?: WorkspaceLease) {
+  type Tool = ToolDefinition<zod.ZodLikeSchema<unknown>>;
+  const tools = new Map<string, Tool>();
+  const pi = { zod, registerTool: (tool: Tool) => tools.set(tool.name, tool) } as unknown as ExtensionAPI;
+  registerPlanTools(pi, {
+    store: () => store, roles: () => roles, ...(lease && { lease: () => lease }),
+    authorize(ctx, _access, board) {
+      const actorSid = ctx.agent.id;
+      const attempt = board.tickets.find(ticket => ticket.active?.sid === actorSid)?.active as SharedAssignment | undefined;
+      return { actorSid, attempt };
+    },
+  });
+  async function execute(toolName: string, key: string, input: unknown, actorSid = lead) {
+    const tool = tools.get(toolName)!;
+    const ctx = { cwd: root, agent: { id: actorSid, name: 'task', kind: 'sub', depth: 1 } } as ExtensionContext;
+    return (await tool.execute(key, tool.parameters.parse(input), undefined, undefined, ctx)).details;
+  }
+  return { pi, tools, execute };
+}
+
 function toolFixture() {
   const root = mkdtempSync(join(tmpdir(), 'conductor-plan-'));
   roots.push(root);
@@ -311,17 +338,7 @@ function toolFixture() {
   store.start('Read one input');
   const lease = store.claimCoordinator(lead);
   store.setBaseline(prepareBaseline(root), lease);
-  type Tool = ToolDefinition<zod.ZodLikeSchema<unknown>>;
-  const tools = new Map<string, Tool>();
-  const pi = { zod, registerTool: (tool: Tool) => tools.set(tool.name, tool) } as unknown as ExtensionAPI;
-  registerPlanTools(pi, {
-    store: () => store, roles: () => roles, authorize: ctx => ({ actorSid: ctx.agent.id }),
-  });
-  async function execute(toolName: string, key: string, input: unknown, actorSid = lead) {
-    const tool = tools.get(toolName)!;
-    const ctx = { cwd: root, agent: { id: actorSid, name: 'task', kind: 'sub', depth: 1 } } as ExtensionContext;
-    return (await tool.execute(key, tool.parameters.parse(input), undefined, undefined, ctx)).details;
-  }
+  const { pi, tools, execute } = planningTools(root, store, lease);
   const diskIdentity = directoryIdentity(root);
   let expert: SharedExpert;
   registerHandoff(pi, () => expert);
@@ -345,6 +362,19 @@ function toolFixture() {
   }
   return { store, lease, execute, handoff };
 }
+
+test('the workspace board and inbox are readable before the first goal', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'conductor-empty-board-'));
+  roots.push(root);
+  const store = openWorkspaceStore(root, 'isolated');
+  closers.push(() => store.close());
+  const { execute } = planningTools(root, store);
+  expect(await execute('board', 'unstarted', {})).toMatchObject({
+    goal: '', groups: [], tickets: [], ready: [], coverage: [], collaboration: { items: [], unread: 0 },
+  });
+  expect(await execute('board', 'unstarted-inbox', { view: 'inputs' }))
+    .toEqual({ items: [], nextCursor: 0, readCursor: 0, unread: 0 });
+});
 
 test('registered ticket planning pins only launcher-defined production checks', async () => {
   const { store, execute } = toolFixture();
@@ -405,16 +435,16 @@ test('registered handoff advances delayed acceptance transitively but does not p
   store.mutate(state => reviseGoalPlan(state, 1, { text: state.goal, conditions: [{ id: 'Compat', text: 'Accept null input.' }] }), lease);
   expect(await handoff('T3')).toMatchObject({ state: 'succeeded' });
   expect(await execute('board', 'after-source', {})).toMatchObject({
-    ready: ['T5'], blockers: [{ id: 'T4', blockers: [{ blockedBy: 'Compat' }] }], coverage: [{ id: 'Compat', state: 'planned' }],
+    ready: ['T4', 'T5'], coverage: [{ id: 'Compat', state: 'planned' }],
   });
-  expect(store.view().tickets.map(t => t.status)).toEqual(['done', 'done', 'done', 'submitted', 'ready']);
+  expect(store.view().tickets.map(t => t.status)).toEqual(['done', 'done', 'done', 'ready', 'ready']);
   expect(store.view().tickets[3]!.history[0]).toMatchObject({ conditionRevisions: { Compat: 1 } });
   await handoff('T5');
   expect(() => assertPlanFinishable(store.view())).toThrow(/cannot be closed/);
   expect(await create('current-compat', { covers: ['Compat'], successorOf: 'T4' })).toMatchObject({ id: 'T6' });
   await handoff('T6');
   assertPlanFinishable(store.view());
-  expect(store.view().tickets[3]!.status).toBe('submitted');
+  expect(store.view().tickets[3]!.history).toMatchObject([{ conditionRevisions: { Compat: 1 }, state: 'sealed' }]);
 });
 
 test('registered duties split a predecessor along disjoint conditions, not by erasing uncovered responsibilities', async () => {
@@ -470,12 +500,11 @@ test('planning tools show cross-group progress without exposing mounted paths', 
   expect(coordinator).toMatchObject({ groups: [{ cwd: otherView, active: [{ cwd: otherView }] }],
     tickets: [{ history: [{ cwd: otherView }] }, { active: { cwd: otherView } }] });
   const crossBoard = await execute('board', 'cross-board', { groupId: 'frontend' }, 'backend-session');
-  expect(crossBoard).toMatchObject({ groups: [{ groupId: 'frontend', active: [{ id: 'T3' }] }],
-    tickets: [{ id: 'T2', status: 'blocked', history: [{ id: 'T2' }] }, { id: 'T3', active: { id: 'T3' } }] });
+  const publicProgress = [{ id: 'T2', status: 'blocked' }, { id: 'T3', member: expect.any(String) }];
+  expect(crossBoard).toMatchObject({ groups: [{ groupId: 'frontend' }], tickets: publicProgress });
   expect(JSON.stringify(crossBoard)).not.toContain(otherView);
   const crossTodo = await execute('team_todo', 'cross-todo', { groupId: 'frontend' }, 'backend-session');
-  expect(crossTodo).toMatchObject({ groups: [{ groupId: 'frontend', active: [{ id: 'T3' }] }],
-    duties: [{ id: 'T2', status: 'blocked', history: [{ id: 'T2' }] }, { id: 'T3', active: { id: 'T3' } }] });
+  expect(crossTodo).toMatchObject({ groups: [{ groupId: 'frontend' }], duties: publicProgress });
   expect(JSON.stringify(crossTodo)).not.toContain(otherView);
 });
 
@@ -498,7 +527,7 @@ test('registered planning tools enforce the coordinator lease, replay receipts, 
   const view = await execute('board', 'observer', {});
   expect(view).toMatchObject({ workspace: { coordinatorMember: 'Task-Coordinate' },
     groups: [{ groupId: 'backend', active: [{ cwd: 'test-view', state: 'active' }] }], tickets: [{ id: 'T1' }] });
-  expect(JSON.stringify(view)).not.toMatch(/expert-binding|coordinator-session|test-root|authRev|rootIdentity/);
+  expect(JSON.stringify(view)).not.toMatch(/expert-binding|coordinator-session|test-root|authRev|rootIdentity|"phase":"P\d"|"p2":/);
   await execute('group', 'second-group', { action: 'create', name: 'frontend', milestones: ['Integrate paging control'] });
   await execute('group', 'promise', { action: 'revise', groupId: 'backend', planRev: 2, promises: [
     { promiseId: 'PageContract', output: 'contract', consumerGroupIds: ['frontend'], contactDuty: 'T1/work',
@@ -506,7 +535,7 @@ test('registered planning tools enforce the coordinator lease, replay receipts, 
   ] });
   const teammate = await execute('team_todo', 'default-group', {}, 'expert-binding');
   expect(teammate).toMatchObject({ groups: [{ groupId: 'backend', promises: [{ outstanding: ['frontend'] }] }], duties: [{ id: 'T1' }] });
-  expect(await execute('team_todo', 'cross-group', { groupId: 'frontend' }, 'expert-binding')).toMatchObject({
+  expect(await execute('team_todo', 'cross-group', { groupId: 'frontend' })).toMatchObject({
     groups: [{ groupId: 'frontend', milestones: ['Integrate paging control'], incoming: [{ providerGroupId: 'backend', promiseId: 'PageContract' }] }],
   });
   await expect(execute('board', 'unauthorized-receipt', { action: 'receipt', attemptId: 'coordinator', key: 'promise' }, 'expert-binding'))

@@ -3,9 +3,9 @@ import { spawnSync } from 'node:child_process';
 import { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { findBaselineExclusion, type Baseline, type ProjectAnalysis } from '../src/baseline.ts';
+import { findBaselineExclusion, type Baseline, type ProjectAnalysis } from '../src/baseline/baseline.ts';
 
-const moduleUrl = new URL('../src/baseline.ts', import.meta.url).href;
+const moduleUrl = new URL('../src/baseline/baseline.ts', import.meta.url).href;
 
 function fixture(run: (f: ReturnType<typeof isolated>) => void) {
   const scratch = mkdtempSync(join(tmpdir(), 'conductor-baseline-'));

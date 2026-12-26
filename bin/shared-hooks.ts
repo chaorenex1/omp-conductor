@@ -1,23 +1,21 @@
 import { plugin } from 'bun';
-import { withSharedApproval } from '../src/shared-approval.ts';
-import { bindNativeShellParent, guardTool, registerNativeJobs } from '../src/shared-boundary.ts';
-import { guardRouteStartup, routeSubprocess, routeWorker } from '../src/shared-route.ts';
+import { withSharedApproval } from '../src/host/approval.ts';
+import { bindNativeShellParent, guardTool, registerNativeJobs } from '../src/host/boundary.ts';
+import { guardRouteStartup, routeSubprocess, routeWorker } from '../src/host/route.ts';
 
 // Workers have their own module loader. Install the same native gates before
 // their service imports, leaving unrelated Worker entry points untouched.
-if (Bun.isMainThread || process.env.OMP_CONDUCTOR_P1 === '1') {
-  globalThis.Worker = new Proxy(globalThis.Worker, {
-    construct(WorkerClass, args, newTarget) {
-      const [entry, options] = args;
-      if (options?.argv?.includes('__omp_worker_subagent') || /[/\\]subagent-worker-entry\.ts$/.test(String(entry))) {
-        const preload = options?.preload;
-        const paths = typeof preload === 'string' ? [preload] : preload ?? [];
-        if (!paths.includes(import.meta.path)) args[1] = { ...options, preload: [...paths, import.meta.path] };
-      }
-      return Reflect.construct(WorkerClass, args, newTarget);
-    },
-  });
-}
+globalThis.Worker = new Proxy(globalThis.Worker, {
+  construct(WorkerClass, args, newTarget) {
+    const [entry, options] = args;
+    if (options?.argv?.includes('__omp_worker_subagent') || /[/\\]subagent-worker-entry\.ts$/.test(String(entry))) {
+      const preload = options?.preload;
+      const paths = typeof preload === 'string' ? [preload] : preload ?? [];
+      if (!paths.includes(import.meta.path)) args[1] = { ...options, preload: [...paths, import.meta.path] };
+    }
+    return Reflect.construct(WorkerClass, args, newTarget);
+  },
+});
 
 const executor = import.meta.resolveSync('@oh-my-pi/pi-coding-agent/task/executor');
 const toolWrapper = import.meta.resolveSync('@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper');
@@ -47,7 +45,7 @@ plugin({
         constructor(...args) {
           super(...args);
           registerNativeJobs(this.sessionId, args[8]?.manager);
-          if (process.env.OMP_CONDUCTOR_P1 === '1') this.#checkStartup = guardRouteStartup(args[9]?.id);
+          this.#checkStartup = guardRouteStartup(args[9]?.id);
         }
         emit(event) {
           const result = super.emit(event);

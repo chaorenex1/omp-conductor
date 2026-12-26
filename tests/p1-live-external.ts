@@ -30,7 +30,6 @@ module.exports = function evaluate() {
 };
 `;
 const parentBytes = layers(0, 'builtin', 0);
-const originalH = layers(0, 'stub', 0);
 const teamOnly = layers(0, 'builtin', 2);
 const realD1 = layers(1, 'external-v1', 1);
 const realD2 = layers(2, 'external-v2', 2);
@@ -109,20 +108,17 @@ if (kind === 'clean') {
 // T-A109 compatible round: old mounted H+team fails; only the real post-user D is
 // checked and landed. A new Git candidate excludes both user layers but is checked again.
 export async function external(f: Fixture) {
-  const p2 = f.env.OMP_CONDUCTOR_P2 === '1';
   const message = 'Release team feature without adopting operator edits';
   f.git('config', 'core.autocrlf', 'false');
   writeFileSync(join(f.cwd, source), parentBytes);
   f.git('add', '--', source);
   f.git('commit', '-qm', 'external input fixture baseline');
-  if (p2) userStage(f, layers(-1, 'builtin', 0));
-  const workAtLaunch = p2 ? layers(-1, 'stub', 0) : originalH;
+  userStage(f, layers(-1, 'builtin', 0));
+  const workAtLaunch = layers(-1, 'stub', 0);
   writeFileSync(join(f.cwd, source), workAtLaunch);
   const starting = f.gitState('external-launch-baseline');
-  if (p2) {
-    assert.equal(f.git('diff', '--cached', '--name-only').trim(), source);
-    assert.equal(f.git('diff', '--name-only').trim(), source);
-  }
+  assert.equal(f.git('diff', '--cached', '--name-only').trim(), source);
+  assert.equal(f.git('diff', '--name-only').trim(), source);
   const parent = string(starting.head);
   const { args, readLog } = prepareChecks(f);
   const userReady = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
@@ -152,7 +148,7 @@ export async function external(f: Fixture) {
     return log;
   };
   const observed = [
-    { kind: 'old-control', bytes: layers(p2 ? -1 : 0, 'stub', 1), real: workAtLaunch, answer: null },
+    { kind: 'old-control', bytes: layers(-1, 'stub', 1), real: workAtLaunch, answer: null },
     { kind: 'submission', bytes: realD1, real: layers(1, 'external-v1', 0), answer: 1 },
     { kind: 'submission', bytes: realD2, real: layers(2, 'external-v2', 1), answer: 2 },
   ];
@@ -160,12 +156,11 @@ export async function external(f: Fixture) {
     assertFiles(f, label, f.cwd, { [source]: bytes, [outside]: docs, [y]: peer, [localFile]: personal });
   const d: Driver = scripted(f, {
     async *Main() {
-      yield* native(call('task', { goal: p2 ? 'Deliver only team changes while preserving both layers of user edits.'
-        : 'Automatically merge disjoint real user edits, then verify a team-only Git tree.' }, 'launch'));
+      yield* native(call('task', { goal: 'Deliver only team changes while preserving both layers of user edits.' }, 'launch'));
       await finished(d, 'Coordinator');
       const report = yield* snapshot(f, board('external-final-main'));
       assert.equal(object(report.freeze).state, 'verified');
-      if (p2) assert.equal(report.closed, true);
+      assert.equal(report.closed, true);
     },
     async *Coordinator() {
       yield* run(project('prepare'));
@@ -280,25 +275,19 @@ export async function external(f: Fixture) {
       await arrived(d, 'external-review-pass');
       await finished(d, 'V');
       yield* native(wait('external-checker-job-terminal'));
-      const delivery = yield* snapshot(f, finish(p2 ? 'deliver-clean-team-only-tree' : 'verify-clean-team-only-tree'));
-      const verified = p2 ? object(delivery.freeze) : delivery;
+      const delivery = yield* snapshot(f, finish('deliver-clean-team-only-tree'));
+      const verified = object(delivery.freeze);
       assert.equal(verified.state, 'verified', JSON.stringify(delivery));
       assert.equal(object(verified.binding).tree, binding.tree);
-      if (p2) {
-        assertCommitted(f, delivery, user, string(binding.tree), message, { [source]: teamOnly, [outside]: teamOutside, [y]: peerY });
-        assert.equal(f.git('show', `:${source}`), layers(2, 'builtin', 2), 'The real index failed to preserve the staged edit');
-        for (const [layer, args, lines] of [
-          ['staged', ['--cached'], ["-const stagedMarker = 'stage-0';", "+const stagedMarker = 'stage-2';"]],
-          ['unstaged', [], ["-const adapter = 'builtin';", "+const adapter = 'external-v2';"]],
-        ] as const) {
-          assert.equal(f.git('diff', ...args, '--name-only').trim(), source);
-          const delta = f.git('diff', ...args, '--no-ext-diff', '--no-color', '--unified=0', '--', source);
-          assert.deepEqual(delta.split('\n').filter(line => /^[+-]const /.test(line)), [...lines], layer);
-        }
-      } else {
-        assert.equal(verified.delivered, false);
-        assert.equal(verified.commitId, null);
-        unchangedGit(f, 'after-external-freeze', user);
+      assertCommitted(f, delivery, user, string(binding.tree), message, { [source]: teamOnly, [outside]: teamOutside, [y]: peerY });
+      assert.equal(f.git('show', `:${source}`), layers(2, 'builtin', 2), 'The real index failed to preserve the staged edit');
+      for (const [layer, args, lines] of [
+        ['staged', ['--cached'], ["-const stagedMarker = 'stage-0';", "+const stagedMarker = 'stage-2';"]],
+        ['unstaged', [], ["-const adapter = 'builtin';", "+const adapter = 'external-v2';"]],
+      ] as const) {
+        assert.equal(f.git('diff', ...args, '--name-only').trim(), source);
+        const delta = f.git('diff', ...args, '--no-ext-diff', '--no-color', '--unified=0', '--', source);
+        assert.deepEqual(delta.split('\n').filter(line => /^[+-]const /.test(line)), [...lines], layer);
       }
       realPaths('freeze-does-not-rewrite-user-bytes', realD2, teamOutside, peerY);
       const afterFreeze = worktreeTokens(f, 'original-after-freeze-identity-and-write-tokens', watched);
@@ -356,7 +345,6 @@ export async function external(f: Fixture) {
     peerMayLand.resolve();
     d.stop();
   }
-  if (!p2) unchangedGit(f, 'external-compatible-after-launch', originalAfterUser.at(-1)!);
   realPaths('external-compatible-final-original', realD2, teamOutside, peerY);
 }
 

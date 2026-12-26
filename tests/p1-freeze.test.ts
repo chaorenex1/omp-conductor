@@ -3,23 +3,24 @@ import { expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { requestGroupReview, recordGroupRun, settleGroupReview, submitGroup } from '../src/agreements.ts';
-import { directoryIdentity, git, identity, stat } from '../src/baseline-git.ts';
-import { prepareBaseline, type Baseline } from '../src/baseline.ts';
-import { revisionTree, saveRevision } from '../src/branch-state.ts';
-import { recoverGroup } from '../src/checkpoints.ts';
-import { contributionObjects, describeDelta, overlayTree, portableDelta, treeDeltas, type Tree } from '../src/contribution-replay.ts';
-import { beginOperation, endOperation } from '../src/contributions.ts';
-import { buildGitCandidate, gitFreezeBinding, readGitFreezeInput } from '../src/freeze-git.ts';
-import { finishWorkspace, freezeReviewContext, freezeReviewSnapshot, recordFreezeReviewCheck, reviewRepairOwners, settleFreezeReview, teamProof } from '../src/freeze.ts';
-import type { Board, Ticket } from '../src/model.ts';
-import { bindAttempt, createPlanGroup, createPlanTicket, recordPlanArtifact, reservePlan, reviseGoalPlan, startAttempt } from '../src/plan.ts';
-import { publishContribution } from '../src/publication.ts';
-import { preparePublication, savePublicationPlan, type PublicationPlan } from '../src/publication-state.ts';
-import { ntfsProtection } from '../src/worktree-capabilities.ts';
-import { syncGroup } from '../src/sync.ts';
-import { mountWorkspace, type Workspace } from '../src/workspace.ts';
-import { openWorkspaceStore, type WorkspaceIntent, type WorkspaceStore } from '../src/workspace-store.ts';
+import { requestGroupReview, recordGroupRun, settleGroupReview, submitGroup } from '../src/planning/agreements.ts';
+import { directoryIdentity, git, identity, stat } from '../src/baseline/baseline-git.ts';
+import { prepareBaseline, type Baseline } from '../src/baseline/baseline.ts';
+import { revisionTree, saveRevision } from '../src/workspace/branch-state.ts';
+import { recoverGroup } from '../src/workspace/checkpoints.ts';
+import { contributionObjects, describeDelta, overlayTree, portableDelta, treeDeltas, type Tree } from '../src/collaboration/contribution-replay.ts';
+import { beginOperation, endOperation } from '../src/collaboration/contributions.ts';
+import { buildGitCandidate, gitFreezeBinding, readGitFreezeInput } from '../src/delivery/freeze-git.ts';
+import { finishWorkspace, freezeReviewContext, freezeReviewSnapshot, recordFreezeReviewCheck, reviewRepairOwners, settleFreezeReview, teamProof } from '../src/delivery/freeze.ts';
+import type { Board, Ticket } from '../src/planning/model.ts';
+import { bindAttempt, createPlanGroup, createPlanTicket, recordPlanArtifact, reservePlan, reviseGoalPlan, startAttempt } from '../src/planning/plan.ts';
+import { publishContribution } from '../src/publication/publication.ts';
+import { preparePublication, savePublicationPlan, type PublicationPlan } from '../src/publication/publication-state.ts';
+import { ntfsProtection } from '../src/publication/worktree-capabilities.ts';
+import { syncGroup } from '../src/collaboration/sync.ts';
+import { WorkspaceOwner } from '../src/host/dispatch.ts';
+import type { Workspace } from '../src/workspace/workspace.ts';
+import { openWorkspaceStore, type WorkspaceIntent, type WorkspaceStore } from '../src/storage/workspace-store.ts';
 
 const source = 'first=0\nunchanged northern line\nsecond=0\nunchanged southern line\nthird=0\n';
 
@@ -325,7 +326,7 @@ test('candidate uses real Git blob normalization and preserves files outside the
   expect(git(root, ['show', 'HEAD:other.txt']).text()).toBe('outside the project');
 }, { '.gitattributes': '*.txt text eol=crlf\n', 'other.txt': 'outside the project\n' }, 'project/source.txt'));
 
-test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_P1 !== '1')(
+test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_LIVE !== '1')(
   'native freeze verifies a receipted batch on a clean candidate without committing it', async () => {
     const root = mkdtempSync(join(tmpdir(), 'omp-p1-freeze-native-'));
     const configured = process.env.OMP_CONDUCTOR_P0_CHECKS;
@@ -345,11 +346,9 @@ test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_P1 !== '1'
       control.start('Verify the actual Git tree');
       const lease = control.claimCoordinator('fixture');
       control.setBaseline(baseline, lease);
-      const provider = workspace = await mountWorkspace(baseline, lease.runEpoch);
-      const { pid, instance } = await provider.status();
+      const provider = workspace = await new WorkspaceOwner(control, root, lease, 'Coordinator', 'Main').ensureProvider();
       const roles = { writer: 'Fixture writer', verifier: 'Independent verifier' };
       const [ticketId, reviewId] = control.mutate(board => {
-        board.workspace!.provider = { state: 'mounted', pid, instance };
         reviseGoalPlan(board, 0, { text: 'Verify the actual Git tree', conditions: [{ id: 'Result', text: 'Published result verified' }] });
         createPlanGroup(board, 'team', { covers: ['Result'], criteria: ['fixture'] });
         createPlanGroup(board, 'verification', { required: false });
@@ -454,7 +453,7 @@ test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_P1 !== '1'
   }, 25_000,
 );
 
-test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_P1 !== '1')(
+test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_LIVE !== '1')(
   'candidate-only checks preserve user prerequisites and reopen only a proven failing producer', async () => {
     const root = mkdtempSync(join(tmpdir(), 'omp-p1-candidate-only-'));
     const configured = process.env.OMP_CONDUCTOR_P0_CHECKS;
@@ -479,11 +478,9 @@ test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_P1 !== '1'
       const lease = control.claimCoordinator('fixture');
       const actor = { goalId: lease.goalId, runEpoch: lease.runEpoch, actorSid: lease.session };
       control.setBaseline(baseline, lease);
-      const provider = workspace = await mountWorkspace(baseline, lease.runEpoch);
-      const { pid, instance } = await provider.status();
+      const provider = workspace = await new WorkspaceOwner(control, root, lease, 'Coordinator', 'Main').ensureProvider();
       const roles = { writer: 'Fixture writer', verifier: 'Independent verifier' };
       const [producerId, reviewId] = control.mutate(board => {
-        board.workspace!.provider = { state: 'mounted', pid, instance };
         reviseGoalPlan(board, 0, { text: board.goal, conditions: [{ id: 'Result', text: 'The composition compiles' }] });
         createPlanGroup(board, 'team', { covers: ['Result'], criteria: ['Composition compiles'] });
         const producer = createPlanTicket(board, { group: 'team', title: 'Publish result', taskSummary: 'PublishResult', reviewSummary: 'CheckResult',

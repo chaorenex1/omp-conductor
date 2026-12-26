@@ -4,12 +4,11 @@ import { Settings } from '@oh-my-pi/pi-coding-agent/config/settings';
 import { cfgModelRoleStorage } from '@oh-my-pi/pi-coding-agent/config/model-settings';
 import { cfgWorkspaceAdditionalDirectories } from '@oh-my-pi/pi-coding-agent/session/context-settings';
 import {
-  cfgIsolationBackend, cfgTaskBatch, cfgTaskCrossInstance, cfgTaskIsolationApply, cfgTaskIsolationEnabled,
-  cfgTaskIsolationMerge, cfgTaskMaxRecursionDepth, cfgTaskPeerMessaging, cfgTaskSpeculativeLaunch, cfgTaskPendingJobs,
-  cfgTaskSteps, cfgTaskWorkerThreads,
+  cfgTaskBatch, cfgTaskCrossInstance, cfgTaskIsolationEnabled,
+  cfgTaskMaxRecursionDepth, cfgTaskPeerMessaging, cfgTaskSpeculativeLaunch, cfgTaskPendingJobs,
+  cfgTaskSteps,
 } from '@oh-my-pi/pi-coding-agent/task/settings';
-import { nativeBackend } from '../src/isolation.ts';
-import { setExpertJobMode } from '../src/shared-route.ts';
+import { setExpertJobMode } from '../src/host/route.ts';
 
 export async function globalSession(cwd: string, mode?: string) {
   // A persisted Settings reads .omp/config.yml and settings.json at its own cwd
@@ -38,28 +37,18 @@ export async function globalSession(cwd: string, mode?: string) {
   const settings = parent.overlay();
   await settings.reloadForCwd(cwd);
 
-  // The startup choice also determines the Git parent and the task schema.
-  // Never redirect an in-flight team's writes on a later global config reload.
+  // Conductor owns both view modes. Do not let OMP create a second workspace for a child.
   const isolated = cfgTaskIsolationEnabled.get(global);
-  const shared = process.env.OMP_CONDUCTOR_P0 === '1';
-  cfgTaskIsolationEnabled.override(settings, shared ? false : isolated);
+  cfgTaskIsolationEnabled.override(settings, false);
   cfgTaskBatch.override(settings, true);
   cfgTaskSteps.override(settings, false);
-  cfgTaskMaxRecursionDepth.override(settings, !shared && isolated ? 3 : 2);
+  cfgTaskMaxRecursionDepth.override(settings, 2);
   cfgTaskSpeculativeLaunch.override(settings, false);
   cfgTaskCrossInstance.override(settings, false);
   cfgTaskPeerMessaging.override(settings, true);
-  if (shared) {
-    cfgWorkspaceAdditionalDirectories.override(settings, []);
-    setExpertJobMode(cfgTaskPendingJobs.get(global));
-    cfgTaskPendingJobs.override(settings, 'block');
-  } else if (isolated) {
-    cfgTaskIsolationApply.override(settings, false);
-    cfgTaskIsolationMerge.override(settings, 'patch');
-    cfgIsolationBackend.override(settings, nativeBackend);
-    // Bun's preload observer is VM-local; keep concurrent spawns in its VM.
-    cfgTaskWorkerThreads.override(settings, 0);
-  }
+  cfgWorkspaceAdditionalDirectories.override(settings, []);
+  setExpertJobMode(cfgTaskPendingJobs.get(global));
+  cfgTaskPendingJobs.override(settings, 'block');
   if (cfgModelRoleStorage.get(settings) === 'project') cfgModelRoleStorage.override(settings, 'session');
   if (mode === 'rpc' || mode === 'rpc-ui' || (!mode && process.stdin.isTTY)) global.startWatching();
   return { settings, isolated, close() { detach(); global.stopWatching(); } };

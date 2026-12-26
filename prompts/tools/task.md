@@ -1,0 +1,1 @@
+Main: start with `{goal}` or `{resume:true}`. The claimed coordinator can dispatch distinct ready tickets with `{ids:[...]}` or start ranked dispatch with `{auto:true}`; open slots refill from the ready plan. Native tools run only in their approved shared roots.

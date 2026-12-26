@@ -1,4 +1,4 @@
-// Opt-in CLI acceptance. Windows x64, WinFsp Core, and native/workspace/build.cmd required.
+// Set OMP_CONDUCTOR_LIVE=1. Windows x64, WinFsp Core, and native/workspace/build.cmd required.
 // bun tests/p1-live.ts <scenario> [evidence-root] [isolated|local]
 import { strict as assert } from 'node:assert';
 import { existsSync } from 'node:fs';
@@ -14,6 +14,7 @@ import { automaticPublication } from './p1-live-publication.ts';
 import { crossGroupSync } from './p1-live-sync.ts';
 
 if (import.meta.main) {
+  assert.equal(process.env.OMP_CONDUCTOR_LIVE, '1', 'Set OMP_CONDUCTOR_LIVE=1 to run native live scenarios.');
   const scenarios = { publication: automaticPublication, sync: crossGroupSync, pagination, withdrawal: paginationWithdrawal,
     lineage, contention, pty: panelNavigation, external, 'external-controls': externalControls };
   const scenario = process.argv[2] ?? 'publication';
@@ -35,7 +36,7 @@ if (import.meta.main) {
   });
   try {
     await run(fixture).finally(() => fixture.clean());
-    evidence.saveStatus('observed', scenario === 'pagination' ? 'T-A82 P1 candidate verification only: not Git delivery' : undefined);
+    evidence.saveStatus('observed', scenario === 'pagination' ? 'T-A82 candidate review, real Git delivery and replay' : undefined);
     console.log(`P1 ${scenario} observed.`);
   } catch (error) {
     evidence.saveStatus('failed', error instanceof Error ? error.stack : String(error));

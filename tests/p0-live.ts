@@ -1,4 +1,4 @@
-// Opt-in, never part of `bun test tests`. P0 evidence only: no automatic publication or final Git delivery.
+// Set OMP_CONDUCTOR_LIVE=1 to exercise real workspace publication, recovery and Git delivery.
 // bun tests/p0-live.ts [shared|fault|pty|init|workers|lsp|check] [evidence-root] [isolated|local]
 // shared/workers/lsp also support a built Linux FUSE3 or Darwin macFUSE provider; the other scenarios require Windows x64.
 import { strict as assert } from 'node:assert';
@@ -6,36 +6,40 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { both, call, compileEntry, Driver, edit, Evidence, Fixture, json, onlyA, original, outside, read, rootIdentity, rpc, shell,
-  terminal, variant, write, x, y, type Json, type Step, type ToolResult, type Turn } from './p0-driver.ts';
+import { both, call, compileEntry, Driver, edit, Evidence, Fixture, frontendEntry, frontendVariant, json, onlyA, original, outside,
+  read, rootIdentity, rpc, shell, terminal, variant, write, x, y, type Json, type Step, type ToolResult } from './p0-driver.ts';
 import { OfflineLspUnavailable, prepareTypeScriptLsp } from './p0-typescript.ts';
+import { assertFiles, content, finished, native, publication, rejected, result, run, scripted, snapshot, unchangedGit } from './p1-live-driver.ts';
+import type { Script } from './p1-live-driver.ts';
+import { assertCommitted } from './p2-live-git.ts';
+import { openWorkspaceStore } from '../src/storage/workspace-store.ts';
+import { reconcileWorkspace } from '../src/tools/recovery.ts';
 
 const backendName: Partial<Record<NodeJS.Platform, string>> = { win32: 'winfsp', linux: 'fuse3', darwin: 'macfuse' };
 const prompt = 'P0-fixture-command: run the disposable workspace evidence script.';
-const goal = 'P0 workspace evidence: verify shared and independent roots against a real temporary Git project.';
+const goal = 'Verify shared and independent roots against a real temporary Git project.';
 const parallel = 'src/parallel.tmp';
 const backendLiteral = 'contract-p0';
 const frontendLiteral = 'frontend-p0';
 const tsc = fileURLToPath(import.meta.resolve('typescript/bin/tsc')).replaceAll('\\', '/').replaceAll("'", "'\\''");
-const compile = (label: string) => marked(shell(`node probe.cjs compile '${tsc}'`), label);
-const hover = (label: string) => call('lsp', { action: 'hover', file: compileEntry, line: 2, symbol: 'branchLiteral' }, label);
+const compile = (label: string, entry = compileEntry) => marked(shell(`node probe.cjs compile '${tsc}' '${entry}'`), label);
+const hover = (label: string, entry = compileEntry) => call('lsp', { action: 'hover', file: entry, line: 2, symbol: 'branchLiteral' }, label);
 const p0 = (actor: string) => `P0Actor_${actor}`;
 const marked = (step: Step, label: string): Step => ({ ...step, label });
 const board = (label: string) => call('board', {}, label);
 const project = (action: string, rest: Json = {}, label = action) => call('project', { action, ...rest }, label);
-const group = (name: string) => call('group', { action: 'create', name, purpose: 'Disposable P0 verification only' }, `group-${name}`);
-const ticket = (actor: string, group: string, access: 'produce' | 'inspect', resources: string[], submissionCheck?: string) => call('ticket', {
-  action: 'create', spec: { group, access, resources, title: `Fixture ${actor}`, taskSummary: `Fixture${actor}`,
+const group = (name: string, fields: Json = {}) => call('group', { action: 'create', name, purpose: 'Disposable workspace fixture', ...fields }, `group-${name}`);
+const ticket = (actor: string, groupId: string, access: 'produce' | 'inspect', resources: string[], fields: Json = {}) => call('ticket', {
+  action: 'create', spec: { groupId, access, resources, title: `Fixture ${actor}`, taskSummary: `Fixture${actor}`,
     brief: `${p0(actor)}: Follow the scripted fixture only.`, role: 'task', roleSource: 'temporary', roleLabel: 'Fixture expert',
-    criteria: ['Verify only the prescribed fixture operations and paths.'], depends: [],
-    ...(submissionCheck === undefined ? {} : { submissionCheck }) },
+    criteria: ['Verify only the prescribed fixture operations and paths.'], depends: [], ...fields },
 }, `ticket-${actor}`);
-const submit = (actor: string, paths: string[], outcome: 'ready' | 'submit' = 'submit', seal = false) => call('handoff', {
-  outcome, summary: `Verify fixture author ${actor}`, evidence: [`Checked only ${paths.join(', ')}`],
-  paths, opKey: `p0-${actor}-${seal ? 'finish' : 'select'}`,
-}, `${seal ? 'seal' : 'proof'}-${actor}`);
-const blocked = (label: string) => call('handoff', { outcome: 'blocked', summary: 'Fixture retains these changes as unselected draft',
-  evidence: ['Independent observer will compare the on-disk branch and recovered checkpoint.'] }, label);
+const submit = (label: string, outcome: 'ready' | 'submit', paths?: string[]) => call('handoff', {
+  outcome, summary: `Fixture ${label}`, evidence: ['Independent observer compares the mounted and original files.'],
+  paths, opKey: label,
+}, label);
+const blocked = (label: string) => call('handoff', { outcome: 'blocked', summary: `Fixture ${label}`,
+  evidence: ['Independent observer will compare the on-disk branch and recovered checkpoint.'], opKey: label }, label);
 
 function object(input: unknown): Json {
   assert(input && typeof input === 'object' && !Array.isArray(input), `Expected object: ${JSON.stringify(input)}`);
@@ -57,7 +61,6 @@ function output(result: ToolResult) {
   assert.notEqual(result.error, true, `${result.label ?? result.id}: ${result.text}`);
   return result.text;
 }
-function result(driver: Driver, label: string) { return json(output(driver.need(label))); }
 function ids(driver: Driver, ...actors: string[]) { return actors.map(actor => string(result(driver, `ticket-${actor}`).id)); }
 function dispatch(driver: Driver, ...actors: string[]) { return call('task', { ids: ids(driver, ...actors) }, `dispatch-${actors[0]}`); }
 function branch(state: Json, groupId: string) {
@@ -79,25 +82,11 @@ function matches(driver: Driver, label: string, ...values: string[]) {
   const found = output(driver.need(label));
   for (const value of values) assert(found.includes(value), `${label} did not read ${JSON.stringify(value)}: ${found}`);
 }
-function denied(driver: Driver, label: string, reason: RegExp) {
-  const found = driver.need(label);
-  assert.equal(found.error, true, `${label} did not return an actual tool error: ${found.text}`);
-  assert.match(found.text, reason, label);
-}
 const waitResult = (driver: Driver, label: string) => driver.until(label, () => driver.get(label));
-// Worker writers arrive together but select in order against a shared branch
-// revision. Their aggregate barrier must cover the queue, not one writer.
 const waitCompleted = (driver: Driver, ...actors: string[]) => driver.until(`completion of ${actors.join(',')}`,
-  () => actors.every(actor => driver.completed.has(actor)) ? true : undefined, driver.fixture.workerThreads ? 52000 : 13000);
+  () => actors.every(actor => driver.completed.has(actor)) ? true : undefined, 60_000);
 const waitEntered = (driver: Driver, ...actors: string[]) => driver.until(`live participants ${actors.join(',')}`,
   () => actors.every(actor => driver.entered.has(actor)) ? true : undefined);
-
-function proof(driver: Driver, actor: string) {
-  const payload = result(driver, `proof-${actor}`);
-  const selection = object(payload.selection ?? payload);
-  const candidate = string(selection.cwd ?? payload.candidateCwd);
-  return { payload, selection, candidate, thread: number(payload.threadId) };
-}
 
 function provider(driver: Driver, label: string) {
   const status = result(driver, label);
@@ -136,261 +125,214 @@ $target.Kill(); if (!$target.WaitForExit(5000)) { throw 'Provider did not exit' 
 async function shared(fixture: Fixture, mode: 'shared' | 'fault' | 'workers' | 'lsp') {
   const e = fixture.evidence;
   const initial = fixture.gitState('before-entry');
-  e.observe('real-before', fixture.cwd);
-  fixture.usage('before-mount', { real: fixture.cwd });
   const fault = mode === 'fault', lsp = mode === 'lsp';
-  const extras = mode === 'workers' ? Array.from({ length: 13 }, (_, i) => `Worker${i + 1}`) : [];
-  const actors = ['A', 'B', 'C', ...extras];
+  const workers = mode === 'workers' ? Array.from({ length: 13 }, (_, i) => `Worker${i + 1}`) : [];
+  const actors = ['A', 'B', 'C', ...workers];
+  const frontendX = 'request=old\nresponse=frontend-p0\n';
+  const variantBytes = (literal: string) => `export const branchValue = "${literal}";\n`;
+  const publishedPaths = { [x]: onlyA, [y]: 'other\n', [variant]: variantBytes(backendLiteral),
+    [frontendVariant]: variantBytes(fault ? 'baseline-p0' : frontendLiteral), [outside]: 'outside-unchanged\n', [parallel]: null };
   let liveRoots: { A: string; B: string; C: string } | undefined;
-  let oldGeneration = 0;
-  let proofThread: number | undefined;
-  let selectedAttempts: string[] = [];
-  const held = new Map<string, number>();
+  const compared = Promise.withResolvers<void>();
+  const published = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   const releaseFault = Promise.withResolvers<void>();
+  const held = new Map<string, number>();
   let shellAtFault: number | undefined;
-  const prep = [project('analyze'), project('prepare'), group('backend'), group('frontend'),
-    ticket('A', 'backend', 'produce', [x, variant, parallel]), ticket('B', 'backend', 'produce', [x, y]), ticket('C', 'frontend', 'produce', [x, variant, parallel]),
-    ...extras.map(actor => ticket(actor, 'frontend', 'produce', [`src/${actor}.txt`])),
-    ticket('Restore', 'backend', lsp ? 'produce' : 'inspect', lsp ? [variant] : []),
-    ...(lsp ? [ticket('RestoreFront', 'frontend', 'produce', [variant])] : []), board('inventory-before-dispatch')];
-
-  const next = async ({ actor, index, previous }: Turn): Promise<Step | undefined> => {
-    if (actor === 'Main') {
-      if (!index) return call('task', { goal }, 'launch');
-      if (index === 1) {
-        output(d.need('launch'));
-        await waitCompleted(d, 'Coordinator');
-        return board('main-final');
-      }
-      output(d.need('main-final'));
-      return;
+  const firstKey = 'A-publish-own-draft';
+  const recoverReceipt = (attemptId: string, label: string) => call('board', { action: 'receipt', attemptId, key: firstKey }, label);
+  const verifyReceipt = (data: Json, first: Json) => {
+    const receipt = object(data.receipt);
+    assert.equal(receipt.state, 'succeeded');
+    const recorded = object(receipt.result);
+    for (const key of ['batchId', 'publishedRev', 'paths', 'attemptIds', 'selectedIds'] as const) {
+      assert.deepEqual(recorded[key], first[key]);
     }
-    if (actor === 'Coordinator') {
-      if (index > 0 && index <= prep.length) output(previous!);
-      if (index < prep.length) return prep[index];
-      if (index === prep.length) {
-        const before = state(d, 'inventory-before-dispatch');
-        const a = branch(before, 'backend'), b = branch(before, 'frontend');
-        assert.equal(string(a.head), string(b.head));
-        assert(!a.cwd && !b.cwd, 'Creating a logical group eagerly mounted a production root');
-        return dispatch(d, ...actors);
-      }
-      if (index === prep.length + 1) {
-        output(d.need('dispatch-A'));
-        return project('status', {}, 'provider-live');
-      }
-      if (index === prep.length + 2 && fault) {
-        await d.until('confirmed selection before the fault status query', () => liveRoots);
-        return project('status', {}, 'provider-at-fault');
-      }
-      const terminalIndex = prep.length + (fault ? 3 : 2);
-      if (index === terminalIndex) {
-        provider(d, 'provider-live');
-        await waitCompleted(d, ...actors);
-        return call('wait', {}, 'expert-jobs-terminal');
-      }
-      if (index === terminalIndex + 1) return board('coordinator-final');
-      state(d, 'coordinator-final');
-      return;
-    }
-    if (actor === 'A') {
-      switch (index) {
-        case 0: await waitEntered(d, ...actors); return board('A-board');
-        case 1: return marked(shell('node probe.cjs'), 'A-root');
-        case 2: return marked(shell(`node probe.cjs hold ${d.server.url}hold A`), 'parallel-A');
-        case 3: output(d.need('parallel-A')); return marked(read(x), 'A-initial');
-        case 4: matches(d, 'A-initial', 'request=old', 'response=old'); return marked(edit(x, 'request=old', 'request=contract-p0'), 'A-edit');
-        case 5: output(d.need('A-edit')); return marked(read(variant), 'A-read-variant');
-        case 6:
-          matches(d, 'A-read-variant', '"baseline-p0"');
-          return marked(edit(variant, '"baseline-p0"', `"${backendLiteral}"`), 'A-edit-variant');
-        case 7: output(d.need('A-edit-variant')); return marked(read(x), 'A-after');
-        case 8:
-          matches(d, 'A-after', 'request=contract-p0', 'response=old');
-          await waitResult(d, 'B-after');
-          await waitResult(d, 'C-after');
-          return marked(write(outside, 'authorization failure must prevent this'), 'outside-rejected');
-        case 9:
-          denied(d, 'outside-rejected', /outside|scope|resource|authoriz|范围|授权/i);
-          return submit('A', [x, variant], 'ready');
-        case 10: {
-          const observed = proof(d, 'A');
-          assert.equal(observed.payload.disposition, 'preview');
-          proofThread = observed.thread;
-          const current = state(d, 'A-board');
-          const backend = branch(current, 'backend');
-          const rootA = rootFrom(d.need('A-root'));
-          const rootB = rootFrom(d.need('B-root'));
-          const A = string(rootA.cwd);
-          const B = string(rootB.cwd);
-          const C = string(rootFrom(d.need('C-root')).cwd);
-          assert.equal(A, B);
-          assert.equal(string(rootA.dev), string(rootB.dev));
-          assert.equal(string(rootA.ino), string(rootB.ino));
-          assert.notEqual(A, C);
-          assert.notEqual(A, fixture.cwd);
-          assert.notEqual(C, fixture.cwd);
-          assert.equal(A, backend.cwd);
-          assert.equal(branch(current, 'frontend').cwd, undefined, 'another branch root must be redacted from an expert');
-          assert.equal(C, object(object(provider(d, 'provider-live').views).frontend).cwd);
-          assert.deepEqual(rootIdentity(A), rootIdentity(B));
-          assert.notEqual(observed.candidate, A);
-          assert.notEqual(observed.candidate, C);
-          assert.notEqual(observed.candidate, fixture.cwd);
-          oldGeneration = number(backend.mountGeneration);
-          assert(oldGeneration > 0);
-          assert.equal(e.observe('live-A-and-B', A)[x]?.bytes, both);
-          assert.equal(e.observe('live-A-and-B-after-peer-write', B)[y]?.bytes, 'other B\n');
-          assert.equal(e.observe('live-C-independent', C)[x]?.bytes, 'request=old\nresponse=frontend-p0\n');
-          const candidateFiles = e.observe('immutable-A-selection', observed.candidate, [x, y, variant]);
-          assert.equal(candidateFiles[x]?.bytes, onlyA);
-          assert.equal(candidateFiles[y]?.bytes, 'other\n');
-          assert.equal(candidateFiles[variant]?.bytes, `export const branchValue = "${backendLiteral}";\n`);
-          assert.equal(e.observe('real-during-proof', fixture.cwd)[x]?.bytes, original);
-          assert.deepEqual(fixture.gitState('during-proof'), initial);
-          const selected = rows(observed.selection.selected);
-          const remaining = rows(observed.selection.remaining);
-          selectedAttempts = [...new Set(selected.map(fragment => string(fragment.attemptId)))];
-          const remainingAttempts = [...new Set(remaining.map(fragment => string(fragment.attemptId)))];
-          assert.equal(selectedAttempts.length, 1, 'A selected another author or no changes');
-          assert.equal(remainingAttempts.length, 1, 'B draft ownership was not retained');
-          assert.notEqual(selectedAttempts[0], remainingAttempts[0]);
-          assert.equal(observed.payload.attemptId, selectedAttempts[0], 'handoff attempt must be original fragment author');
-          const participants = rows(backend.active);
-          assert(participants.some(person => person.attemptId === selectedAttempts[0]));
-          assert(participants.some(person => person.attemptId === remainingAttempts[0]));
-          assert.equal(new Set(selected.map(fragment => string(fragment.member))).size, 1);
-          assert.notEqual(selected[0]!.member, remaining[0]!.member);
-          assert(string(observed.selection.checkpointId));
-          e.snapshot('board', { label: 'A-author-selection', result: observed.payload });
-          fixture.usage('live-mounts-and-candidate', { A, B, C, candidate: observed.candidate }, provider(d, 'provider-live'));
-          liveRoots = { A, B, C };
-          e.note('live-proof-compared', { roots: liveRoots, oldGeneration, thread: observed.thread });
-          d.signal();
-          if (fault) {
-            const pid = await d.until('active shell operation at the provider fault', () => shellAtFault);
-            await waitResult(d, 'provider-at-fault');
-            const mounted = provider(d, 'provider-at-fault');
-            const view = object(object(mounted.views).backend);
-            assert.equal(view.cwd, B);
-            assert.equal(view.generation, observed.selection.generation);
-            assert(number(view.seq) >= number(observed.selection.durableSeq), 'fault preceded the durable checkpoint');
-            e.note('provider-fault-cut', { checkpoint: observed.selection.checkpointId, durableSeq: observed.selection.durableSeq,
-              shellPid: pid, view });
-            cutProvider(fixture, mounted);
-            releaseFault.resolve();
-            return;
-          }
-          return board('A-after-preview');
-        }
-        case 11: {
-          const active = rows(branch(state(d, 'A-after-preview'), 'backend').active);
-          assert(active.some(member => member.attemptId === selectedAttempts[0] && member.state === 'active'),
-            'A must retain production authority after preview');
-          return submit('A', [x, variant], 'submit', true);
-        }
-        case 12:
-          assert.equal(result(d, 'seal-A').state, 'succeeded');
-          return;
-        default: throw Error(`Unplanned A request ${index}`);
-      }
-    }
-    if (actor === 'B') {
-      switch (index) {
-        case 0: return marked(shell('node probe.cjs'), 'B-root');
-        case 1: await waitResult(d, 'A-after'); return marked(read(x), 'B-sees-A');
-        case 2: matches(d, 'B-sees-A', 'request=contract-p0', 'response=old'); return call('grep', { pattern: `request=${backendLiteral}`, path: 'src' }, 'B-grep');
-        case 3: matches(d, 'B-grep', 'x.txt', 'request=contract-p0'); return compile('B-compile');
-        case 4: matches(d, 'B-compile', `P0_COMPILED ${backendLiteral}`); return marked(edit(x, 'response=old', 'response=implementation-p0'), 'B-edit');
-        case 5: output(d.need('B-edit')); return marked(read(y), 'B-read-y');
-        case 6:
-          assert.equal(output(d.need('B-read-y')).trim(), 'other');
-          return marked(write(y, 'other B\n'), 'B-write-y');
-        case 7:
-          output(d.need('B-write-y'));
-          return fault ? marked(read(y), 'B-reread-y') : marked(read(x), 'B-after');
-        case 8:
-          if (lsp) return hover('B-hover');
-          if (fault) {
-            assert.equal(output(d.need('B-reread-y')).trim(), 'other B');
-            return marked(read(x), 'B-after');
-          }
-          await d.until('selection and independent readback', () => liveRoots);
-          return blocked('B-ends-with-draft');
-        case 9:
-          if (lsp) {
-            matches(d, 'B-hover', `branchLiteral: "${backendLiteral}"`);
-            await d.until('selection and independent readback', () => liveRoots);
-            return blocked('B-ends-with-draft');
-          }
-          if (!fault) { output(d.need('B-ends-with-draft')); return; }
-          await d.until('selection and independent readback', () => liveRoots);
-          return marked(shell(`node probe.cjs hold ${d.server.url}hold?scenario=fault`), 'fault-shell');
-        case 10:
-          if (lsp) { output(d.need('B-ends-with-draft')); return; }
-          denied(d, 'fault-shell', /provider|mount|root|view|checkpoint|disconnect|health|unknown|挂载|工作区/i);
-          return marked(read(x), 'fault-read');
-        case 11:
-          denied(d, 'fault-read', /provider|mount|root|view|checkpoint|disconnect|health|handle|挂载|工作区/i);
-          return marked(write(x, 'write after dead provider must not execute'), 'fault-write');
-        default:
-          assert(fault);
-          denied(d, 'fault-write', /provider|mount|root|view|attempt|authoriz|health|封|授权|挂载/i);
-          assert.equal(e.observe('real-after-provider-death', fixture.cwd)[x]?.bytes, original);
-          return;
-      }
-    }
-    if (actor === 'C') {
-      switch (index) {
-        case 0: return marked(shell('node probe.cjs'), 'C-root');
-        case 1: return marked(shell(`node probe.cjs hold ${d.server.url}hold C`), 'parallel-C');
-        case 2: output(d.need('parallel-C')); await waitResult(d, 'A-after'); return marked(read(x), 'C-still-original');
-        case 3: matches(d, 'C-still-original', 'request=old', 'response=old'); return marked(edit(x, 'response=old', 'response=frontend-p0'), 'C-edit');
-        case 4: output(d.need('C-edit')); return marked(read(variant), 'C-read-variant');
-        case 5:
-          matches(d, 'C-read-variant', '"baseline-p0"');
-          return marked(edit(variant, '"baseline-p0"', `"${frontendLiteral}"`), 'C-edit-variant');
-        case 6: output(d.need('C-edit-variant')); return marked(read(x), 'C-after');
-        case 7:
-          if (lsp) return marked(read(variant), 'C-reread-variant');
-          await d.until('separate branch compared', () => liveRoots);
-          return fault ? undefined : submit('C', [x, variant]);
-        case 8:
-          if (!lsp) { proof(d, 'C'); return; }
-          matches(d, 'C-reread-variant', `"${frontendLiteral}"`);
-          return compile('C-compile');
-        case 9:
-          matches(d, 'C-compile', `P0_COMPILED ${frontendLiteral}`);
-          return hover('C-hover');
-        case 10:
-          matches(d, 'C-hover', `branchLiteral: "${frontendLiteral}"`);
-          await d.until('separate branch compared', () => liveRoots);
-          return submit('C', [x, variant]);
-        default: proof(d, 'C'); return;
-      }
-    }
-    assert(extras.includes(actor), `Unplanned actor ${actor}`);
-    if (index === 0) {
-      await waitEntered(d, ...actors);
-      return marked(read(x), `${actor}-read`);
-    }
-    if (index === 1) {
-      const before = extras[extras.indexOf(actor) - 1] ?? 'C';
-      await waitCompleted(d, before);
-      return marked(write(`src/${actor}.txt`, `${actor} is in a Worker placement run\n`), `${actor}-write`);
-    }
-    if (index === 2) return submit(actor, [`src/${actor}.txt`]);
-    const checked = proof(d, actor);
-    e.snapshot('board', { label: `thread-${actor}`, threadId: checked.thread, result: checked.payload });
-    return;
   };
-
-  const d = new Driver(fixture, next);
+  const restoreActors = lsp ? ['Restore', 'RestoreFront'] : ['Restore'];
+  const groupDetail = (groupId: string, label: string) => call('board', { groupId, detailPath: ['groups', 0] }, label);
+  const prep = [project('analyze'), project('prepare'), group('backend'), group('frontend'),
+    ticket('A', 'backend', 'produce', [x, variant, parallel]), ticket('B', 'backend', 'produce', [x, y]),
+    ticket('C', 'frontend', 'produce', [x, frontendVariant, parallel]),
+    ...workers.map(actor => ticket(actor, 'frontend', 'produce', [`src/${actor}.txt`]))];
+  fixture.usage('before-mount', { real: fixture.cwd });
+  const d: Driver = scripted(fixture, {
+    async *Main() {
+      yield* native(call('task', { goal }, 'launch'));
+      await finished(d, 'Coordinator');
+      if (!fault) {
+        yield* native(call('wait', {}, 'coordinator-drained'));
+        for (const id of ['backend', 'frontend']) yield* snapshot(fixture, groupDetail(id, `settled-${id}`));
+      }
+      const final = yield* snapshot(fixture, board('main-final'));
+      assert.equal(final.closed, false, 'The remaining backend draft must not be delivered automatically');
+      if (fault) {
+        const first = result(d, firstKey);
+        verifyReceipt(yield* snapshot(fixture, recoverReceipt(string(first.attemptId), 'durable-receipt-after-provider-death')), first);
+      }
+    },
+    async *Coordinator() {
+      for (const step of prep) yield* run(step);
+      const before = yield* snapshot(fixture, board('inventory-before-dispatch'));
+      const a = branch(before, 'backend'), b = branch(before, 'frontend');
+      assert.equal(a.head, b.head);
+      assert(!a.cwd && !b.cwd, 'Creating a logical group eagerly mounted a root');
+      yield* native(dispatch(d, ...actors));
+      yield* snapshot(fixture, project('status', {}, 'provider-live'));
+      provider(d, 'provider-live');
+      if (fault) {
+        await d.until('active shell at the provider fault', () => shellAtFault);
+        yield* snapshot(fixture, project('status', {}, 'provider-at-fault'));
+      }
+      await waitCompleted(d, ...actors);
+      // A model completing its script does not close its native job. Each wait
+      // may acknowledge just one of the members, including LSP owners.
+      for (let i = 0; i < actors.length; i++) {
+        const settled = yield call('wait', {}, `expert-jobs-terminal-${i}`);
+        if (fault || !output(settled).includes('## Still Running')) break;
+      }
+      yield* snapshot(fixture, board('coordinator-final'));
+    },
+    async *A() {
+      await waitEntered(d, ...actors);
+      const assigned = yield* snapshot(fixture, board('A-board'));
+      yield* native(marked(shell('node probe.cjs'), 'A-root'));
+      yield* native(marked(shell(`node probe.cjs hold ${d.server.url}hold A`), 'parallel-A'));
+      assert.match(yield* native(marked(read(x), 'A-initial')), /request=old\nresponse=old/);
+      yield* native(marked(edit(x, 'request=old', 'request=contract-p0'), 'A-edit'));
+      yield* native(marked(read(variant), 'A-read-variant'));
+      yield* native(marked(edit(variant, '"baseline-p0"', `"${backendLiteral}"`), 'A-edit-variant'));
+      yield* native(marked(read(x), 'A-after'));
+      await waitResult(d, lsp ? 'B-hover' : 'B-after');
+      await waitResult(d, 'C-after');
+      await waitResult(d, 'provider-live');
+      rejected(yield marked(write(outside, 'authorization failure must prevent this'), 'outside-rejected'),
+        /outside|scope|resource|authoriz|范围|授权/i);
+      const backend = branch(assigned, 'backend');
+      const a = rootFrom(d.need('A-root')), b = rootFrom(d.need('B-root')), c = rootFrom(d.need('C-root'));
+      liveRoots = { A: string(a.cwd), B: string(b.cwd), C: string(c.cwd) };
+      const { A, B, C } = liveRoots;
+      assert.equal(A, B);
+      assert.equal(a.dev, b.dev);
+      assert.equal(a.ino, b.ino);
+      assert.equal(new Set([A, C, fixture.cwd]).size, 3);
+      assert.equal(A, backend.cwd);
+      assert.deepEqual(rows(assigned.groups).map(group => group.groupId), ['backend']);
+      const peer = yield* snapshot(fixture, call('board', { groupId: 'frontend' }, 'A-peer-board'));
+      assert.equal(branch(peer, 'frontend').cwd, undefined, 'The expert saw a peer branch root');
+      assert.equal(C, object(object(provider(d, 'provider-live').views).frontend).cwd);
+      assert.deepEqual(rootIdentity(A), rootIdentity(B));
+      assertFiles(fixture, 'coauthors-see-drafts-in-one-mount', A, { [x]: both, [y]: 'other B\n', [variant]: variantBytes(backendLiteral) });
+      assertFiles(fixture, 'independent-branch-before-publication', C,
+        { [x]: frontendX, [variant]: variantBytes('baseline-p0'), [frontendVariant]: variantBytes(frontendLiteral) });
+      assertFiles(fixture, 'drafts-do-not-land', fixture.cwd,
+        { [x]: original, [y]: 'other\n', [variant]: variantBytes('baseline-p0'), [frontendVariant]: variantBytes('baseline-p0') });
+      assert.deepEqual(fixture.gitState('before-A-publication'), initial);
+      compared.resolve();
+      // Remove the isolation probe from C before landing A; the remaining front-end draft is disjoint.
+      await waitResult(d, 'C-revert-isolation-probe');
+      const batch = publication(yield* snapshot(fixture, submit(firstKey, 'ready', [x, variant])), [x, variant]);
+      const active = rows(backend.active);
+      const attemptA = object(active.find(row => row.id === ids(d, 'A')[0]));
+      const attemptB = object(active.find(row => row.id === ids(d, 'B')[0]));
+      assert.notEqual(attemptA.attemptId, attemptB.attemptId);
+      assert.deepEqual(batch.attemptIds, [attemptA.attemptId]);
+      assert(Array.isArray(batch.selectedIds) && batch.selectedIds.length > 0);
+      assertFiles(fixture, 'only-A-lands-on-real-disk', fixture.cwd,
+        { [x]: onlyA, [y]: 'other\n', [variant]: variantBytes(backendLiteral), [frontendVariant]: variantBytes('baseline-p0') });
+      assertFiles(fixture, 'B-draft-retained-after-A-publication', B, { [x]: both, [y]: 'other B\n' });
+      unchangedGit(fixture, 'A-publication-is-not-a-Git-commit', initial);
+      const activeAfter = yield* snapshot(fixture, board('A-after-publication'));
+      assert(rows(branch(activeAfter, 'backend').active).some(member => member.attemptId === attemptA.attemptId && member.state === 'active'),
+        'A must retain production authority after ready');
+      const changes = yield* snapshot(fixture, call('board', { view: 'changes', groupId: 'backend', cursor: 0 }, 'A-publication-ledger'));
+      const event = object(rows(changes.items).find(item => item.kind === 'published' && item.batchId === batch.batchId));
+      const authors = rows(event.contributors);
+      assert(authors.length > 0 && authors.every(author => author.attemptId === attemptA.attemptId));
+      fixture.usage('after-authorized-worktree-publication', { A, B, C, real: fixture.cwd }, provider(d, 'provider-live'));
+      if (fault) {
+        published.resolve();
+        const pid = await d.until('active shell at the provider fault', () => shellAtFault);
+        await waitResult(d, 'provider-at-fault');
+        const mounted = provider(d, 'provider-at-fault');
+        const view = object(object(mounted.views).backend);
+        assert.equal(view.cwd, B);
+        assert.equal(view.generation, branch(activeAfter, 'backend').mountGeneration);
+        e.note('provider-fault-cut', { batchId: batch.batchId, publishedRev: batch.publishedRev,
+          checkpoint: string(branch(activeAfter, 'backend').checkpointId), shellPid: pid, view });
+        cutProvider(fixture, mounted);
+        releaseFault.resolve();
+        return;
+      }
+      const sealed = yield* run(submit('A-seal', 'submit'));
+      assert.equal(sealed.state, 'succeeded');
+      assert.equal(sealed.disposition, 'no_change');
+      assert.equal(sealed.sealed, true);
+      published.resolve();
+    },
+    async *B() {
+      yield* native(marked(shell('node probe.cjs'), 'B-root'));
+      await waitResult(d, 'A-after');
+      const bytes = yield* native(marked(read(x), 'B-sees-A'));
+      assert.match(bytes, /request=contract-p0\nresponse=old/);
+      assert.match(yield* native(call('grep', { pattern: `request=${backendLiteral}`, path: 'src' }, 'B-grep')), /x\.txt.*request=contract-p0/s);
+      assert.match(yield* native(compile('B-compile')), new RegExp(`P0_COMPILED ${backendLiteral}`));
+      yield* native(marked(edit(x, 'response=old', 'response=implementation-p0'), 'B-edit'));
+      assert.equal(content(yield marked(read(y), 'B-read-y')).trim(), 'other');
+      yield* native(marked(write(y, 'other B\n'), 'B-write-y'));
+      assert.match(yield* native(marked(read(x), 'B-after')), /request=contract-p0\nresponse=implementation-p0/);
+      if (lsp) assert.match(yield* native(hover('B-hover')), /branchLiteral: "contract-p0"/);
+      await published.promise;
+      if (!fault) {
+        assert.equal((yield* run(blocked('B-ends-with-draft'))).state, 'succeeded');
+        return;
+      }
+      assert.equal(content(yield marked(read(y), 'B-reread-y')).trim(), 'other B');
+      rejected(yield marked(shell(`node probe.cjs hold ${d.server.url}hold?scenario=fault`), 'fault-shell'),
+        /provider|mount|root|view|checkpoint|disconnect|health|unknown|挂载|工作区/i);
+      rejected(yield marked(read(x), 'fault-read'), /provider|mount|root|view|checkpoint|disconnect|health|handle|挂载|工作区/i);
+      rejected(yield marked(write(x, 'write after dead provider must not execute'), 'fault-write'),
+        /provider|mount|root|view|attempt|authoriz|health|封|授权|挂载/i);
+      assertFiles(fixture, 'published-A-survives-provider-death', fixture.cwd, publishedPaths);
+    },
+    async *C() {
+      // An opaque shell write window invalidates overlapping reader observations.
+      await Promise.all(workers.map(actor => waitResult(d, `${actor}-read`)));
+      yield* native(marked(shell('node probe.cjs'), 'C-root'));
+      yield* native(marked(shell(`node probe.cjs hold ${d.server.url}hold C`), 'parallel-C'));
+      await waitResult(d, 'A-after');
+      assert.match(yield* native(marked(read(x), 'C-still-original')), /request=old\nresponse=old/);
+      yield* native(marked(edit(x, 'response=old', 'response=frontend-p0'), 'C-edit'));
+      yield* native(marked(read(frontendVariant), 'C-read-variant'));
+      yield* native(marked(edit(frontendVariant, '"baseline-p0"', `"${frontendLiteral}"`), 'C-edit-variant'));
+      assert.match(yield* native(marked(read(x), 'C-after')), /request=old\nresponse=frontend-p0/);
+      if (lsp) {
+        assert.equal(content(yield marked(read(frontendVariant), 'C-confirm-variant')).trim(), variantBytes(frontendLiteral).trim());
+        assert.match(yield* native(compile('C-compile', frontendEntry)), /P0_COMPILED frontend-p0/);
+        assert.match(yield* native(hover('C-hover', frontendEntry)), /branchLiteral: "frontend-p0"/);
+      }
+      await compared.promise;
+      yield* native(marked(edit(x, 'response=frontend-p0', 'response=old'), 'C-revert-isolation-probe'));
+      await published.promise;
+      if (!fault) {
+        await finished(d, 'A');
+        publication(yield* snapshot(fixture, submit('C-publish', 'submit')), [frontendVariant], true);
+      }
+    },
+    ...Object.fromEntries(workers.map((actor, i) => [actor, async function* (): Script {
+      await waitEntered(d, ...actors);
+      yield* native(marked(read(x), `${actor}-read`));
+      await waitCompleted(d, workers[i - 1] ?? 'C');
+      const resource = `src/${actor}.txt`;
+      yield* native(marked(write(resource, `${actor} is in a Worker placement run\n`), `${actor}-write`));
+      publication(yield* snapshot(fixture, submit(`${actor}-publish`, 'ready', [resource])), [resource]);
+      assert.equal((yield* snapshot(fixture, blocked(`${actor}-thread`))).state, 'succeeded');
+    }] as const)),
+  });
   d.hold = async (pid, request) => {
     const query = new URL(request.url).searchParams;
     if (query.get('scenario') === 'fault') {
-      assert(fault && shellAtFault === undefined && liveRoots, 'unexpected shell fault barrier');
+      assert(fault && shellAtFault === undefined && liveRoots);
       shellAtFault = pid;
       e.note('fault-external-shell-entered', { pid, root: liveRoots.B });
       d.signal();
@@ -398,142 +340,117 @@ async function shared(fixture: Fixture, mode: 'shared' | 'fault' | 'workers' | '
       return new Response('');
     }
     const actor = query.get('actor');
-    assert((actor === 'A' || actor === 'C') && !held.has(actor), 'unexpected external writer at concurrency barrier');
+    assert((actor === 'A' || actor === 'C') && !held.has(actor), 'Unexpected external writer at concurrency barrier');
     held.set(actor, pid);
     e.note('external-writer-entered', { actor, pid, path: parallel });
     if (held.size === 2) {
-      const a = string(rootFrom(d.need('A-root')).cwd);
-      const c = string(rootFrom(d.need('C-root')).cwd);
-      assert.equal(e.observe('parallel-A-before-release', a, [parallel])[parallel]?.bytes, 'A\n');
-      assert.equal(e.observe('parallel-C-before-release', c, [parallel])[parallel]?.bytes, 'C\n');
-      assert.equal(e.observe('parallel-real-before-release', fixture.cwd, [parallel])[parallel], null);
+      const a = string(rootFrom(d.need('A-root')).cwd), c = string(rootFrom(d.need('C-root')).cwd);
+      assertFiles(fixture, 'concurrent-shell-A', a, { [parallel]: 'A\n' });
+      assertFiles(fixture, 'concurrent-shell-C', c, { [parallel]: 'C\n' });
+      assertFiles(fixture, 'concurrent-shells-do-not-write-real-disk', fixture.cwd, { [parallel]: null });
       assert.notEqual(a, c);
       assert.notEqual(held.get('A'), held.get('C'));
-      e.note('external-concurrent-writers-released', { actors: Object.fromEntries(held), path: parallel });
       release.resolve();
     }
     await release.promise;
     return new Response('');
   };
   try { await rpc(d, prompt); }
-  finally { release.resolve(); releaseFault.resolve(); d.stop(); }
-  assert.equal(held.size, 2, 'concurrent external writers never reached the barrier');
-  assert(liveRoots, 'A/B/C live mount and isolated selection were never reached');
-  assert(proofThread !== undefined);
-  matches(d, 'B-after', 'request=contract-p0', 'response=implementation-p0');
-  matches(d, 'C-after', 'request=old', 'response=frontend-p0');
-  if (mode === 'workers') {
-    const threads = [proofThread, proof(d, 'C').thread, ...extras.map(actor => proof(d, actor).thread)];
-    assert(threads.includes(0) && threads.some(thread => thread > 0), `Actual main and Worker placement required, got ${threads.join(', ')}`);
-    e.note('worker-placement-verified', { threads });
-  } else assert.equal(proofThread, 0, 'baseline scenario must use actual main thread');
-  assert.deepEqual(fixture.gitState('after-first-launch'), initial);
-  assert.equal(e.observe('real-after-first-launch', fixture.cwd)[x]?.bytes, original);
-  assert.equal(e.observe('real-outside-never-written', fixture.cwd)[outside]?.bytes, 'outside-unchanged\n');
-  fixture.usage('after-first-launch', { real: fixture.cwd });
-  if (!fault) {
-    assert(!existsSync(liveRoots.A) && !existsSync(liveRoots.C), 'the completed launcher left the original mount accessible');
-    e.note('old-mount-detached', { backendPath: liveRoots.A, frontendPath: liveRoots.C });
-  }
-
+  finally { compared.resolve(); published.resolve(); release.resolve(); releaseFault.resolve(); d.stop(); }
+  assert.equal(held.size, 2);
+  assert(liveRoots, 'Live same-group and isolated mounts were never compared');
   const oldRoots = liveRoots;
-  const restoreActors = lsp ? ['Restore', 'RestoreFront'] : ['Restore'];
-  const restoreIds = ids(d, ...restoreActors);
-  // New launcher process and new sessions; no touching stored state, receipts,
-  // old mount directories or checkpoint files to manufacture a recovery.
-  const resume: Driver = new Driver(fixture, async ({ actor, index }): Promise<Step | undefined> => {
-    if (actor === 'Main') {
-      if (index === 0) return call('task', { resume: true }, 'resume');
+  const first = result(d, firstKey);
+  const attemptId = string(first.attemptId);
+  const workersOnDisk = Object.fromEntries(workers.map(actor => [`src/${actor}.txt`, `${actor} is in a Worker placement run\n`]));
+  assertFiles(fixture, 'real-publications-after-first-launch', fixture.cwd, { ...publishedPaths, ...workersOnDisk });
+  const afterPublication = unchangedGit(fixture, 'only-worktree-changed-after-first-launch',
+    { ...initial, untracked: [...(initial.untracked ?? []), ...Object.keys(workersOnDisk)].sort() });
+  if (!fault) {
+    assert(!existsSync(oldRoots.A) && !existsSync(oldRoots.C), 'The completed launcher left its mounts accessible');
+    const threads = ['B-ends-with-draft', ...workers.map(actor => `${actor}-thread`)].map(label => number(result(d, label).threadId));
+    if (workers.length) assert(threads.includes(0) && threads.some(thread => thread > 0), `Actual main and Worker placement required: ${threads}`);
+    else assert.deepEqual(threads, [0]);
+    e.note('worker-placement-verified', { threads });
+  }
+  if (lsp) {
+    // A stopped host can leave an LSP-owning epoch to /reconcile. Require
+    // recovery without discarding any tail before starting the next host.
+    const store = openWorkspaceStore(fixture.cwd, e.mode);
+    try {
+      if (store.view().workspace?.coordinator) {
+        const recovery = object(await reconcileWorkspace(store));
+        e.note('stopped-lsp-epoch', recovery);
+        assert.equal(recovery.state, 'rotated');
+      }
+    } finally { store.close(); }
+  }
+  const resume: Driver = scripted(fixture, {
+    async *Main() {
+      const launched = yield call('task', { resume: true }, 'resume');
       if (fault) {
-        const launch = resume.need('resume');
-        if (index === 1 && launch.error !== true) return call('wait', {}, 'resume-native-terminal');
-        const explanation = launch.error === true ? launch.text : resume.need('resume-native-terminal').text;
-        assert.match(explanation, /provider|recover|pending|unknown|lease|owner|active attempt|not.*stop|失联|接管|恢复|核实/i,
-          'the native launch/job must report why the unresolved generation was refused');
-        assert(!resume.entered.has('Coordinator') && !resume.entered.has('Restore'), 'uncertain old generation reached a production session');
-        return;
+        const explanation = launched.error === true ? launched.text : (yield call('wait', {}, 'resume-native-terminal')).text;
+        assert.match(explanation, /provider|recover|reconcile|pending|unknown|lease|owner|active attempt|not.*stop|失联|接管|恢复|核实/i);
+        assert(!resume.entered.has('Coordinator') && !resume.entered.has('Restore'), 'Uncertain old generation reached a production session');
+        const after = yield* snapshot(fixture, board('refused-resume-board'));
+        assert.equal(object(after.workspace).runEpoch, object(result(d, 'main-final').workspace).runEpoch);
+      } else {
+        output(launched);
+        await finished(resume, 'Coordinator');
+        yield* snapshot(fixture, board('resume-final'));
       }
-      if (index === 1) {
-        output(resume.need('resume'));
-        await waitCompleted(resume, 'Coordinator');
-        return board('resume-final');
+    },
+    async *Coordinator() {
+      assert(!fault);
+      for (const id of ['backend', 'frontend']) {
+        const before = object(result(d, `settled-${id}`).value);
+        const after = object((yield* snapshot(fixture, groupDetail(id, `restore-before-${id}`))).value);
+        assert.equal(after.head, before.head);
+        assert.equal(string(after.checkpointId), before.checkpointId);
       }
-      output(resume.need('resume-final'));
-      return;
-    }
-    if (actor === 'Coordinator') {
-      assert(!fault, 'faulted workspace unexpectedly resumed the old lease');
-      if (index === 0) return board('restore-before');
-      if (index === 1) return call('board', { action: 'receipt', attemptId: selectedAttempts[0], key: 'p0-A-select' }, 'recovered-selection');
-      if (index === 2) {
-        const receipt = object(result(resume, 'recovered-selection').receipt);
-        e.snapshot('board', { label: 'selection-receipt-after-reopen', receipt });
-        const previous = proof(d, 'A').selection;
-        const recovered = object(object(receipt.result).selection);
-        assert.equal(recovered.id, previous.id);
-        assert.equal(recovered.checkpointId, previous.checkpointId);
-        assert.deepEqual(recovered.selected, previous.selected);
-        assert.deepEqual(recovered.remaining, previous.remaining);
-        assert.deepEqual(recovered.proof, previous.proof);
-        return call('task', { ids: restoreIds }, 'restore-dispatch');
+      verifyReceipt(yield* snapshot(fixture, recoverReceipt(attemptId, 'durable-receipt-after-reopen')), first);
+      // Ready tickets are automatically scheduled. Create restore duties only on the new run.
+      yield* run(ticket('Restore', 'backend', lsp ? 'produce' : 'inspect', lsp ? [variant] : []));
+      if (lsp) yield* run(ticket('RestoreFront', 'frontend', 'produce', [frontendVariant]));
+      yield* native(call('task', { ids: ids(resume, ...restoreActors) }, 'restore-dispatch'));
+      yield* snapshot(fixture, project('status', {}, 'restore-status'));
+      await waitCompleted(resume, ...restoreActors);
+      for (let i = 0; i < restoreActors.length; i++) {
+        if (!(yield* native(call('wait', {}, `restore-job-terminal-${i}`))).includes('## Still Running')) break;
       }
-      if (index === 3) {
-        output(resume.need('restore-dispatch'));
-        return project('status', {}, 'restore-status');
-      }
-      if (index === 4) {
-        await waitCompleted(resume, ...restoreActors);
-        return call('wait', {}, 'restore-job-terminal');
-      }
-      return;
-    }
-    assert(restoreActors.includes(actor), `Unexpected recovery actor ${actor}`);
-    const frontend = actor === 'RestoreFront';
-    const groupId = frontend ? 'frontend' : 'backend';
-    const literal = frontend ? frontendLiteral : backendLiteral;
-    const label = (step: string) => `${actor}-${step}`;
-    const steps = [board(label('live')), marked(read(x), label('x')), marked(read(y), label('y')),
-      ...(lsp ? [marked(read(variant), label('variant')), compile(label('compile')), hover(label('hover'))] : [])];
-    if (index < steps.length) {
-      if (index > 0) output(resume.need(steps[index - 1]!.label!));
-      return steps[index];
-    }
-    if (index === steps.length) {
-      const expectedX = frontend ? `request=old\nresponse=${frontendLiteral}\n` : both;
-      const expectedY = frontend ? 'other\n' : 'other B\n';
-      assert.equal(output(resume.need(label('x'))).trim(), expectedX.trim());
-      assert.equal(output(resume.need(label('y'))).trim(), expectedY.trim());
-      if (lsp) {
-        matches(resume, label('variant'), `"${literal}"`);
-        matches(resume, label('compile'), `P0_COMPILED ${literal}`);
-        matches(resume, label('hover'), `branchLiteral: "${literal}"`);
-      }
-      const recovered = branch(state(resume, label('live')), groupId);
-      const newRoot = string(recovered.cwd);
-      const previous = proof(d, frontend ? 'C' : 'A');
-      assert(number(recovered.mountGeneration) > number(previous.selection.generation), 'checkpoint reused old generation');
-      assert.notEqual(newRoot, frontend ? oldRoots.C : oldRoots.A, 'recovery reused the old branch path');
-      assert.equal(recovered.checkpointId, previous.selection.checkpointId);
-      const files = e.observe(label('checkpoint'), newRoot, [x, y, variant]);
-      assert.equal(files[x]?.bytes, expectedX);
-      assert.equal(files[y]?.bytes, expectedY);
-      assert.equal(files[variant]?.bytes, `export const branchValue = "${literal}";\n`);
-      return lsp ? blocked(label('report')) : call('handoff', { outcome: 'submit', summary: 'Observed restored fixture bytes',
-        evidence: ['Read x and y through native OMP.'] }, label('report'));
-    }
-    assert.equal(result(resume, label('report')).state, 'succeeded');
-    return;
+    },
+    Restore: restore('Restore', 'backend', variant, compileEntry, backendLiteral, both, 'other B\n'),
+    RestoreFront: restore('RestoreFront', 'frontend', frontendVariant, frontendEntry, frontendLiteral, onlyA, 'other\n'),
   });
+  function restore(actor: string, groupId: string, file: string, entry: string, literal: string, expectedX: string, expectedY: string) {
+    return async function* (): Script {
+      const current = yield* snapshot(fixture, board(`${actor}-live`));
+      assert.equal(content(yield marked(read(x), `${actor}-x`)).trim(), expectedX.trim());
+      assert.equal(content(yield marked(read(y), `${actor}-y`)).trim(), expectedY.trim());
+      if (lsp) {
+        assert.equal(content(yield marked(read(file), `${actor}-variant`)).trim(), variantBytes(literal).trim());
+        assert((yield* native(compile(`${actor}-compile`, entry))).includes(`P0_COMPILED ${literal}`));
+        assert((yield* native(hover(`${actor}-hover`, entry))).includes(`branchLiteral: "${literal}"`));
+      }
+      const recovered = branch(current, groupId);
+      const previous = object(result(d, `settled-${groupId}`).value);
+      assert(number(recovered.mountGeneration) > number(previous.mountGeneration), 'Recovery did not use a fresh mount generation');
+      const root = string(recovered.cwd);
+      assert.notEqual(root, groupId === 'backend' ? oldRoots.A : oldRoots.C);
+      assertFiles(fixture, `${actor}-recovered-checkpoint`, root, { [x]: expectedX, [y]: expectedY, [file]: variantBytes(literal) });
+      const report = lsp ? blocked(`${actor}-report`) : submit(`${actor}-report`, 'submit');
+      assert.equal((yield* run(report)).state, 'succeeded');
+    };
+  }
   try { await rpc(resume, prompt); }
   finally { resume.stop(); }
   if (!fault) {
-    state(resume, 'restore-before');
-    const newMount = provider(resume, 'restore-status');
-    const oldMount = provider(d, 'provider-live');
-    assert.notEqual(newMount.instance, oldMount.instance);
-    assert(number(newMount.epoch) > number(oldMount.epoch));
+    const remount = provider(resume, 'restore-status'), before = provider(d, 'provider-live');
+    assert.notEqual(remount.instance, before.instance);
+    assert(number(remount.epoch) > number(before.epoch));
   }
-  assert.deepEqual(fixture.gitState('after-second-launch'), initial);
+  assert.deepEqual(fixture.gitState('after-second-launch'), afterPublication);
+  assertFiles(fixture, 'recovery-does-not-republish', fixture.cwd, { ...publishedPaths, ...workersOnDisk });
 }
 
 async function checkedSelection(fixture: Fixture) {
@@ -553,6 +470,8 @@ async function checkedSelection(fixture: Fixture) {
     assert.deepEqual(e.observe(label, fixture.cwd, [...paths, 'user.txt', 'untracked.txt']), real);
     assert.deepEqual(fixture.gitState(label), initial);
   };
+  const checkPublished = (label: string) => assertFiles(fixture, label, fixture.cwd,
+    { [use]: corrected, [helper]: null, 'user.txt': 'user-unstaged\n', 'untracked.txt': 'user-untracked\n' });
 
   // Launcher-owned executable and audit path are outside the project and all
   // views. The same compiler and argv are used in the shared and checked roots.
@@ -597,152 +516,127 @@ require(tsc);
     assert.equal(exit === 0, passed, `${label}: ${run.diagnostics}`);
     return run;
   };
-  const failed = call('handoff', { outcome: 'submit', summary: 'Submit only A, without the peer helper',
-    evidence: ['The mounted group compiled successfully.'], paths: [use], opKey: 'p0-check-failed' }, 'check-failed');
-  const correctedKey = 'p0-check-corrected';
-  let attemptA = '', attemptB = '', sharedRoot = '', rejectedRoot = '', abortedAudit = '';
-  const prep = [project('analyze'), project('prepare'), group('backend'),
-    ticket('A', 'backend', 'produce', [use], 'typecheck'), ticket('B', 'backend', 'produce', [helper])];
-  const d: Driver = new Driver(fixture, async ({ actor, index, previous }) => {
-    if (actor === 'Main') {
-      if (index === 0) return call('task', { goal }, 'check-launch');
-      output(d.need('check-launch'));
-      await waitCompleted(d, 'Coordinator');
-      return;
-    }
-    if (actor === 'Coordinator') {
-      if (index > 0) output(previous!);
-      if (index < prep.length) return prep[index];
-      if (index === prep.length) return dispatch(d, 'A', 'B');
-      if (index === prep.length + 1) return project('status', {}, 'check-provider');
-      if (index === prep.length + 2) {
-        await waitCompleted(d, 'A', 'B');
-        return call('wait', {}, 'check-jobs-terminal');
-      }
-      if (index === prep.length + 3) {
-        return call('board', { action: 'receipt', attemptId: attemptA, key: correctedKey }, 'check-succeeded-receipt');
-      }
-      const persisted = object(result(d, 'check-succeeded-receipt').receipt);
-      e.snapshot('board', { label: 'check-succeeded-receipt', receipt: persisted });
+  const failed = submit('check-failed', 'submit', [use]);
+  const correctedKey = 'check-corrected';
+  const message = 'Deliver the independently typechecked fixture';
+  const checkedDisk = Promise.withResolvers<void>();
+  let sharedRoot: string;
+  const d: Driver = scripted(fixture, {
+    async *Main() {
+      yield* native(call('task', { goal }, 'check-launch'));
+      await finished(d, 'Coordinator');
+      const final = yield* snapshot(fixture, board('check-final-main'));
+      assert.equal(final.closed, true);
+      assert.equal(object(final.freeze).state, 'verified');
+    },
+    async *Coordinator() {
+      yield* run(project('analyze'));
+      yield* run(project('prepare'));
+      yield* run(project('revise', { revision: 0, goal: { text: message, conditions: [{ id: 'Typed', text: 'The result typechecks without a peer draft' }] } }));
+      yield* run(group('backend', { covers: ['Typed'] }));
+      yield* run(ticket('A', 'backend', 'produce', [use], { submissionCheck: 'typecheck', criteria: ['typecheck'], covers: ['Typed'] }));
+      yield* run(ticket('B', 'backend', 'produce', [helper], { required: false }));
+      yield* native(dispatch(d, 'A', 'B'));
+      yield* snapshot(fixture, project('status', {}, 'check-provider'));
+      await waitCompleted(d, 'A', 'B');
+      yield* native(call('wait', {}, 'check-jobs-terminal'));
+      const retired = yield* snapshot(fixture, call('ticket', { action: 'cancel', id: ids(d, 'B')[0],
+        version: object(result(d, 'ticket-B').ticket).version, reason: 'Retire the optional draft after proving selection isolation.' }, 'retire-peer-draft'));
+      assert.equal(retired.state, 'cancelled');
+      assert.equal((retired.retiredChanges as string[]).length, 1);
+      const plan = yield* snapshot(fixture, board('check-before-group-close'));
+      const done = yield* snapshot(fixture, call('group', { action: 'submit', groupId: 'backend', planRev: branch(plan, 'backend').planRev },
+        'check-group-close'));
+      assert.equal(done.state, 'done', JSON.stringify(done));
+      const batch = result(d, correctedKey);
+      const persisted = object((yield* snapshot(fixture, call('board', { action: 'receipt', attemptId: batch.attemptId, key: correctedKey },
+        'check-succeeded-receipt'))).receipt);
       assert.equal(persisted.state, 'succeeded');
-      assert.deepEqual(object(persisted.result).selection, proof(d, 'A').selection);
-      return;
-    }
-    if (actor === 'B') {
-      if (index === 0) return marked(write(helper, draft), 'check-B-write');
-      if (index === 1) {
-        output(d.need('check-B-write'));
-        return marked(read(helper), 'check-B-draft');
-      }
-      if (index === 2) {
-        matches(d, 'check-B-draft', '"B draft"');
-        await waitResult(d, 'proof-A');
-        return blocked('check-B-keeps-draft');
-      }
-      output(d.need('check-B-keeps-draft'));
-      return;
-    }
-    assert.equal(actor, 'A');
-    switch (index) {
-      case 0: await waitResult(d, 'check-B-draft'); return marked(write(use, dependent), 'check-A-write');
-      case 1: {
-        output(d.need('check-A-write'));
-        const command = argv.map(arg => `'${arg.replaceAll('\\', '/').replaceAll("'", "'\\''")}'`).join(' ');
-        return marked(shell(command), 'check-shared-compile');
-      }
-      case 2: {
-        output(d.need('check-shared-compile'));
-        const run = observedCompile('shared', 1, dependent, draft, true);
-        assert.equal(run.writeDenied, null);
-        sharedRoot = string(run.cwd);
-        await waitResult(d, 'check-provider');
-        const mount = provider(d, 'check-provider');
-        assert.deepEqual(rootIdentity(sharedRoot), rootIdentity(string(object(object(mount.views).backend).cwd)));
-        return failed;
-      }
-      case 3: {
-        denied(d, 'check-failed', /CHECK_FAILED/);
-        const run = observedCompile('selected-failed', 2, dependent, null, false);
-        assert.match(string(run.diagnostics), /TS2307: Cannot find module ['"]\.\/check-helper['"]/);
-        string(run.writeDenied);
-        rejectedRoot = string(run.cwd);
-        assert.notEqual(rejectedRoot, sharedRoot);
-        assert.notEqual(rejectedRoot, fixture.cwd);
-        const files = e.observe('check-rejected-candidate', rejectedRoot, paths);
-        assert.equal(files[use]?.bytes, dependent);
-        assert.equal(files[helper], null);
-        return board('check-after-failure');
-      }
-      case 4: {
-        const current = state(d, 'check-after-failure');
-        const [a, b] = ids(d, 'A', 'B').map(id => object(rows(current.tickets).find(row => row.id === id)?.active));
-        assert.equal(a!.state, 'active');
-        assert.equal(b!.state, 'active');
-        attemptA = string(a!.attemptId);
-        attemptB = string(b!.attemptId);
-        assert.notEqual(attemptA, attemptB);
-        const files = e.observe('check-drafts-after-failure', sharedRoot, paths);
-        assert.equal(files[use]?.bytes, dependent);
-        assert.equal(files[helper]?.bytes, draft);
-        assertRealUntouched('check-real-after-failure');
-        return call('board', { action: 'receipt', attemptId: attemptA, key: failed.args.opKey }, 'check-aborted-receipt');
-      }
-      case 5: {
-        const aborted = object(result(d, 'check-aborted-receipt').receipt);
-        e.snapshot('board', { label: 'check-aborted-receipt', receipt: aborted });
-        assert.equal(aborted.state, 'aborted');
-        assert.equal(aborted.kind, 'contribution');
-        const failedResult = object(aborted.result);
-        assert.equal(failedResult.code, 'CHECK_FAILED');
-        assert.match(string(failedResult.reason), /CHECK_FAILED/);
-        abortedAudit = readFileSync(audit, 'utf8');
-        return marked(failed, 'check-failed-replay');
-      }
-      case 6:
-        denied(d, 'check-failed-replay', /CHECK_FAILED/);
-        assert.equal(readFileSync(audit, 'utf8'), abortedAudit, 'replaying an aborted key must not rerun the compiler');
-        return marked(read(use), 'check-A-read-before-fix');
-      case 7:
-        matches(d, 'check-A-read-before-fix', imports);
-        return marked(edit(use, imports, replacement), 'check-A-fix');
-      case 8:
-        output(d.need('check-A-fix'));
-        return call('handoff', { outcome: 'submit', summary: 'Submit A without reference to B draft',
-          evidence: ['Removed the dependency on unselected work.'], paths: [use], opKey: correctedKey }, 'proof-A');
-      case 9: {
-        const { payload, selection, candidate } = proof(d, 'A');
-        assert.equal(payload.state, 'succeeded');
-        assert.equal(payload.disposition, 'sealed');
-        assert.equal(payload.attemptId, attemptA);
-        assert.equal(payload.opKey, correctedKey);
-        const run = observedCompile('selected-corrected', 3, corrected, null, true);
-        assert.deepEqual(rootIdentity(string(run.cwd)), rootIdentity(candidate));
-        string(run.writeDenied);
-        assert.notEqual(candidate, sharedRoot);
-        assert.notEqual(candidate, fixture.cwd);
-        assert.notEqual(candidate, rejectedRoot);
-        const candidateTree = string(object(selection.proof).candidateTree);
-        assert.match(candidateTree, /^[a-f0-9]{64}$/);
-        assert.deepEqual(selection.check, { name: 'typecheck', candidateTree, outcome: 'passed' });
-        const selected = rows(selection.selected), remaining = rows(selection.remaining);
-        assert(selected.length > 0 && selected.every(fragment => fragment.attemptId === attemptA));
-        assert.deepEqual(remaining.map(fragment => fragment.attemptId), [attemptB]);
-        assert.deepEqual(rows(remaining[0]!.files).map(file => file.path), [helper]);
-        const files = e.observe('check-corrected-candidate', candidate, paths);
-        assert.equal(files[use]?.bytes, corrected);
-        assert.equal(files[helper], null);
-        const working = e.observe('check-drafts-after-success', sharedRoot, paths);
-        assert.equal(working[use]?.bytes, corrected);
-        assert.equal(working[helper]?.bytes, draft);
-        assertRealUntouched('check-real-after-success');
-        return;
-      }
-      default: throw Error(`Unplanned check request ${index}`);
-    }
+      assert.equal(object(persisted.result).batchId, batch.batchId);
+      assert.deepEqual(object(persisted.result).checks, batch.checks);
+      const before = unchangedGit(fixture, 'before-checked-delivery', { ...initial, untracked: [...(initial.untracked ?? []), use].sort() });
+      const delivery = yield* snapshot(fixture, project('finish', { message }, 'deliver-typechecked-work'));
+      const freeze = object(delivery.freeze);
+      const tree = string(object(freeze.binding).tree);
+      const checked = observedCompile('final-Git-candidate', 4, corrected, null, true);
+      const checkedRoot = string(checked.cwd);
+      assert.notEqual(checkedRoot, sharedRoot);
+      assert.notEqual(checkedRoot, fixture.cwd);
+      assert.match(string(checked.writeDenied), /^E(ACCES|PERM|ROFS)$/);
+      assert.deepEqual(freeze.checks, [{ name: 'typecheck', candidateTree: tree, outcome: 'passed' }]);
+      const actual = assertCommitted(fixture, delivery, { ...before, untracked: initial.untracked }, tree, message, { [use]: corrected });
+      assert.equal(actual.staged, initial.staged);
+      assert.equal(actual.unstaged, initial.unstaged);
+    },
+    async *B() {
+      yield* native(marked(write(helper, draft), 'check-B-write'));
+      assert.match(yield* native(marked(read(helper), 'check-B-draft')), /"B draft"/);
+      await checkedDisk.promise;
+      assert.equal((yield* run(blocked('check-B-retires-probe'))).state, 'succeeded');
+    },
+    async *A() {
+      await waitResult(d, 'check-B-draft');
+      yield* native(marked(write(use, dependent), 'check-A-write'));
+      const command = argv.map(arg => `'${arg.replaceAll('\\', '/').replaceAll("'", "'\\''")}'`).join(' ');
+      yield* native(marked(shell(command), 'check-shared-compile'));
+      const shared = observedCompile('shared', 1, dependent, draft, true);
+      assert.equal(shared.writeDenied, null);
+      sharedRoot = string(shared.cwd);
+      await waitResult(d, 'check-provider');
+      const mount = provider(d, 'check-provider');
+      assert.deepEqual(rootIdentity(sharedRoot), rootIdentity(string(object(object(mount.views).backend).cwd)));
+      const aborted = yield* snapshot(fixture, failed);
+      assert.equal(aborted.state, 'aborted');
+      assert.equal(aborted.code, 'CHECK_FAILED');
+      const failedCheck = object(aborted.failedCheck);
+      assert.equal(failedCheck.name, 'typecheck');
+      const rejectedRun = observedCompile('selected-failed', 2, dependent, null, false);
+      assert.equal(failedCheck.exitCode, rejectedRun.status);
+      assert.match(string(rejectedRun.diagnostics), /TS2307: Cannot find module ['"]\.\/check-helper['"]/);
+      assert.match(string(rejectedRun.writeDenied), /^E(ACCES|PERM|ROFS)$/);
+      const rejectedRoot = string(rejectedRun.cwd);
+      assert.notEqual(rejectedRoot, sharedRoot);
+      assert.notEqual(rejectedRoot, fixture.cwd);
+      const current = yield* snapshot(fixture, board('check-after-failure'));
+      const [a, b] = ids(d, 'A', 'B').map(id => object(rows(current.tickets).find(row => row.id === id)?.active));
+      assert.equal(a!.state, 'active');
+      assert.equal(b!.state, 'active');
+      const attemptA = string(a!.attemptId);
+      assert.notEqual(attemptA, b!.attemptId);
+      assert.deepEqual(rows(failedCheck.possiblePrerequisites).map(row => row.ticketId), [ids(d, 'B')[0]]);
+      assertFiles(fixture, 'check-drafts-after-failure', sharedRoot, { [use]: dependent, [helper]: draft });
+      assertRealUntouched('check-real-after-failure');
+      const history = object((yield* snapshot(fixture, call('board', { action: 'receipt', attemptId: attemptA, key: failed.args.opKey },
+        'check-aborted-receipt'))).receipt);
+      assert.equal(history.state, 'aborted');
+      assert.equal(history.kind, 'contribution');
+      assert.deepEqual(object(history.result).failedCheck, failedCheck);
+      const abortAudit = readFileSync(audit, 'utf8');
+      const replay = yield* run(marked(failed, 'check-failed-replay'));
+      assert.equal(replay.state, 'aborted');
+      assert.equal(replay.code, 'CHECK_FAILED');
+      assert.equal(readFileSync(audit, 'utf8'), abortAudit, 'Replaying a rejected key reran the compiler');
+      assert.match(yield* native(marked(read(use), 'check-A-read-before-fix')), /import \{ helper \}/);
+      yield* native(marked(edit(use, imports, replacement), 'check-A-fix'));
+      const correct = publication(yield* snapshot(fixture, submit(correctedKey, 'submit', [use])), [use], true);
+      assert.equal(correct.attemptId, attemptA);
+      assert.equal(correct.opKey, correctedKey);
+      const check = object(rows(correct.checks)[0]);
+      const candidateTree = string(check.candidateTree);
+      assert.match(candidateTree, /^[a-f0-9]{64}$/);
+      assert.deepEqual(correct.checks, [{ name: 'typecheck', candidateTree, outcome: 'passed' }]);
+      const correctedRun = observedCompile('selected-corrected', 3, corrected, null, true);
+      const correctedRoot = string(correctedRun.cwd);
+      assert.match(string(correctedRun.writeDenied), /^E(ACCES|PERM|ROFS)$/);
+      assert.equal(new Set([correctedRoot, rejectedRoot, sharedRoot, fixture.cwd]).size, 4);
+      assertFiles(fixture, 'check-drafts-after-publication', sharedRoot, { [use]: corrected, [helper]: draft });
+      checkPublished('only-checked-files-land');
+      checkedDisk.resolve();
+    },
   });
   try { await rpc(d, prompt); }
-  finally { d.stop(); }
-  assertRealUntouched('check-real-after-launch');
+  finally { checkedDisk.resolve(); d.stop(); }
+  checkPublished('after-checked-delivery');
 }
 
 async function initialize(fixture: Fixture) {
@@ -762,10 +656,10 @@ async function initialize(fixture: Fixture) {
       return project('prepare', {}, 'missing-approval');
     }
     if (index === 2) {
-      denied(d, 'missing-approval', /approv|digest|authoriz|confirm|批准|授权|确认/i);
+      rejected(d.need('missing-approval'), /approv|digest|authoriz|confirm|批准|授权|确认/i);
       return call('task', { ids: ['T1'] }, 'dispatch-before-baseline');
     }
-    denied(d, 'dispatch-before-baseline', /baseline|prepare|基线|准备/i);
+    rejected(d.need('dispatch-before-baseline'), /baseline|prepare|基线|准备/i);
     assert.equal(fixture.gitState('unapproved').head, null);
     return;
   });
@@ -776,7 +670,7 @@ async function initialize(fixture: Fixture) {
   const approval = string(object(analysis.initialization).digest);
   assert.match(approval, /^[a-f0-9]{64}$/);
   fixture.env.OMP_CONDUCTOR_P0_INIT_APPROVAL = approval;
-  const approved = new Driver(fixture, ({ actor, index }) => {
+  const approved: Driver = new Driver(fixture, ({ actor, index }): Step | undefined => {
     if (actor === 'Main') {
       if (index === 0) return call('task', { resume: true }, 'resume-initialization');
       output(approved.need('resume-initialization'));
@@ -784,8 +678,17 @@ async function initialize(fixture: Fixture) {
     }
     assert.equal(actor, 'Coordinator');
     if (index === 0) return project('prepare', { approval }, 'approved-prepare');
-    if (index === 1) { output(approved.need('approved-prepare')); return board('initialization-board'); }
-    state(approved, 'initialization-board');
+    if (index === 1) {
+      assert.equal(result(approved, 'approved-prepare').state, 'prepared');
+      return call('board', { action: 'receipt', attemptId: 'coordinator', key: `initialize:${approval}` }, 'initialization-receipt');
+    }
+    if (index === 2) {
+      const receipt = object(result(approved, 'initialization-receipt').receipt);
+      assert.equal(receipt.state, 'succeeded');
+      assert.deepEqual(receipt.result, result(approved, 'approved-prepare').initialization);
+      return project('prepare', {}, 'retry-prepare');
+    }
+    assert.equal(result(approved, 'retry-prepare').head, result(approved, 'approved-prepare').head);
     return;
   });
   try { await rpc(approved, prompt); }
@@ -797,11 +700,12 @@ async function initialize(fixture: Fixture) {
   assert(!after.index?.some(row => row.includes('.omp')));
 }
 
-async function ptyComparison(root: string) {
+async function ptyComparison(root: string, mode: Evidence['mode']) {
   const coordinationMs = 30000;
   for (const plain of [true, false]) {
-    const e = new Evidence(root, plain ? 'terminal-plain' : 'terminal-entry', plain ? 'local' : 'isolated');
-    const f = new Fixture(e, { isolated: !plain, approval: true });
+    const e = new Evidence(root, plain ? 'terminal-plain' : 'terminal-entry', plain ? 'local' : mode);
+    const f = new Fixture(e, { isolated: !plain && mode === 'isolated', approval: true });
+    const before = f.gitState('before-terminal');
     const entry = plain ? 'Main' : 'A';
     const steps = [marked(read(x), 'terminal-read'), marked(edit(x, 'request=old', 'request=terminal-p0'), 'terminal-edit'),
       marked(write('src/denied.txt', 'not authorized by operator'), 'terminal-denied'),
@@ -809,11 +713,18 @@ async function ptyComparison(root: string) {
     let observed = false;
     const d: Driver = new Driver(f, async ({ actor, index, previous }): Promise<Step | undefined> => {
       if (index > 0) {
-        if (previous?.label === 'terminal-denied') denied(d, 'terminal-denied', /denied by user/i);
+        if (previous?.label === 'terminal-denied') rejected(previous, /denied by user/i);
         else output(previous!);
       }
       if (actor === entry) {
         if (index < steps.length) return steps[index];
+        if (index > steps.length) {
+          publication(result(d, 'terminal-publish'), [x], true);
+          assertFiles(f, 'terminal-published-to-real-worktree', f.cwd,
+            { [x]: 'request=terminal-p0\nresponse=old\n', 'src/denied.txt': null });
+          observed = true;
+          return;
+        }
         matches(d, 'terminal-readback', 'request=terminal-p0');
         const cwd = string(rootFrom(d.need('terminal-bash')).cwd);
         const paths = [x, 'src/denied.txt'];
@@ -826,6 +737,7 @@ async function ptyComparison(root: string) {
           const real = e.observe('terminal-real-unchanged', f.cwd, paths);
           assert.equal(real[x]?.bytes, original);
           assert.equal(real['src/denied.txt'], null);
+          return submit('terminal-publish', 'submit', [x]);
         }
         observed = true;
         return;
@@ -867,9 +779,10 @@ async function ptyComparison(root: string) {
         await finished(plain ? 'Main' : 'Coordinator');
       });
       assert(observed, 'terminal did not capture native operations and denial');
+      unchangedGit(f, 'terminal-keeps-Git-layers', before);
       f.clean();
       e.saveStatus('observed');
-      console.log(`${plain ? 'Stock OMP' : 'Formal P0'} PTY denial and continued native reads observed: ${e.dir}`);
+      console.log(`${plain ? 'Stock OMP' : 'Conductor'} PTY denial and continued native operations observed: ${e.dir}`);
     } catch (error) {
       e.saveStatus('failed', String(error));
       throw error;
@@ -884,8 +797,8 @@ export async function runP0Live(scenario: string, root: string, mode: Evidence['
   const supported = windows ? process.arch === 'x64' : !!backendName[process.platform] &&
     (process.arch === 'x64' || process.arch === 'arm64') && ['shared', 'workers', 'lsp'].includes(scenario);
   if (scenario === 'pty' && supported) {
-    assert(!installedLauncher, 'The P0 PTY comparison is a source-build diagnostic.');
-    await ptyComparison(root);
+    assert(!installedLauncher, 'The stock-vs-Conductor PTY comparison is a source-build diagnostic.');
+    await ptyComparison(root, mode);
     return;
   }
   const evidence = new Evidence(root, scenario, mode, installedLauncher);
@@ -915,6 +828,7 @@ export async function runP0Live(scenario: string, root: string, mode: Evidence['
 }
 
 if (import.meta.main) {
+  assert.equal(process.env.OMP_CONDUCTOR_LIVE, '1', 'Set OMP_CONDUCTOR_LIVE=1 to run native live scenarios.');
   await runP0Live(process.argv[2] ?? 'shared', resolve(process.argv[3] ?? join(tmpdir(), 'omp-conductor-p0-evidence')),
     (process.argv[4] ?? 'isolated') as Evidence['mode']);
 }

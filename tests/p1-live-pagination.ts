@@ -91,9 +91,8 @@ function independentTree(f: Fixture, parent: string, evidenceLabel: string) {
   return tree;
 }
 
-// T-A82 / T-A118: both phases verify the candidate; only P2 delivers and replays the real Git tree.
+// T-A82 / T-A118: verify, deliver and replay requests against the real Git tree.
 export async function pagination(f: Fixture) {
-  const p2 = f.env.OMP_CONDUCTOR_P2 === '1';
   const { checker, runs } = installPagination(f);
   const message = 'Implement pageToken pagination';
   const initial = f.gitState('pagination-start');
@@ -140,12 +139,11 @@ export async function pagination(f: Fixture) {
   }
   const d: Driver = scripted(f, {
     async *Main() {
-      yield* native(call('task', { goal: p2 ? 'Verify and deliver pageToken pagination to the real local branch.'
-        : 'Verify the complete pageToken pagination result without making a Git commit.' }, 'launch'));
+      yield* native(call('task', { goal: 'Verify and deliver pageToken pagination to the real local branch.' }, 'launch'));
       await finished(d, 'Coordinator');
       const end = yield* snapshot(f, board('main-verified-candidate'));
       assert.equal(object(end.freeze).state, 'verified');
-      assert.equal(end.closed, p2);
+      assert.equal(end.closed, true);
     },
     async *Coordinator() {
       yield* run(project('prepare'));
@@ -205,41 +203,34 @@ export async function pagination(f: Fixture) {
       await arrived(d, 'V-pass');
       await finished(d, 'V');
       yield* native(wait('candidate-verifier-terminal'));
-      const tokens = p2 ? worktreeTokens(f, 'before-pagination-delivery', [...paths, localOnly]) : undefined;
-      const closed = yield* snapshot(f, finishRequest(d, p2 ? 'deliver-verified-pagination' : 'verified-only'));
-      const verified = p2 ? object(closed.freeze) : closed;
+      const tokens = worktreeTokens(f, 'before-pagination-delivery', [...paths, localOnly]);
+      const closed = yield* snapshot(f, finishRequest(d, 'deliver-verified-pagination'));
+      const verified = object(closed.freeze);
       assert.equal(verified.state, 'verified', JSON.stringify(closed));
-      if (!p2) {
-        assert.equal(verified.disposition, 'candidate_verified');
-        assert.equal(verified.delivered, false);
-      }
       assert.equal(object(verified.binding).tree, finalBinding.tree);
       assert.equal(object(verified.binding).parent, parent);
       assert.equal(object(object(verified.review).result).outcome, 'pass');
       assert.deepEqual([...(verified.paths as string[])].sort(), [...paths].sort());
       assert.deepEqual(verified.untrackedPaths, [localOnly]);
-      if (p2) {
-        const tree = string(finalBinding.tree);
-        const actual = assertCommitted(f, closed, originalDuringFreeze, tree, message, expected(queryFixed));
-        assert.equal(actual.staged, '');
-        assert.equal(actual.unstaged, '');
-        assert.deepEqual(worktreeTokens(f, 'after-pagination-delivery', [...paths, localOnly]), tokens);
-        // Re-run the identical request against blobs exported from the actual verified Git tree.
-        // Neither the workspace mount nor the real working copy is the source for this replay.
-        const root = join(f.dir, 'actual-git-tree');
-        mkdirSync(join(root, 'src'), { recursive: true });
-        for (const path of paths) writeFileSync(join(root, path), f.git('show', `${tree}:${path}`));
-        const audit = join(f.evidence.dir, 'pagination-git-replay.jsonl');
-        f.execute(f.node, [checker, audit], root);
-        const replay = json(readFileSync(audit, 'utf8'));
-        const checked = runs().at(-1)!;
-        assert.deepEqual(replay.old, checked.old);
-        assert.deepEqual(replay.pages, checked.pages);
-        assert.equal(replay.query, checked.query);
-        assert.equal(replay.userCopy, false);
-        f.evidence.note('pagination-actual-git-tree-replay', { ...replay, parent, tree, commit: closed.commit,
-          snapshotId: object(verified.review).snapshotId });
-      }
+      const tree = string(finalBinding.tree);
+      const actual = assertCommitted(f, closed, originalDuringFreeze, tree, message, expected(queryFixed));
+      assert.equal(actual.staged, '');
+      assert.equal(actual.unstaged, '');
+      assert.deepEqual(worktreeTokens(f, 'after-pagination-delivery', [...paths, localOnly]), tokens);
+      // Re-run the identical request against blobs exported from the actual verified Git tree.
+      const root = join(f.dir, 'actual-git-tree');
+      mkdirSync(join(root, 'src'), { recursive: true });
+      for (const path of paths) writeFileSync(join(root, path), f.git('show', `${tree}:${path}`));
+      const audit = join(f.evidence.dir, 'pagination-git-replay.jsonl');
+      f.execute(f.node, [checker, audit], root);
+      const replay = json(readFileSync(audit, 'utf8'));
+      const checked = runs().at(-1)!;
+      assert.deepEqual(replay.old, checked.old);
+      assert.deepEqual(replay.pages, checked.pages);
+      assert.equal(replay.query, checked.query);
+      assert.equal(replay.userCopy, false);
+      f.evidence.note('pagination-actual-git-tree-replay', { ...replay, parent, tree, commit: closed.commit,
+        snapshotId: object(verified.review).snapshotId });
     },
     async *A() {
       yield* native(marked(read(contract), 'contract-read'));
@@ -321,7 +312,6 @@ export async function pagination(f: Fixture) {
   try { await rpc(d, prompt); }
   finally { d.stop(); }
   assertFiles(f, 'original-after-freeze', f.cwd, { ...expected(queryFixed), [localOnly]: 'not a candidate input\n' });
-  if (!p2) unchangedGit(f, 'pagination-no-real-Git-delivery', originalDuringFreeze!);
 }
 
 // T-A82 dependency leg: withdraw the named contract without rolling the disk back,

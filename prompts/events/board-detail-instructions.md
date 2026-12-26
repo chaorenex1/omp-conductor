@@ -1,0 +1,1 @@
+When a board result is too large, treat the compact summary as an outline, not evidence. Repeat the query with the same selectors and add `detailPath` (for example, `["tickets", 0, "history"]`). For chunks, also pass `next.detailOffset` and `next.detailVersion` until `next` is null; then join the chunks and parse the JSON. Restart from the original query if the version changes.

@@ -2,7 +2,7 @@ import { expect } from 'bun:test';
 import { chmodSync, closeSync, existsSync, fstatSync, linkSync, mkdirSync, openSync, readFileSync, readdirSync, readSync,
   renameSync, statSync, symlinkSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
-import { mountWorkspace } from '../src/workspace.ts';
+import { mountWorkspace } from '../src/workspace/workspace.ts';
 import { backend, command, errno, live, modes, mountedType, refusal, volumeType, withUnixWorkspace } from './p3-unix-fixture.ts';
 
 live.each(modes)('%s: real POSIX mount isolates branches and preserves open inodes across rename, replace and unlink', async mode => {

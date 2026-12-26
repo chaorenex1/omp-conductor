@@ -4,11 +4,11 @@ import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { grep } from '@oh-my-pi/pi-natives';
-import { prepareBaseline, type Baseline } from '../src/baseline.ts';
-import { git } from '../src/baseline-git.ts';
-import { assertWorkspaceAvailable, mountWorkspace, type Workspace } from '../src/workspace.ts';
+import { prepareBaseline, type Baseline } from '../src/baseline/baseline.ts';
+import { git } from '../src/baseline/baseline-git.ts';
+import { assertWorkspaceAvailable, mountWorkspace, type Workspace } from '../src/workspace/workspace.ts';
 
-const live = test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_P0 !== '1');
+const live = test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_LIVE !== '1');
 
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), 'conductor-winfsp-'));

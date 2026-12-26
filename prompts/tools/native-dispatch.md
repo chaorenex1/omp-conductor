@@ -1,1 +1,0 @@
-Call task({}) exactly once to launch this group lease's preauthorized specialists. Takes no parameters. Wait for the launched specialists to stop before returning. Do not retry, delegate other work, or treat tool results as handoff or acceptance.

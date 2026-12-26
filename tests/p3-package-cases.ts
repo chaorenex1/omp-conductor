@@ -48,7 +48,7 @@ async function withFixture(root: string, name: string, mode: Evidence['mode'], l
   const evidence = new Evidence(root, name, mode, launcher);
   console.log(`Package ${name} ${mode}: ${evidence.dir}`);
   try {
-    const fixture = new Fixture(evidence, { isolated: mode === 'isolated', launcherDefaults: true });
+    const fixture = new Fixture(evidence, { isolated: mode === 'isolated' });
     try { await run(fixture); }
     finally { fixture.clean(); }
     evidence.saveStatus('observed');
@@ -64,7 +64,7 @@ export function refused(root: string, name: string, mode: Evidence['mode'], laun
     setup?.(f);
     const before = fixtureSnapshots(f);
     const beforeGit = f.gitState('before-refusal');
-    const proc = Bun.spawn([...f.args(), '--mode', 'rpc'], { cwd: f.cwd, env: f.launchEnv(),
+    const proc = Bun.spawn([...f.args(), '--mode', 'rpc'], { cwd: f.cwd, env: f.env,
       stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', signal: AbortSignal.timeout(30_000) });
     const [exit, stdout, stderr] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
     f.evidence.note('startup-result', { exit, signal: proc.signalCode, stdout, stderr });
@@ -94,12 +94,12 @@ function data(f: Fixture, format?: number, snapshot?: string) {
 const goal = 'Archived legacy package fixture';
 const board = { goal, paused: false, closed: false, decisions: [], tickets: [] };
 
-function previewGoal(f: Fixture) {
+function retiredGoal(f: Fixture, verification: boolean) {
   const { dev, ino, birthtimeNs } = statSync(f.cwd, { bigint: true });
   const rootIdentity = process.platform === 'win32' ? `${dev}:${ino}` : `${dev}:${ino}:${birthtimeNs}`;
-  // Format 2 uses control protocol 1; the native component's wire version is separate.
+  // These are historical disk markers, not launcher settings.
   data(f, 2, JSON.stringify({ board: { ...board, workspace: { protocol: 1, goalId: randomUUID(), runEpoch: 0,
-    goalRev: 0, mode: f.evidence.mode, root: f.cwd, rootIdentity } } }));
+    goalRev: 0, mode: f.evidence.mode, root: f.cwd, rootIdentity, ...(verification ? { phase: 'P1' } : {}) } } }));
 }
 
 export async function compatibility(root: string, mode: Evidence['mode'], launcher: string) {
@@ -110,7 +110,9 @@ export async function compatibility(root: string, mode: Evidence['mode'], launch
     f => data(f, 2, JSON.stringify({ board: { ...board, workspace: { protocol: 99 } } })));
   await refused(root, 'legacy-in-progress', mode, launcher, /Close the existing legacy goal with its original protocol first/i,
     f => data(f, 1, JSON.stringify({ board })));
-  await refused(root, 'preview-in-progress', mode, launcher, /Workspace phase mismatch: resume with the P0 launcher/i, previewGoal);
+  const retired = /The existing workspace goal uses a retired preview or verification protocol\. Complete it with its original launcher before starting a new goal\./;
+  await refused(root, 'preview-in-progress', mode, launcher, retired, f => retiredGoal(f, false));
+  await refused(root, 'verification-in-progress', mode, launcher, retired, f => retiredGoal(f, true));
   await legacyArchive(root, mode, launcher);
 }
 
@@ -135,9 +137,18 @@ async function legacyArchive(root: string, mode: Evidence['mode'], launcher: str
     // Legacy commands intentionally reject RPC. Drive the real terminal in both profiles.
     const stopDaemon = await isolateDaemonForSmokeTest();
     f.env.OMP_DAEMON_DIR = process.env.OMP_DAEMON_DIR!;
-    const driver = new Driver(f, ({ actor, index }) => {
+    const prompts = join(dirname(launcher), '..', 'prompts');
+    const packaged = (path: string) => readFileSync(join(prompts, path), 'utf8').trim().replaceAll('\r\n', '\n');
+    const main = packaged('main.md').split(/^@\.\//m)[0]!.trim();
+    const sections = [main, ...['initialization', 'publication', 'delivery'].map(key => packaged(`collaboration/${key}.md`))];
+    const driver = new Driver(f, ({ actor, index, wire }) => {
       assert.equal(actor, 'Main');
       assert.equal(index, 0);
+      const sent = wire.instructions.join('\n').replaceAll('\r\n', '\n');
+      for (const section of sections) {
+        assert(section && sent.includes(section), `Missing packaged Main instructions: ${section.slice(0, 60)}`);
+        assert.equal(sent.indexOf(section), sent.lastIndexOf(section), 'Main received duplicate shared instructions');
+      }
       return undefined;
     });
     try {

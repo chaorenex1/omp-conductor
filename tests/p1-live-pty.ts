@@ -9,7 +9,6 @@ import {
 } from './p1-live-driver.ts';
 
 export async function panelNavigation(f: Fixture) {
-  const p2 = f.env.OMP_CONDUCTOR_P2 === '1';
   const before = f.gitState('pty-before');
   // Interactive OMP can leave a daemon alive with the fixture's native DLL mapped.
   // Use OMP's own isolated smoke lifecycle, never the user's per-user daemon.
@@ -72,7 +71,7 @@ export async function panelNavigation(f: Fixture) {
       await capture('group fixture', 'terminalteam');
       send('\r');
       await capture('Enter opens the single-column group detail', '▸ 详情');
-      await capture('group detail content', 'Goal: Disposable P1 verification');
+      await capture('group detail content', 'Goal: Disposable publication fixture');
       send('l');
       await capture('group links picker', 'Related');
       send('\r');
@@ -102,22 +101,19 @@ export async function panelNavigation(f: Fixture) {
       send('8');
       await capture('delivery panel', '团队面板  /  Delivery');
       send('\r');
-      await capture('delivery has not created a verified Git commit', p2
-        ? 'Final Git commit: Not verified' : 'Final Git commit: Not created (P1 verifies only)');
+      await capture('delivery has not created a verified Git commit', 'Final Git commit: Not verified');
       send('\x1b');
       await capture('Escape returns to the live background job view', 'Waiting for background job Coordinator-');
       await arrived(d, 'pty-before-reopen');
       observedGit = unchangedGit(f, 'immediately-before-team-reopen', before);
-      if (p2) {
-        assert(!d.completed.has('A') && !d.completed.has('Coordinator'));
-        send('/reconcile status\r');
-        await capture('Main reads recovery status while the owner is live', 'Workspace recovery status');
-        send('/reconcile\r');
-        await capture('Main receives reconciliation refusal while the owner is live', 'Reconciliation:');
-        await capture('recovery is blocked by the live owner', 'previous coordinator may still be active.');
-        assert(!d.completed.has('A') && !d.completed.has('Coordinator'));
-        assert.deepEqual(f.gitState('immediately-after-live-reconcile-status'), observedGit);
-      }
+      assert(!d.completed.has('A') && !d.completed.has('Coordinator'));
+      send('/reconcile status\r');
+      await capture('Main reads recovery status while the owner is live', 'Workspace recovery status');
+      send('/reconcile\r');
+      await capture('Main receives reconciliation refusal while the owner is live', 'Reconciliation:');
+      await capture('recovery is blocked by the live owner', 'previous coordinator may still be active.');
+      assert(!d.completed.has('A') && !d.completed.has('Coordinator'));
+      assert.deepEqual(f.gitState('immediately-after-live-reconcile-status'), observedGit);
       send('/team\r');
       await capture('a second /team opens a new narrow overview', '团队面板  /  Overview');
       send('6');

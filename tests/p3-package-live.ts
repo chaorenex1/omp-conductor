@@ -1,8 +1,8 @@
 // Opt-in T005-R evidence; no build, lifecycle script, or publish is performed here.
-// First run bun run build:workspace, then:
-// bun tests/p3-package-live.ts [evidence-root] [both|local|isolated] [all|checks|p2|preview|scenario] [existing.tgz]
+// First run bun run build:workspace and set OMP_CONDUCTOR_LIVE=1, then:
+// bun tests/p3-package-live.ts [evidence-root] [both|local|isolated] [all|checks|scenario] [existing.tgz]
 // npm_config_offline=true uses a pre-populated npm cache; otherwise npm may resolve declared dependencies.
-// The POSIX lsp scenario additionally needs the cached TypeScript language server used by p0-live.ts.
+// The lsp scenario additionally needs the cached TypeScript language server used by p0-live.ts.
 import { strict as assert } from 'node:assert';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -29,7 +29,7 @@ const dist = `${native}/dist/${target}`;
 const filename = windows ? 'omp-workspace.exe' : 'omp-workspace';
 const launcherPath = 'bin/omp-conductor.mjs';
 const packageName = '@chaorenex1/omp-conductor';
-const p0Scenarios = windows ? [] : ['shared', 'workers', 'lsp'];
+const workspaceScenarios = ['shared', 'workers', 'lsp'];
 
 type Install = { launcher: string; executable: string; manifest: string };
 type PackReport = {
@@ -72,9 +72,12 @@ function install(staging: string, evidence: string): Install {
   if (archive) assert(bytes.equals(readFileSync(archive)), 'npm did not preserve the exact supplied tarball');
   copyFileSync(tarball, join(evidence, packed.filename));
   const members = new Set(packed.files.map(file => file.path));
-  for (const file of [launcherPath, 'bin/bootstrap.ts', 'bin/shared-hooks.ts', 'src/index.ts', 'src/shared-host.ts',
-    'prompts/main.md', 'prompts/shared-main.md', 'prompts/shared-main-p1.md', `${dist}/manifest.json`, `${dist}/${filename}`]) {
+  for (const file of [launcherPath, 'bin/bootstrap.ts', 'bin/shared-hooks.ts', 'src/host/extension.ts', 'src/resources/prompts.ts',
+    'prompts/main.md', 'prompts/actions.json', 'prompts/guidance.json', 'prompts/tools/handoff.md', `${dist}/manifest.json`, `${dist}/${filename}`]) {
     assert(members.has(file), `Missing ${file} in the npm tarball; run bun run build:workspace first`);
+  }
+  for (const file of ['src/index.ts', 'src/prompt-assets.mjs', 'prompts/main/legacy.md']) {
+    assert(!members.has(file), `Obsolete launcher asset ${file} was packed`);
   }
   assert(!packed.files.some(({ path }) => path.startsWith(`${native}/`) && !path.startsWith(`${native}/dist/`)),
     'The tarball contains native source or a developer build');
@@ -157,17 +160,17 @@ async function componentRefusals(root: string, mode: Evidence['mode'], staged: I
 }
 
 if (import.meta.main) {
+  assert.equal(process.env.OMP_CONDUCTOR_LIVE, '1', 'Set OMP_CONDUCTOR_LIVE=1 to run the installed native matrix.');
   assert(backend && (arch === 'x64' || (!windows && arch === 'arm64')), `No native package test for ${target}`);
   const root = resolve(process.argv[2] ?? join(tmpdir(), 'omp-conductor-p3-package-evidence'), target, randomUUID());
   const execution = process.argv[3] ?? 'both';
   assert(execution === 'both' || execution === 'local' || execution === 'isolated', `Unknown execution mode: ${execution}`);
   const modes: Evidence['mode'][] = execution === 'both' ? ['local', 'isolated'] : [execution];
-  const available = [...p2Scenarios, ...p0Scenarios];
+  const available = [...p2Scenarios, ...workspaceScenarios];
   const selection = process.argv[4] ?? 'all';
-  assert(['all', 'checks', 'p2', ...(!windows ? ['preview'] : []), ...available].includes(selection),
+  assert(['all', 'checks', ...available].includes(selection),
     `Unknown package scenario for ${target}: ${selection}. Available: ${available.join(', ')}.`);
-  const scenarios = selection === 'checks' ? [] : selection === 'all' ? available :
-    selection === 'p2' ? p2Scenarios : selection === 'preview' ? p0Scenarios : [selection];
+  const scenarios = selection === 'checks' ? [] : selection === 'all' ? available : [selection];
   mkdirSync(root, { recursive: true });
   console.log(`T005-R ${target} package evidence: ${root}`);
   const staging = realpathSync.native(mkdtempSync(join(tmpdir(), 'omp-p3-package-')));
@@ -189,7 +192,7 @@ if (import.meta.main) {
           ['compatibility', () => compatibility(root, mode, staged.launcher)]);
       }
       for (const scenario of scenarios) {
-        const runLive = p0Scenarios.includes(scenario) ? runP0Live : runP2Live;
+        const runLive = workspaceScenarios.includes(scenario) ? runP0Live : runP2Live;
         runs.push([scenario, () => runLive(scenario, root, mode, staged.launcher)]);
       }
       for (const [scenario, run] of runs) {

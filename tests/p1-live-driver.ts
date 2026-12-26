@@ -1,13 +1,12 @@
 import { strict as assert } from 'node:assert';
 import { Driver, call, json, type Fixture, type Json, type Step, type ToolResult, type Turn } from './p0-driver.ts';
 
-export const prompt = 'P0-fixture-command: exercise a disposable P1 project through its actual CLI tools.';
+export const prompt = 'P0-fixture-command: exercise a disposable project through its publication and delivery tools.';
 export const sessionEnd = Symbol('end native model session');
 export type Script = AsyncGenerator<Step | typeof sessionEnd, void, ToolResult>;
 export type Scripts = Record<string, () => Script>;
 
 export function scripted(fixture: Fixture, scripts: Scripts, inspect?: (turn: Turn) => void) {
-  if (fixture.env.OMP_CONDUCTOR_P2 !== '1') fixture.env.OMP_CONDUCTOR_P1 = '1';
   const actors = new Map<string, Script>();
   return new Driver(fixture, async turn => {
     const { actor, previous } = turn;
@@ -40,11 +39,12 @@ export function ok(result: ToolResult) {
   assert.notEqual(result.error, true, `${result.label}: ${result.text}`);
   return result.text;
 }
-export function payload(result: ToolResult) {
+export function content(result: ToolResult) {
   const output = ok(result);
   const event = output.lastIndexOf('\n{"conductorCollaboration":');
-  return json(event < 0 ? output : output.slice(0, event));
+  return event < 0 ? output : output.slice(0, event);
 }
+export function payload(result: ToolResult) { return json(content(result)); }
 export function rejected(result: ToolResult, expected: RegExp) {
   assert.equal(result.error, true, `${result.label} did not fail: ${result.text}`);
   assert.match(result.text, expected, result.label);
@@ -60,9 +60,9 @@ export function* snapshot(fixture: Fixture, step: Step) {
 export function result(driver: Driver, label: string) { return payload(driver.need(label)); }
 export const arrived = (driver: Driver, label: string) => driver.until(label, () => driver.get(label));
 export const finished = (driver: Driver, actor: string) => driver.until(`${actor} model completion`, () => driver.completed.has(actor) || undefined,
-  actor === 'Coordinator' && driver.fixture.env.OMP_CONDUCTOR_P2 === '1' ? 60_000 : undefined);
+  actor === 'Coordinator' ? 60_000 : undefined);
 export const project = (action: string, fields: Json = {}, label = action) => call('project', { action, ...fields }, label);
-export const group = (name: string, fields: Json = {}) => call('group', { action: 'create', name, purpose: 'Disposable P1 verification', ...fields }, `group-${name}`);
+export const group = (name: string, fields: Json = {}) => call('group', { action: 'create', name, purpose: 'Disposable publication fixture', ...fields }, `group-${name}`);
 export const ticket = (actor: string, groupId: string, resources: string[], fields: Json = {}) => call('ticket', {
   action: 'create', spec: { groupId, title: `Fixture ${actor}`, brief: `P0Actor_${actor}: perform only the scripted fixture steps.`,
     taskSummary: `Fixture${actor}`, role: 'task', roleSource: 'temporary', roleLabel: 'Fixture expert',

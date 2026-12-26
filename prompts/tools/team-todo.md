@@ -1,0 +1,1 @@
+View group milestones, duties, and promises; defaults to your own group when you have an assignment. Filter by `groupId`, `member`, or ticket ID. This read-only tool does not change individual TODOs or acknowledge notices.

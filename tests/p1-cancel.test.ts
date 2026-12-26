@@ -2,18 +2,18 @@ import { expect, test } from 'bun:test';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { git } from '../src/baseline-git.ts';
-import { prepareBaseline } from '../src/baseline.ts';
-import { cancelTicketWithDrafts } from '../src/cancel-drafts.ts';
-import { fragmentHistory, ledger, recoverGroup } from '../src/checkpoints.ts';
-import { beginOperation, endOperation } from '../src/contributions.ts';
+import { git } from '../src/baseline/baseline-git.ts';
+import { prepareBaseline } from '../src/baseline/baseline.ts';
+import { cancelTicketWithDrafts } from '../src/collaboration/cancel-drafts.ts';
+import { fragmentHistory, ledger, recoverGroup } from '../src/workspace/checkpoints.ts';
+import { beginOperation, endOperation } from '../src/collaboration/contributions.ts';
 import { assertPlanFinishable, bindAttempt, closeAttempt, createPlanGroup, createPlanTicket, planTicket, reservePlan,
   reviseGoalPlan, startAttempt,
-} from '../src/plan.ts';
-import { mountWorkspace, type Workspace } from '../src/workspace.ts';
-import { openWorkspaceStore } from '../src/workspace-store.ts';
+} from '../src/planning/plan.ts';
+import { mountWorkspace, type Workspace } from '../src/workspace/workspace.ts';
+import { openWorkspaceStore } from '../src/storage/workspace-store.ts';
 
-const live = test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_P1 !== '1');
+const live = test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_LIVE !== '1');
 const original = 'heading\nfirst\nmiddle\nlast\n';
 const aDraft = 'heading\nfirst draft\nmiddle\nlast\n';
 

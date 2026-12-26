@@ -21,19 +21,19 @@ test.each([true, false, undefined])('global isolation %s selects the workspace i
       import assert from 'node:assert/strict';
       import { join } from 'node:path';
       import { writeFileSync } from 'node:fs';
-      import { cfgTaskMaxConcurrency, cfgTaskMaxIdleAgents, cfgTaskIsolationApply, cfgTaskIsolationEnabled,
+      import { cfgTaskMaxConcurrency, cfgTaskMaxIdleAgents, cfgTaskPendingJobs, cfgTaskIsolationEnabled,
         cfgTaskMaxRecursionDepth } from '@oh-my-pi/pi-coding-agent/task/settings';
       import { globalSession } from './bin/session.ts';
       const root = process.env.TEST_ROOT;
       const { settings, close, isolated } = await globalSession(join(root, 'first'));
       const expected = ${enabled ?? 'cfgTaskIsolationEnabled.definition.default'};
       assert.equal(isolated, expected);
-      assert.equal(cfgTaskIsolationEnabled.get(settings), expected);
-      assert.equal(cfgTaskMaxRecursionDepth.get(settings), expected ? 3 : 2);
+      assert.equal(cfgTaskIsolationEnabled.get(settings), false);
+      assert.equal(cfgTaskMaxRecursionDepth.get(settings), 2);
       assert.equal(settings.getCwd(), join(root, 'first'));
       assert.equal(cfgTaskMaxConcurrency.get(settings), 13);
       assert.equal(settings.getProvenance(cfgTaskMaxIdleAgents), 'default');
-      assert.equal(cfgTaskIsolationApply.get(settings), !expected);
+      assert.equal(cfgTaskPendingJobs.get(settings), 'block');
       const child = settings.overlay({}, { derived: true });
       writeFileSync(join(root, 'agent', 'config.yml'), 'task:\\n  maxConcurrency: 19\\n  isolation:\\n    apply: true\\n    enabled: ' + !expected + '\\n');
       await settings.reloadFromDisk({ includeParents: true });
@@ -42,16 +42,16 @@ test.each([true, false, undefined])('global isolation %s selects the workspace i
       assert.equal(clone.getCwd(), next);
       assert.equal(cfgTaskMaxConcurrency.get(clone), 19);
       assert.equal(clone.getProvenance(cfgTaskMaxIdleAgents), 'default');
-      assert.equal(cfgTaskIsolationEnabled.get(clone), expected);
-      assert.equal(cfgTaskIsolationApply.get(clone), !expected);
+      assert.equal(cfgTaskIsolationEnabled.get(clone), false);
+      assert.equal(cfgTaskPendingJobs.get(clone), 'block');
       const nested = await child.cloneForCwd(next);
       assert.equal(cfgTaskMaxConcurrency.get(nested), 19);
       await settings.reloadForCwd(next);
       assert.equal(cfgTaskMaxConcurrency.get(settings), 19);
       assert.equal(cfgTaskMaxConcurrency.get(child), 19);
       assert.equal(settings.getProvenance(cfgTaskMaxIdleAgents), 'default');
-      assert.equal(cfgTaskIsolationEnabled.get(child), expected);
-      assert.equal(cfgTaskIsolationApply.get(child), !expected);
+      assert.equal(cfgTaskIsolationEnabled.get(child), false);
+      assert.equal(cfgTaskPendingJobs.get(child), 'block');
       close();
     `], {
       cwd: join(import.meta.dir, '..'),

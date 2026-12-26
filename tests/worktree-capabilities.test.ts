@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { constants, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { worktreeCapabilities } from '../src/worktree-capabilities.ts';
+import { worktreeCapabilities } from '../src/publication/worktree-capabilities.ts';
 
 async function fixture(run: (scratch: string) => void | Promise<void>) {
   const scratch = mkdtempSync(join(realpathSync(tmpdir()), 'conductor-worktree-'));

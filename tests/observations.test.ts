@@ -6,17 +6,17 @@ import { Settings } from '@oh-my-pi/pi-coding-agent/config/settings';
 import { ReadTool } from '@oh-my-pi/pi-coding-agent/tools/read';
 import { GrepTool } from '@oh-my-pi/pi-coding-agent/tools/grep';
 import type { ToolSession } from '@oh-my-pi/pi-coding-agent/tools';
-import { prepareBaseline } from '../src/baseline.ts';
-import { git } from '../src/baseline-git.ts';
-import { recoverGroup } from '../src/checkpoints.ts';
-import { beginOperation, endOperation } from '../src/contributions.ts';
-import type { Assignment } from '../src/model.ts';
-import { assertWriteObservation, beginReadObservation, recordReadObservation } from '../src/observations.ts';
-import { bindAttempt, createPlanGroup, createPlanTicket, reservePlan, startAttempt } from '../src/plan.ts';
-import { mountWorkspace, type Workspace } from '../src/workspace.ts';
-import { openWorkspaceStore, type WorkspaceStore } from '../src/workspace-store.ts';
+import { prepareBaseline } from '../src/baseline/baseline.ts';
+import { git } from '../src/baseline/baseline-git.ts';
+import { recoverGroup } from '../src/workspace/checkpoints.ts';
+import { beginOperation, endOperation } from '../src/collaboration/contributions.ts';
+import type { Assignment } from '../src/planning/model.ts';
+import { assertWriteObservation, beginReadObservation, recordReadObservation } from '../src/workspace/observations.ts';
+import { bindAttempt, createPlanGroup, createPlanTicket, reservePlan, startAttempt } from '../src/planning/plan.ts';
+import { mountWorkspace, type Workspace } from '../src/workspace/workspace.ts';
+import { openWorkspaceStore, type WorkspaceStore } from '../src/storage/workspace-store.ts';
 
-const live = test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_P0 !== '1');
+const live = test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_LIVE !== '1');
 const source = 'shared.txt';
 const initial = ['old top', ...Array.from({ length: 24 }, (_, i) => `separator ${i}`), 'old bottom', ''].join('\n');
 

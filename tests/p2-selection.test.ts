@@ -2,12 +2,12 @@ import { expect, test } from 'bun:test';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { directoryIdentity, git } from '../src/baseline-git.ts';
-import { prepareBaseline, type Baseline } from '../src/baseline.ts';
-import { ContributionError } from '../src/checkpoints.ts';
-import { contributionObjects, overlayTree, treeDeltas } from '../src/contribution-replay.ts';
-import type { DeliveryEntry } from '../src/delivery-git.ts';
-import { buildGitCandidate, readGitFreezeInput } from '../src/freeze-git.ts';
+import { directoryIdentity, git } from '../src/baseline/baseline-git.ts';
+import { prepareBaseline, type Baseline } from '../src/baseline/baseline.ts';
+import { ContributionError } from '../src/workspace/checkpoints.ts';
+import { contributionObjects, overlayTree, treeDeltas } from '../src/collaboration/contribution-replay.ts';
+import type { DeliveryEntry } from '../src/delivery/delivery-git.ts';
+import { buildGitCandidate, readGitFreezeInput } from '../src/delivery/freeze-git.ts';
 
 const source = 'first=0\nnorth anchor\nsecond=0\nsouth anchor\nthird=0\nwest anchor\nfourth=0\n';
 const file = (text: string, mode = 0o100644) => ({ mode, bytes: Buffer.from(text) });

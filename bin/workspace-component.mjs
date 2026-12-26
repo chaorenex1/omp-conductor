@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 export const protocol = 5;
 export const target = `${process.platform}-${process.arch}`;
 export const native = fileURLToPath(new URL('../native/workspace/', import.meta.url));
-// Source builds have explicit phase selectors. An installation never searches
+// An installation never searches
 // PATH, the current project or a developer's build directory for its provider.
 export const source = existsSync(join(native, 'core.hpp'));
 function backendFor(platform) {

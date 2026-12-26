@@ -1,16 +1,16 @@
 import { strict as assert } from 'node:assert';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { submitGroup } from '../src/agreements.ts';
-import { git } from '../src/baseline-git.ts';
-import { analyzeProject, prepareBaseline } from '../src/baseline.ts';
-import { recoverGroup } from '../src/checkpoints.ts';
-import { beginOperation, endOperation } from '../src/contributions.ts';
-import { approveStagedOverlap, deliverProject } from '../src/delivery.ts';
-import { bindAttempt, createPlanGroup, createPlanTicket, reservePlan, reviseGoalPlan, startAttempt } from '../src/plan.ts';
-import { publishContribution } from '../src/publication.ts';
-import { WorkspaceOwner } from '../src/shared-dispatch.ts';
-import { openWorkspaceStore } from '../src/workspace-store.ts';
+import { submitGroup } from '../src/planning/agreements.ts';
+import { git } from '../src/baseline/baseline-git.ts';
+import { analyzeProject, prepareBaseline } from '../src/baseline/baseline.ts';
+import { recoverGroup } from '../src/workspace/checkpoints.ts';
+import { beginOperation, endOperation } from '../src/collaboration/contributions.ts';
+import { approveStagedOverlap, deliverProject } from '../src/delivery/delivery.ts';
+import { bindAttempt, createPlanGroup, createPlanTicket, reservePlan, reviseGoalPlan, startAttempt } from '../src/planning/plan.ts';
+import { publishContribution } from '../src/publication/publication.ts';
+import { WorkspaceOwner } from '../src/host/dispatch.ts';
+import { openWorkspaceStore } from '../src/storage/workspace-store.ts';
 import { waitForReleasedWriters } from './p2-recovery-fixture.ts';
 
 export const initial = 'north=0\nunchanged first boundary\ncenter=0\nunchanged second boundary\nsouth=0\n';

@@ -1,0 +1,1 @@
+User feedback #{{id}} was recorded ({{intent}}). Read the exact user text and scope on the board. Use a recorded decision before reporting feedback progress. This notice is not new production authority.

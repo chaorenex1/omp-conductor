@@ -4,14 +4,14 @@ import { closeSync, constants as fs, fstatSync, lstatSync, mkdirSync, mkdtempSyn
   readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { constants as os, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { prepareBaseline } from '../src/baseline.ts';
-import { directoryMode, executableMode, fileMode, objectWriter } from '../src/baseline-files.ts';
-import { digest, git } from '../src/baseline-git.ts';
-import type { FileDelta } from '../src/contribution-replay.ts';
-import { PosixWorktree } from '../src/posix-worktree.ts';
-import { processIdentity, processStopped } from '../src/process-identity.ts';
-import { inspectDisk, inspectPublicationDisk, protectDisk } from '../src/protected-disk.ts';
-import { worktreeCapabilities } from '../src/worktree-capabilities.ts';
+import { prepareBaseline } from '../src/baseline/baseline.ts';
+import { directoryMode, executableMode, fileMode, objectWriter } from '../src/baseline/baseline-files.ts';
+import { digest, git } from '../src/baseline/baseline-git.ts';
+import type { FileDelta } from '../src/collaboration/contribution-replay.ts';
+import { PosixWorktree } from '../src/publication/posix-worktree.ts';
+import { processIdentity, processStopped } from '../src/storage/process-identity.ts';
+import { inspectDisk, inspectPublicationDisk, protectDisk } from '../src/publication/protected-disk.ts';
+import { worktreeCapabilities } from '../src/publication/worktree-capabilities.ts';
 
 const darwin = process.platform === 'darwin';
 const unix = darwin || process.platform === 'linux';
@@ -291,7 +291,7 @@ posix('publishes a mixed batch under one worktree lock, reopens the journal and 
 }));
 
 test.skipIf(!(unix && lp64) && !(process.platform === 'win32' && process.arch === 'x64'))('observes matching live process identity from another process, then exit without signals', async () => {
-  const url = new URL('../src/process-identity.ts', import.meta.url).href;
+  const url = new URL('../src/storage/process-identity.ts', import.meta.url).href;
   const child = Bun.spawn([process.execPath, '-e', `
     import { processIdentity } from ${JSON.stringify(url)};
     ${process.platform === 'linux' ? `

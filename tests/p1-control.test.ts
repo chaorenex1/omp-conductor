@@ -1,16 +1,16 @@
 import { afterEach, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { transferCommitment } from '../src/agreements.ts';
+import { transferCommitment } from '../src/planning/agreements.ts';
 import {
   assertControlFinishable, assertPublicationAllowed, assignDiagnosis, chooseAlternative, confirmControlStopped, decideFeedback,
   declareAlternatives, dispatchPlan, feedbackStatus, receiveFeedback, recordQualityFailure, reportFeedback, resolveDiagnosis,
-} from '../src/control.ts';
-import type { Board, Spec, Ticket } from '../src/model.ts';
+} from '../src/planning/control.ts';
+import type { Board, Spec, Ticket } from '../src/planning/model.ts';
 import {
   acceptProductionEvidence, assertPlanFinishable, bindAttempt, cancelPlanTicket, closeAttempt, createPlanGroup, createPlanTicket,
   pinPlanReview, planCoverage, recordPlanArtifact, requireActiveAttempt, reservePlan, reviseGoalPlan, revisePlanTicket, settlePlanReview,
   settlePublishedAttempt, startAttempt, unblockPlanTicket,
-} from '../src/plan.ts';
+} from '../src/planning/plan.ts';
 
 const roles = { builder: 'Builder' };
 const coordinator = 'coordinator';

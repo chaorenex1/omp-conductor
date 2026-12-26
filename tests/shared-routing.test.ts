@@ -9,20 +9,20 @@ import { AsyncJobManager } from '@oh-my-pi/pi-coding-agent/async/job-manager';
 import { type } from '@oh-my-pi/omptype';
 import type { ExecutorOptions } from '@oh-my-pi/pi-coding-agent/task/executor';
 import type { SingleResult } from '@oh-my-pi/pi-coding-agent/task/task-details';
-import { prepareBaseline } from '../src/baseline.ts';
-import { ledgerTransaction, putCall } from '../src/checkpoints.ts';
-import { bindNativeShellParent, guardTool, shellJobKey } from '../src/shared-boundary.ts';
-import type * as BoundaryModule from '../src/shared-boundary.ts';
-import type { Ticket } from '../src/model.ts';
-import { bindAttempt, createPlanGroup, createPlanTicket, reservePlan, startAttempt } from '../src/plan.ts';
-import { launchCoordinator, refusedDispatchMembers, WorkspaceOwner } from '../src/shared-dispatch.ts';
-import { applyExpertReport } from '../src/shared-expert.ts';
-import { NativeJobAudit } from '../src/shared-jobs.ts';
-import { nativeIntent } from '../src/shared-policy.ts';
-import { assertHealthyView, connectProvider, serveProvider } from '../src/shared-provider.ts';
-import { consumeRoute, delegateRoutes, grantSpawn, routeSubprocess, type CoordinatorRoute } from '../src/shared-route.ts';
-import type { Workspace } from '../src/workspace.ts';
-import { openWorkspaceStore, type WorkspaceIntent, type WorkspaceStore } from '../src/workspace-store.ts';
+import { prepareBaseline } from '../src/baseline/baseline.ts';
+import { ledgerTransaction, putCall } from '../src/workspace/checkpoints.ts';
+import { bindNativeShellParent, guardTool, shellJobKey } from '../src/host/boundary.ts';
+import type * as BoundaryModule from '../src/host/boundary.ts';
+import type { Ticket } from '../src/planning/model.ts';
+import { bindAttempt, createPlanGroup, createPlanTicket, reservePlan, startAttempt } from '../src/planning/plan.ts';
+import { launchCoordinator, refusedDispatchMembers, WorkspaceOwner } from '../src/host/dispatch.ts';
+import { applyExpertReport } from '../src/tools/expert.ts';
+import { NativeJobAudit } from '../src/host/jobs.ts';
+import { nativeIntent } from '../src/host/policy.ts';
+import { assertHealthyView, connectProvider, serveProvider } from '../src/workspace/provider.ts';
+import { consumeRoute, delegateRoutes, grantSpawn, routeSubprocess, type CoordinatorRoute } from '../src/host/route.ts';
+import type { Workspace } from '../src/workspace/workspace.ts';
+import { openWorkspaceStore, type WorkspaceIntent, type WorkspaceStore } from '../src/storage/workspace-store.ts';
 
 if (!Bun.isMainThread) {
   self.onmessage = async ({ data }: MessageEvent<string>) => {
@@ -59,9 +59,9 @@ if (!Bun.isMainThread) {
     } finally { revoke(); }
   });
 
-  test('the native runner stops before prompting if a routed P1 session has no trusted admission', () => {
+  test('the native runner stops before prompting if a routed session has no trusted admission', () => {
     const preload = fileURLToPath(new URL('../bin/shared-hooks.ts', import.meta.url));
-    const routes = new URL('../src/shared-route.ts', import.meta.url).href;
+    const routes = new URL('../src/host/route.ts', import.meta.url).href;
     execFileSync(process.execPath, ['--no-env-file', '--no-install', '--preload', preload, '--eval', `
       import assert from 'node:assert/strict';
       import { AsyncResource } from 'node:async_hooks';
@@ -99,7 +99,7 @@ if (!Bun.isMainThread) {
             parentToolCallId: disposition, taskDepth: 0, cwd: 'root' });
         } finally { revoke(); }
       }
-    `], { env: { ...process.env, OMP_CONDUCTOR_P1: '1' }, stdio: 'pipe' });
+    `], { stdio: 'pipe' });
   });
 
   test('a queued coordinator launch rechecks recovery authority before constructing a child', async () => {
@@ -161,7 +161,7 @@ if (!Bun.isMainThread) {
     expect(wrapped.parameters.assert({ path: 'fixture.txt' })).toEqual({ path: 'fixture.txt' });
     expect(wrapped.display()).toBe('native receiver');
     // A query forces a separate module instance, like OMP's extension loader.
-    const separate = await import(new URL('../src/shared-boundary.ts?fixture-instance', import.meta.url).href) as typeof BoundaryModule;
+    const separate = await import(new URL('../src/host/boundary.ts?fixture-instance', import.meta.url).href) as typeof BoundaryModule;
     const release = separate.installToolGate(runner.sessionId, actor, (_name, _cwd, run, args) => run(...args));
     try {
       await expect(wrapped.execute()).resolves.toEqual({ content: [] });
@@ -174,13 +174,13 @@ if (!Bun.isMainThread) {
     const root = mkdtempSync(join(tmpdir(), 'conductor-recovery-denied-'));
     let store: WorkspaceStore | undefined;
     try {
-      const storage = new URL('../src/workspace-store.ts', import.meta.url).href;
+      const storage = new URL('../src/storage/workspace-store.ts', import.meta.url).href;
       execFileSync(process.execPath, ['--no-env-file', '--no-install', '--eval', `
         import { openWorkspaceStore } from ${JSON.stringify(storage)};
         const previous = openWorkspaceStore(process.cwd(), 'isolated');
         previous.start('A prior goal with unknown provider launch.');
         const lease = previous.claimCoordinator('old-session');
-        previous.mutate(board => { board.workspace.provider = { state: 'starting' }; }, lease);
+        previous.mutate(board => { board.workspace.provider = { state: 'starting', instance: 'unresolved-start' }; }, lease);
         previous.close();
       `], { cwd: root, stdio: 'pipe' });
       store = openWorkspaceStore(root, 'isolated');
@@ -189,7 +189,7 @@ if (!Bun.isMainThread) {
         agent: { kind: 'main', id: 'Main' },
         invokeTool: () => { throw new Error('Unexpected coordinator spawn'); },
       } as unknown as ExtensionContext;
-      expect(() => launchCoordinator(main, store!, root, { resume: true }, undefined)).toThrow('previous provider may still be active');
+      expect(() => launchCoordinator(main, store!, root, { resume: true }, undefined)).toThrow(/reconcile.*previous coordinator/i);
       expect(store.view()).toEqual(before);
     } finally {
       store?.close();

@@ -5,16 +5,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { acceptSettledProduction, assertGroupsComplete, checkOutputs, confirmAgreement, consumeOutput, groupReviewContext, groupsProjection, proposeAgreement,
   reassignAgreement, reconcileGroupPublications, recordGroupRun, recordOutputs, requestGroupReview, settleGroupReview, submitGroup, syncOutputs, transferCommitment,
-  withdrawOutput } from '../src/agreements.ts';
-import { digest, git } from '../src/baseline-git.ts';
-import { prepareBaseline } from '../src/baseline.ts';
-import { saveRevision } from '../src/branch-state.ts';
-import { contributionObjects, overlayTree, treeHash } from '../src/contribution-replay.ts';
-import type { Board, Spec, Ticket } from '../src/model.ts';
-import { requiredGroupCandidateChecks } from '../src/group-checks.ts';
+  withdrawOutput } from '../src/planning/agreements.ts';
+import { digest, git } from '../src/baseline/baseline-git.ts';
+import { prepareBaseline } from '../src/baseline/baseline.ts';
+import { saveRevision } from '../src/workspace/branch-state.ts';
+import { contributionObjects, overlayTree, treeHash } from '../src/collaboration/contribution-replay.ts';
+import type { Board, Spec, Ticket } from '../src/planning/model.ts';
+import { requiredGroupCandidateChecks } from '../src/planning/group-checks.ts';
 import { bindAttempt, closeAttempt, createPlanGroup, createPlanTicket, discardPlanGroup, logicalGroup, pausePlanGroup, readyPlan, requireActiveAttempt,
-  reservePlan, reviseGoalPlan, revisePlanTicket, startAttempt, type SharedAssignment } from '../src/plan.ts';
-import { openWorkspaceStore } from '../src/workspace-store.ts';
+  reservePlan, reviseGoalPlan, revisePlanTicket, startAttempt, type SharedAssignment } from '../src/planning/plan.ts';
+import { openWorkspaceStore } from '../src/storage/workspace-store.ts';
 
 const roles = { builder: 'Fixture builder' };
 const head = 'baseline';
@@ -175,10 +175,8 @@ test('transferring an unfulfilled commitment preserves the source and unblocks a
 
 test('individual checks do not prove composition; a pinned verified rejection only reopens its producer', () => {
   const root = mkdtempSync(join(tmpdir(), 'conductor-p1-group-'));
-  const originalPhase = process.env.OMP_CONDUCTOR_P1;
   const originalChecks = process.env.OMP_CONDUCTOR_P0_CHECKS;
   try {
-    process.env.OMP_CONDUCTOR_P1 = '1';
     process.env.OMP_CONDUCTOR_P0_CHECKS = JSON.stringify({
       'page-fixture': [process.execPath, '--version'], 'irrelevant-check': [process.execPath, '--help'],
       'query-unit': [process.execPath, '--version'], unit: [process.execPath, '--version'], compile: [process.execPath, '--version'],
@@ -332,8 +330,6 @@ test('individual checks do not prove composition; a pinned verified rejection on
       }, lease);
     } finally { store.close(); }
   } finally {
-    if (originalPhase === undefined) delete process.env.OMP_CONDUCTOR_P1;
-    else process.env.OMP_CONDUCTOR_P1 = originalPhase;
     if (originalChecks === undefined) delete process.env.OMP_CONDUCTOR_P0_CHECKS;
     else process.env.OMP_CONDUCTOR_P0_CHECKS = originalChecks;
     rmSync(root, { recursive: true, force: true });

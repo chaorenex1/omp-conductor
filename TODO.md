@@ -11,7 +11,7 @@
 | Windows x64 | 共享工作区，两种模式均启用 | 需 WinFsp 2.x Core 和可验证的本地 NTFS 项目。组件缺失、协议或架构错误、无法保护文件或父目录时停止，不自动安装或改走旧流程。 |
 | Linux x64 / arm64 | 共享工作区，两种模式均自动落盘 | 需 FUSE3、glibc、procfs、`/dev/fuse` 和支持 `flock`、`renameat2` 的本地工作树。 |
 | macOS x64 / arm64 | 共享工作区，两种模式均自动落盘 | 需 APFS 和已安装并获授权的 macFUSE。尚未经 macOS 真机验证。 |
-| 其他系统或架构 | 传统工作区 | 不加载其他架构的原生组件。 |
+| 其他系统或架构 | 拒绝启动 | 不加载其他架构的组件，不降级到旧流程。 |
 
 **共享协议：** 同组共用分支，跨组草稿隔离。保存不是交件；通过检查的 `handoff(ready)` 和 `handoff(submit)` 会更新真实工作树，暂不提交 Git。`project finish` 核实团队净变化及用户暂存和未暂存改动，提交到原本地分支，无净变化不造空提交，不推送。不支持移动或删除真实目录。挂载不是安全沙箱。
 
@@ -19,9 +19,9 @@
 
 `/team` 查看进度，`/reconcile` 核对中断的操作，`/export-team [--goal=ID] <空目录绝对路径>` 导出已验证的树。旧协议在途目标先用原版本收口，归档保留原格式只读查阅和导出。未知格式不自动迁移或清理。
 
-**源码与打包：** 源码入口默认保留传统流程；`OMP_CONDUCTOR_P2=1` 运行完整共享协议，`OMP_CONDUCTOR_P0=1` 单独启用预览。`bun run build:workspace` 构建本机组件并探测驱动。将各目标的 `native/workspace/dist/<平台>-<架构>` 目录汇集后运行 `npm pack`，校验本机及所有随包组件。缺少当前平台组件的包不能在该平台启动共享工作区。包含 POSIX 组件时在保留执行位的文件系统上打包。Windows 构建需 Visual Studio x64 C++ 工具和 WinFsp Developer；Linux 需 C++17、pkg-config、libfuse3-dev、libssl-dev、fusermount3 和可访问的 `/dev/fuse`；macOS 需 Xcode 命令行工具和 macFUSE 开发头。
+**源码与打包：** 源码和安装包使用同一套完整流程，无需环境变量启用。`bun run build:workspace` 构建本机组件并探测驱动。将各目标的 `native/workspace/dist/<平台>-<架构>` 目录汇集后运行 `npm pack`，校验本机及所有随包组件。缺少当前平台组件的包不能在该平台启动共享工作区。包含 POSIX 组件时在保留执行位的文件系统上打包。Windows 构建需 Visual Studio x64 C++ 工具和 WinFsp Developer；Linux 需 C++17、pkg-config、libfuse3-dev、libssl-dev、fusermount3 和可访问的 `/dev/fuse`；macOS 需 Xcode 命令行工具和 macFUSE 开发头。
 
-## C+ 传统工作空间
+## 历史记录：C+ 传统工作空间（已停用，以下不是当前操作说明）
 
 **目标：** 复用 OMP 的隔离开关、文件与 Shell 工具。Conductor 管理派工、版本和验收，不修改 OMP 源码。用户在主会话指挥团队，通过 `/team` 查看进度。
 
@@ -85,7 +85,7 @@
 - [x] 协调者和专家的固定指令、工具说明使用英文。保留用户输入和工单原文，界面使用中文，协调者用用户的语言回复。
 - [x] 持久化目标、工单、依赖、派工历史、交付证据和决策。会话中断不等于成员已停止；核实停止后才能释放占用。暂停阻止新派工，不自动终止在途任务。
 
-**当前提示词挂载点：** `bin/omp-conductor.mjs` 通过 `--append-system-prompt` 追加 `prompts/main.md`，不替换 OMP 默认系统提示。协调者指令放在原生 `task` 的任务正文中，专家的通用协作规则与工单也通过各自的任务正文传递。原生 Agent 的专业提示词保留不变。
+**提示词挂载点：** `bin/omp-conductor.mjs` 通过 `--append-system-prompt` 追加主会话指令，不替换 OMP 默认系统提示。`prompts/main.md` 通过相对引用复用 `collaboration/` 规则。`src/resources/prompts.ts` 组合协调者与专家职责；工具描述、命令和操作指引均来自 `prompts/`。保留原生 Agent 的专业提示词，工单数据不参与模板替换。
 
 ### 原生隔离下的任务组与文件协作
 

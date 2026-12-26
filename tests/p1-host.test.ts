@@ -6,35 +6,33 @@ import { join } from 'node:path';
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from '@oh-my-pi/pi-coding-agent';
 import { AsyncJobManager } from '@oh-my-pi/pi-coding-agent/async/job-manager';
 import * as zod from '@oh-my-pi/omptype/zod';
-import { prepareBaseline } from '../src/baseline.ts';
-import { directoryIdentity } from '../src/baseline-git.ts';
-import { revisionTree, saveRevision } from '../src/branch-state.ts';
-import { getCall, ledgerTransaction, recoverGroup } from '../src/checkpoints.ts';
-import { saveCollaboration } from '../src/collaboration.ts';
-import { beginOperation, endOperation } from '../src/contributions.ts';
-import { contributionObjects, treeDeltas } from '../src/contribution-replay.ts';
-import { acquireBranchSlot } from '../src/operation-queue.ts';
-import { bindAttempt, createPlanGroup, createPlanTicket, reservePlan, startAttempt } from '../src/plan.ts';
-import { feedbackArguments, submitUserFeedback } from '../src/shared-feedback.ts';
-import { registerHandoff, SharedExpert } from '../src/shared-expert.ts';
-import { NativeJobAudit, reconcileBashJobs } from '../src/shared-jobs.ts';
-import { runPinnedCheck } from '../src/shared-review.ts';
-import { consumerWake } from '../src/shared-wakes.ts';
-import { syncConsumers, syncStatus } from '../src/sync.ts';
-import { mountWorkspace, workspaceBackend, type Workspace, type WorkspaceStatus } from '../src/workspace.ts';
-import { openWorkspaceStore, type WorkspaceIntent, type WorkspaceStore } from '../src/workspace-store.ts';
+import { prepareBaseline } from '../src/baseline/baseline.ts';
+import { directoryIdentity } from '../src/baseline/baseline-git.ts';
+import { revisionTree, saveRevision } from '../src/workspace/branch-state.ts';
+import { getCall, ledgerTransaction, recoverGroup } from '../src/workspace/checkpoints.ts';
+import { saveCollaboration } from '../src/collaboration/collaboration.ts';
+import { beginOperation, endOperation } from '../src/collaboration/contributions.ts';
+import { contributionObjects, treeDeltas } from '../src/collaboration/contribution-replay.ts';
+import { acquireBranchSlot } from '../src/workspace/operation-queue.ts';
+import { bindAttempt, createPlanGroup, createPlanTicket, reservePlan, startAttempt } from '../src/planning/plan.ts';
+import { feedbackArguments, submitUserFeedback } from '../src/tools/feedback.ts';
+import { registerHandoff, SharedExpert } from '../src/tools/expert.ts';
+import { NativeJobAudit, reconcileBashJobs } from '../src/host/jobs.ts';
+import { runPinnedCheck } from '../src/tools/review.ts';
+import { consumerWake } from '../src/host/wakes.ts';
+import { syncConsumers, syncStatus } from '../src/collaboration/sync.ts';
+import { mountWorkspace, workspaceBackend, type Workspace, type WorkspaceStatus } from '../src/workspace/workspace.ts';
+import { openWorkspaceStore, type WorkspaceIntent, type WorkspaceStore } from '../src/storage/workspace-store.ts';
 
 function handoffTool(expert: SharedExpert) {
   type Tool = ToolDefinition<zod.ZodLikeSchema<unknown>>;
   const tools = new Map<string, Tool>();
-  registerHandoff({ zod, registerTool(tool: Tool) { tools.set(tool.name, tool); } } as unknown as ExtensionAPI, () => expert, true);
+  registerHandoff({ zod, registerTool(tool: Tool) { tools.set(tool.name, tool); } } as unknown as ExtensionAPI, () => expert);
   return tools.get('handoff')!;
 }
 
 async function p1Project<T>(run: (root: string) => T | Promise<T>) {
   const root = mkdtempSync(join(tmpdir(), 'conductor-p1-host-'));
-  const previous = process.env.OMP_CONDUCTOR_P1;
-  process.env.OMP_CONDUCTOR_P1 = '1';
   try {
     const git = (...args: string[]) => execFileSync('git', ['-C', root, ...args], { stdio: 'ignore' });
     git('init', '-q');
@@ -43,13 +41,11 @@ async function p1Project<T>(run: (root: string) => T | Promise<T>) {
     git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'Initial');
     return await run(root);
   } finally {
-    if (previous === undefined) delete process.env.OMP_CONDUCTOR_P1;
-    else process.env.OMP_CONDUCTOR_P1 = previous;
     rmSync(root, { recursive: true, force: true });
   }
 }
 
-test('registered P1 handoff survives a released run without reacquiring native authority', () => p1Project(async root => {
+test('registered handoff survives a released run without reacquiring native authority', () => p1Project(async root => {
   const store = openWorkspaceStore(root, 'local');
   try {
     store.start('Inspect the verified file');
@@ -188,7 +184,7 @@ test('a durable BUSY consumer wakes on branch release, without a second publicat
   } finally { store.close(); }
 }));
 
-const nativeTest = test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_P1 !== '1');
+const nativeTest = test.skipIf(process.env.OMP_CONDUCTOR_LIVE !== '1');
 
 async function mountedWriters(run: (store: WorkspaceStore, workspace: Workspace, left: SharedExpert, right: SharedExpert) => Promise<void>) {
   await p1Project(async root => {

@@ -3,11 +3,11 @@ import { Database } from 'bun:sqlite';
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { prepareBaseline, type Baseline } from '../src/baseline.ts';
-import { directoryMode, fileMode, objectWriter } from '../src/baseline-files.ts';
-import { digest, git, inspectRepository } from '../src/baseline-git.ts';
-import type { FileDelta } from '../src/contribution-replay.ts';
-import { inspectDisk, protectDisk } from '../src/protected-disk.ts';
+import { prepareBaseline, type Baseline } from '../src/baseline/baseline.ts';
+import { directoryMode, fileMode, objectWriter } from '../src/baseline/baseline-files.ts';
+import { digest, git, inspectRepository } from '../src/baseline/baseline-git.ts';
+import type { FileDelta } from '../src/collaboration/contribution-replay.ts';
+import { inspectDisk, protectDisk } from '../src/publication/protected-disk.ts';
 
 const windows = test.skipIf(process.platform !== 'win32' || process.arch !== 'x64');
 
@@ -282,7 +282,7 @@ windows('serializes disjoint goals with different project roots on the same real
   try {
     await expect(protectDisk(nested, [other])).rejects.toMatchObject({ code: 'BUSY' });
     // A separate process and a nested goal must still contend on a single real worktree.
-    const modulePath = new URL('../src/protected-disk.ts', import.meta.url).href;
+    const modulePath = new URL('../src/publication/protected-disk.ts', import.meta.url).href;
     expect(outside(baseline.root, `
       import { protectDisk } from ${JSON.stringify(modulePath)};
       try {

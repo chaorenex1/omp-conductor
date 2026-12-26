@@ -3,15 +3,15 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { prepareBaseline, type Baseline } from '../src/baseline.ts';
-import { git } from '../src/baseline-git.ts';
-import { WorkspaceOwner } from '../src/shared-dispatch.ts';
-import { assertWorkspaceAvailable, mountWorkspace, type Workspace, type WorkspaceStatus } from '../src/workspace.ts';
-import { openWorkspaceStore, type WorkspaceStore } from '../src/workspace-store.ts';
+import { prepareBaseline, type Baseline } from '../src/baseline/baseline.ts';
+import { git } from '../src/baseline/baseline-git.ts';
+import { WorkspaceOwner } from '../src/host/dispatch.ts';
+import { assertWorkspaceAvailable, mountWorkspace, type Workspace, type WorkspaceStatus } from '../src/workspace/workspace.ts';
+import { openWorkspaceStore, type WorkspaceStore } from '../src/storage/workspace-store.ts';
 
 type Mode = 'local' | 'isolated';
 export const modes: Mode[] = ['local', 'isolated'];
-export const live = test.skipIf(process.env.OMP_CONDUCTOR_P0 !== '1' ||
+export const live = test.skipIf(process.env.OMP_CONDUCTOR_LIVE !== '1' ||
   (process.platform !== 'linux' && process.platform !== 'darwin') ||
   (process.arch !== 'x64' && process.arch !== 'arm64'));
 
@@ -94,7 +94,7 @@ export async function withUnixWorkspace(mode: Mode, seed: (root: string) => void
       '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'fixture']).check();
     const baseline = prepareBaseline(root);
     store = openWorkspaceStore(root, mode);
-    store.start('Verify a real P0 POSIX workspace');
+    store.start('Verify a real POSIX workspace');
     const lease = store.claimCoordinator('fixture-coordinator');
     store.setBaseline(baseline, lease);
     const owner = new WorkspaceOwner(store, root, lease, 'Coordinator', 'fixture-coordinator');

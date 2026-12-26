@@ -13,6 +13,8 @@ export const y = 'src/y.txt';
 export const outside = 'src/outside.txt';
 export const compileEntry = 'src/compile.ts';
 export const variant = 'src/variant.ts';
+export const frontendEntry = 'src/frontend-compile.ts';
+export const frontendVariant = 'src/frontend-variant.ts';
 export const original = 'request=old\nresponse=old\n';
 export const onlyA = 'request=contract-p0\nresponse=old\n';
 export const both = 'request=contract-p0\nresponse=implementation-p0\n';
@@ -98,9 +100,8 @@ export class Fixture {
   readonly env: Record<string, string> = {};
   readonly node: string;
   readonly workerThreads: number;
-  constructor(readonly evidence: Evidence, private readonly config: {
+  constructor(readonly evidence: Evidence, config: {
     isolated?: boolean; workerThreads?: number; approval?: boolean; history?: boolean; dirty?: boolean; lsp?: boolean;
-    launcherDefaults?: boolean;
   } = {}) {
     const { isolated = true, workerThreads = 0, approval = false, history = true, dirty = true, lsp = false } = config;
     this.workerThreads = workerThreads;
@@ -131,6 +132,9 @@ export class Fixture {
     writeFileSync(join(this.cwd, variant), 'export const branchValue = "baseline-p0";\n');
     writeFileSync(join(this.cwd, compileEntry),
       'import { branchValue } from "./variant.ts";\nconst branchLiteral = branchValue;\nconsole.log("P0_COMPILED", branchLiteral);\n');
+    writeFileSync(join(this.cwd, frontendVariant), 'export const branchValue = "baseline-p0";\n');
+    writeFileSync(join(this.cwd, frontendEntry),
+      'import { branchValue } from "./frontend-variant.ts";\nconst branchLiteral = branchValue;\nconsole.log("P0_COMPILED", branchLiteral);\n');
     writeFileSync(join(this.cwd, 'tsconfig.json'), JSON.stringify({ compilerOptions: {
       strict: true, noEmit: true, allowImportingTsExtensions: true, moduleResolution: 'Bundler', module: 'ESNext', types: [],
     }, include: ['src/*.ts'] }));
@@ -160,9 +164,10 @@ if (process.argv[2] === 'hold') {
 } else if (process.argv[2] === 'compile') {
   const out = fs.mkdtempSync('src/.p0-compile-');
   try {
-    execFileSync(process.execPath, [process.argv[3], '${compileEntry}', '--strict', '--module', 'commonjs',
+    const entry = process.argv[4] || '${compileEntry}';
+    execFileSync(process.execPath, [process.argv[3], entry, '--strict', '--module', 'commonjs',
       '--rewriteRelativeImportExtensions', '--rootDir', 'src', '--outDir', out], { stdio: 'inherit' });
-    execFileSync(process.execPath, [join(out, 'compile.js')], { stdio: 'inherit' });
+    execFileSync(process.execPath, [join(out, require('node:path').basename(entry, '.ts') + '.js')], { stdio: 'inherit' });
   } finally {
     fs.rmSync(out, { recursive: true });
   }
@@ -225,15 +230,6 @@ if (process.argv[2] === 'hold') {
       : [this.node, this.evidence.launcher];
     return [...entry, '--cwd', this.cwd, '--no-title', '--no-session', '--no-context-files', '--model', 'p0/driver', '--thinking', 'off'];
   }
-  launchEnv(plain = false) {
-    if (plain) return this.env;
-    // Existing scripts use the expected phase to select assertions and timeouts.
-    // A default-install run must not send any phase flag to the actual launcher.
-    if (this.config.launcherDefaults) {
-      return Object.fromEntries(Object.entries(this.env).filter(([key]) => !/^OMP_CONDUCTOR_P[012]$/.test(key)));
-    }
-    return this.env.OMP_CONDUCTOR_P2 === '1' ? this.env : { ...this.env, OMP_CONDUCTOR_P0: '1' };
-  }
   clean() {
     execFileSync(this.node, ['-e', 'require("node:fs").rmSync(process.argv[1],{recursive:true,maxRetries:12,retryDelay:100})', this.dir],
       { env: this.env, stdio: 'pipe', timeout: 10000 });
@@ -263,6 +259,8 @@ export class Driver {
   readonly completed = new Set<string>();
   readonly #advance = new EventTarget();
   readonly #counts = new Map<string, number>();
+  // Each launcher run must issue distinct operation keys, including after resume.
+  readonly #session = crypto.randomUUID().slice(0, 12);
   readonly server: Bun.Server<undefined>;
   failure?: Error;
   hold?: (pid: number, request: Request) => Promise<Response> | Response;
@@ -296,7 +294,7 @@ export class Driver {
     }
     this.signal();
   }
-  async until<T>(label: string, check: () => T | undefined, timeoutMs = sharedDeliveryEnabled(this.fixture.env) ? 30000 : 13000): Promise<T> {
+  async until<T>(label: string, check: () => T | undefined, timeoutMs = 30000): Promise<T> {
     const gate = Promise.withResolvers<T>();
     const advance = () => {
       try {
@@ -380,7 +378,7 @@ export class Driver {
     if (!index) { this.entered.add(actor); this.fixture.evidence.note('actor-entered', { actor }); }
     assert(index < 48, `Too many model requests for ${actor}`);
     this.signal();
-    const id = `${actor}_${index}`;
+    const id = `${this.#session}_${actor}_${index}`;
     if (this.completed.has(actor)) return completion(id, undefined, `P0 finished ${actor}`);
     const step = await this.next({ actor, index, previous, text: payload, tools, wire: { instructions: systems, functions } });
     if (step) {
@@ -399,19 +397,14 @@ export class Driver {
   stop() { this.server.stop(true); }
 }
 
-function sharedDeliveryEnabled(env: Fixture['env']) {
-  return env.OMP_CONDUCTOR_P1 === '1' || env.OMP_CONDUCTOR_P2 === '1';
-}
-
 export async function rpc(driver: Driver, prompt: string, options: { approval?: (f: Json) => string | undefined } = {}) {
   const { fixture } = driver;
   const proc = Bun.spawn([...fixture.args(), '--mode', 'rpc'], { cwd: fixture.cwd,
-    env: fixture.launchEnv(), stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' });
+    env: fixture.env, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' });
   const send = (frame: Json) => { proc.stdin.write(JSON.stringify(frame) + '\n'); proc.stdin.flush(); };
   const stderr = new Response(proc.stderr).text();
   let ready = false, done = false;
-  const timer = setTimeout(() => { driver.fail('Official RPC entry exceeded its deadline'); proc.kill(); },
-    fixture.workerThreads || sharedDeliveryEnabled(fixture.env) ? 70000 : 46000);
+  const timer = setTimeout(() => { driver.fail('Official RPC entry exceeded its deadline'); proc.kill(); }, 70000);
   try {
     let pending = '';
     for await (const chunk of proc.stdout.pipeThrough(new TextDecoderStream())) {
@@ -459,8 +452,7 @@ export async function terminal(driver: Driver, prompt: string, plain: boolean, i
   writeFileSync(join(fixture.evidence.dir, 'terminal.cast'), JSON.stringify({ version: 2, width: cols, height: rows, env: { TERM: 'xterm-256color' } }) + '\n');
   let painted = '', inputOffset = 0;
   const running = pty.startArgv({ application, args: [...args, prompt], cwd: fixture.cwd,
-    env: fixture.launchEnv(plain), cols, rows,
-    timeoutMs: sharedDeliveryEnabled(fixture.env) ? 75000 : 60000 }, (error, chunk) => {
+    env: fixture.env, cols, rows, timeoutMs: plain ? 60000 : 75000 }, (error, chunk) => {
     if (error) { driver.fail(error); return; }
     fixture.evidence.capture('o', chunk);
     painted += chunk;

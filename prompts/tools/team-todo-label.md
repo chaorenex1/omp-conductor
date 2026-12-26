@@ -1,0 +1,1 @@
+Inspect projected team duties

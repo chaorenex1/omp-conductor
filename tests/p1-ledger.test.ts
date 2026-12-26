@@ -2,21 +2,21 @@ import { expect, test } from 'bun:test';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { git } from '../src/baseline-git.ts';
-import { prepareBaseline, type Baseline } from '../src/baseline.ts';
-import { advanceBranch, revisionTree, saveRevision } from '../src/branch-state.ts';
-import { fragmentHistory, ledger, readLedger, recordCheckpoint, recoverGroup, unfinished, workspaceSaves } from '../src/checkpoints.ts';
-import { saveCollaboration } from '../src/collaboration.ts';
-import { contributionObjects, overlayTree, treeHash, type Fragment } from '../src/contribution-replay.ts';
+import { git } from '../src/baseline/baseline-git.ts';
+import { prepareBaseline, type Baseline } from '../src/baseline/baseline.ts';
+import { advanceBranch, revisionTree, saveRevision } from '../src/workspace/branch-state.ts';
+import { fragmentHistory, ledger, readLedger, recordCheckpoint, recoverGroup, unfinished, workspaceSaves } from '../src/workspace/checkpoints.ts';
+import { saveCollaboration } from '../src/collaboration/collaboration.ts';
+import { contributionObjects, overlayTree, treeHash, type Fragment } from '../src/collaboration/contribution-replay.ts';
 import { acquireBranchFence, assertSelectionSnapshot, assertSelectionTransaction, awaitOperationAttribution, beginOperation, endOperation,
-  refreshSelection, selectContribution, SelectionRetryBudget, VerifiedSubmissionCheckFailure } from '../src/contributions.ts';
-import { branchWakeVersion } from '../src/operation-queue.ts';
-import { bindAttempt, createPlanGroup, createPlanTicket, reservePlan, startAttempt, type SharedAssignment } from '../src/plan.ts';
-import { publishContribution } from '../src/publication.ts';
-import { mountWorkspace, type Workspace } from '../src/workspace.ts';
-import { openWorkspaceStore, type WorkspaceLease, type WorkspaceState, type WorkspaceStore } from '../src/workspace-store.ts';
+  refreshSelection, selectContribution, SelectionRetryBudget, VerifiedSubmissionCheckFailure } from '../src/collaboration/contributions.ts';
+import { branchWakeVersion } from '../src/workspace/operation-queue.ts';
+import { bindAttempt, createPlanGroup, createPlanTicket, reservePlan, startAttempt, type SharedAssignment } from '../src/planning/plan.ts';
+import { publishContribution } from '../src/publication/publication.ts';
+import { mountWorkspace, type Workspace } from '../src/workspace/workspace.ts';
+import { openWorkspaceStore, type WorkspaceLease, type WorkspaceState, type WorkspaceStore } from '../src/storage/workspace-store.ts';
 
-const liveTest = test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_P1 !== '1');
+const liveTest = test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_LIVE !== '1');
 const files = ['source.txt', 'other.txt', 'carry.txt'];
 const content = (cwd: string, path: string) => readFileSync(join(cwd, path), 'utf8');
 

@@ -1,6 +1,6 @@
-import { processStopped } from '../src/process-identity.ts';
-import type { Workspace } from '../src/workspace.ts';
-import type { WorkspaceStore } from '../src/workspace-store.ts';
+import { processStopped } from '../src/storage/process-identity.ts';
+import type { Workspace } from '../src/workspace/workspace.ts';
+import type { WorkspaceStore } from '../src/storage/workspace-store.ts';
 
 export const posixP2 = (process.platform === 'linux' || process.platform === 'darwin') &&
   (process.arch === 'x64' || process.arch === 'arm64');

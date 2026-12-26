@@ -1,8 +1,8 @@
 import { expect } from 'bun:test';
 import { closeSync, fsyncSync, openSync, readFileSync, readSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
-import { digest } from '../src/baseline-git.ts';
-import { stoppedWorkspaceTail } from '../src/workspace.ts';
+import { digest } from '../src/baseline/baseline-git.ts';
+import { stoppedWorkspaceTail } from '../src/workspace/workspace.ts';
 import { errno, live, modes, refusal, withUnixWorkspace } from './p3-unix-fixture.ts';
 
 const block = 4096;

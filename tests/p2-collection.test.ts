@@ -2,16 +2,15 @@ import { expect, test } from 'bun:test';
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { digest, git } from '../src/baseline-git.ts';
-import { prepareBaseline } from '../src/baseline.ts';
-import { contributionObjects } from '../src/contribution-replay.ts';
-import { PosixWorktree } from '../src/posix-worktree.ts';
-import { collectWorkspaceObjects } from '../src/workspace-collection.ts';
-import { openWorkspaceStore, type WorkspaceStore } from '../src/workspace-store.ts';
+import { digest, git } from '../src/baseline/baseline-git.ts';
+import { prepareBaseline } from '../src/baseline/baseline.ts';
+import { contributionObjects } from '../src/collaboration/contribution-replay.ts';
+import { PosixWorktree } from '../src/publication/posix-worktree.ts';
+import { collectWorkspaceObjects } from '../src/storage/workspace-collection.ts';
+import { openWorkspaceStore, type WorkspaceStore } from '../src/storage/workspace-store.ts';
 
 test.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('scoped POSIX collection keeps the archive, rejects stale approval and excludes aliases', () => {
   const worktree = mkdtempSync(join(tmpdir(), 'conductor-posix-collection-'));
-  const previous = process.env.OMP_CONDUCTOR_P2;
   let store: WorkspaceStore | undefined;
   try {
     const root = join(worktree, 'project');
@@ -20,7 +19,6 @@ test.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('scop
     git(worktree, ['init', '-b', 'fixture', '--template=']).check();
     git(worktree, ['add', '--', 'project']).check();
     git(worktree, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-m', 'initial']).check();
-    process.env.OMP_CONDUCTOR_P2 = '1';
     store = openWorkspaceStore(root, 'local');
     store.start('Closed project');
     const baseline = prepareBaseline(root);
@@ -64,8 +62,6 @@ test.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('scop
     expect(objects.read(original).toString()).toBe('archived project data\n');
   } finally {
     store?.close();
-    if (previous === undefined) delete process.env.OMP_CONDUCTOR_P2;
-    else process.env.OMP_CONDUCTOR_P2 = previous;
     rmSync(worktree, { recursive: true, force: true });
   }
 });

@@ -1,4 +1,4 @@
-// Opt-in real launcher evidence. Requires a built workspace provider and WinFsp Core, FUSE3, or macFUSE.
+// Set OMP_CONDUCTOR_LIVE=1. Requires a built workspace provider and WinFsp Core, FUSE3, or macFUSE.
 // bun tests/p2-live.ts <scenario> [evidence-root] [isolated|local]
 import { strict as assert } from 'node:assert';
 import { existsSync, readFileSync } from 'node:fs';
@@ -36,12 +36,8 @@ export async function runP2Live(scenario: string, root: string, mode: Evidence['
     evidence.saveStatus('not-executed', reason);
     throw Error(reason);
   }
-  const fixture = new Fixture(evidence, { dirty: false, isolated: mode === 'isolated', launcherDefaults: !!installedLauncher });
-  fixture.env.OMP_CONDUCTOR_P2 = '1';
-  const phaseFlags = Object.keys(fixture.launchEnv()).filter(key => /^OMP_CONDUCTOR_P[012]$/.test(key));
-  evidence.note('launcher-phase', { phaseFlags, installed: !!installedLauncher });
+  const fixture = new Fixture(evidence, { dirty: false, isolated: mode === 'isolated' });
   try {
-    if (installedLauncher) assert.deepEqual(phaseFlags, []);
     await scenarios[scenario as keyof typeof scenarios](fixture);
     if (installedLauncher) {
       const board = JSON.parse(readFileSync(join(evidence.dir, 'board.json'), 'utf8')) as { provider?: unknown; workspace?: { mode: string } }[];
@@ -59,6 +55,7 @@ export async function runP2Live(scenario: string, root: string, mode: Evidence['
 }
 
 if (import.meta.main) {
+  assert.equal(process.env.OMP_CONDUCTOR_LIVE, '1', 'Set OMP_CONDUCTOR_LIVE=1 to run native live scenarios.');
   await runP2Live(process.argv[2] ?? 'pagination', resolve(process.argv[3] ?? join(tmpdir(), 'omp-conductor-p2-evidence')),
     (process.argv[4] ?? 'isolated') as Evidence['mode']);
 }

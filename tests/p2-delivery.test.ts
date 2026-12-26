@@ -3,18 +3,18 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { git, identity, stat } from '../src/baseline-git.ts';
-import { archivedGoals, exportDelivery } from '../src/delivery-archive.ts';
-import { contributionObjects } from '../src/contribution-replay.ts';
-import { collectWorkspaceObjects } from '../src/workspace-collection.ts';
-import { assertWorktreePublicationClear } from '../src/publication-input.ts';
-import { reconcileWorkspace } from '../src/shared-recovery.ts';
-import { sharedDelivery } from '../src/shared-panel-data.ts';
-import { openWorkspaceStore, type WorkspaceStore } from '../src/workspace-store.ts';
+import { git, identity, stat } from '../src/baseline/baseline-git.ts';
+import { archivedGoals, exportDelivery } from '../src/delivery/delivery-archive.ts';
+import { contributionObjects } from '../src/collaboration/contribution-replay.ts';
+import { collectWorkspaceObjects } from '../src/storage/workspace-collection.ts';
+import { assertWorktreePublicationClear } from '../src/publication/publication-input.ts';
+import { reconcileWorkspace } from '../src/tools/recovery.ts';
+import { sharedDelivery } from '../src/ui/panel-data.ts';
+import { openWorkspaceStore, type WorkspaceStore } from '../src/storage/workspace-store.ts';
 import { checked, checks, combined, initial, staged, user } from './p2-interrupt.ts';
 import { posixP2, waitForStoppedProvider } from './p2-recovery-fixture.ts';
 
-const enabled = process.env.OMP_CONDUCTOR_P2 === '1';
+const enabled = process.env.OMP_CONDUCTOR_LIVE === '1';
 const live = test.skipIf(!enabled || (process.platform !== 'win32' && !posixP2));
 const windowsLive = test.skipIf(process.platform !== 'win32' || !enabled);
 

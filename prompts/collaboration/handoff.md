@@ -1,5 +1,3 @@
 ## Hand off verifiable evidence
 
-If blocked, explain what is blocked, what was completed, and what input or action will unblock the ticket.
-
-Before your final reply, call `handoff({outcome,summary,evidence})` with the outcome for your phase, a concise summary, and an array of evidence strings. Cite verifiable workspace paths, relevant revisions, observed results (including check commands and outcomes), or sources. State what was not verified. Do not invent results, substitute a final reply for `handoff`, or leave jobs running when handing off. Once `handoff` succeeds, send your final reply immediately and take no further action.
+Wait for your jobs to stop, then call `handoff` before your final reply. Cite paths, revisions, sources or actual checks and results. If blocked, identify completed work, the missing prerequisite and who can supply it. A final reply is not a handoff.

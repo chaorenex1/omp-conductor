@@ -25,7 +25,7 @@ export function assertWireRole(f: Fixture, turn: Turn) {
   const { actor, tools, wire, text } = turn;
   const binding = actor === 'Main' ? {
     allow: ['task', 'board'], deny: ['project', 'ticket', 'group', 'handoff', 'edit', 'review_check'],
-    instructions: [/you do not implement tickets/i, /published batch is not a git commit/i],
+    instructions: [/you do not implement tickets/i, /(?:not (?:delivery|a git commit)|verified .*delivery)/i],
   } : actor === 'Coordinator' ? {
     allow: ['task', 'board', 'project', 'ticket', 'group'], deny: ['handoff', 'edit', 'bash', 'review_check'],
     instructions: [/coordinate the shared.workspace goal/i, /do not repair, stage or commit the real repository/i],

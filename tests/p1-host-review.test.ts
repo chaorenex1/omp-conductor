@@ -6,26 +6,24 @@ import { join } from 'node:path';
 import type { ExtensionContext } from '@oh-my-pi/pi-coding-agent';
 import { AsyncJobManager } from '@oh-my-pi/pi-coding-agent/async/job-manager';
 import type { SingleResult, TaskItem, TaskToolDetails } from '@oh-my-pi/pi-coding-agent/task/task-details';
-import { requestGroupReview } from '../src/agreements.ts';
-import { prepareBaseline } from '../src/baseline.ts';
-import { getCall, ledgerTransaction, recoverGroup } from '../src/checkpoints.ts';
-import { beginOperation, endOperation } from '../src/contributions.ts';
-import { confirmControlStopped, decideFeedback, feedbackStatus, receiveFeedback } from '../src/control.ts';
-import { bindAttempt, createPlanGroup, createPlanTicket, logicalGroup, reservePlan, startAttempt, type SharedAssignment } from '../src/plan.ts';
-import { publishContribution } from '../src/publication.ts';
-import { WorkspaceOwner } from '../src/shared-dispatch.ts';
-import { deliverFeedbackProgress } from '../src/shared-feedback.ts';
-import { NativeJobAudit } from '../src/shared-jobs.ts';
-import { openWorkspaceStore, type WorkspaceLease, type WorkspaceStore } from '../src/workspace-store.ts';
+import { requestGroupReview } from '../src/planning/agreements.ts';
+import { prepareBaseline } from '../src/baseline/baseline.ts';
+import { getCall, ledgerTransaction, recoverGroup } from '../src/workspace/checkpoints.ts';
+import { beginOperation, endOperation } from '../src/collaboration/contributions.ts';
+import { confirmControlStopped, decideFeedback, feedbackStatus, receiveFeedback } from '../src/planning/control.ts';
+import { bindAttempt, createPlanGroup, createPlanTicket, logicalGroup, reservePlan, startAttempt, type SharedAssignment } from '../src/planning/plan.ts';
+import { publishContribution } from '../src/publication/publication.ts';
+import { WorkspaceOwner } from '../src/host/dispatch.ts';
+import { deliverFeedbackProgress } from '../src/tools/feedback.ts';
+import { NativeJobAudit } from '../src/host/jobs.ts';
+import { openWorkspaceStore, type WorkspaceLease, type WorkspaceStore } from '../src/storage/workspace-store.ts';
 
-const native = test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_P1 !== '1');
+const native = test.skipIf(process.env.OMP_CONDUCTOR_LIVE !== '1');
 const roles = { builder: 'Builder' };
 const member = 'Coordinator';
 
 async function fixture(run: (store: WorkspaceStore, lease: WorkspaceLease) => Promise<void>) {
   const root = mkdtempSync(join(tmpdir(), 'conductor-p1-host-review-'));
-  const previous = process.env.OMP_CONDUCTOR_P1;
-  process.env.OMP_CONDUCTOR_P1 = '1';
   let store: WorkspaceStore | undefined;
   try {
     const git = (...args: string[]) => execFileSync('git', ['-C', root, ...args], { stdio: 'ignore' });
@@ -40,8 +38,6 @@ async function fixture(run: (store: WorkspaceStore, lease: WorkspaceLease) => Pr
     await run(store, lease);
   } finally {
     store?.close();
-    if (previous === undefined) delete process.env.OMP_CONDUCTOR_P1;
-    else process.env.OMP_CONDUCTOR_P1 = previous;
     rmSync(root, { recursive: true, force: true });
   }
 }

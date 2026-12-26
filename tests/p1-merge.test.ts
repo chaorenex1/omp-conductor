@@ -1,8 +1,8 @@
 import { expect, test } from 'bun:test';
-import { digest } from '../src/baseline-git.ts';
+import { digest } from '../src/baseline/baseline-git.ts';
 import { describeDelta, fragmentPrerequisites, overlayTree, portableDelta, proveReplay, treeDeltas, type FileDelta,
-  type Fragment, type Tree, type TreeEntry } from '../src/contribution-replay.ts';
-import { mergeTrees, rebaseDrafts } from '../src/merge.ts';
+  type Fragment, type Tree, type TreeEntry } from '../src/collaboration/contribution-replay.ts';
+import { mergeTrees, rebaseDrafts } from '../src/collaboration/merge.ts';
 
 function fixture() {
   const stored = new Map<string, Buffer>();

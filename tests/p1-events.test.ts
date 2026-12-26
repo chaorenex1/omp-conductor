@@ -4,21 +4,21 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Settings } from '@oh-my-pi/pi-coding-agent/config/settings';
 import { ReadTool } from '@oh-my-pi/pi-coding-agent/tools/read';
-import { digest, git } from '../src/baseline-git.ts';
-import { prepareBaseline } from '../src/baseline.ts';
-import { advanceBranch, revisionTree, saveRevision } from '../src/branch-state.ts';
+import { digest, git } from '../src/baseline/baseline-git.ts';
+import { prepareBaseline } from '../src/baseline/baseline.ts';
+import { advanceBranch, revisionTree, saveRevision } from '../src/workspace/branch-state.ts';
 import { commitWindows, fragmentHistory, ledger, ledgerTransaction, prepareWindows, recordCheckpoint, workspaceSaves,
-  type OperationRecord } from '../src/checkpoints.ts';
+  type OperationRecord } from '../src/workspace/checkpoints.ts';
 import { ackCollaboration, collaborationBoard, collaborationDisputes, recordCollaborationInput, recordCollaborationReads,
-  recordDisputes, recordPublication, recordSaves, recordSync, retireCollaborationDrafts, saveCollaboration, toolInbox } from '../src/collaboration.ts';
-import { contributionObjects, describeDelta, type FileDelta, type Fragment, type Tree } from '../src/contribution-replay.ts';
-import { mergeTrees, type MergeConflict } from '../src/merge.ts';
-import { assertWriteObservation, beginReadObservation, recordReadObservation } from '../src/observations.ts';
-import { bindAttempt, createPlanGroup, createPlanTicket, reservePlan, startAttempt, type SharedAssignment } from '../src/plan.ts';
-import type { Publication } from '../src/publication-state.ts';
-import { ntfsProtection } from '../src/worktree-capabilities.ts';
-import { workspaceBackend, type Workspace, type WorkspaceCheckpoint, type WorkspaceEntry } from '../src/workspace.ts';
-import { openWorkspaceStore, type WorkspaceStore } from '../src/workspace-store.ts';
+  recordDisputes, recordPublication, recordSaves, recordSync, retireCollaborationDrafts, saveCollaboration, toolInbox } from '../src/collaboration/collaboration.ts';
+import { contributionObjects, describeDelta, type FileDelta, type Fragment, type Tree } from '../src/collaboration/contribution-replay.ts';
+import { mergeTrees, type MergeConflict } from '../src/collaboration/merge.ts';
+import { assertWriteObservation, beginReadObservation, recordReadObservation } from '../src/workspace/observations.ts';
+import { bindAttempt, createPlanGroup, createPlanTicket, reservePlan, startAttempt, type SharedAssignment } from '../src/planning/plan.ts';
+import type { Publication } from '../src/publication/publication-state.ts';
+import { ntfsProtection } from '../src/publication/worktree-capabilities.ts';
+import { workspaceBackend, type Workspace, type WorkspaceCheckpoint, type WorkspaceEntry } from '../src/workspace/workspace.ts';
+import { openWorkspaceStore, type WorkspaceStore } from '../src/storage/workspace-store.ts';
 
 const roots: string[] = [];
 const stores: WorkspaceStore[] = [];
@@ -30,16 +30,9 @@ afterEach(() => {
 });
 
 function open(root: string) {
-  const previous = process.env.OMP_CONDUCTOR_P1;
-  try {
-    process.env.OMP_CONDUCTOR_P1 = '1';
-    const store = openWorkspaceStore(root, 'isolated');
-    stores.push(store);
-    return store;
-  } finally {
-    if (previous === undefined) delete process.env.OMP_CONDUCTOR_P1;
-    else process.env.OMP_CONDUCTOR_P1 = previous;
-  }
+  const store = openWorkspaceStore(root, 'isolated');
+  stores.push(store);
+  return store;
 }
 
 function fixture() {

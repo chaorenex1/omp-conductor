@@ -2,7 +2,7 @@ import { afterEach, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { runSubmissionChecks, submissionCheckDefinition } from '../src/submission-check.ts';
+import { runSubmissionChecks, submissionCheckDefinition } from '../src/collaboration/submission-check.ts';
 
 const candidateTree = 'a'.repeat(64);
 const originals = new Map<string, string | undefined>();
