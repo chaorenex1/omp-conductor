@@ -5,6 +5,7 @@ import { retireFailedAttemptDrafts } from './cancel-drafts.ts';
 import {
   assignDiagnosis, chooseAlternative, decideFeedback, declareAlternatives, recordTeamDecision, resolveDiagnosis, resolveEscalation,
 } from './control.ts';
+import { deliverProject, deliveryStatus } from './delivery.ts';
 import { response } from './dispatch.ts';
 import { finishWorkspace, freezeStatus } from './freeze.ts';
 import { reviseGoalPlan } from './plan.ts';
@@ -70,7 +71,9 @@ export function registerProjectTool(pi: ExtensionAPI, authority: () => ProjectAu
   }).strict() : p0;
   pi.registerTool<typeof parameters>({
     name: 'project', label: 'Prepare the shared workspace project', loadMode: 'essential', approval: 'write', parameters,
-    description: p1Enabled
+    description: process.env.OMP_CONDUCTOR_P2 === '1'
+      ? 'Coordinator only. Analyze or prepare the real Git baseline, inspect status or unresolved intents, revise goals, decide feedback and manage rework. Finish verifies the actual team-only tree and commits it to the real local branch, preserving user changes. Never pushes. Report only a closed receipt as delivered.'
+      : p1Enabled
       ? 'Coordinator only. Analyze and prepare the real Git baseline; inspect status or the recovery journal; revise the goal; record actual feedback or a named decision; manage alternatives and targeted rework; or verify the exact Git candidate with a proposed commit message. retireFailedDrafts removes only eligible drafts of a specific verified failed attempt before redispatch, without canceling the ticket. P1 finish does not commit, stage, modify the real worktree, or close the goal.'
       : 'Analyze the real Git project; prepare a fixed baseline; inspect provider status; or revise the current goal using its revision. P0 cannot publish or create a final delivery commit.',
     async execute(call, args, signal) {
@@ -87,10 +90,17 @@ export function registerProjectTool(pi: ExtensionAPI, authority: () => ProjectAu
       if (action === 'status') return response({ workspace: { goalId: actor.goalId, runEpoch: actor.runEpoch,
         goalRev: workspace.goalRev, mode: workspace.mode, baselineId: workspace.baselineId },
         provider: provider && await provider.status(),
-        ...(isP1 ? { mainRev: workspace.head, targetRef: workspace.targetRef, freeze: freezeStatus(board), recovery: board.publicationPending } : {}) });
+        ...(isP1 ? { mainRev: workspace.head, targetRef: workspace.targetRef, freeze: freezeStatus(board),
+          delivery: deliveryStatus(board), recovery: board.publicationPending } : {}) });
       if (action === 'reconcile') {
         if (!isP1) throw new Error('Publication recovery requires P1.');
         const pending = publicationRecovery(store, lease);
+        if (workspace.p2) {
+          const initialization = store.pendingInitialization(actor);
+          return response({ state: board.delivery?.state === 'pending' || pending || initialization ? 'recovery_required' : 'clear',
+            pending, initialization: initialization?.opKey, delivery: deliveryStatus(board), journalOnly: true,
+            nextActions: ['Main can run /reconcile after the executor stops. Never replay an uncertain operation.'] });
+        }
         return response(pending ? { state: pending.disposition, pending, journalOnly: true,
           nextActions: ['Preserve the worktree and original intent. P1 does not continue or terminate a partial publication.'] }
           : { state: 'clear', pending: null });
@@ -105,6 +115,7 @@ export function registerProjectTool(pi: ExtensionAPI, authority: () => ProjectAu
           signal?.throwIfAborted();
           const live = provider ?? await current.ensureProvider?.();
           if (!live) throw new Error('A verified workspace provider is required to freeze the Git candidate.');
+          if (workspace.p2) return response(await deliverProject(store, live, lease, call, input, signal));
           const result = await finishWorkspace(store, live, lease, {
             message: input.message, reviewTicketId: input.reviewTicketId, reviewChecks: input.reviewChecks, signal,
           });

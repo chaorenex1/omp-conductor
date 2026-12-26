@@ -79,6 +79,9 @@ function sameAncestors(a: Binding[], b: Binding[]) {
 
 function scoped(store: WorkspaceStore, attempt: Assignment) {
   const board = store.view();
+  if (board.workspace?.recovery || board.delivery?.state === 'pending') {
+    throw new ObservationError('STALE_WORKSPACE', 'This run cannot record new observations during recovery or delivery.');
+  }
   const bound = requireActiveAttempt(board, attempt, attempt.sid ?? '');
   if (!board.workspace || !bound.cwd || !bound.rootIdentity || bound.generation === undefined) {
     throw new ObservationError('STALE_WORKSPACE', 'Read evidence requires a bound workspace attempt.');
@@ -488,7 +491,7 @@ function staleHistory(tx: LedgerTransaction, seen: PresentEvidence, current: Fil
       for (const step of mainlineSteps(tx.board, seen.head, tx.group.head)) {
         if ('batchId' in step) {
           for (const fragment of step.fragments) add(fragment, step.sourceGroup === tx.key.groupId);
-        } else add(externalLineage(step), false);
+        } else for (const fragment of externalLineage(step)) add(fragment, !!fragment.attemptId && step.observedByGroup === tx.key.groupId);
       }
     } catch (error) {
       if (!(error instanceof ContributionError && error.code === 'SYNC_GAP')) throw error;

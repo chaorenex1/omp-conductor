@@ -17,6 +17,7 @@ import { NativeJobAudit } from './shared-jobs.ts';
 import { registerSharedPanel } from './shared-panel.ts';
 import { messageTarget, workspaceTools, workspaceWriteTools } from './shared-policy.ts';
 import { registerProjectTool } from './shared-project.ts';
+import { registerRecoveryCommands } from './shared-recovery.ts';
 import { assertHealthyView, connectProvider } from './shared-provider.ts';
 import { completeRouteStartup, consumeRoute, failRouteStartup, grantSpawn } from './shared-route.ts';
 import { openWorkspaceStore, type WorkspaceStore } from './workspace-store.ts';
@@ -33,6 +34,7 @@ export default function registerSharedHost(pi: ExtensionAPI) {
   const root = process.env.OMP_CONDUCTOR_ROOT;
   const mode = process.env.OMP_CONDUCTOR_MODE;
   const p1 = process.env.OMP_CONDUCTOR_P1 === '1';
+  const p2 = process.env.OMP_CONDUCTOR_P2 === '1';
   if (process.env.OMP_CONDUCTOR_P0 !== '1' || !root || (mode !== 'isolated' && mode !== 'local')) {
     throw new Error('Use the formal Conductor shared-workspace launcher.');
   }
@@ -237,12 +239,17 @@ export default function registerSharedHost(pi: ExtensionAPI) {
           (produces || !Object.hasOwn(workspaceWriteTools, name))),
           ...(p1 ? ['group', ...(admitted.expert.attempt.review ? ['review_check'] : [])] : [])];
       await pi.setActiveTools(tools);
-      ctx.ui.setStatus('conductor', `Conductor · Shared WinFsp ${p1 ? 'P1' : 'P0'} · ${admitted.kind}`);
+      ctx.ui.setStatus('conductor', `Conductor · Shared WinFsp ${p2 ? 'P2' : p1 ? 'P1' : 'P0'} · ${admitted.kind}`);
       disableApproval = registerSharedApproval(ctx, route);
       disableGate = installToolGate(sid, ctx.agent, gate);
       session = admitted;
       if (p1 && admitted.kind === 'main') {
         registerSharedPanel(pi, () => projection(current()), () => roles);
+        if (p2) registerRecoveryCommands(pi, context => {
+          const main = current(context);
+          if (main.kind !== 'main') throw new Error('Only Main can reconcile or export the workspace.');
+          return projection(main);
+        });
         pi.registerCommand('feedback', { description: 'Record user feedback: [direction|pause|stop|resume] [--supersedes=N] text',
           async handler(args, ctx) {
             const main = current(ctx);

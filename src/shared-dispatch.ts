@@ -79,7 +79,9 @@ export function launchCoordinator(ctx: ExtensionContext, store: WorkspaceStore, 
   });
   return invoke<TaskToolDetails>({ context: 'Coordinate the current shared-workspace goal.', tasks: [{
     name: route.member, agent: 'task', isolated: false, solutionSpace: 'Plan and coordinate shared workspace duties.',
-    task: `Study the current board and plan duties in English. ${ws.phase === 'P1'
+    task: `Study the current board and plan duties in English. ${ws.p2
+      ? 'Dispatch planned duties by ID or task(auto:true). Handoffs publish to disk; finish commits to the local branch after verification. Check feedback before publication or finish.'
+      : ws.phase === 'P1'
       ? 'Dispatch planned duties by ID or use task(auto:true) to start ranked scheduling. Handoff publishes verified contributions; finish only verifies a Git candidate. Read pending user feedback from the board before further publication or finish.'
       : 'Assign only ready tickets by ID. Use same-group mounted views for collaboration, wait for native jobs, and report previews without claiming delivery.'} Use ${route.parent} for user direction.\n\n${prompt(ws.phase === 'P1' ? 'coordinator/shared-project-p1' : 'coordinator/shared-project')}`,
   }] }, options).then(result => {
@@ -114,24 +116,35 @@ export class WorkspaceOwner {
     private readonly jobs?: NativeJobAudit) {}
 
   private async openProvider() {
-    this.store.mutate(board => { board.workspace!.provider = { state: 'starting' }; }, this.lease);
+    const instance = this.store.view().workspace?.p2 ? crypto.randomUUID() : undefined;
+    this.store.mutate(board => { board.workspace!.provider = { state: 'starting', instance }; }, this.lease);
     let provider: Workspace;
-    try { provider = await mountWorkspace(this.store.baseline(), this.lease.runEpoch); }
-    catch (error) {
-      // mountWorkspace waits for the failed child to exit before it rejects.
-      this.store.mutate(board => { delete board.workspace!.provider; }, this.lease);
+    try {
+      provider = await mountWorkspace(this.store.baseline(), this.lease.runEpoch, instance ? {
+        instance,
+        onSpawn: process => this.store.mutate(board => {
+          board.workspace!.provider = { state: 'starting', instance, ...process };
+        }, this.lease),
+      } : undefined);
+    } catch (error) {
+      this.store.clearProvider(this.lease, instance);
       throw error;
     }
     this.provider = provider;
     const status = await provider.status();
     this.store.mutate(board => {
-      board.workspace!.provider = { state: 'mounted', pid: status.pid, instance: status.instance };
+      const registered = board.workspace!.provider;
+      if (instance && (registered?.pid !== status.pid || registered.instance !== status.instance)) {
+        throw new WorkspaceError('PROVIDER_LOST', 'Mounted workspace does not match the registered child process.');
+      }
+      board.workspace!.provider = { state: 'mounted', pid: status.pid, instance: status.instance,
+        ...(instance && { identity: registered?.identity, mountRoot: status.mountRoot, rootIdentity: status.rootIdentity }) };
     }, this.lease);
     return provider;
   }
 
   ensureProvider() {
-    this.store.assertLease(this.lease);
+    this.store.assertProduction(this.lease);
     if (this.closing) throw new Error('The workspace owner is draining.');
     this.mounting ??= this.openProvider().catch(error => {
       if (!this.provider) this.mounting = undefined;
@@ -168,10 +181,11 @@ export class WorkspaceOwner {
 
   private async service(ctx: ExtensionContext) {
     const beforeDrain = this.store.view();
+    if (beforeDrain.delivery?.state === 'pending' || beforeDrain.workspace?.recovery) return;
     if (beforeDrain.workspace?.phase === 'P1' && !beforeDrain.closed && this.jobs) this.cancelRevokedTransfers(ctx, beforeDrain);
     await this.reconcile();
     const board = this.store.view();
-    if (this.closing || board.closed || board.workspace?.phase !== 'P1') return;
+    if (this.closing || board.closed || board.workspace?.phase !== 'P1' || board.delivery?.state === 'pending') return;
     const notify = this.watch?.feedback;
     if (notify) for (const record of board.control?.feedback ?? []) {
       if (record.feedbackId <= this.feedbackCursor) continue;
@@ -271,6 +285,7 @@ export class WorkspaceOwner {
 
   async startScheduling(ctx: ExtensionContext, ids: string[] | undefined, roles: Roles, capacity: () => number, options: InvocationOptions) {
     if (!ctx.invokeTool || this.closing) throw new Error('The coordinator cannot dispatch new duties.');
+    this.store.assertProduction(this.lease);
     const board = this.store.view();
     if (!board.workspace?.baselineId) throw new Error('Prepare the verified project baseline before dispatch.');
     const slots = capacity();
@@ -423,7 +438,7 @@ export class WorkspaceOwner {
     const invoke = ctx.invokeTool;
     if (!invoke || this.closing) throw new Error('The coordinator cannot dispatch new duties.');
     await this.reconcile();
-    this.store.assertLease(this.lease);
+    this.store.assertProduction(this.lease);
     const current = this.store.view();
     if (!current.workspace?.baselineId) throw new Error('Prepare the verified project baseline before dispatch.');
     const ready = new Set(readyPlan(current, roles).map(ticket => ticket.id));
@@ -452,7 +467,9 @@ export class WorkspaceOwner {
       for (const reservation of reserved) {
         const validate = () => {
           this.store.assertLease(this.lease);
-          const active = planTicket(this.store.view(), reservation.id).active;
+          const board = this.store.view();
+          if (board.closed || board.delivery?.state === 'pending') throw new Error('The provider relay cannot access a closed or recovering run.');
+          const active = planTicket(board, reservation.id).active;
           if (active?.attemptId !== reservation.attemptId || active.authRev !== reservation.authRev ||
               active.runEpoch !== reservation.runEpoch || active.generation !== reservation.generation ||
               (active.state !== 'reserved' && active.state !== 'starting' && active.state !== 'active' && active.state !== 'unknown')) {
@@ -496,7 +513,7 @@ export class WorkspaceOwner {
       }
       const revoke = delegateRoutes(routes, (route, result) => this.finish(route.member, result), p1 ? route => {
         if (route.kind !== 'expert') throw new Error('Expected an expert route.');
-        this.store.assertLease(this.lease);
+        this.store.assertProduction(this.lease);
         const board = this.store.view();
         const ticket = planTicket(board, route.attempt.id);
         if (board.closed || board.paused || ticket.active?.attemptId !== route.attempt.attemptId ||
@@ -562,10 +579,9 @@ export class WorkspaceOwner {
       const status = await this.provider.status();
       if (Object.values(status.views).some(view => view.writableHandles)) throw new Error('Workspace still owns writable handles.');
       await this.provider.close();
-      this.store.mutate(board => { delete board.workspace!.provider; }, this.lease);
+      this.store.clearProvider(this.lease, status.instance);
     }
     for (const member of this.children.keys()) this.forget(member);
-    this.store.mutate(board => { delete board.workspace!.coordinatorMember; }, this.lease);
     this.store.releaseCoordinator(this.lease);
   }
 }

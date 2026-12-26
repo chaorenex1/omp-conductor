@@ -210,7 +210,7 @@ export function retainPublicationGitInput(baseline: Baseline): ProtectedGitInput
   }
 }
 
-type WorktreeMarker = { batchId: string; goalId: string; rootIdentity: string; runEpoch: number; scope: string };
+export type WorktreeMarker = { batchId: string; goalId: string; rootIdentity: string; runEpoch: number; scope: string };
 export interface WorktreePublicationGuard { assertHeld(): void; release(): void; }
 const markerName = 'omp-conductor-pending-publication';
 
@@ -253,11 +253,26 @@ export function guardWorktreePublication(baseline: Baseline, marker: WorktreeMar
     writeFileSync(fd, bytes);
     fsyncSync(fd);
   } finally { closeSync(fd); }
-  const created = readMarker(path);
-  if (!created || created.bytes !== bytes) throw new ContributionError('RECOVERY_REQUIRED', 'Could not establish the durable worktree guard.');
+  return resumeWorktreePublication(baseline, marker);
+}
+
+/** Only the exact durable marker of the admitted intent may be resumed or removed. Hold the real-worktree mutex. */
+export function resumeWorktreePublication(baseline: Baseline, marker: WorktreeMarker): WorktreePublicationGuard {
+  const guard = existingWorktreePublication(baseline, marker);
+  if (!guard) throw new ContributionError('RECOVERY_REQUIRED', 'The exact real-worktree publication guard is missing.');
+  return guard;
+}
+
+export function existingWorktreePublication(baseline: Baseline, marker: WorktreeMarker): WorktreePublicationGuard | undefined {
+  const path = join(baseline.repository.gitDir, markerName);
+  const bytes = JSON.stringify(marker);
+  const markerFile = readMarker(path);
+  if (!markerFile) return;
+  if (markerFile.bytes !== bytes) throw new ContributionError('RECOVERY_REQUIRED',
+    'The real-worktree publication guard does not belong to this exact intent.');
   const assertHeld = () => {
     const current = readMarker(path);
-    if (!current || current.identity !== created.identity || current.bytes !== bytes) {
+    if (!current || current.identity !== markerFile.identity || current.bytes !== bytes) {
       throw new ContributionError('RECOVERY_REQUIRED', 'The durable real-worktree publication guard changed.');
     }
   };

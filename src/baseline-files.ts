@@ -277,7 +277,14 @@ export function scanWorkingTree(root: string, tracked: GitEntry[], options: {
 export function readGitObjects(worktree: string, requested: GitEntry[], format: string, write: WriteObject) {
   const oids = [...new Set(requested.map(entry => entry.oid))];
   const objects = new Map<string, { object: string; size: number }>();
-  if (!oids.length) return objects;
+  visitGitBlobs(worktree, oids, format, (oid, data) => {
+    if (!possibleSecret(data)) objects.set(oid, { object: write(data), size: data.length });
+  });
+  return objects;
+}
+
+export function visitGitBlobs(worktree: string, oids: string[], format: string, visit: (oid: string, bytes: Buffer) => void) {
+  if (!oids.length) return;
   const info = git(worktree, ['cat-file', '--batch-check'], { input: `${oids.join('\n')}\n` }).text().split('\n');
   let batch: string[] = [];
   let total = 0;
@@ -293,8 +300,7 @@ export function readGitObjects(worktree: string, requested: GitEntry[], format: 
       if (oid !== desired || type !== 'blob' || !Number.isSafeInteger(size) || size < 0 || bytes[start + size] !== 10) {
         throw new Error(`Cannot read Git baseline blob ${desired}`);
       }
-      const data = bytes.subarray(start, start + size);
-      if (!possibleSecret(data)) objects.set(oid, { object: write(data), size });
+      visit(oid, bytes.subarray(start, start + size));
       offset = start + size + 1;
     }
     batch = [];
@@ -310,7 +316,6 @@ export function readGitObjects(worktree: string, requested: GitEntry[], format: 
     total += size;
   }
   flush();
-  return objects;
 }
 
 export function ignoreAfter(before: Buffer | undefined, paths: string[]) {

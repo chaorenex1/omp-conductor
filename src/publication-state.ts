@@ -2,7 +2,7 @@ import type { Database } from 'bun:sqlite';
 import { ContributionError } from './checkpoints.ts';
 import type { FileDelta, Fragment, TreeEntry } from './contribution-replay.ts';
 import type { Board } from './model.ts';
-import type { DiskItem, DiskReceipt } from './protected-disk.ts';
+import type { DiskItem, DiskPrecondition, DiskReceipt, PublicationDiskObservation } from './protected-disk.ts';
 import type { SubmissionCheckProof } from './submission-check.ts';
 import type { WorkspaceIntent, WorkspaceLease, WorkspaceStore } from './workspace-store.ts';
 
@@ -30,7 +30,7 @@ export type PublicationPlan = {
   id: string;
   intent: WorkspaceIntent;
   sourceGroup: string;
-  executor: { pid: number; providerInstance: string };
+  executor: { pid: number; providerInstance: string; identity?: string };
   expectedMain: string;
   workRev: number;
   checkpointId: string;
@@ -47,14 +47,55 @@ export type PublicationPlan = {
   receipts: DiskReceipt[];
   inFlight?: number;
   verified?: boolean;
-  state: PendingPublication['state'] | 'published' | 'aborted';
+  state: PendingPublication['state'] | 'published' | 'aborted' | 'aborted_partial';
+  recovery?: {
+    files: FileDelta[];
+    authorities: { attemptId: string; authRev: number }[];
+    witness?: DiskReceipt;
+    precondition?: DiskPrecondition;
+    observed?: PublicationObservation[];
+    seal?: {
+      approval: string;
+      revision: string;
+      git: NonNullable<PublicationPlan['git']>;
+      files: FileDelta[];
+      fragments: Fragment[];
+      remaining: string[];
+      disputes: { fragment: Fragment; paths: string[] }[];
+    };
+  };
   failure?: { code: string; reason: string };
 };
 
+export type PublicationObservation = {
+  index: number;
+  path: string;
+  state: 'applied' | 'not_started' | 'external' | 'unknown';
+  disk: PublicationDiskObservation;
+  receipt?: DiskReceipt;
+  reason?: string;
+};
+
+export type PublicationRepair = {
+  batchId: string;
+  recoveryRev: string;
+  groupId: string;
+  ticketId: string;
+  attemptId: string;
+  paths: string[];
+  conflicts: string[];
+  disputeIds: string[];
+  repaired: string[];
+  verifiedBy?: string;
+};
+
+type RecoveredSource = { head: string; workRev: number; changes: TreeEntry[]; operationRefs: string[] };
 declare module './model.ts' {
   interface Board {
     publications?: Publication[];
     publicationPending?: PendingPublication;
+    lastPublicationSettlement?: string;
+    publicationRepairs?: PublicationRepair[];
   }
 }
 
@@ -99,8 +140,32 @@ export function preparePublication(board: Board, db: Database, plan: Publication
 }
 
 function updateProjection(board: Board, plan: PublicationPlan) {
-  if (plan.state === 'published' || plan.state === 'aborted') delete board.publicationPending;
-  else board.publicationPending = { batchId: plan.id, sourceGroup: plan.sourceGroup, mainRev: plan.expectedMain, state: plan.state };
+  if (plan.state === 'published' || plan.state === 'aborted' || plan.state === 'aborted_partial') {
+    delete board.publicationPending;
+    if (plan.recovery) board.lastPublicationSettlement = plan.id;
+  } else board.publicationPending = { batchId: plan.id, sourceGroup: plan.sourceGroup, mainRev: plan.expectedMain, state: plan.state };
+}
+
+export function saveRecoveredSource(board: Board, db: Database, groupId: string, source: RecoveredSource): void {
+  db.exec(`CREATE TABLE IF NOT EXISTS workspace_publication_recovery_source (
+    goal_id TEXT NOT NULL, group_id TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(goal_id,group_id)
+  )`);
+  db.run(`INSERT INTO workspace_publication_recovery_source VALUES (?,?,?) ON CONFLICT(goal_id,group_id)
+    DO UPDATE SET payload=excluded.payload`, [board.workspace!.goalId, groupId, JSON.stringify(source)]);
+}
+
+export function recoveredSourceSeed(board: Board, db: Database, groupId: string): RecoveredSource | undefined {
+  const group = board.groups?.find(row => row.groupId === groupId);
+  if (!group || group.checkpointId || !db.query(`SELECT 1 FROM sqlite_schema
+    WHERE type='table' AND name='workspace_publication_recovery_source'`).get()) return;
+  const row = db.query<{ payload: string }, [string, string]>(
+    'SELECT payload FROM workspace_publication_recovery_source WHERE goal_id=? AND group_id=?').get(board.workspace!.goalId, groupId);
+  if (!row) return;
+  const source: RecoveredSource = JSON.parse(row.payload);
+  if (source.head !== group.head || source.workRev !== group.workRev) {
+    throw new ContributionError('AUDIT_UNKNOWN', `Recovered source seed does not match ${groupId}'s durable branch.`);
+  }
+  return source;
 }
 
 export function savePublicationPlan(board: Board, db: Database, plan: PublicationPlan) {
@@ -117,7 +182,9 @@ export function publicationProgress(plan: PublicationPlan) {
   return { batchId: plan.id, mainRev: plan.expectedMain, disposition: plan.state,
     ...(plan.failure ?? {}), nextActions: plan.state === 'recovery_required' ? ['reconcile'] : [],
     items: plan.items.map(item => ({ index: item.index, path: item.path, operation: item.operation,
-      state: plan.receipts[item.index] ? 'receipted' : item.index === plan.inFlight ? 'unknown' : 'not-started' })) };
+      state: (plan.state === 'published' ? undefined : plan.recovery?.observed?.[item.index]?.state) ??
+        (plan.receipts[item.index] ? 'receipted' : item.index === plan.inFlight ? 'unknown' : 'not-started'),
+      ...(plan.recovery?.observed?.[item.index]?.reason ? { reason: plan.recovery.observed[item.index]!.reason } : {}) })) };
 }
 
 /** Read the journal only; receipts and observation history do not certify recovery-time disk contents. */
@@ -135,8 +202,22 @@ export function publicationRecovery(store: WorkspaceStore, lease: WorkspaceLease
 
 export function publishedDiskIdentities(board: Board): Record<string, string | null> {
   const identities = Object.create(null) as Record<string, string | null>;
-  for (const publication of board.publications ?? []) for (const receipt of publication.diskReceipts) {
-    identities[receipt.path] = receipt.afterIdentity;
+  if (!board.externalInputs?.some(step => step.recovery)) {
+    for (const publication of board.publications ?? []) for (const receipt of publication.diskReceipts) {
+      identities[receipt.path] = receipt.afterIdentity;
+    }
+    return identities;
+  }
+  const history = new Map<string, { previousRev: string; diskReceipts?: DiskReceipt[] }>();
+  for (const step of board.publications ?? []) history.set(step.publishedRev, step);
+  for (const step of board.externalInputs) history.set(step.revision, { previousRev: step.previousRev, diskReceipts: step.recovery?.diskReceipts });
+  let rev = board.workspace?.head;
+  while (rev) {
+    const step = history.get(rev);
+    if (!step) break;
+    history.delete(rev);
+    for (const receipt of step.diskReceipts ?? []) if (!Object.hasOwn(identities, receipt.path)) identities[receipt.path] = receipt.afterIdentity;
+    rev = step.previousRev;
   }
   return identities;
 }

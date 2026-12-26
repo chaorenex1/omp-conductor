@@ -176,7 +176,7 @@ function readInputs(tx: LedgerTransaction, baseline: Baseline): Inputs {
   const incoming = steps.flatMap(step => {
     if ('batchId' in step) return step.fragments;
     externalRevisions.push(step.revision);
-    return [externalLineage(step)];
+    return externalLineage(step);
   });
   return { binding, base, target, work, drafts, incoming, externalRevisions, board: tx.board, grants };
 }

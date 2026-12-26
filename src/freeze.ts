@@ -10,7 +10,8 @@ import { ContributionError, fragmentHistory, ledgerTransaction, unfinished } fro
 import { contributionObjects, overlayTree, portableDelta, provenSpans, treeDeltas, treeHash,
   type ContributionObjects, type FileDelta, type Tree, type TreeEntry } from './contribution-replay.ts';
 import { assertControlFinishable, excludedAlternative, recordQualityFailure } from './control.ts';
-import { ExternalOwnership, mainlineSteps, type ExternalInput, type ExternalUserImage } from './external-input.ts';
+import type { DeliveryEntry } from './delivery-git.ts';
+import { externalFiles, ExternalOwnership, mainlineSteps, type ExternalInput, type ExternalUserImage } from './external-input.ts';
 import { freezeControlFingerprint, freezeVerificationCurrent } from './freeze-binding.ts';
 import { buildGitCandidate, gitFreezeBinding, readGitFreezeInput, type GitCandidate, type GitFreezeInput } from './freeze-git.ts';
 import { requiredGroupCandidateChecks } from './group-checks.ts';
@@ -18,13 +19,17 @@ import type { Board, Ticket } from './model.ts';
 import { assertPlanFinishable, closeAttempt, pinPlanReview, planTicket, PlanError, refreshPlan, requireActiveAttempt, settlePlanReview,
   type MilestoneRef, type PlanBlocker, type SharedAssignment } from './plan.ts';
 import { assertNoPendingPublication, assertWorktreePublicationClear, type Publication } from './publication.ts';
+import { assertPublicationRepairsComplete, verifyRecoveryPublication } from './publication-recovery.ts';
 import { publicationPlan } from './publication-state.ts';
 import { protectDisk, type DiskReceipt } from './protected-disk.ts';
 import { runSubmissionChecks, submissionCheckDefinition, SubmissionCheckError, type SubmissionCheckProof } from './submission-check.ts';
 import type { Workspace, WorkspaceStatus } from './workspace.ts';
 import type { WorkspaceLease, WorkspaceState, WorkspaceStore } from './workspace-store.ts';
 
-export type FreezeRequest = { message: string; reviewTicketId?: string; reviewChecks?: readonly { criterion: string; check: string }[]; signal?: AbortSignal };
+export type FreezeRequest = {
+  message: string; reviewTicketId?: string; reviewChecks?: readonly { criterion: string; check: string }[]; signal?: AbortSignal;
+  selection?: { entries: DeliveryEntry[]; approval?: string };
+};
 export interface FreezeBinding {
   parent: string;
   parentTree: string;
@@ -68,6 +73,7 @@ export interface FreezeRecord {
   checks?: SubmissionCheckProof[];
   review?: FreezeReview;
   failure?: { code: string; reason: string; blockers?: PlanBlocker[]; path?: string; nextAction?: string;
+    approval?: string; ranges?: readonly unknown[];
     check?: { name: string; tree: string; rootIdentity: string; exitCode: number; owners: RepairOwner[]; finding: 'quality' | 'user-input' | 'needs-diagnosis' } };
   changes?: TreeEntry[];
 }
@@ -76,16 +82,19 @@ export function freezeStatus(board: Board) {
   const freeze = board.freeze;
   if (!freeze) return { state: 'not_started' as const };
   const { id, binding, summary, checks, review, failure, message, startingCommit } = freeze;
-  const state = freeze.state === 'verified' && !freezeVerificationCurrent(board) ? 'stale' : freeze.state;
+  const delivery = board.delivery;
+  const delivered = !!delivery && delivery.state !== 'pending' && delivery.freezeId === id && board.closed &&
+    freeze.state === 'verified' && binding?.parent === delivery.parent && binding.tree === delivery.tree;
+  const state = freeze.state === 'verified' && !delivered && !freezeVerificationCurrent(board) ? 'stale' : freeze.state;
   return { id, state: state as FreezeRecord['state'] | 'stale', message, startingCommit, targetRef: binding?.targetRef ?? board.workspace?.targetRef,
     binding, ...summary, checks, failure: state === 'stale' ? {
       code: 'STALE_FREEZE', reason: 'The plan, feedback or workspace inputs changed; the recorded check is historical.',
       nextAction: 'Verify a new candidate against the current inputs.',
-    } : failure, commitId: null,
+    } : failure, commitId: delivered ? delivery.commit : null,
     ...(state === 'verified' && summary ? { disposition: summary.paths.length ? 'candidate_verified' : 'no_change' } : {}),
     review: review && { ticketId: review.ticketId, snapshotId: review.snapshotId, criteria: review.criteria, checks: review.commands,
       result: reviewMatches(review, binding) ? review.result : undefined },
-    delivered: false };
+    delivered };
 }
 
 function reviewMatches(review: FreezeReview | undefined, binding: FreezeBinding | undefined) {
@@ -143,8 +152,9 @@ function verifyBatch(db: Database, baseline: Baseline, board: Board, batch: Publ
 }
 
 function verifyExternal(baseline: Baseline, step: ExternalInput, v0: Tree, previous: Tree, next: Tree, objects: ContributionObjects,
-  physical: ReadonlyMap<string, DiskReceipt>, tracked: ReadonlySet<string>) {
+  physical: ReadonlyMap<string, DiskReceipt>, tracked: ReadonlySet<string>, recovered: readonly FileDelta[]) {
   const known = new Map(treeDeltas(previous, next).map(file => [file.path, file]));
+  for (const file of recovered) known.delete(file.path);
   const oidLength = baseline.repository.objectFormat === 'sha1' ? 40 : 64;
   if (!known.size || step.files.length !== known.size || Object.keys(step.identities).length !== known.size ||
       !step.observedByGroup || step.observed?.head?.length !== oidLength || !/^[a-f\d]+$/.test(step.observed.head) ||
@@ -188,7 +198,7 @@ export function teamProof(board: Board, db: Database, baseline: Baseline) {
   const original = overlayTree(baseline.entries, []);
   let main = original;
   let rev = baseline.tree;
-  const external = new Set(board.externalInputs?.flatMap(step => step.files.map(file => file.path)));
+  const external = new Set(board.externalInputs?.flatMap(step => externalFiles(step).map(file => file.path)));
   const objects = external.size ? contributionObjects(baseline.root) : undefined;
   const ownership = objects && new ExternalOwnership(new Map([...original].filter(([path]) => external.has(path))), objects);
   const tracked = objects && new Set(baseline.headTree.entries.map(entry => fold(entry.path)));
@@ -209,9 +219,18 @@ export function teamProof(board: Board, db: Database, baseline: Baseline) {
     } else {
       if (step.previousRev !== rev || step.revision === rev) proofError('External observations are not in mainline order.');
       const next = revisionTree(db, baseline, step.revision);
-      if (!objects || !ownership || !tracked) proofError('External revision is missing file ownership evidence.');
-      verifyExternal(baseline, step, original, main, next, objects, physical, tracked);
-      ownership.adopt(step.files);
+      const recovered = step.recovery && verifyRecoveryPublication(db, board, step, main, next);
+      if (recovered) {
+        ownership?.publish(recovered.files.filter(file => external.has(file.path)));
+        for (const receipt of recovered.diskReceipts) physical.set(receipt.path, receipt);
+        for (const id of recovered.attemptIds) attempts.add(id);
+      }
+      const files = externalFiles(step);
+      if (files.length || !recovered) {
+        if (!objects || !ownership || !tracked) proofError('External revision is missing file ownership evidence.');
+        verifyExternal(baseline, { ...step, files }, original, main, next, objects, physical, tracked, recovered?.files ?? []);
+        ownership.adopt(files);
+      }
       main = next;
       rev = step.revision;
     }
@@ -247,6 +266,7 @@ function reviewInputs(board: Board, review: Ticket) {
 function audit(board: Board, db: Database, reviewTicketId?: string, final = false) {
   assertNoPendingPublication(board);
   assertControlFinishable(board);
+  assertPublicationRepairsComplete(board);
   const review = board.tickets.find(ticket => ticket.id === reviewTicketId);
   const pinnedInputs = review && reviewInputs(board, review);
   const active = board.tickets.find(ticket => ticket.active && (final || ticket.id !== reviewTicketId));
@@ -355,6 +375,16 @@ function userInputMissing(baseline: Baseline, published: Tree, candidate: Tree, 
     (origin.staged !== 'unchanged' || (origin.unstaged !== 'unchanged' && origin.unstaged !== 'excluded')));
 }
 
+/** Recheck the exact evidence and authorizations, not just the projection shown in the panel. */
+export function assertDeliveryFreeze(board: Board, db: Database, id: string) {
+  const freeze = board.freeze;
+  if (!board.workspace?.p2 || freeze?.id !== id || !freeze.binding || !freeze.summary || !freezeVerificationCurrent(board) ||
+      audit(board, db, freeze.review?.ticketId, true).auditSeq !== freeze.binding.auditSeq) {
+    throw new ContributionError('STALE_FREEZE', 'The verified Git candidate or its authorization changed before delivery.');
+  }
+  return freeze.binding;
+}
+
 function claimCurrent(board: Board, lease: WorkspaceLease, id: string) {
   if (board.freeze?.id !== id || board.freeze.epoch !== lease.runEpoch || board.freeze.state !== 'freezing') {
     throw new ContributionError('STALE_FREEZE', 'The freeze no longer owns verification.');
@@ -371,6 +401,7 @@ export async function finishWorkspace(store: WorkspaceStore, workspace: Workspac
   const id = randomUUID();
   const start = store.mutate(board => {
     if (board.workspace?.phase !== 'P1') throw new PlanError('Real candidate verification requires P1.');
+    if (board.delivery) throw new ContributionError('RECOVERY_REQUIRED', 'Reconcile the recorded Git delivery before another finish.');
     const previous = board.freeze;
     if (previous?.epoch === lease.runEpoch && previous.state === 'freezing') throw new ContributionError('FREEZE_BUSY', 'Another finish is already verifying.');
     if (previous?.epoch === lease.runEpoch && previous.state === 'verifying' && !previous.review?.result &&
@@ -432,7 +463,7 @@ export async function finishWorkspace(store: WorkspaceStore, workspace: Workspac
       } finally { await lock.close(); }
     };
     const candidate = await gather(input => {
-      const candidate = buildGitCandidate(baseline, input, planned.main, planned.files, planned.physical, planned.userImages);
+      const candidate = buildGitCandidate(baseline, input, planned.main, planned.files, planned.physical, planned.userImages, request.selection);
       candidateBinding = { ...gitFreezeBinding(input), targetRef: baseline.targetRef, tree: candidate.tree, mainRev: planned.mainRev,
         goalRev: planned.goalRev, feedbackHigh: planned.feedbackHigh, controlFingerprint: planned.controlFingerprint,
         inputRevs: planned.inputRevs, auditSeq: planned.auditSeq };
@@ -553,10 +584,14 @@ export async function finishWorkspace(store: WorkspaceStore, workspace: Workspac
     };
     return await settle();
   } catch (error) {
-    const details = error instanceof ContributionError ? error.evidence as { path?: string; layer?: string; blockers?: PlanBlocker[] } | undefined : undefined;
+    const details = error instanceof ContributionError ? error.evidence as {
+      path?: string; layer?: string; blockers?: PlanBlocker[]; approval?: string; ranges?: readonly unknown[];
+    } | undefined : undefined;
     const failure = { code: error instanceof ContributionError || error instanceof SubmissionCheckError ? error.code : 'FREEZE_BLOCKED',
       reason: error instanceof Error ? error.message : String(error), blockers: error instanceof PlanError ? error.blockers : details?.blockers,
-      path: details?.path, nextAction: details?.layer === 'the current user index' ?
+      path: details?.path, approval: details?.approval, ranges: details?.ranges,
+      nextAction: details?.approval ? 'Have the user review the exact overlap and run /reconcile stage <digest>, or rearrange the index and verify again.'
+        : details?.layer === 'the current user index' ?
         'Have the user commit or explicitly rearrange the overlapping staged fragment, then verify against the new Git state.' : undefined };
     return store.mutate(board => {
       const freeze = claimCurrent(board, lease, id);
@@ -574,7 +609,7 @@ export async function finishWorkspace(store: WorkspaceStore, workspace: Workspac
   }
 }
 
-function gitFreezeBindingFor({ parent, parentTree, workFingerprint, indexFingerprint, indexIdentity, indexVersion, gitMetadata }: FreezeBinding) {
+export function gitFreezeBindingFor({ parent, parentTree, workFingerprint, indexFingerprint, indexIdentity, indexVersion, gitMetadata }: FreezeBinding) {
   return { parent, parentTree, workFingerprint, indexFingerprint, indexIdentity, indexVersion, gitMetadata };
 }
 
@@ -613,6 +648,7 @@ function activeReview(board: Board, attempt: SharedAssignment) {
 
 function assertReviewCurrent(board: Board, binding: FreezeBinding) {
   assertControlFinishable(board);
+  assertPublicationRepairsComplete(board);
   if (binding.mainRev !== board.workspace?.head || binding.goalRev !== board.goalPlan?.revision ||
       binding.feedbackHigh !== (board.control?.feedback.at(-1)?.feedbackId ?? 0) || binding.controlFingerprint !== freezeControlFingerprint(board)) {
     throw new PlanError('Feedback or the goal changed since this Git candidate was bound.');

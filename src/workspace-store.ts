@@ -8,6 +8,7 @@ import type { Baseline } from './baseline.ts';
 import type { Board } from './model.ts';
 import { ContributionError } from './checkpoints.ts';
 import { assertNoPendingPublication } from './publication-state.ts';
+import { processIdentity, processStopped } from './process-identity.ts';
 import { controlLocation, inspectControlFile, latestControlGoal, openControlDb, readControlBoard } from './store.ts';
 import type { ControlGoal } from './store.ts';
 
@@ -15,18 +16,28 @@ const FORMAT = 2;
 const PROTOCOL = 1;
 
 type Mode = 'isolated' | 'local';
+type Coordinator = { session: string; pid: number; identity?: string };
+type Provider = { state: 'starting'; instance?: string; pid?: number; identity?: string } |
+  { state: 'mounted'; instance: string; pid: number; identity?: string; mountRoot?: string; rootIdentity?: string };
+type RecoveryOwner = { token: string; pid: number; identity: string };
+type Mutation = { delivery?: true; publicationRecovery?: true };
 export interface WorkspaceState {
   goalId: string;
   protocol: number;
   mode: Mode;
   phase?: 'P1';
+  p2?: boolean;
   runEpoch: number;
   goalRev: number;
   root: string;
   rootIdentity: string;
-  coordinator?: { session: string; pid: number };
+  coordinator?: Coordinator;
   coordinatorMember?: string;
-  provider?: { state: 'starting' } | { state: 'mounted'; pid: number; instance: string };
+  provider?: Provider;
+  recovery?: { owner?: RecoveryOwner };
+  recoveries?: { epoch: number; coordinator: Coordinator; provider?: Provider }[];
+  epochReady?: true;
+  epochDiscards?: Record<string, { epoch: number; tail: string | null; head: string; workRev: number; generation: number }>;
   repository?: GitRepository;
   baselineId?: string;
   head?: string;
@@ -73,15 +84,21 @@ export interface WorkspaceStore {
   // The caller must establish that the prior provider, sessions and jobs are drained.
   takeoverCoordinator(session: string, previous: WorkspaceLease): WorkspaceLease;
   releaseCoordinator(lease: WorkspaceLease): void;
+  clearProvider(lease: WorkspaceLease, instance?: string): void;
+  beginEpochRecovery(verify: (board: Board, db: Database) => void): WorkspaceLease | null;
+  assertRecoveryLease(lease: WorkspaceLease): void;
+  finishEpochRecovery(lease: WorkspaceLease, complete: (board: Board, db: Database) => void): boolean;
+  suspendEpochRecovery(lease: WorkspaceLease): void;
   assertLease(lease: WorkspaceLease): void;
+  assertProduction(lease: WorkspaceLease): void;
   assertTarget(lease?: WorkspaceLease): void;
   setBaseline(baseline: Baseline, lease?: WorkspaceLease, intent?: WorkspaceIntent): void;
   baseline(): Baseline;
   pendingInitialization(actor: WorkspaceActor): WorkspaceReceipt | null;
-  mutate<T>(change: (board: Board, db: Database) => T, lease?: WorkspaceLease): T;
+  mutate<T>(change: (board: Board, db: Database) => T, lease?: WorkspaceLease, options?: Mutation): T;
   receipt(actor: WorkspaceActor, attemptId: string, key: string): WorkspaceReceipt | null;
   applyPlan<T>(actor: WorkspaceActor, key: string, payload: unknown, change: (board: Board, db: Database) => T,
-    project?: (value: T, publishedRevision: number) => T): T;
+    project?: (value: T, publishedRevision: number) => T, options?: Mutation): T;
   applyHandoff(intent: WorkspaceIntent, payload: unknown, publish: (board: Board, db: Database) => unknown): WorkspaceReceipt;
   beginIntent(intent: WorkspaceIntent, payload: unknown): { created: boolean; receipt: WorkspaceReceipt };
   updateContribution(intent: WorkspaceIntent, payload: unknown, authorizeWrite: boolean,
@@ -118,23 +135,36 @@ function checkTarget(workspace: WorkspaceState): void {
   if (actual.targetRef !== workspace.targetRef) throw new Error(`Git target branch changed: expected ${workspace.targetRef}.`);
 }
 
+const validProcessIdentity = (value: unknown): value is string => typeof value === 'string' && /^[1-9]\d{0,19}$/.test(value);
+
 function checkProvider(workspace: WorkspaceState): void {
   const provider = workspace.provider;
-  if (provider !== undefined && (!workspace.coordinator || !provider || (provider.state !== 'starting'
-    && (provider.state !== 'mounted' || !Number.isSafeInteger(provider.pid) || provider.pid < 1
-      || typeof provider.instance !== 'string' || !provider.instance)))) {
-    throw new Error('Invalid workspace provider state.');
+  if (provider !== undefined) {
+    if (!workspace.coordinator || !provider || (provider.state !== 'starting' && (provider.state !== 'mounted'
+      || !Number.isSafeInteger(provider.pid) || provider.pid < 1 || typeof provider.instance !== 'string' || !provider.instance))) {
+      throw new Error('Invalid workspace provider state.');
+    }
+    if (workspace.p2 && (typeof provider.instance !== 'string' || !provider.instance ||
+        (provider.pid === undefined ? provider.identity !== undefined
+          : !Number.isSafeInteger(provider.pid) || provider.pid < 1 || !validProcessIdentity(provider.identity)) ||
+        (provider.state === 'mounted' && (typeof provider.mountRoot !== 'string' || !/^[A-Z]:\\$/i.test(provider.mountRoot) ||
+          typeof provider.rootIdentity !== 'string' || !provider.rootIdentity.startsWith(`${provider.instance}:`))))) {
+      throw new Error('Invalid P2 provider identity.');
+    }
   }
   if (workspace.coordinatorMember !== undefined && (typeof workspace.coordinatorMember !== 'string' || !workspace.coordinatorMember)) {
     throw new Error('Invalid coordinator member.');
   }
 }
 
-function configuredPhase(): WorkspaceState['phase'] {
-  if (process.env.OMP_CONDUCTOR_P1 === '1') return 'P1';
+type WorkspaceConfiguration = Pick<WorkspaceState, 'phase' | 'p2'>;
+
+function configuredPhase(): WorkspaceConfiguration {
+  const p2 = process.env.OMP_CONDUCTOR_P2 === '1' || undefined;
+  return { phase: p2 || process.env.OMP_CONDUCTOR_P1 === '1' ? 'P1' : undefined, p2 };
 }
 
-function boardAt(row: ControlGoal | null, mode: Mode, root: string, rootIdentity: string, phase: WorkspaceState['phase']): Board | undefined {
+function boardAt(row: ControlGoal | null, mode: Mode, root: string, rootIdentity: string, configuration: WorkspaceConfiguration): Board | undefined {
   if (!row) return undefined;
   if (row.format !== FORMAT && row.format !== 1) throw new Error(`Unsupported conductor state format: ${row.format}`);
   const board = readControlBoard(row);
@@ -149,13 +179,21 @@ function boardAt(row: ControlGoal | null, mode: Mode, root: string, rootIdentity
     || !Number.isSafeInteger(workspace.goalRev) || workspace.goalRev < 0
     || (workspace.coordinator !== undefined && (!workspace.coordinator || typeof workspace.coordinator.session !== 'string'
       || !workspace.coordinator.session || !Number.isSafeInteger(workspace.coordinator.pid)
-      || workspace.coordinator.pid < 1 || !workspace.runEpoch))) {
+      || workspace.coordinator.pid < 1 || !workspace.runEpoch
+      || (workspace.p2 && !validProcessIdentity(workspace.coordinator.identity))))
+    || (workspace.recovery !== undefined && (!workspace.p2 || !workspace.coordinator || !workspace.recovery
+      || (workspace.recovery.owner !== undefined && (!workspace.recovery.owner
+        || !Number.isSafeInteger(workspace.recovery.owner.pid) || workspace.recovery.owner.pid < 1
+        || !validProcessIdentity(workspace.recovery.owner.identity) || !workspace.recovery.owner.token))))
+    || (workspace.epochReady !== undefined && (workspace.epochReady !== true || !workspace.p2 || !!workspace.coordinator))) {
     throw new Error('Invalid or unsupported conductor workspace protocol.');
   }
   checkProvider(workspace);
   if (workspace.mode !== mode) throw new Error(`Workspace mode mismatch: expected ${workspace.mode}.`);
-  if ((workspace.phase !== undefined && workspace.phase !== 'P1') || (!board.closed && workspace.phase !== phase)) {
-    throw new Error(`Workspace phase mismatch: resume with the ${workspace.phase ?? 'P0'} launcher.`);
+  if ((workspace.phase !== undefined && workspace.phase !== 'P1') ||
+    (workspace.p2 !== undefined && (typeof workspace.p2 !== 'boolean' || workspace.phase !== 'P1')) ||
+    ((!board.closed || workspace.coordinator) && (workspace.phase !== configuration.phase || !!workspace.p2 !== !!configuration.p2))) {
+    throw new Error(`Workspace phase mismatch: resume with the ${workspace.p2 ? 'P2' : workspace.phase ?? 'P0'} launcher.`);
   }
   if (workspace.root !== root || workspace.rootIdentity !== rootIdentity) throw new Error('Workspace root identity mismatch.');
   if (!!workspace.baselineId !== !!workspace.repository || (!!workspace.baselineId &&
@@ -173,8 +211,11 @@ export function assertWorkspaceProtocol(cwd: string, mode: Mode): void {
   let target: WorkspaceState | undefined;
   inspectControlFile(file, row => {
     const board = boardAt(row, mode, root, rootIdentity, phase);
-    if (!board?.closed) target = board?.workspace;
+    if (!board?.closed || (board.workspace?.p2 && phase.p2)) target = board?.workspace;
   });
+  // A recorded P2 run must remain inspectable even when Git target verification
+  // fails. Resume, dispatch and every protected Git operation check separately.
+  if (target?.p2) return;
   if (target?.repository) checkTarget(target);
   else inspectRepository(root);
 }
@@ -198,9 +239,11 @@ function checkKey(attemptId: string, key: string): void {
   if (!attemptId.trim() || !key.trim()) throw new Error('An attempt and operation key are required.');
 }
 
-function checkReader(board: Board, actor: WorkspaceActor, attemptId: string): boolean {
+function checkReader(board: Board, actor: WorkspaceActor, attemptId: string, recoveryOwned: boolean): boolean {
   const workspace = board.workspace!;
   checkActor(workspace, actor);
+  if (workspace.p2 && board.hostMainSid === actor.actorSid) return true;
+  if (workspace.recovery && !recoveryOwned) throw new Error('Receipt access denied during epoch recovery.');
   if (workspace.coordinator?.session === actor.actorSid) return true;
   const ownsAttempt = board.tickets.some(ticket =>
     (ticket.active?.attemptId === attemptId && ticket.active.sid === actor.actorSid && ticket.active.runEpoch === actor.runEpoch)
@@ -209,10 +252,19 @@ function checkReader(board: Board, actor: WorkspaceActor, attemptId: string): bo
   return false;
 }
 
+function checkCoordinatorProcess(workspace: WorkspaceState): void {
+  if (workspace.p2 && (workspace.coordinator?.pid !== process.pid ||
+    workspace.coordinator.identity !== processIdentity(process.pid))) {
+    throw new Error('The P2 lease belongs to a different coordinator process.');
+  }
+}
+
 function checkWriter(board: Board, intent: WorkspaceIntent): void {
   const workspace = board.workspace!;
   checkActor(workspace, intent);
+  assertProductionOpen(board);
   if (!workspace.coordinator || board.closed || board.paused) throw new Error('Workspace writes are not open.');
+  checkCoordinatorProcess(workspace);
   if (intent.attemptId === 'coordinator' && intent.actorSid === workspace.coordinator.session
     && (intent.kind === 'initialization' || intent.kind === 'publication' || intent.kind === 'delivery')) return;
   const handoff = intent.kind === 'handoff';
@@ -267,10 +319,18 @@ function processExited(pid: number): boolean {
   }
 }
 
+function assertProductionOpen(board: Board): void {
+  if (board.workspace?.recovery || board.delivery?.state === 'pending') {
+    throw new ContributionError('RECOVERY_REQUIRED', 'Resolve the pending Git delivery or epoch recovery before production.');
+  }
+}
+
 function checkCoordinatorAdmission(board: Board, workspace: WorkspaceState, previous?: WorkspaceLease): void {
   if (board.closed) throw new Error('The workspace goal is archived.');
+  assertProductionOpen(board);
   if (previous) {
     checkLease(workspace, previous);
+    if (workspace.p2) throw new ContributionError('RECOVERY_REQUIRED', 'Reconcile the previous P2 coordinator before resuming.');
     if (!processExited(workspace.coordinator!.pid)) throw new Error('The previous coordinator may still be active.');
     const provider = workspace.provider;
     if (provider?.state === 'starting' || (provider?.state === 'mounted' && !processExited(provider.pid))) {
@@ -353,10 +413,50 @@ export function openWorkspaceStore(cwd: string, mode: Mode): WorkspaceStore {
       return receipt;
     }
 
-    function mutate<T>(change: (board: Board, db: Database) => T, lease?: WorkspaceLease): T {
+    let recoveryToken: string | undefined;
+    function ownsRecovery(workspace: WorkspaceState): boolean {
+      const owner = workspace.recovery?.owner;
+      return !!recoveryToken && owner?.token === recoveryToken && owner.pid === process.pid;
+    }
+
+    function assertLeaseAccess(workspace: WorkspaceState, lease: WorkspaceLease): void {
+      checkLease(workspace, lease);
+      if (workspace.recovery) {
+        if (!ownsRecovery(workspace)) throw new Error('Coordinator lease is restricted to the recovering process.');
+      } else checkCoordinatorProcess(workspace);
+    }
+
+    function requireRecovery(workspace: WorkspaceState, lease: WorkspaceLease): void {
+      assertLeaseAccess(workspace, lease);
+      if (!ownsRecovery(workspace)) throw new Error('An active epoch recovery lease is required.');
+    }
+
+    function unresolved(board: Board, workspace: WorkspaceState): boolean {
+      return !!(board.publicationPending || board.delivery?.state === 'pending' || readPendingInitialization.get(workspace.goalId));
+    }
+
+    function assertAdmission(board: Board, workspace: WorkspaceState, previous?: WorkspaceLease) {
+      checkCoordinatorAdmission(board, workspace, previous);
+      if (workspace.p2 && unresolved(board, workspace)) {
+        throw new ContributionError('RECOVERY_REQUIRED', 'Resolve the pending initialization or delivery before resuming.');
+      }
+    }
+
+    function mutate<T>(change: (board: Board, db: Database) => T, lease?: WorkspaceLease,
+      options?: Mutation & { initializationRecovery?: true }): T {
       return edit((board, workspace) => {
         if (board.closed) throw new Error('The workspace goal is archived.');
-        if (lease) checkLease(workspace, lease);
+        if (lease) assertLeaseAccess(workspace, lease);
+        if ((workspace.recovery || options?.delivery || options?.publicationRecovery) && !lease) {
+          throw new Error('A current coordinator lease is required.');
+        }
+        if (options?.publicationRecovery && (!workspace.recovery || !board.publicationPending)) {
+          throw new Error('Publication recovery requires its active old-epoch lease and pending batch.');
+        }
+        if (workspace.recovery && !options?.publicationRecovery &&
+          !(options?.delivery && board.delivery?.state === 'pending') &&
+          !(options?.initializationRecovery && readPendingInitialization.get(workspace.goalId))) assertProductionOpen(board);
+        if (board.delivery?.state === 'pending' && !options?.delivery) assertProductionOpen(board);
         return change(board, db);
       });
     }
@@ -369,15 +469,23 @@ export function openWorkspaceStore(cwd: string, mode: Mode): WorkspaceStore {
           throw new Error('Workspace goal or run epoch changed.');
         }
         if (!leaseChange && workspace.runEpoch && !workspace.coordinator) throw new Error('Coordinator lease has been released.');
-        const { goalId, runEpoch, root, rootIdentity, protocol, mode, phase, coordinator, goalRev } = workspace;
+        if (!leaseChange && workspace.recovery && !ownsRecovery(workspace)) throw new Error('Coordinator lease is restricted to the recovering process.');
+        const { goalId, runEpoch, root, rootIdentity, protocol, mode, phase, p2, coordinator, goalRev } = workspace;
+        const provider = workspace.recovery && JSON.stringify(workspace.provider);
         const session = coordinator?.session;
         const pid = coordinator?.pid;
+        const identity = coordinator?.identity;
+        const recovery = workspace.recovery && JSON.stringify(workspace.recovery);
+        const epochReady = workspace.epochReady;
         const result = change(board, workspace);
         requireSynchronous(result);
         if (workspace !== board.workspace || workspace.goalId !== goalId || workspace.protocol !== protocol
           || workspace.root !== root || workspace.rootIdentity !== rootIdentity || workspace.mode !== mode || workspace.phase !== phase
-          || workspace.goalRev !== goalRev || (!leaseChange && (workspace.runEpoch !== runEpoch
-            || workspace.coordinator?.session !== session || workspace.coordinator?.pid !== pid))) {
+          || workspace.p2 !== p2 || workspace.goalRev !== goalRev || (!leaseChange && (workspace.runEpoch !== runEpoch
+            || workspace.epochReady !== epochReady || (workspace.recovery && JSON.stringify(workspace.recovery)) !== recovery
+            || (workspace.recovery && JSON.stringify(workspace.provider)) !== provider
+            || workspace.coordinator?.session !== session || workspace.coordinator?.pid !== pid
+            || workspace.coordinator?.identity !== identity))) {
           throw new Error('Workspace identity and epoch can only be changed by the store.');
         }
         checkProvider(workspace);
@@ -398,16 +506,19 @@ export function openWorkspaceStore(cwd: string, mode: Mode): WorkspaceStore {
       const abandoningContribution = state === 'aborted' && intent.kind === 'contribution';
       return edit((board, workspace) => {
         if (abandoningContribution) checkActor(workspace, intent);
-        else checkReader(board, intent, intent.attemptId);
+        else checkReader(board, intent, intent.attemptId, ownsRecovery(workspace));
         const receipt = resolveIntent(intent);
         if (receipt.state !== 'pending') return receipt;
+        if (board.delivery?.state === 'pending') assertProductionOpen(board);
         if (workspace.phase === 'P1' && receipt.kind === 'contribution' && (state !== 'succeeded' || !scopedContribution)) {
           throw new Error('P1 contribution receipts require the protected publication protocol.');
         }
         if (!abandoningContribution) {
           if (intent.authRev !== receipt.authRev || intent.mountGeneration !== receipt.mountGeneration
             || intent.rootIdentity !== receipt.rootIdentity) throw new Error('Workspace write access denied.');
-          if (!(verifyOnly && scopedContribution && workspace.phase === 'P1' && board.publicationPending?.state === 'applying')) {
+          const recoveredAbort = ownsRecovery(workspace) && state === 'aborted'
+            && receipt.kind === 'initialization' && receipt.actorSid === workspace.coordinator?.session;
+          if (!recoveredAbort && !(verifyOnly && scopedContribution && workspace.phase === 'P1' && board.publicationPending?.state === 'applying')) {
             checkWriter(board, receipt);
           }
         }
@@ -438,11 +549,12 @@ export function openWorkspaceStore(cwd: string, mode: Mode): WorkspaceStore {
     function claim(session: string, previous?: WorkspaceLease): WorkspaceLease {
       if (!session.trim()) throw new Error('A coordinator session is required.');
       const workspace = edit((board, ws) => {
-        checkCoordinatorAdmission(board, ws, previous);
+        assertAdmission(board, ws, previous);
         delete ws.provider;
         delete ws.coordinatorMember;
-        ws.coordinator = { session, pid: process.pid };
-        ws.runEpoch++;
+        ws.coordinator = { session, pid: process.pid, ...(ws.p2 && { identity: processIdentity(process.pid) }) };
+        if (ws.epochReady) delete ws.epochReady;
+        else ws.runEpoch++;
         return ws;
       }, true);
       bound = workspace;
@@ -475,7 +587,7 @@ export function openWorkspaceStore(cwd: string, mode: Mode): WorkspaceStore {
       start(goal) {
         if (!goal.trim()) throw new Error('A workspace goal is required.');
         const workspace: WorkspaceState = {
-          goalId: crypto.randomUUID(), protocol: PROTOCOL, mode, phase, root, rootIdentity, runEpoch: 0, goalRev: 0,
+          goalId: crypto.randomUUID(), protocol: PROTOCOL, mode, ...phase, root, rootIdentity, runEpoch: 0, goalRev: 0,
         };
         db.transaction(() => {
           assertIdentity();
@@ -489,24 +601,102 @@ export function openWorkspaceStore(cwd: string, mode: Mode): WorkspaceStore {
       },
       assertCoordinatorAdmission(previous) {
         const { board, workspace } = current();
-        checkCoordinatorAdmission(board, workspace, previous);
+        assertAdmission(board, workspace, previous);
       },
       claimCoordinator(session) { return claim(session); },
       takeoverCoordinator(session, previous) { return claim(session, previous); },
       releaseCoordinator(lease) {
         edit((board, workspace) => {
-          checkLease(workspace, lease);
-          if (workspace.coordinator!.pid !== process.pid) throw new Error('Only the owning process may release its lease.');
+          assertLeaseAccess(workspace, lease);
+          if (workspace.recovery || workspace.coordinator!.pid !== process.pid) throw new Error('Only the owning coordinator may release its lease.');
           assertNoPendingPublication(board);
+          if (workspace.p2 && unresolved(board, workspace)) throw new Error('Reconcile pending Git operations before releasing the lease.');
           if (board.tickets.some(ticket => ticket.active)) throw new Error('Resolve active attempts before releasing the lease.');
           if (workspace.provider) throw new Error('Verify provider shutdown before releasing the lease.');
+          delete workspace.coordinatorMember;
           delete workspace.coordinator;
         }, true);
       },
-      assertLease(lease) { checkLease(current().workspace, lease); },
+      clearProvider(lease, instance) {
+        edit((_board, workspace) => {
+          assertLeaseAccess(workspace, lease);
+          if (workspace.recovery || workspace.coordinator!.pid !== process.pid || !workspace.provider ||
+            workspace.provider.instance !== instance ||
+            (workspace.p2 && workspace.provider.pid !== undefined &&
+              !processStopped(workspace.provider.pid, workspace.provider.identity!))) {
+            throw new Error('Verify shutdown of the owned workspace provider before clearing its identity.');
+          }
+          delete workspace.provider;
+        });
+      },
+      beginEpochRecovery(verify) {
+        const token = crypto.randomUUID();
+        const lease = edit((board, workspace) => {
+          if (!workspace.p2) throw new Error('Cross-process epoch recovery requires the P2 launcher.');
+          const coordinator = workspace.coordinator;
+          if (!coordinator) {
+            if (unresolved(board, workspace)) throw new ContributionError('RECOVERY_REQUIRED', 'Pending work has no verified previous owner.');
+            return null;
+          }
+          if (!processStopped(coordinator.pid, coordinator.identity!)) {
+            throw new ContributionError('RECOVERY_REQUIRED', 'The previous coordinator may still be active.');
+          }
+          const provider = workspace.provider;
+          // A start intent without a child identity never received the native hello.
+          if (provider?.pid !== undefined && !processStopped(provider.pid, provider.identity!)) {
+            throw new ContributionError('RECOVERY_REQUIRED', 'The previous provider may still be active.');
+          }
+          const holder = workspace.recovery?.owner;
+          if (holder && !processStopped(holder.pid, holder.identity)) {
+            throw new ContributionError('RECOVERY_REQUIRED', 'Another epoch recovery still owns the stopped run.');
+          }
+          requireSynchronous(verify(board, db));
+          workspace.recovery = { owner: { token, pid: process.pid, identity: processIdentity(process.pid) } };
+          return { goalId: workspace.goalId, runEpoch: workspace.runEpoch, session: coordinator.session };
+        }, true);
+        if (lease) recoveryToken = token;
+        return lease;
+      },
+      assertRecoveryLease(lease) { requireRecovery(current().workspace, lease); },
+      finishEpochRecovery(lease, complete) {
+        const finished = edit((board, workspace) => {
+          requireRecovery(workspace, lease);
+          if (unresolved(board, workspace)) return false;
+          requireSynchronous(complete(board, db));
+          if (unresolved(board, workspace) || board.tickets.some(ticket => ticket.active)) {
+            throw new ContributionError('RECOVERY_REQUIRED', 'Resolve interrupted attempts and pending effects before rotating the epoch.');
+          }
+          (workspace.recoveries ??= []).push({ epoch: lease.runEpoch, coordinator: workspace.coordinator!, provider: workspace.provider });
+          delete workspace.provider;
+          delete workspace.coordinatorMember;
+          delete workspace.coordinator;
+          delete workspace.recovery;
+          workspace.runEpoch++;
+          if (!board.closed) workspace.epochReady = true;
+          return { goalId: workspace.goalId, runEpoch: workspace.runEpoch };
+        }, true);
+        if (!finished) return false;
+        recoveryToken = undefined;
+        bound = finished;
+        return true;
+      },
+      suspendEpochRecovery(lease) {
+        edit((_board, workspace) => {
+          requireRecovery(workspace, lease);
+          workspace.recovery = {};
+        }, true);
+        recoveryToken = undefined;
+      },
+      assertLease(lease) { assertLeaseAccess(current().workspace, lease); },
+      assertProduction(lease) {
+        const { board, workspace } = current();
+        assertLeaseAccess(workspace, lease);
+        assertProductionOpen(board);
+        if (board.closed) throw new Error('The workspace goal is archived.');
+      },
       assertTarget(lease) {
         const { workspace } = current();
-        if (lease) checkLease(workspace, lease);
+        if (lease) assertLeaseAccess(workspace, lease);
         checkTarget(workspace);
       },
       mutate,
@@ -521,6 +711,7 @@ export function openWorkspaceStore(cwd: string, mode: Mode): WorkspaceStore {
           const workspace = board.workspace!;
           const previous = readBaseline.get(workspace.goalId);
           let receipt: WorkspaceReceipt | undefined;
+          if (ownsRecovery(workspace) && !intent) throw new Error('Recovery may only resolve the original initialization intent.');
           if (intent) {
             if (!lease || intent.goalId !== workspace.goalId || intent.kind !== 'initialization'
               || intent.attemptId !== 'coordinator' || intent.runEpoch > lease.runEpoch
@@ -534,7 +725,7 @@ export function openWorkspaceStore(cwd: string, mode: Mode): WorkspaceStore {
               || proof.head !== baseline.head || proof.tree !== baseline.headTree.tree) {
               throw new Error('Git initialization proof does not match the approved intent and baseline.');
             }
-            if (receipt.state === 'pending' && receipt.runEpoch === workspace.runEpoch
+            if (receipt.state === 'pending' && receipt.runEpoch === workspace.runEpoch && !ownsRecovery(workspace)
               && receipt.expectedRevision !== workspace.goalRev) throw new Error('Workspace revision changed.');
           } else if (readPendingInitialization.get(workspace.goalId)) {
             throw new Error('The pending initialization receipt must be published with the baseline.');
@@ -557,7 +748,7 @@ export function openWorkspaceStore(cwd: string, mode: Mode): WorkspaceStore {
             receipt.publishedRevision = workspace.goalRev + Number(!previous);
             updateReceipt.run(JSON.stringify(receipt), receipt.goalId, receipt.attemptId, receipt.opKey);
           }
-        }, lease);
+        }, lease, { initializationRecovery: true });
       },
       baseline() {
         const { workspace } = current();
@@ -568,19 +759,21 @@ export function openWorkspaceStore(cwd: string, mode: Mode): WorkspaceStore {
       pendingInitialization(actor) {
         const { workspace } = current();
         checkActor(workspace, actor);
-        if (workspace.coordinator?.session !== actor.actorSid) throw new Error('Initialization lookup requires the current coordinator.');
+        if (workspace.coordinator?.session !== actor.actorSid || (workspace.recovery && !ownsRecovery(workspace))) {
+          throw new Error('Initialization lookup requires the current coordinator.');
+        }
         const row = readPendingInitialization.get(workspace.goalId);
         return row ? JSON.parse(row.payload) as WorkspaceReceipt : null;
       },
       receipt(actor, attemptId, key) {
         checkKey(attemptId, key);
         const { board, workspace } = current();
-        const coordinator = checkReader(board, actor, attemptId);
+        const coordinator = checkReader(board, actor, attemptId, ownsRecovery(workspace));
         const receipt = readIntent(workspace.goalId, attemptId, key);
         return coordinator || (receipt?.actorSid === actor.actorSid && receipt.runEpoch === actor.runEpoch) ? receipt : null;
       },
       applyPlan<T>(actor: WorkspaceActor, key: string, payload: unknown, change: (board: Board, db: Database) => T,
-        project?: (value: T, publishedRevision: number) => T): T {
+        project?: (value: T, publishedRevision: number) => T, options?: Mutation): T {
         checkKey('coordinator', key);
         const payloadDigest = createHash('sha256').update(encodePayload(payload)).digest('hex');
         return edit((board, workspace) => {
@@ -593,6 +786,9 @@ export function openWorkspaceStore(cwd: string, mode: Mode): WorkspaceStore {
             return previous.result as T;
           }
           if (board.closed) throw new Error('The workspace goal is archived.');
+          if (!options?.delivery || (workspace.recovery && board.delivery?.state !== 'pending')) assertProductionOpen(board);
+          if (options?.delivery && !workspace.p2) throw new Error('Real Git delivery requires P2.');
+          if (!workspace.recovery) checkCoordinatorProcess(workspace);
           const before = JSON.stringify(board);
           const value = change(board, db);
           requireSynchronous(value);
@@ -616,7 +812,7 @@ export function openWorkspaceStore(cwd: string, mode: Mode): WorkspaceStore {
         const encoded = encodePayload(payload);
         const payloadDigest = createHash('sha256').update(encoded).digest('hex');
         return edit((board, workspace) => {
-          checkReader(board, intent, intent.attemptId);
+          checkReader(board, intent, intent.attemptId, ownsRecovery(workspace));
           const previous = replayIntent(intent, payloadDigest);
           if (previous) return previous;
           checkWriter(board, intent);
@@ -637,7 +833,7 @@ export function openWorkspaceStore(cwd: string, mode: Mode): WorkspaceStore {
         const encoded = encodePayload(payload);
         const payloadDigest = createHash('sha256').update(encoded).digest('hex');
         return edit((board, workspace) => {
-          checkReader(board, intent, intent.attemptId);
+          checkReader(board, intent, intent.attemptId, ownsRecovery(workspace));
           const previous = replayIntent(intent, payloadDigest);
           if (previous) return { created: false, receipt: previous };
           if (intent.kind === 'handoff') throw new Error('Record new handoffs atomically.');
@@ -666,6 +862,7 @@ export function openWorkspaceStore(cwd: string, mode: Mode): WorkspaceStore {
             throw new Error('KEY_REUSED: Operation key has different content.');
           }
           if (receipt.state !== 'pending') return receipt;
+          if (board.delivery?.state === 'pending') assertProductionOpen(board);
           if (authorizeWrite) checkWriter(board, receipt);
           const update = record(board, db);
           if (update.state) receipt.state = update.state;

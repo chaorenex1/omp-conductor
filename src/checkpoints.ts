@@ -12,7 +12,8 @@ import { contributionObjects, coversPath, describeDelta, fragmentFiles, fragment
   portableDelta, relatedPaths, treeDeltas, type FileDelta, type Fragment, type TreeEntry } from './contribution-replay.ts';
 import type { Assignment, Board } from './model.ts';
 import { logicalGroup, type LogicalGroup } from './plan.ts';
-import type { Workspace, WorkspaceCheckpoint } from './workspace.ts';
+import { recoveredSourceSeed } from './publication-state.ts';
+import { stoppedWorkspaceTail, type Workspace, type WorkspaceCheckpoint } from './workspace.ts';
 import type { WorkspaceLease, WorkspaceState, WorkspaceStore } from './workspace-store.ts';
 
 type CallPhase = 'running' | 'held' | 'terminal' | 'settled' | 'abandoned';
@@ -527,6 +528,19 @@ export async function recoverGroup(store: WorkspaceStore, workspace: Workspace, 
       return { view: { cwd: live.cwd, rootIdentity: live.rootIdentity } };
     }
     const outstanding = unfinished(tx);
+    const recovery = board.workspace!.epochDiscards?.[groupId];
+    const approvedDiscard = recovery !== undefined && recovery.epoch < epoch;
+    if (approvedDiscard) {
+      const tail = stoppedWorkspaceTail(disk.root, disk.tree, groupId);
+      if ((tail?.fingerprint ?? null) !== recovery.tail || group.head !== recovery.head ||
+          group.workRev !== recovery.workRev || group.mountGeneration !== recovery.generation) {
+        throw new ContributionError('UNCONFIRMED_TAIL', 'The approved native tail changed before branch restoration.');
+      }
+    }
+    const discard = options.discardUnconfirmed === true || approvedDiscard;
+    if (discard && board.workspace!.p2 && !approvedDiscard) {
+      throw new ContributionError('UNCONFIRMED_TAIL', 'Approve the exact stopped-epoch tail before discarding.');
+    }
     const restore = state.checkpoint ?? (state.restoreCheckpointId ?
       readNativeCheckpoint(tx.db, tx.key, state.restoreCheckpointId) : undefined);
     if (state.restoreCheckpointId && !restore) throw new ContributionError('AUDIT_UNKNOWN', 'The prior native restore manifest is missing.');
@@ -537,26 +551,28 @@ export async function recoverGroup(store: WorkspaceStore, workspace: Workspace, 
     if (outstanding.some(call => call.attempt.runEpoch === epoch)) {
       throw new ContributionError('WRITERS_PENDING', 'This run still owns unresolved operations.');
     }
-    if (!options.discardUnconfirmed && (outstanding.length || state.issue || state.fence)) {
+    if (!discard && (outstanding.length || state.issue || state.fence)) {
       throw new ContributionError('UNCONFIRMED_TAIL', 'The prior run has unresolved operations or an unattributed tail.', {
         checkpointId: state.checkpoint?.id, issue: state.issue, operations: outstanding.map(call => ({ callId: call.callId, paths: call.paths })),
       });
     }
     const generation = previous ? Math.max(group.mountGeneration, state.triedGeneration ?? 0) + 1 : group.mountGeneration;
-    const seed = !state.checkpoint && group.head !== disk.tree ?
-      portableDelta(overlayTree(disk.entries, []), revisionTree(tx.db, disk, group.head)) : undefined;
+    const recovered = !state.checkpoint && board.workspace!.p2 ? recoveredSourceSeed(board, tx.db, groupId) : undefined;
+    const seed = recovered?.changes ?? (!state.checkpoint && group.head !== disk.tree
+      ? portableDelta(overlayTree(disk.entries, []), revisionTree(tx.db, disk, group.head)) : undefined);
     const token = crypto.randomUUID();
     state.triedGeneration = generation;
     state.fence = { token, epoch, generation, kind: 'restore' };
     writeState(tx);
-    return { token, epoch, generation, head: group.head, workRev: group.workRev, restore, seed, outstanding, issue: state.issue };
+    return { token, epoch, generation, head: group.head, workRev: group.workRev, restore, seed, outstanding,
+      issue: state.issue, discard, approvedDiscard, operationRefs: recovered?.operationRefs ?? restore?.operationRefs ?? [] };
   });
   if ('view' in start && start.view) return start.view;
   if (!('token' in start) || !start.token) throw new Error('Workspace recovery reservation is missing.');
   let opened = false;
   try {
     if (start.seed && !workspace.switchView) throw new ContributionError('STALE_WORKSPACE', 'The provider cannot install the published branch input.');
-    const view = await workspace.openView(groupId, start.generation, start.restore?.id, options.discardUnconfirmed === true);
+    const view = await workspace.openView(groupId, start.generation, start.restore?.id, start.discard);
     opened = true;
     const root = { ...view, generation: start.generation, seq: start.restore?.seq ?? 0, writableHandles: 0 };
     const restored = await checkedCapture(workspace, groupId, start.epoch, root, false);
@@ -578,7 +594,7 @@ export async function recoverGroup(store: WorkspaceStore, workspace: Workspace, 
       }
       group.mountGeneration = start.generation;
       group.view = { ...view, generation: start.generation, epoch };
-      if (options.discardUnconfirmed) {
+      if (start.discard) {
         const evidence = { checkpointId: start.restore?.id, seq: root.seq, issue: start.issue,
           operations: start.outstanding.map(call => ({ callId: call.callId, start: call.start, paths: call.paths, attemptId: call.attempt.attemptId })) };
         db.run('INSERT INTO workspace_proof_recoveries VALUES (?,?,?,?)', [key.goalId, groupId, start.generation, JSON.stringify(evidence)]);
@@ -587,7 +603,8 @@ export async function recoverGroup(store: WorkspaceStore, workspace: Workspace, 
         } });
         delete state.issue;
       }
-      recordCheckpoint(tx, confirmed, false, start.restore?.operationRefs ?? []);
+      recordCheckpoint(tx, confirmed, false, start.operationRefs);
+      if (start.approvedDiscard) delete tx.board.workspace!.epochDiscards![groupId];
     });
     return view;
   } catch (error) {

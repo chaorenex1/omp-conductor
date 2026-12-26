@@ -10,6 +10,7 @@ import { ContributionError } from './checkpoints.ts';
 import { ackCollaboration, collaborationPage } from './collaboration.ts';
 import { assignDiagnosis, feedbackStatus } from './control.ts';
 import { confirmContributionSelection } from './contributions.ts';
+import { deliveryStatus } from './delivery.ts';
 import { response } from './dispatch.ts';
 import { freezeStatus } from './freeze.ts';
 import { commitment } from './group-checks.ts';
@@ -102,7 +103,7 @@ function publicWaits(board: Board, roles: PlanRoles, ownGroup: string | undefine
 function publicWorkspace(board: Board) {
   if (!board.workspace) return;
   const { goalId, mode, runEpoch, goalRev, baselineId, head, targetRef, coordinatorMember, phase } = board.workspace;
-  return { goalId, mode, runEpoch, goalRev, baselineId, head, targetRef, coordinatorMember, phase };
+  return { goalId, mode, runEpoch, goalRev, baselineId, head, targetRef, coordinatorMember, phase, p2: board.workspace.p2 };
 }
 
 export function planToolBlocker(error: unknown) {
@@ -428,7 +429,8 @@ export function registerPlanTools(pi: ExtensionAPI, options: PlanTools) {
             collaboration: groupId && !canRead(groupId) ? undefined : collaborationPage(state, db, page),
             groupProgress: scopedGroups(state, assignedGroup, groupId), controlMode: state.control?.mode,
             feedback: assignedGroup ? undefined : feedbackStatus(state).filter(row => !row.replied),
-            freeze: assignedGroup ? undefined : freezeStatus(state), recovery: assignedGroup ? undefined : state.publicationPending }, detail);
+            freeze: assignedGroup ? undefined : freezeStatus(state), delivery: assignedGroup ? undefined : deliveryStatus(state),
+            recovery: assignedGroup ? undefined : state.publicationPending }, detail);
         }
         const summary = { goal: state.goal, paused: state.paused, closed: state.closed, workspace: publicWorkspace(state), roles,
           goalPlan: assignedGroup ? undefined : state.goalPlan, decisions: assignedGroup ? undefined : state.decisions,

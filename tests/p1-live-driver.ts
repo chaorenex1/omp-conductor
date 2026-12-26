@@ -7,7 +7,7 @@ export type Script = AsyncGenerator<Step | typeof sessionEnd, void, ToolResult>;
 export type Scripts = Record<string, () => Script>;
 
 export function scripted(fixture: Fixture, scripts: Scripts, inspect?: (turn: Turn) => void) {
-  fixture.env.OMP_CONDUCTOR_P1 = '1';
+  if (fixture.env.OMP_CONDUCTOR_P2 !== '1') fixture.env.OMP_CONDUCTOR_P1 = '1';
   const actors = new Map<string, Script>();
   return new Driver(fixture, async turn => {
     const { actor, previous } = turn;
@@ -59,7 +59,8 @@ export function* snapshot(fixture: Fixture, step: Step) {
 }
 export function result(driver: Driver, label: string) { return payload(driver.need(label)); }
 export const arrived = (driver: Driver, label: string) => driver.until(label, () => driver.get(label));
-export const finished = (driver: Driver, actor: string) => driver.until(`${actor} model completion`, () => driver.completed.has(actor) || undefined);
+export const finished = (driver: Driver, actor: string) => driver.until(`${actor} model completion`, () => driver.completed.has(actor) || undefined,
+  actor === 'Coordinator' && driver.fixture.env.OMP_CONDUCTOR_P2 === '1' ? 60_000 : undefined);
 export const project = (action: string, fields: Json = {}, label = action) => call('project', { action, ...fields }, label);
 export const group = (name: string, fields: Json = {}) => call('group', { action: 'create', name, purpose: 'Disposable P1 verification', ...fields }, `group-${name}`);
 export const ticket = (actor: string, groupId: string, resources: string[], fields: Json = {}) => call('ticket', {

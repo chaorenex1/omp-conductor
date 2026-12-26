@@ -8,15 +8,18 @@ import { fileURLToPath } from 'node:url';
 const asset = path => fileURLToPath(new URL(`../${path}`, import.meta.url));
 const args = process.argv.slice(2);
 const options = args.slice(0, args.includes('--') ? args.indexOf('--') : args.length);
+const p2 = process.env.OMP_CONDUCTOR_P2 === '1';
+if (p2) process.env.OMP_CONDUCTOR_P1 = '1';
 const p1 = process.env.OMP_CONDUCTOR_P1 === '1';
 if (p1) process.env.OMP_CONDUCTOR_P0 = '1';
 const shared = process.env.OMP_CONDUCTOR_P0 === '1';
-const phase = p1 ? 'P1' : 'P0';
+const phase = p2 ? 'P2' : p1 ? 'P1' : 'P0';
 const help = options.includes('--help') || options.includes('-h');
 if (help) console.log(shared ? `omp-conductor [OMP options]
 Shared-workspace ${phase} development mode requires Bun ≥1.4.4, Windows x64, and the built WinFsp provider.
 Both execution modes use shared branch views. Keep the same OMP profile isolation setting when resuming.
-${p1 ? 'Eligible handoffs publish to the real worktree. Finish verifies the Git candidate without creating a commit. /team shows progress.'
+${p2 ? 'Handoffs write to the real worktree. Finish commits verified team changes to the local branch only. /team shows progress; /reconcile checks interrupted work; /export-team exports the verified tree.'
+      : p1 ? 'Eligible handoffs publish to the real worktree. Finish verifies the Git candidate without creating a commit. /team shows progress.'
       : 'Handoffs create verified previews without updating the real worktree.'}` : `omp-conductor [OMP 参数]
 需要 Bun ≥1.4.4。启动时读取当前 OMP profile 全局设置 task.isolation.enabled：
   开启：原生隔离，需要 Git。交付至私有版本库，/export-team 绝对路径 导出到空目录。

@@ -4,7 +4,7 @@ import { fileMode } from './baseline-files.ts';
 import { digest, fold } from './baseline-git.ts';
 import { advanceBranch, revisionTree, saveRevision } from './branch-state.ts';
 import { ContributionError, fragmentHistory, ledgerTransaction, verifyRoot } from './checkpoints.ts';
-import { collaborationDisputes, recordDisputes, recordExternalInput, recordPublication,
+import { collaborationDisputes, recordDisputes, recordExternalInput, recordPublication, recordRecoveryRepairEvidence,
   type PublicationRemainderRetry } from './collaboration.ts';
 import { acceptSettledProduction, checkOutputs, reconcileExternalInputs, reconcileGroupPublications, recordOutputs } from './agreements.ts';
 import { assertPublicationAllowed, recordQualityFailure } from './control.ts';
@@ -13,11 +13,12 @@ import { acquireBranchFence, assertSelectionTransaction, branchBusy, refreshSele
   type SelectionBinding } from './contributions.ts';
 import { contributionObjects, coversPath, describeDelta, diffSpans, overlayTree, portableDelta, treeDeltas, treeHash,
   type FileDelta, type Fragment, type Tree } from './contribution-replay.ts';
-import { ExternalOwnership, mainlineSteps, type ExternalInput } from './external-input.ts';
+import { externalFiles, ExternalOwnership, mainlineSteps, type ExternalInput } from './external-input.ts';
 import { mergeTrees, rebaseDrafts, type MergeConflict, type MergeProvenance, type MergeResult } from './merge.ts';
 import type { Board } from './model.ts';
 import { closeAttempt, logicalGroup, requireActiveAttempt, settlePublishedAttempt, type SharedAssignment } from './plan.ts';
-import { inspectDisk, protectDisk, type DiskWindow } from './protected-disk.ts';
+import { inspectDisk, protectDisk, type DiskPrecondition, type DiskWindow } from './protected-disk.ts';
+import { processIdentity } from './process-identity.ts';
 import { assertPublicationInput, assertWorktreePublicationClear, checkPublicationInput, guardWorktreePublication,
   readPublicationGitInput, retainPublicationGitInput,
   type ProtectedGitInput, type PublicationGitInput, type WorktreePublicationGuard } from './publication-input.ts';
@@ -121,6 +122,21 @@ function assertPublicationAuthority(board: Board, db: Database, attempt: SharedA
       { changeId: contributor.changeId, original: row.oursPaths, final: row.writes.map(write => write.path) });
   }
   assertOwnDraftsResolved(attempt, selection, payload);
+  if (board.publicationRepairs?.length) for (const repair of board.publicationRepairs) {
+    if (repair.verifiedBy || !repair.conflicts.length) continue;
+    const conflict = merge.provenance.find(row => repair.conflicts.some(path => coversPath(path, row.path) || coversPath(row.path, path)) &&
+      !row.contributors.some(source => source.side === 'ours' && source.ticketId === repair.ticketId));
+    if (conflict) throw new ContributionError('RECOVERY_REPAIR_REQUIRED',
+      'An unresolved recovery dispute reserves the affected path for an authorized repair.', { batchId: repair.batchId, path: conflict.path });
+  }
+  if (payload.outcome === 'submit' && board.publicationRepairs?.length) {
+    const written = new Set(merge.provenance.filter(row => row.contributors.some(contributor =>
+      contributor.side === 'ours' && contributor.ticketId === attempt.id)).map(row => row.path));
+    const missing = board.publicationRepairs?.filter(repair => repair.ticketId === attempt.id && !repair.verifiedBy)
+      .flatMap(repair => repair.conflicts.filter(path => !repair.repaired.includes(path) && !written.has(path)));
+    if (missing?.length) throw new ContributionError('RECOVERY_REPAIR_REQUIRED',
+      'Repair the affected recovered drafts before sealing this production attempt.', { paths: [...new Set(missing)] });
+  }
   checkOutputs(board, attempt, payload.outputs ?? [], merge.files.map(file => file.path), payload.evidence, { checks, candidate: merge.tree });
 }
 
@@ -358,19 +374,22 @@ async function adoptExternalInput(store: WorkspaceStore, workspace: Workspace, b
   } finally { fence.release(); }
 }
 
-function proveExternalOwnership(board: Board, baseline: Baseline, main: string, proposed: readonly FileDelta[],
+export function proveExternalOwnership(board: Board, baseline: Baseline, main: string, proposed: readonly FileDelta[],
   fresh: readonly FileDelta[] = []) {
   if (!fresh.length && !board.externalInputs?.length) return;
   const paths = new Set([...proposed, ...fresh].map(file => file.path));
   const affected = new Set(fresh.map(file => file.path));
-  for (const step of board.externalInputs ?? []) for (const file of step.files) if (paths.has(file.path)) affected.add(file.path);
+  for (const step of board.externalInputs ?? []) for (const file of externalFiles(step)) if (paths.has(file.path)) affected.add(file.path);
   if (!affected.size) return;
   const scope = (files: readonly FileDelta[]) => files.filter(file => affected.has(file.path));
   const original: Tree = new Map(baseline.entries.filter(entry => affected.has(entry.path)).map(entry => [entry.path, entry]));
   const proof = new ExternalOwnership(original, contributionObjects(baseline.root));
   for (const step of mainlineSteps(board, baseline.tree, main)) {
     if ('batchId' in step) proof.publish(scope(step.files));
-    else proof.adopt(scope(step.files));
+    else {
+      if (step.recovery) proof.publish(scope(step.recovery.files));
+      proof.adopt(scope(externalFiles(step)));
+    }
   }
   proof.adopt(fresh);
   proof.publish(scope(proposed));
@@ -475,13 +494,16 @@ async function executeBatch(store: WorkspaceStore, workspace: Workspace, baselin
     signal?.throwIfAborted();
     const git = gitGuard ? checkPublicationInput(baseline, main, merge.files) : null;
     if (git) gitGuard!.assertHeld(git);
+    const recoverable = store.view().workspace?.p2 === true;
     const initial: PublicationPlan = {
-      id: batchId, intent, sourceGroup: attempt.group, executor: { pid: process.pid, providerInstance },
+      id: batchId, intent, sourceGroup: attempt.group, executor: { pid: process.pid, providerInstance,
+        ...(recoverable ? { identity: processIdentity(process.pid) } : {}) },
       expectedMain: selection.main, checkpointId: selection.checkpointId,
       workRev: selection.workRev, durableSeq: selection.durableSeq, fenceToken: fence.token, attemptIds,
       selected, remaining, treeRef: publishedRev,
       nextTree: changed ? portableDelta(overlayTree(baseline.entries, []), merge.tree) : [],
       checks, git, items: disk?.items ?? [], receipts: [], state: 'prepared',
+      ...(recoverable ? { recovery: { files: merge.files, authorities: selection.authors.map(({ attemptId, authRev }) => ({ attemptId, authRev })) } } : {}),
     };
     const opened = store.updateContribution(intent, payload, true, (board, db) => {
       assertAuthority(board, db);
@@ -495,26 +517,39 @@ async function executeBatch(store: WorkspaceStore, workspace: Workspace, baselin
         runEpoch: intent.runEpoch, scope: baseline.repository.scope },
         previous => store.mutate((_board, db) => {
           const state = publicationPlan(db, intent.goalId, previous).state;
-          return state === 'aborted' || state === 'published';
+          return state === 'aborted' || state === 'published' || state === 'aborted_partial';
         }));
       for (const item of disk.items) {
         signal?.throwIfAborted();
         guard.assertHeld();
         gitGuard!.assertHeld(git!);
-        update(true, (board, db, plan) => {
-          assertAuthority(board, db);
-          if (plan.inFlight !== undefined || item.index !== plan.receipts.length) throw new ContributionError('RECOVERY_REQUIRED',
-            'The next worktree operation cannot be determined from the durable receipts.');
-          plan.state = 'applying';
-          plan.inFlight = item.index;
-        });
-        possiblyApplied = true;
-        const recorded = await disk.apply(item.index);
+        const issue = (precondition?: DiskPrecondition) => {
+          update(true, (board, db, plan) => {
+            assertAuthority(board, db);
+            if (plan.inFlight !== undefined || item.index !== plan.receipts.length) throw new ContributionError('RECOVERY_REQUIRED',
+              'The next worktree operation cannot be determined from the durable receipts.');
+            plan.state = 'applying';
+            plan.inFlight = item.index;
+            if (precondition) plan.recovery!.precondition = precondition;
+          });
+          possiblyApplied = true;
+        };
+        if (!recoverable) issue();
+        const recorded = await disk.apply(item.index, recoverable ? receipt => {
+          update(false, (_board, _db, plan) => {
+            if (plan.inFlight !== receipt.index) throw new ContributionError('RECOVERY_REQUIRED', 'The effect witness does not match the issued operation.');
+            plan.recovery!.witness = receipt;
+          });
+        } : undefined, recoverable ? issue : undefined);
         update(false, (_board, _db, plan) => {
           if (plan.inFlight !== recorded.index || recorded.path !== item.path) throw new ContributionError('RECOVERY_REQUIRED',
             'The disk receipt is not for the pending operation.');
           plan.receipts.push(recorded);
           delete plan.inFlight;
+          if (plan.recovery) {
+            delete plan.recovery.witness;
+            delete plan.recovery.precondition;
+          }
         });
       }
     }
@@ -549,9 +584,9 @@ async function executeBatch(store: WorkspaceStore, workspace: Workspace, baselin
       // The replay proof reconstructs the same confirmed source view; only its durable basis and draft ownership change.
       if (changed || selection.selected.length) advanceBranch(ledgerTransaction(board, db, attempt.group), publishedRev,
         fence.checkpoint, remaining, []);
+      const publication: Publication = { batchId, publishedRev, previousRev: selection.main, sourceGroup: attempt.group,
+        paths, attemptIds, treeRef: publishedRev, files: merge.files, fragments: selected, diskReceipts: plan.receipts };
       if (changed || selection.selected.length) {
-        const publication: Publication = { batchId, publishedRev, previousRev: selection.main, sourceGroup: attempt.group,
-          paths, attemptIds, treeRef: publishedRev, files: merge.files, fragments: selected, diskReceipts: plan.receipts };
         if (changed) {
           (board.publications ??= []).push(publication);
           reconcileGroupPublications(board, db);
@@ -564,13 +599,16 @@ async function executeBatch(store: WorkspaceStore, workspace: Workspace, baselin
         try { assertPublicationAllowed(board, attempt.id); }
         catch { admissionOpen = false; }
       }
-      recordOutputs(board, attempt, admissionOpen ? payload.outputs ?? [] : [], paths, payload.evidence,
+      const repairsPending = board.publicationRepairs?.length && recordRecoveryRepairEvidence(board, db, publication, attempt.id,
+        attempt.attemptId, payload.outcome === 'submit', admissionOpen);
+      recordOutputs(board, attempt, admissionOpen && !repairsPending ? payload.outputs ?? [] : [], paths, payload.evidence,
         { db, batchId, tree: selection.proof.candidateTree, candidate: merge.tree, checks });
-      if (!admissionOpen && payload.outputs?.length) Object.assign(result, { outputsNotRecorded: payload.outputs });
-      if (payload.outcome === 'submit') {
+      if ((!admissionOpen || repairsPending) && payload.outputs?.length) Object.assign(result, { outputsNotRecorded: payload.outputs });
+      if (payload.outcome === 'submit' && repairsPending) result.sealed = false;
+      if (payload.outcome === 'submit' && !repairsPending) {
         const ticket = possiblyApplied ? settlePublishedAttempt(board, attempt, payload.summary, payload.evidence) :
           closeAttempt(board, attempt, 'submit', payload.summary, payload.evidence);
-        if (admissionOpen) acceptSettledProduction(board, ticket);
+        if (admissionOpen && !repairsPending) acceptSettledProduction(board, ticket);
       }
       plan.state = 'published';
       plan.verified = true;

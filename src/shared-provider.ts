@@ -73,7 +73,12 @@ export function serveProvider(workspace: Workspace, group: string, validate: () 
       case 'published':
         if (!onPublished) return denied();
         // Enqueue only; the publishing expert never waits for consumer work.
-        setImmediate(onPublished);
+        setImmediate(() => {
+          // Revocation between the response and the scheduled wake has no
+          // effect on the already durable publication receipt.
+          try { validateNotification(); } catch { return; }
+          onPublished();
+        });
         return;
       default: return denied();
     }

@@ -19,7 +19,7 @@ type Status = 'open' | 'resolved' | 'superseded';
 
 type Source = {
   groupId: string; ticketId: string; attemptId: string; member: string; contact?: string;
-  revision: string; origin: 'draft' | 'published'; changeId?: string; side?: Side; fragmentRevision: number; seq: number;
+  revision: string; origin: 'draft' | 'published' | 'recovered'; changeId?: string; side?: Side; fragmentRevision: number; seq: number;
 };
 export type Dispute = {
   conflictId: string; correlation?: string; operation: 'save' | 'publication' | 'sync'; kind: MergeConflict['kind'];
@@ -192,7 +192,7 @@ function author(board: Board, value: Pick<Fragment, 'id' | 'ticketId' | 'attempt
 }
 
 function crossSources(sources: readonly Source[], groupId: string) {
-  return sources.map(source => source.groupId === groupId || source.origin === 'published' ? source :
+  return sources.map(source => source.groupId === groupId || source.origin !== 'draft' ? source :
     { ...source, changeId: undefined });
 }
 
@@ -588,6 +588,15 @@ function conflictsFor(board: Board, input: DisputeInput, conflict: MergeConflict
         if (source) contributors.push(source);
         continue;
       }
+      const recovered = board.externalInputs?.find(step => step.recovery?.fragments.some(fragment =>
+        fragment.id === row.changeId && fragment.attemptId === row.attemptId));
+      if (recovered) {
+        sources.add(recovered.observedByGroup === groupId ? 'same-group-mainline' : 'cross-group-mainline');
+        const verified = recovered.recovery!.fragments.find(fragment => fragment.id === row.changeId && fragment.attemptId === row.attemptId)!;
+        const source = author(board, verified, recovered.observedByGroup, recovered.revision, 'recovered', row.side);
+        if (source) contributors.push(source);
+        continue;
+      }
       if (operation !== 'save') continue;
       sources.add(row.attemptId ? 'same-group-draft' : 'unknown');
     }
@@ -629,6 +638,26 @@ function closeDisputes(board: Board, db: Database, ids: readonly string[], targe
         earlier: [id] }, { ticket: row.ticket_id, origin: Boolean(row.origin) });
     }
   }
+}
+
+/** Called inside a new, verified publication's receipt transaction. */
+export function recordRecoveryRepairEvidence(board: Board, db: Database, publication: Publication, ticketId: string, attemptId: string,
+  submit: boolean, permitEvidence: boolean): boolean {
+  let open = false;
+  for (const repair of board.publicationRepairs ?? []) {
+    if (repair.verifiedBy || repair.groupId !== publication.sourceGroup) continue;
+    const repaired = new Set(repair.repaired);
+    for (const fragment of publication.fragments) if (fragment.ticketId === repair.ticketId && fragment.attemptId !== repair.attemptId) {
+      for (const file of fragment.files) if (repair.conflicts.includes(file.path) && publication.paths.includes(file.path)) repaired.add(file.path);
+    }
+    repair.repaired = [...repaired];
+    if (repair.ticketId !== ticketId) continue;
+    if (submit && permitEvidence && attemptId !== repair.attemptId && repair.conflicts.every(path => repaired.has(path))) {
+      repair.verifiedBy = publication.batchId;
+      closeDisputes(board, db, repair.disputeIds, publication.publishedRev, 'resolved');
+    } else open = true;
+  }
+  return open;
 }
 
 type SaveRecheck = { targetRev: string; image: TreeEntry; ranges: Interval[] };
@@ -856,7 +885,10 @@ export function recordDisputes(board: Board, db: Database, input: DisputeInput):
       // Published authors need the dispute and contact, not the consumer's raw draft or relocation destination.
       const published = board.publications?.filter(batch => batch.sourceGroup === other && contributors.some(source =>
         source.groupId === other && source.revision === batch.publishedRev)) ?? [];
-      const visible = paths.filter(path => published.some(batch => hasPath(batch.paths, path)));
+      const recovered = board.externalInputs?.filter(step => step.recovery && step.observedByGroup === other &&
+        contributors.some(source => source.groupId === other && source.revision === step.revision)) ?? [];
+      const visible = paths.filter(path => published.some(batch => hasPath(batch.paths, path)) ||
+        recovered.some(step => step.recovery!.files.some(file => matchPath(file.path, path))));
       const { fileId: _fileId, baseRef: _base, oursRef: _ours, theirsRef: _theirs, spans: _spans,
         coordinates: _coordinates, ...metadata } = dispute;
       const summary = 'A change conflicts with one of your branch’s published contributions.';

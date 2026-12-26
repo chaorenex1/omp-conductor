@@ -9,6 +9,7 @@ import {
   payload, publication, rejected, result, rows, run, scripted, sessionEnd, snapshot, string, ticket, unchangedGit, wait, winfsp,
 } from './p1-live-driver.ts';
 import { assertWireRole, reviewAssignment } from './p1-live-wire.ts';
+import { assertCommitted, worktreeTokens } from './p2-live-git.ts';
 
 const contract = 'src/page-contract.cjs', query = 'src/page-query.cjs', frontend = 'src/page-client.cjs';
 const contract0 = 'exports.offset = ({ offset }) => offset ?? 0;\n';
@@ -44,7 +45,7 @@ function installPagination(f: Fixture) {
   f.git('add', '--', ...paths);
   f.git('commit', '-qm', 'pagination fixture baseline');
   const checker = join(f.dir, 'pagination.cjs');
-  const log = join(f.dir, 'pagination-runs.jsonl');
+  const log = join(f.evidence.dir, 'pagination-runs.jsonl');
   writeFileSync(checker, `const fs = require('node:fs');
 const path = require('node:path');
 const assert = require('node:assert/strict');
@@ -68,7 +69,7 @@ try {
     units: [f.node, '-e', `const assert = require('node:assert/strict');
 assert.deepEqual(require('./${frontend}').request(false), {items:[1,2]});
 assert.equal(typeof require('./${contract}').offset, 'function');`] });
-  return () => readFileSync(log, 'utf8').trim().split('\n').map(json);
+  return { checker, runs: () => readFileSync(log, 'utf8').trim().split('\n').map(json) };
 }
 
 function independentTree(f: Fixture, parent: string, evidenceLabel: string) {
@@ -89,9 +90,11 @@ function independentTree(f: Fixture, parent: string, evidenceLabel: string) {
   return tree;
 }
 
-// T-A82 P1 only / T-A118. Actual Git creation and playback remain T003-R.
+// T-A82 / T-A118: both phases verify the candidate; only P2 delivers and replays the real Git tree.
 export async function pagination(f: Fixture) {
-  const runs = installPagination(f);
+  const p2 = f.env.OMP_CONDUCTOR_P2 === '1';
+  const { checker, runs } = installPagination(f);
+  const message = 'Implement pageToken pagination';
   const initial = f.gitState('pagination-start');
   assert.equal(initial.unstaged, '');
   const parent = string(initial.head);
@@ -115,7 +118,7 @@ export async function pagination(f: Fixture) {
   };
   let originalDuringFreeze: Json;
   let admittedReview: { snapshotId: string; tree: string; check: string; owners: string[] };
-  const finishRequest = (d: Driver, label: string) => project('finish', { message: 'Implement pageToken pagination',
+  const finishRequest = (d: Driver, label: string) => project('finish', { message,
     reviewTicketId: ids(d, 'V')[0], reviewChecks: [{ criterion, check }] }, label);
   const submitGroup = (id: string, plan: Json, label: string) => call('group', { action: 'submit', groupId: id,
     planRev: branches(plan, id).planRev }, label);
@@ -136,11 +139,12 @@ export async function pagination(f: Fixture) {
   }
   const d: Driver = scripted(f, {
     async *Main() {
-      yield* native(call('task', { goal: 'Verify the complete pageToken pagination result without making a Git commit.' }, 'launch'));
+      yield* native(call('task', { goal: p2 ? 'Verify and deliver pageToken pagination to the real local branch.'
+        : 'Verify the complete pageToken pagination result without making a Git commit.' }, 'launch'));
       await finished(d, 'Coordinator');
       const end = yield* snapshot(f, board('main-verified-candidate'));
       assert.equal(object(end.freeze).state, 'verified');
-      assert.equal(end.closed, false);
+      assert.equal(end.closed, p2);
     },
     async *Coordinator() {
       yield* run(project('prepare'));
@@ -200,15 +204,41 @@ export async function pagination(f: Fixture) {
       await arrived(d, 'V-pass');
       await finished(d, 'V');
       yield* native(wait('candidate-verifier-terminal'));
-      const closed = yield* snapshot(f, finishRequest(d, 'verified-only'));
-      assert.equal(closed.state, 'verified', JSON.stringify(closed));
-      assert.equal(closed.disposition, 'candidate_verified');
-      assert.equal(closed.delivered, false);
-      assert.equal(object(closed.binding).tree, finalBinding.tree);
-      assert.equal(object(closed.binding).parent, parent);
-      assert.equal(object(object(closed.review).result).outcome, 'pass');
-      assert.deepEqual([...(closed.paths as string[])].sort(), [...paths].sort());
-      assert.deepEqual(closed.untrackedPaths, [localOnly]);
+      const tokens = p2 ? worktreeTokens(f, 'before-pagination-delivery', [...paths, localOnly]) : undefined;
+      const closed = yield* snapshot(f, finishRequest(d, p2 ? 'deliver-verified-pagination' : 'verified-only'));
+      const verified = p2 ? object(closed.freeze) : closed;
+      assert.equal(verified.state, 'verified', JSON.stringify(closed));
+      if (!p2) {
+        assert.equal(verified.disposition, 'candidate_verified');
+        assert.equal(verified.delivered, false);
+      }
+      assert.equal(object(verified.binding).tree, finalBinding.tree);
+      assert.equal(object(verified.binding).parent, parent);
+      assert.equal(object(object(verified.review).result).outcome, 'pass');
+      assert.deepEqual([...(verified.paths as string[])].sort(), [...paths].sort());
+      assert.deepEqual(verified.untrackedPaths, [localOnly]);
+      if (p2) {
+        const tree = string(finalBinding.tree);
+        const actual = assertCommitted(f, closed, originalDuringFreeze, tree, message, expected(queryFixed));
+        assert.equal(actual.staged, '');
+        assert.equal(actual.unstaged, '');
+        assert.deepEqual(worktreeTokens(f, 'after-pagination-delivery', [...paths, localOnly]), tokens);
+        // Re-run the identical request against blobs exported from the actual verified Git tree.
+        // Neither the WinFsp mount nor the real working copy is the source for this replay.
+        const root = join(f.dir, 'actual-git-tree');
+        mkdirSync(join(root, 'src'), { recursive: true });
+        for (const path of paths) writeFileSync(join(root, path), f.git('show', `${tree}:${path}`));
+        const audit = join(f.evidence.dir, 'pagination-git-replay.jsonl');
+        f.execute(f.node, [checker, audit], root);
+        const replay = json(readFileSync(audit, 'utf8'));
+        const checked = runs().at(-1)!;
+        assert.deepEqual(replay.old, checked.old);
+        assert.deepEqual(replay.pages, checked.pages);
+        assert.equal(replay.query, checked.query);
+        assert.equal(replay.userCopy, false);
+        f.evidence.note('pagination-actual-git-tree-replay', { ...replay, parent, tree, commit: closed.commit,
+          snapshotId: object(verified.review).snapshotId });
+      }
     },
     async *A() {
       yield* native(marked(read(contract), 'contract-read'));
@@ -290,7 +320,7 @@ export async function pagination(f: Fixture) {
   try { await rpc(d, prompt); }
   finally { d.stop(); }
   assertFiles(f, 'original-after-freeze', f.cwd, { ...expected(queryFixed), [localOnly]: 'not a candidate input\n' });
-  unchangedGit(f, 'pagination-no-real-Git-delivery', originalDuringFreeze!);
+  if (!p2) unchangedGit(f, 'pagination-no-real-Git-delivery', originalDuringFreeze!);
 }
 
 // T-A82 dependency leg: withdraw the named contract without rolling the disk back,

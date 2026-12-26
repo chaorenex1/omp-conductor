@@ -102,7 +102,7 @@ function hasVerifiedBatch(batch: Publication, journal: PublicationPlan | undefin
     isDeepStrictEqual(journal.attemptIds, batch.attemptIds) && isDeepStrictEqual(journal.receipts, batch.diskReceipts);
 }
 
-/** This is historical verification, not a fresh read of Git or a receipt for a Git commit. */
+/** Historical verification and delivery receipts, not a fresh read of Git. */
 export function sharedDelivery(board: Board, startingCommit?: string) {
   const freeze = freezeStatus(board);
   const status = 'id' in freeze ? freeze : undefined;
@@ -112,7 +112,11 @@ export function sharedDelivery(board: Board, startingCommit?: string) {
   const start = status?.startingCommit ?? startingCommit;
   const verified = !pending && status?.state === 'verified' && !!start && (!startingCommit || startingCommit === start) &&
     !!status.paths && !!binding?.tree && !!binding.parent && !!binding.targetRef;
-  const state = pending?.state === 'recovery_required' ? 'Recovery required'
+  const git = board.delivery;
+  const state = git?.state === 'pending' ? 'Git delivery requires recovery'
+    : git && verified && board.closed && git.commit === status.commitId && binding.tree === git.tree && binding.parent === git.parent
+      ? git.state === 'committed' ? 'Local Git commit verified; not pushed' : 'No team changes; existing Git commit verified'
+    : pending?.state === 'recovery_required' ? 'Recovery required'
     : pending ? 'Publication not settled'
     : verified ? status.paths!.length ? 'Candidate verified; not delivered' : 'No team changes to commit; verified'
     : status?.state === 'verified' || (status?.state === 'stale' && !binding) ? 'Verification proof unavailable or no longer current'
@@ -123,7 +127,10 @@ export function sharedDelivery(board: Board, startingCommit?: string) {
   return { state, detail: [
     `Status: ${state}`, `Real Git branch: ${ws?.targetRef ?? binding?.targetRef ?? unknown}`, `Starting Git commit: ${start ?? unknown}`,
     `Actual Git parent at check: ${binding?.parent ?? unknown}`, `Candidate Git tree: ${binding?.tree ?? unknown}`,
-    'Final Git commit: Not created (P1 verifies only)', `Current virtual mainline: ${ws?.head ?? unknown}`,
+    ...(git?.state === 'pending' ? [`Git stage: ${git.journal?.stage ?? 'pending'}`, `Candidate commit: ${git.journal?.commit ?? unknown}`,
+      git.reason ?? 'Check branch, index and working files with /reconcile.'] :
+      [ws?.p2 ? `Final Git commit: ${status?.commitId ?? 'Not verified'}` : 'Final Git commit: Not created (P1 verifies only)']),
+    `Current virtual mainline: ${ws?.head ?? unknown}`,
     `Virtual mainline at verification: ${binding?.mainRev ?? unknown}`, `Team candidate paths: ${status?.paths ? paths(status.paths) : unknown}`,
     `User staged: ${layer(status?.stagedPaths)}`, `User unstaged: ${layer(status?.unstagedPaths)}`,
     `User untracked: ${layer(status?.untrackedPaths)}`, `Unverified user paths: ${status?.unverifiedUserPaths ? paths(status.unverifiedUserPaths) : unknown}`,
@@ -131,7 +138,9 @@ export function sharedDelivery(board: Board, startingCommit?: string) {
     ...(pending ? [`Unsettled batch: ${pending.batchId} · ${pending.state}`] : []),
     ...(status?.failure ? [`${status.failure.code}: ${status.failure.reason}`,
       ...(status.failure.path && pathVisible(status.failure.path) ? [`Blocking path: ${status.failure.path}`] : []),
-      ...(status.failure.nextAction ? [`Next: ${status.failure.nextAction}`] : []), ...blocks(status.failure.blockers ?? [])] : []),
+      ...(status.failure.nextAction ? [`Next: ${status.failure.nextAction}`] : []),
+      ...(status.failure.approval ? [`Overlap digest: ${status.failure.approval}`, `Ranges: ${JSON.stringify(status.failure.ranges)}`] : []),
+      ...blocks(status.failure.blockers ?? [])] : []),
     ...(status?.review ? [`Review duty: ${status.review.ticketId} · ${status.review.result?.outcome ?? 'pending'}`] : []),
   ] };
 }
@@ -149,7 +158,7 @@ function allEvents(board: Board, db: Database) {
 export function createSharedPanelData(board: Board, db?: Database, startingCommit?: string, roles?: Readonly<Record<string, string>>) {
   const pages: PanelPage[] = sharedPanelTabs.map(() => ({ rows: [], empty: 'No evidence recorded for this view.' }));
   if (!board.workspace || !db) {
-    pages[0].rows.push(row('uninitialized', 'No shared workspace goal', undefined, () => ['Start a P1 goal before checking team outcomes.']));
+    pages[0].rows.push(row('uninitialized', 'No shared workspace goal', undefined, () => ['Start a shared goal before checking team outcomes.']));
     return (tab: number) => pages[tab];
   }
   const ws = board.workspace;

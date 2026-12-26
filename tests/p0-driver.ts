@@ -200,8 +200,11 @@ if (process.argv[2] === 'hold') {
       index: this.git('ls-files', '-s', '-z').split('\0').filter(Boolean),
       indexBytes: sha(readFileSync(join(this.cwd, '.git', 'index'))),
       staged: this.git('diff', '--no-ext-diff', '--no-color', '--cached'),
-      unstaged: this.git('diff', '--no-ext-diff', '--no-color'), untracked: this.git('ls-files', '--others', '--exclude-standard', '-z').split('\0').filter(Boolean),
+      // Plain diff refreshes stat-only changes in the real index after an edit/revert pair.
+      unstaged: this.git('-c', 'diff.autoRefreshIndex=false', 'diff', '--no-ext-diff', '--no-color'),
+      untracked: this.git('ls-files', '--others', '--exclude-standard', '-z').split('\0').filter(Boolean),
     } : { identity: rootIdentity(this.cwd), head };
+    if (head) assert.equal(sha(readFileSync(join(this.cwd, '.git', 'index'))), data.indexBytes, 'The evidence reader changed the real index');
     this.evidence.snapshot('git', { label, ...data });
     return data;
   }
@@ -280,7 +283,7 @@ export class Driver {
     }
     this.signal();
   }
-  async until<T>(label: string, check: () => T | undefined, timeoutMs = this.fixture.env.OMP_CONDUCTOR_P1 === '1' ? 30000 : 13000): Promise<T> {
+  async until<T>(label: string, check: () => T | undefined, timeoutMs = sharedDeliveryEnabled(this.fixture.env) ? 30000 : 13000): Promise<T> {
     const gate = Promise.withResolvers<T>();
     const advance = () => {
       try {
@@ -383,15 +386,23 @@ export class Driver {
   stop() { this.server.stop(true); }
 }
 
+function sharedDeliveryEnabled(env: Fixture['env']) {
+  return env.OMP_CONDUCTOR_P1 === '1' || env.OMP_CONDUCTOR_P2 === '1';
+}
+
+function launcherEnv(env: Fixture['env'], plain = false) {
+  return plain || env.OMP_CONDUCTOR_P2 === '1' ? env : { ...env, OMP_CONDUCTOR_P0: '1' };
+}
+
 export async function rpc(driver: Driver, prompt: string, options: { approval?: (f: Json) => string | undefined } = {}) {
   const { fixture } = driver;
   const proc = Bun.spawn([...fixture.args(), '--mode', 'rpc'], { cwd: fixture.cwd,
-    env: { ...fixture.env, OMP_CONDUCTOR_P0: '1' }, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' });
+    env: launcherEnv(fixture.env), stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' });
   const send = (frame: Json) => { proc.stdin.write(JSON.stringify(frame) + '\n'); proc.stdin.flush(); };
   const stderr = new Response(proc.stderr).text();
   let ready = false, done = false;
   const timer = setTimeout(() => { driver.fail('Official RPC entry exceeded its deadline'); proc.kill(); },
-    fixture.workerThreads || fixture.env.OMP_CONDUCTOR_P1 === '1' ? 70000 : 46000);
+    fixture.workerThreads || sharedDeliveryEnabled(fixture.env) ? 70000 : 46000);
   try {
     let pending = '';
     for await (const chunk of proc.stdout.pipeThrough(new TextDecoderStream())) {
@@ -439,8 +450,8 @@ export async function terminal(driver: Driver, prompt: string, plain: boolean, i
   writeFileSync(join(fixture.evidence.dir, 'terminal.cast'), JSON.stringify({ version: 2, width: cols, height: rows, env: { TERM: 'xterm-256color' } }) + '\n');
   let painted = '', inputOffset = 0;
   const running = pty.startArgv({ application, args: [...args, prompt], cwd: fixture.cwd,
-    env: { ...fixture.env, ...(plain ? {} : { OMP_CONDUCTOR_P0: '1' }) }, cols, rows,
-    timeoutMs: fixture.env.OMP_CONDUCTOR_P1 === '1' ? 75000 : 60000 }, (error, chunk) => {
+    env: launcherEnv(fixture.env, plain), cols, rows,
+    timeoutMs: sharedDeliveryEnabled(fixture.env) ? 75000 : 60000 }, (error, chunk) => {
     if (error) { driver.fail(error); return; }
     fixture.evidence.capture('o', chunk);
     painted += chunk;

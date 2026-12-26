@@ -13,6 +13,14 @@ export interface ExternalInput {
   identities: Record<string, string>;
   observed: PublicationGitInput;
   observedByGroup: string;
+  /** A recovery revision is an observation, not a successful publication of its old key. */
+  recovery?: Pick<Publication, 'batchId' | 'files' | 'fragments' | 'diskReceipts' | 'attemptIds'>;
+}
+
+export function externalFiles(step: ExternalInput): FileDelta[] {
+  if (!step.recovery) return step.files;
+  const team = new Set(step.recovery.files.map(file => file.path));
+  return step.files.filter(file => !team.has(file.path));
 }
 
 declare module './model.ts' {

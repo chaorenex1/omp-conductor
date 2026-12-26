@@ -78,6 +78,7 @@ export function boardResponse(projection: Record<string, unknown>, query: BoardD
   };
   for (const key of ['workspace', 'paused', 'closed', 'controlMode', 'nextCursor', 'readCursor', 'unread', 'goal']) add(key, projection[key]);
   add('freeze', outlineRow(projection.freeze, ['id', 'state', 'disposition', 'delivered', 'startingCommit', 'targetRef']));
+  add('delivery', outlineRow(projection.delivery, ['state', 'stage', 'targetRef', 'parent', 'tree', 'commit', 'candidateCommit', 'closed']));
   add('groups', outlineRows(projection.groups, ['groupId', 'name', 'state', 'head', 'syncedRev', 'workRev', 'planRev']));
   add('tickets', outlineRows(projection.tickets, ['id', 'groupId', 'title', 'status', 'version']));
   add('items', outlineRows(projection.items, ['seq', 'eventId', 'kind', 'batchId', 'targetRev']));

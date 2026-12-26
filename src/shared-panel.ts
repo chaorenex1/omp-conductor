@@ -18,7 +18,7 @@ export function sharedPanelSource(store: Pick<WorkspaceStore, 'view' | 'read' | 
         if (!hasGoal) {
           if (lastStamp === '') return;
           lastStamp = '';
-          return { data: createSharedPanelData(board), goal: board.goal, members: [], state: { text: 'No P1 goal', tone: 'muted' as const } };
+          return { data: createSharedPanelData(board), goal: board.goal, members: [], state: { text: 'No shared goal', tone: 'muted' as const } };
         }
       }
       return store.read((board, db) => {

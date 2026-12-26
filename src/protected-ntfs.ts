@@ -299,8 +299,14 @@ export class NtfsHandles {
   }
 
   child(parent: NtfsObject, leaf: string, path: string, directory: boolean, access: Access, exactName = true) {
+    const object = this.find(parent, leaf, path, directory, access, exactName);
+    if (!object) throw new DiskProtectionError('STALE', `Missing protected NTFS object: ${path}`);
+    return object;
+  }
+
+  find(parent: NtfsObject, leaf: string, path: string, directory: boolean, access: Access, exactName = true) {
     const handle = this.#open(parent, leaf, path, access, directory);
-    if (handle === undefined) throw new DiskProtectionError('STALE', `Missing protected NTFS object: ${path}`);
+    if (handle === undefined) return;
     this.#handles.push(handle);
     const object = this.#object(handle, path, directory);
     if (object.volume !== parent.volume) throw new Error(`Volume changed inside original worktree at ${path}`);
@@ -309,6 +315,11 @@ export class NtfsHandles {
     }
     if (access !== 'reservation') this.check(object, false, access === 'retire' || access === 'replace');
     return object;
+  }
+
+  changeStamp(object: NtfsObject) {
+    const info = this.#query(object.handle, object.path, basicInfo, 40);
+    return `${info.readBigInt64LE(16)}:${info.readBigInt64LE(24)}:${info.readUInt32LE(32)}`;
   }
 
   check(object: NtfsObject, pending: boolean, modifying = false) {
@@ -347,6 +358,15 @@ export class NtfsHandles {
       }
     } finally { this.#closeHandle(observed, path); }
     if (!this.#kernel.symbols.FlushFileBuffers(object.handle)) this.#win(path, 'Flush NTFS rename');
+  }
+
+  retireObject(object: NtfsObject) {
+    this.check(object, false, true);
+    this.#result[0] = 1;
+    if (!this.#kernel.symbols.SetFileInformationByHandle(object.handle, dispositionInfo, this.#result, 1)) {
+      this.#win(object.path, 'Retire unreferenced workspace object');
+    }
+    this.check(object, true);
   }
 
   reserveAbsent(parent: NtfsObject, leaf: string, path: string) {

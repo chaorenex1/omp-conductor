@@ -9,6 +9,7 @@ import { checkPath, digest, fold, git, headEntries, identity, indexEntries, insp
   type GitEntry } from './baseline-git.ts';
 import type { Baseline } from './baseline.ts';
 import type { ExternalUserImage } from './external-input.ts';
+import type { DeliveryEntry } from './delivery-git.ts';
 import { ContributionError } from './checkpoints.ts';
 import { composeSpans, contributionObjects, diffSpans, mergeContent, overlayTree, provenSpans, relatedPaths,
   type FileDelta, type Span, type Tree } from './contribution-replay.ts';
@@ -155,6 +156,53 @@ function compose(path: string, base: Contents, team: Contents, other: Contents, 
   return { mode, bytes: merge.bytes };
 }
 
+type StagedOverlap =
+  | { path: string; kind: 'content'; parent: [number, number]; candidate: [number, number]; index: [number, number] }
+  | { path: string; kind: 'mode'; before: number; after: number }
+  | { path: string; kind: 'add' | 'delete'; mode: number; size: number };
+
+function selectIndex(path: string, parent: Contents, candidate: Contents, index: Contents, overlaps: StagedOverlap[]): Contents {
+  if (same(parent, candidate)) return index;
+  if (same(parent, index)) return candidate;
+  const conflict = () => new ContributionError('USER_LAYER_OVERLAP',
+    `Cannot separate the verified team change at ${path} from the current user index.`, { path, layer: 'the current user index' });
+
+  if (!parent || !candidate || !index) {
+    if (!same(candidate, index)) throw conflict();
+    const image = (parent ?? candidate)!;
+    overlaps.push({ path, kind: parent ? 'delete' : 'add', mode: image.mode, size: image.bytes.length });
+    return index;
+  }
+
+  if (parent.mode !== candidate.mode && parent.mode !== index.mode) {
+    if (candidate.mode !== index.mode) throw conflict();
+    overlaps.push({ path, kind: 'mode', before: parent.mode, after: candidate.mode });
+  }
+  const mode = parent.mode === candidate.mode ? index.mode : candidate.mode;
+  if (parent.bytes.equals(candidate.bytes)) return { mode, bytes: index.bytes };
+  if (parent.bytes.equals(index.bytes)) return { mode, bytes: candidate.bytes };
+
+  const equal = candidate.bytes.equals(index.bytes);
+  const ours = diffSpans(parent.bytes, candidate.bytes);
+  const theirs = equal ? ours : diffSpans(parent.bytes, index.bytes);
+  if (!Array.isArray(ours) || !Array.isArray(theirs)) throw conflict();
+  const merge = equal ? undefined : mergeContent(parent.bytes, candidate.bytes, index.bytes, { ours, theirs });
+  if (merge?.conflicts) throw conflict();
+
+  // Only equal edits at exact coordinates can be consumed. Do not authorize a widened
+  // alignment envelope (such as an insertion that can slide across repeated bytes).
+  let at = 0;
+  for (const span of merge?.equivalent ?? ours) {
+    while (theirs[at] && (theirs[at]!.start < span.start ||
+        theirs[at]!.start === span.start && theirs[at]!.end < span.end)) at++;
+    const other = theirs[at];
+    if (!other || span.ambiguous || other.ambiguous || other.start !== span.start || other.end !== span.end) throw conflict();
+    overlaps.push({ path, kind: 'content', parent: [span.start, span.end],
+      candidate: [span.outputStart, span.outputEnd], index: [other.outputStart, other.outputEnd] });
+  }
+  return { mode, bytes: merge?.bytes ?? index.bytes };
+}
+
 /** Map byte offsets only for a verified CRLF-to-LF normalization; do not guess other conversions. */
 function cleanOffsets(raw: Buffer, cleaned: Buffer, points: readonly number[]) {
   if (raw.equals(cleaned)) return points;
@@ -234,8 +282,11 @@ function checkoutTree(root: string, baseline: Baseline, tree: string, published:
 /** Build P + proven team changes with a private repository/index. Never create an object in the original Git directory. */
 export function buildGitCandidate(baseline: Baseline, input: GitFreezeInput, published: Tree, files: readonly FileDelta[],
   physical: ReadonlyMap<string, { afterIdentity: string | null; parentIdentity: string }>,
-  externalUserImages?: ReadonlyMap<string, ExternalUserImage>): GitCandidate {
+  externalUserImages?: ReadonlyMap<string, ExternalUserImage>,
+  delivery?: { entries?: DeliveryEntry[]; approval?: string }): GitCandidate {
   const scratch = mkdtempSync(join(tmpdir(), 'omp-freeze-'));
+  const output = delivery?.entries;
+  const selection = output && { output, entries: [] as DeliveryEntry[], overlaps: [] as StagedOverlap[] };
   const repo = baseline.repository;
   const format = repo.objectFormat;
   const zero = '0'.repeat(format === 'sha1' ? 40 : 64);
@@ -354,7 +405,8 @@ export function buildGitCandidate(baseline: Baseline, input: GitFreezeInput, pub
       const working = same(workRaw, teamRaw) ? team : clean(candidatePath, workRaw);
       const candidate = compose(path, base, team, parent, 'the actual parent commit', true);
       // Prove both post-commit layers by commuting only the selected team contribution.
-      const futureIndex = compose(path, parent, candidate, index, 'the current user index');
+      const futureIndex = selection ? selectIndex(candidatePath, parent, candidate, index, selection.overlaps) :
+        compose(path, parent, candidate, index, 'the current user index');
       let userWork: Contents;
       let unstaged: readonly Span[] | undefined;
       const integratedClean = retained && (same(workRaw, integratedRaw) ? working : clean(candidatePath, integratedRaw));
@@ -386,6 +438,10 @@ export function buildGitCandidate(baseline: Baseline, input: GitFreezeInput, pub
       const mode = candidate?.mode ?? 0;
       const oid = candidate ? run(['hash-object', '-w', '--no-filters', '--stdin'], candidate.bytes).text() : zero;
       alt.set(candidatePath, candidate ? { path: candidatePath, mode, oid } : null);
+      if (selection) {
+        selection.entries.push({ path: candidatePath, commit: candidate, index: futureIndex });
+        if (same(candidate, futureIndex)) stagedPaths.delete(path);
+      }
     }
     if (alt.size) run(['update-index', '-z', '--index-info'], nul([...alt].map(([path, entry]) =>
       `${entry?.mode.toString(8) ?? '0'} ${entry?.oid ?? zero}\t${path}`))).check();
@@ -405,9 +461,23 @@ export function buildGitCandidate(baseline: Baseline, input: GitFreezeInput, pub
     if (!isDeepStrictEqual(finalAttributes, teamAttributes)) {
       throw new ContributionError('GIT_ATTRIBUTES_UNVERIFIED', 'The real candidate and the working tree have different conversion attributes.');
     }
+    const checkout = checkoutTree(scratch, baseline, tree, published);
+    if (selection?.overlaps.length) {
+      const ranges = selection.overlaps.sort(order);
+      const approval = digest(JSON.stringify(['p2-staged-overlap-v1', baseline.rootIdentity, repo, baseline.targetRef,
+        baseline.head, baseline.tree, baseline.index.fingerprint, baseline.workingTree.tree, gitFreezeBinding(input), tree, ranges]));
+      if (delivery?.approval !== approval) {
+        const path = ranges[0]!.path;
+        throw new ContributionError('USER_LAYER_OVERLAP',
+          `The current user index already stages verified team changes at ${path}. Review the exact byte ranges, mode or whole-path changes before delivery.`,
+          { path, approval, ranges });
+      }
+    } else if (selection && delivery?.approval !== undefined) {
+      throw new ContributionError('STALE_GIT_INPUT', 'The proposed staged overlap no longer exists. Select again without the obsolete approval.');
+    }
+    if (selection) for (const entry of selection.entries) selection.output.push(entry);
     return { tree, paths: changed.map(path => repo.scope ? path.slice(repo.scope.length + 1) : path),
       stagedPaths: [...stagedPaths].filter(path => !hidden(path)).sort(), unstagedPaths: [...unstagedPaths].sort(), untrackedPaths: [...untrackedPaths].sort(),
-      unverifiedUserPaths: [...unverifiedUserPaths].sort(),
-      ...checkoutTree(scratch, baseline, tree, published) };
+      unverifiedUserPaths: [...unverifiedUserPaths].sort(), ...checkout };
   } finally { rmSync(scratch, { recursive: true, force: true }); }
 }

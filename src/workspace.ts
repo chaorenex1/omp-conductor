@@ -1,9 +1,11 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, lstatSync, openSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Readable } from 'node:stream';
 import type { BaseEntry, Baseline } from './baseline.ts';
-import { directoryIdentity } from './baseline-git.ts';
+import { digest, directoryIdentity } from './baseline-git.ts';
+import { safeControl } from './baseline-files.ts';
+import { processIdentity } from './process-identity.ts';
 
 const protocol = 5;
 const maxFrame = 128 * 1024 * 1024;
@@ -18,6 +20,8 @@ const Command = {
 const faultOperations = ['read', 'write', 'flush', 'delete'] as const;
 
 type MountedRoot = { cwd: string; rootIdentity: string };
+type MountRegistration = { instance: string; onSpawn: (process: { pid: number; identity: string }) => void };
+export type WorkspaceTail = { id: string; seq: number; generation: number; dirty: boolean; fingerprint: string };
 export type WorkspaceEntry = BaseEntry & { fileId: string; revision: string; baseFileId?: string };
 export type WorkspaceCheckpoint = {
   id: string;
@@ -268,7 +272,15 @@ class Control implements Workspace {
     provider.stderr.setEncoding('utf8').on('data', text => { this.diagnostic = (this.diagnostic + text).slice(-4096); });
   }
 
-  abort() { if (this.provider.exitCode === null && !this.provider.killed) this.provider.kill(); }
+  abort() {
+    if (this.provider.exitCode === null && this.provider.signalCode === null && !this.provider.killed) this.provider.kill();
+  }
+
+  async stopFailedStart() {
+    this.provider.stdin.end();
+    this.abort();
+    await this.exited;
+  }
 
   private call<T>(command: number, payload: (request: Writer) => void, decode: (response: Reader) => T): Promise<T> {
     const result = this.pending.then(async () => {
@@ -435,32 +447,69 @@ class Control implements Workspace {
 }
 
 /** Mount a single native volume for this project and execution epoch. */
-export async function mountWorkspace(baseline: Baseline, epoch: number): Promise<Workspace> {
+export async function mountWorkspace(baseline: Baseline, epoch: number, registration?: MountRegistration): Promise<Workspace> {
   const providerExe = developmentProvider();
   if (!unsigned(epoch, 'run epoch')) throw new RangeError('Workspace run epoch must be positive.');
   if (directoryIdentity(baseline.root) !== baseline.rootIdentity) {
     throw new WorkspaceError('WORKSPACE_ROOT', 'The real project directory identity changed after baseline capture.');
   }
   const key = crypto.randomUUID();
-  const instance = crypto.randomUUID();
+  const instance = registration?.instance ?? crypto.randomUUID();
   const provider = spawn(providerExe, [], {
     env: { SystemRoot: process.env.SystemRoot, OMP_WORKSPACE_PIPE_KEY: key },
     stdio: 'pipe', windowsHide: true,
   });
   const control = new Control(provider, epoch, instance);
   try {
+    if (registration) {
+      const pid = provider.pid;
+      if (!pid) throw new WorkspaceError('PROVIDER_LOST', 'Workspace provider did not start.');
+      // The native process cannot mount until it receives hello. Secure its exact
+      // identity in the control DB first, closing the launch-to-journal gap.
+      registration.onSpawn({ pid, identity: processIdentity(pid) });
+    }
     await control.start(key, baseline);
-  } catch (error) {
-    provider.stdin.end();
-    throw error;
-  }
-  try {
     if (directoryIdentity(baseline.root) !== baseline.rootIdentity) {
       throw new WorkspaceError('WORKSPACE_ROOT', 'The real project directory identity changed during mount.');
     }
     return control;
   } catch (error) {
-    control.abort();
+    await control.stopFailedStart();
     throw error;
   }
+}
+
+/** Read only the native journal for a known group; never search or delete mount paths. */
+export function stoppedWorkspaceTail(root: string, baselineId: string, groupId: string): WorkspaceTail | null {
+  const directory = join(safeControl(root, false), 'checkpoints');
+  const folder = lstatSync(directory, { throwIfNoEntry: false });
+  if (!folder) return null;
+  if (!folder.isDirectory()) throw new WorkspaceError('WORKSPACE_ROOT', 'The checkpoint directory is not a regular directory.');
+  const path = join(directory, `${digest(`${baselineId}\0${groupId}`)}.tail`);
+  const info = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  if (!info) return null;
+  // OMPT01, generation, sequence, length-prefixed checkpoint ID, dirty flag, SHA-256 hex.
+  if (!info.isFile() || (info.size !== 95n && info.size !== 159n)) {
+    throw new WorkspaceError('AUDIT_UNKNOWN', `Invalid native tail for ${groupId}.`);
+  }
+  const fd = openSync(path, 'r');
+  try {
+    const opened = fstatSync(fd, { bigint: true });
+    if (opened.dev !== info.dev || opened.ino !== info.ino || opened.size !== info.size) {
+      throw new WorkspaceError('AUDIT_UNKNOWN', `Native tail identity changed for ${groupId}.`);
+    }
+    const bytes = Buffer.allocUnsafe(Number(info.size));
+    if (readSync(fd, bytes, 0, bytes.length, 0) !== bytes.length) throw new WorkspaceError('AUDIT_UNKNOWN', `Incomplete native tail for ${groupId}.`);
+    const end = bytes.length - 64;
+    const fingerprint = bytes.toString('ascii', end);
+    const generation = Number(bytes.readBigUInt64LE(6));
+    const seq = Number(bytes.readBigUInt64LE(14));
+    const id = bytes.toString('ascii', 30, end - 1);
+    const dirty = bytes[end - 1];
+    if (fingerprint !== digest(bytes.subarray(0, end)) || bytes.toString('ascii', 0, 6) !== 'OMPT01'
+      || !Number.isSafeInteger(generation) || generation < 1 || !Number.isSafeInteger(seq) || (seq && !id)
+      || bytes.readBigUInt64LE(22) !== BigInt(id.length) || (id && !/^[0-9a-f]{64}$/.test(id))
+      || (dirty !== 0 && dirty !== 1)) throw new WorkspaceError('AUDIT_UNKNOWN', `Damaged native tail for ${groupId}.`);
+    return { id, seq, generation, dirty: dirty === 1, fingerprint };
+  } finally { closeSync(fd); }
 }

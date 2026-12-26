@@ -8,7 +8,10 @@ import { DiskProtectionError, ntfsProtection } from './worktree-capabilities.ts'
 
 export { DiskProtectionError };
 
-export type DiskOptions = { identities?: Readonly<Record<string, string | null>> };
+export type DiskOptions = {
+  identities?: Readonly<Record<string, string | null>>;
+  continuation?: { items: readonly DiskItem[]; receipts: readonly DiskReceipt[] };
+};
 export type DiskItem = Readonly<{
   index: number;
   operation: 'create' | 'replace' | 'delete';
@@ -24,9 +27,10 @@ export type DiskItem = Readonly<{
   volumeSerial: string;
 }>;
 export type DiskReceipt = DiskItem & Readonly<{ afterIdentity: string | null; parentIdentity: string }>;
+export type DiskPrecondition = { parentStamp: string; beforeStamp: string | null };
 export type DiskWindow = {
   readonly items: readonly DiskItem[];
-  apply(index: number): Promise<DiskReceipt>;
+  apply(index: number, witness?: (receipt: DiskReceipt) => void, beforeWrite?: (precondition: DiskPrecondition) => void): Promise<DiskReceipt>;
   verify(): void;
   close(): Promise<void>;
 };
@@ -56,7 +60,7 @@ type WorktreeBinding = {
 };
 const maxFile = 64 * 1024 * 1024;
 const sha256 = /^[0-9a-f]{64}$/;
-const fingerprint = (entry: Entry | null) => entry && `${entry.mode}:${entry.size}:${entry.object ?? ''}`;
+export const diskFingerprint = (entry: Entry | null) => entry && `${entry.mode}:${entry.size}:${entry.object ?? ''}`;
 const parentOf = (path: string) => path.slice(0, Math.max(0, path.lastIndexOf('/')));
 const leafOf = (path: string) => path.slice(path.lastIndexOf('/') + 1);
 const errorMessage = (error: unknown) => error instanceof Error ? error.message : String(error);
@@ -317,17 +321,152 @@ export async function inspectDisk(baseline: Baseline, files: readonly FileDelta[
   });
 }
 
+type Observation = { identity: string; stamp: string; fingerprint: string };
+export type PublicationDiskObservation = {
+  parentIdentity: string | null;
+  parentStamp: string | null;
+  live: Observation | null;
+  temporary: Observation | null;
+  external: Entry | null;
+  issue?: string;
+};
+export type PublicationDiskInspection = {
+  readonly observations: readonly PublicationDiskObservation[];
+  verify(reserveAbsent?: boolean): void;
+  close(): void;
+};
+
+/** Collect the entire journaled write set under the real-worktree mutex, without trusting current bytes as attribution. */
+export function inspectPublicationDisk(baseline: Baseline, files: readonly FileDelta[], items: readonly DiskItem[],
+  options: DiskOptions = {}): PublicationDiskInspection {
+  const plans = inputPlans(baseline, files);
+  if (plans.size !== items.length) throw new DiskProtectionError('STALE', 'Publication write set does not match its journal');
+  const creates = new Set([...plans.values()].filter(plan => plan.directory && plan.operation === 'create').map(plan => plan.path));
+  return withWorktree(baseline, options, creates, new Set(), ({
+    nt, drive, directories, bindDirectory, bindControl, getContent, checkEntry, verifyBindings,
+  }) => {
+    const checks: (() => void)[] = [];
+    const absences: { parent: NtfsObject; leaf: string; path: string; reserved?: NtfsObject }[] = [];
+    const temps = new Map<string, Observation | null>();
+    let write: WriteObject | undefined;
+    function read(object: NtfsObject, mode: number): Observation {
+      const size = nt.check(object, false);
+      if (size < 0n || (!object.directory && size > BigInt(maxFile))) {
+        throw new DiskProtectionError('UNSUPPORTED', `Original file exceeds the recovery limit: ${object.path}`);
+      }
+      const stamp = nt.changeStamp(object);
+      const fingerprint = `${mode}:${object.directory ? 0 : size}:${object.directory ? '' : nt.hash(object, Number(size))}`;
+      checks.push(() => {
+        if (nt.check(object, false) !== size || nt.changeStamp(object) !== stamp ||
+          (!object.directory && `${mode}:${size}:${nt.hash(object, Number(size))}` !== fingerprint)) {
+          throw new DiskProtectionError('PROTECTION_LOST', `Original recovery observation changed: ${object.path}`);
+        }
+      });
+      return { identity: object.identity, stamp, fingerprint };
+    }
+    const observe = (item: DiskItem, index: number): PublicationDiskObservation => {
+      const plan = plans.get(fold(item.path));
+      if (!plan || plan.path !== item.path || item.index !== index || item.operation !== plan.operation ||
+        item.parentPath !== plan.parentPath || item.volumeSerial !== drive.volume ||
+        item.beforeFingerprint !== diskFingerprint(plan.delta.before) || item.afterFingerprint !== diskFingerprint(plan.delta.after) ||
+        (item.temporary !== null && !/^\.omp\/conductor\/retired-[a-f0-9-]{36}$/.test(item.temporary))) {
+        throw new DiskProtectionError('STALE', `Invalid durable publication item: ${item.path}`);
+      }
+      plans.delete(fold(item.path));
+      const parent = bindDirectory(plan.parentPath);
+      let live: Observation | null = null, external: Entry | null = null, temporary: Observation | null = null;
+      if (parent) {
+        const source = nt.find(parent, plan.leaf, item.path, plan.directory, 'read');
+        if (source) {
+          const mode = (plan.delta.before ?? plan.delta.after)!.mode;
+          live = read(source, mode);
+          if (plan.directory) directories.set(plan.path, source);
+          const before = plan.delta.before;
+          if (before && plan.operation === 'replace' && source.identity === item.beforeIdentity &&
+            live.fingerprint !== item.beforeFingerprint) {
+            if (live.fingerprint === item.afterFingerprint) external = plan.delta.after;
+            else {
+              const size = Number(nt.check(source, false));
+              const bytes = nt.readBytes(source, size);
+              if (possibleSecret(bytes)) throw new DiskProtectionError('UNSUPPORTED', `Original recovery input may contain a credential: ${item.path}`);
+              if (!write) {
+                bindControl();
+                verifyBindings();
+                write = objectWriter(nt.volumePath(directories.get('')!));
+              }
+              external = { ...before, size, object: write(bytes) };
+              const captured = external;
+              const object = getContent(captured);
+              checks.push(() => checkEntry(object, captured));
+            }
+          }
+        } else absences.push({ parent, leaf: plan.leaf, path: item.path });
+      }
+      if (item.temporary) {
+        if (temps.has(item.temporary)) temporary = temps.get(item.temporary)!;
+        else {
+          const control = bindControl(), leaf = leafOf(item.temporary);
+          const quarantined = nt.find(control, leaf, item.temporary, false, 'read');
+          if (quarantined) temporary = read(quarantined, (plan.delta.before ?? plan.delta.after)!.mode);
+          else absences.push({ parent: control, leaf, path: item.temporary });
+          temps.set(item.temporary, temporary);
+        }
+      }
+      return { parentIdentity: parent?.identity ?? null, parentStamp: parent ? nt.changeStamp(parent) : null, live, temporary, external };
+    };
+    const observations = items.map((item, index): PublicationDiskObservation => {
+      try { return observe(item, index); }
+      catch (error) {
+        // A lost item or ancestor is unknown, not absent. Preserve independent evidence for the rest of the batch.
+        return { parentIdentity: null, parentStamp: null, live: null, temporary: null, external: null, issue: errorMessage(error) };
+      }
+    });
+    return {
+      observations,
+      verify(reserveAbsent = false) {
+        verifyBindings();
+        for (const check of checks) check();
+        for (const absent of absences) {
+          if (reserveAbsent && !absent.reserved) {
+            nt.prepareReservations();
+            absent.reserved = nt.reserveAbsent(absent.parent, absent.leaf, absent.path);
+          }
+          if (absent.reserved) nt.check(absent.reserved, true);
+          else nt.assertAbsent(absent.parent, absent.leaf, absent.path);
+        }
+      },
+      close() { nt.close(); },
+    };
+  });
+}
+
 /** Hold verified NTFS names, content, and real-worktree serialization through the caller's control transaction. */
 export async function protectDisk(baseline: Baseline, files: readonly FileDelta[], options: DiskOptions = {}): Promise<DiskWindow> {
   let plans: Plan[];
   try { plans = planFiles(baseline, files); }
   catch (error) { throw new DiskProtectionError('UNSUPPORTED', errorMessage(error), { cause: error }); }
-  const moveParents = new Set(plans.filter(row => row.operation === 'create' && row.movePeer).map(row => row.parentPath));
-  const createdDirectories = new Set(plans.filter(row => row.operation === 'create' && row.directory).map(row => row.path));
+  const continuation = options.continuation;
+  const issued = continuation?.receipts.length ?? 0;
+  const identities = continuation ? { ...options.identities } : options.identities;
+  if (continuation) {
+    if (continuation.items.length !== plans.length || issued > plans.length) {
+      throw new DiskProtectionError('STALE', 'Original recovery plan no longer has the same operations');
+    }
+    for (const [index, row] of plans.entries()) {
+      const item = continuation.items[index]!;
+      if (item.path !== row.path || item.index !== index || item.operation !== row.operation || item.parentPath !== row.parentPath ||
+        item.movePeer !== (row.movePeer ?? null) || item.beforeFingerprint !== diskFingerprint(row.delta.before) ||
+        item.afterFingerprint !== diskFingerprint(row.delta.after)) throw new DiskProtectionError('STALE', `Original recovery delta changed: ${row.path}`);
+      row.temporary = item.temporary ?? undefined;
+      if (index < issued) (identities as Record<string, string | null>)[row.path] = continuation.receipts[index]!.afterIdentity;
+    }
+  }
+  const moveParents = new Set(plans.slice(issued).filter(row => row.operation === 'create' && row.movePeer).map(row => row.parentPath));
+  const createdDirectories = new Set(plans.slice(issued).filter(row => row.operation === 'create' && row.directory).map(row => row.path));
   for (const parent of moveParents) {
     if (createdDirectories.has(parent)) throw new DiskProtectionError('UNSUPPORTED', `Unsupported original move into a newly created directory: ${parent}`);
   }
-  return withWorktree(baseline, options, createdDirectories, moveParents, ({
+  return withWorktree(baseline, { identities }, createdDirectories, moveParents, ({
     nt, drive, ancestry, directories, expectedIdentity, bindDirectory, checkEntry, bindControl, getContent, verifyBindings,
   }) => {
     let control: NtfsObject | undefined;
@@ -356,11 +495,33 @@ export async function protectDisk(baseline: Baseline, files: readonly FileDelta[
       }
     }
 
+    const alreadyApplied = continuation && new Map(continuation.receipts.map(receipt => [receipt.path, receipt]));
     const prepared: Prepared[] = plans.map((plan, index) => {
       const { path, parentPath, leaf, operation, directory, delta } = plan;
       const parent = bindDirectory(parentPath);
       const expected = expectedIdentity(path);
       let object: NtfsObject | undefined;
+      const recorded = alreadyApplied && alreadyApplied.get(path);
+      if (recorded) {
+        if (recorded.index !== index || !parent || parent.identity !== recorded.parentIdentity) {
+          throw new DiskProtectionError('STALE', `Original recovery parent changed: ${path}`);
+        }
+        if (delta.after) {
+          object = nt.child(parent, leaf, path, directory, 'read');
+          if (object.identity !== recorded.afterIdentity) throw new DiskProtectionError('STALE', `Original recovered identity changed: ${path}`);
+          checkEntry(object, delta.after);
+          if (directory) directories.set(path, object);
+        } else {
+          nt.assertAbsent(parent, leaf, path);
+          if (!plan.movePeer || !alreadyApplied?.has(plan.movePeer)) {
+            control ??= bindControl();
+            object = nt.child(control, leafOf(plan.temporary!), plan.temporary!, false, plan.movePeer ? 'retire' : 'read');
+            if (object.identity !== recorded.beforeIdentity) throw new DiskProtectionError('STALE', `Retired recovery identity changed: ${path}`);
+            checkEntry(object, delta.before!, !!plan.movePeer);
+          }
+        }
+        return { ...plan, item: continuation!.items[index]!, object };
+      }
       if (delta.before) {
         if (!parent || !expected) throw new DiskProtectionError('STALE', `Missing trusted original object identity: ${path}`);
         object = nt.child(parent, leaf, path, directory, operation === 'delete' ? 'retire' : 'replace');
@@ -375,16 +536,20 @@ export async function protectDisk(baseline: Baseline, files: readonly FileDelta[
         if (parent) nt.assertAbsent(parent, leaf, path);
       }
       const source = delta.after && !directory ? getContent(delta.after) : undefined;
-      const item: DiskItem = Object.freeze({ index, operation, path, parentPath, parentIdentity: parent?.identity ?? null,
-        beforeIdentity: object?.identity ?? null, beforeFingerprint: fingerprint(delta.before), afterFingerprint: fingerprint(delta.after),
+      const item: DiskItem = continuation?.items[index] ?? Object.freeze({ index, operation, path, parentPath, parentIdentity: parent?.identity ?? null,
+        beforeIdentity: object?.identity ?? null, beforeFingerprint: diskFingerprint(delta.before), afterFingerprint: diskFingerprint(delta.after),
         temporary: plan.temporary ?? null, movePeer: plan.movePeer ?? null,
         mechanism: ntfsProtection[plan.movePeer ? 'move' : operation], volumeSerial: drive.volume });
+      if (item.beforeIdentity !== (object?.identity ?? null) || (item.parentIdentity !== null && item.parentIdentity !== parent?.identity)) {
+        throw new DiskProtectionError('STALE', `Original recovery preimage identity changed: ${path}`);
+      }
       return { ...plan, item, object, source };
     });
     const preparedByPath = new Map(prepared.map(row => [row.path, row]));
     const additions = new Map<string, number>();
     let growth = 0n;
-    for (const row of prepared) {
+    for (let index = issued; index < prepared.length; ++index) {
+      const row = prepared[index]!;
       if (row.operation === 'replace') {
         growth += BigInt(Math.max(0, row.delta.after!.size - row.delta.before!.size));
       } else {
@@ -407,7 +572,14 @@ export async function protectDisk(baseline: Baseline, files: readonly FileDelta[
     for (const [path, access] of additions) nt.checkAdds(directoryForPreflight(path), access);
     if (growth) nt.checkSpace(drive, growth);
 
-    let next = 0;
+    for (let index = 0; index < issued; ++index) {
+      const row = prepared[index]!;
+      if (row.operation === 'delete') {
+        nt.prepareReservations();
+        row.reservation = nt.reserveAbsent(directories.get(row.parentPath)!, row.leaf, row.path);
+      }
+    }
+    let next = issued;
     let failed = false;
     let closed = false;
     function assertLive() {
@@ -425,12 +597,13 @@ export async function protectDisk(baseline: Baseline, files: readonly FileDelta[
     }
     return {
       items: Object.freeze(prepared.map(row => row.item)),
-      async apply(index) {
+      async apply(index, witness, beforeWrite) {
         assertLive();
         if (index !== next || index >= prepared.length) throw new Error(`Original worktree requires the next planned operation (${next})`);
         const row = prepared[index];
         try {
           const parent = checkParent(row.parentPath);
+          if (beforeWrite) beforeWrite({ parentStamp: nt.changeStamp(parent), beforeStamp: row.object ? nt.changeStamp(row.object) : null });
           if (row.operation === 'create') {
             if (row.movePeer) {
               const retired = preparedByPath.get(row.movePeer)!;
@@ -460,8 +633,10 @@ export async function protectDisk(baseline: Baseline, files: readonly FileDelta[
             if (row.source && (!original || original.object !== row.delta.after!.object)) nt.install(object, row.source, row.delta.after!.size);
             checkEntry(object, row.delta.after!);
           }
+          const receipt = { ...row.item, parentIdentity: parent.identity, afterIdentity: row.operation === 'delete' ? null : object.identity };
+          witness?.(receipt);
           ++next;
-          return { ...row.item, parentIdentity: parent.identity, afterIdentity: row.operation === 'delete' ? null : object.identity };
+          return receipt;
         } catch (error) { loseProtection(error); }
       },
       verify() {
