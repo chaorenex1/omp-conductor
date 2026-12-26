@@ -6,7 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { call, edit, json, outside, read, rpc, write, y, type Driver, type Fixture, type Json } from './p0-driver.ts';
 import {
   arrived, assertFiles, board, branches, dispatch, finished, group, handoff, ids, marked, native, object, payload, project,
-  prompt, publication, result, rows, run, scripted, snapshot, string, ticket, unchangedGit, wait, winfsp,
+  prompt, publication, result, rows, run, scripted, snapshot, string, ticket, unchangedGit, wait, winfsp, workspaceProvider,
 } from './p1-live-driver.ts';
 import { assertCommitted, worktreeTokens } from './p2-live-git.ts';
 
@@ -178,7 +178,7 @@ export async function external(f: Fixture) {
       yield* run(ticket('B', 'frontend', [y], { criteria: ['peerproof'], covers: ['Consumer'], submissionCheck: 'peerproof' }));
       yield* run(ticket('V', 'backend', [], { access: 'inspect', phase: 'verify', required: false, criteria: [isolatedCriterion] }));
       yield* native(dispatch(d, 'external-dispatch', 'A', 'B'));
-      const provider = winfsp(yield* snapshot(f, project('status', {}, 'external-winfsp')));
+      const provider = workspaceProvider(yield* snapshot(f, project('status', {}, 'external-provider')));
       const views = object(provider.views);
       sourceRoot = string(object(views.backend).cwd);
       consumerRoot = string(object(views.frontend).cwd);

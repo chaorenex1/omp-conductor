@@ -791,7 +791,8 @@ function closeReverifiedPublications(board: Board, db: Database, publication: Pu
       const fileId = original?.fileId;
       if (!fileId || !before?.object || !after?.object || before.fileId !== fileId || after.fileId !== fileId ||
         before.mode !== original.mode || after.mode !== before.mode || receipt.operation !== 'replace' ||
-        receipt.beforeIdentity !== remainder.physicalIdentity || receipt.afterIdentity !== remainder.physicalIdentity ||
+        receipt.beforeIdentity !== remainder.physicalIdentity || !receipt.afterIdentity ||
+        (process.platform === 'win32' && receipt.afterIdentity !== remainder.physicalIdentity) ||
         receipt.beforeFingerprint !== `${before.mode}:${before.size}:${before.object}` ||
         receipt.afterFingerprint !== `${after.mode}:${after.size}:${after.object}`) continue;
       if (!samePreimage && !translatePublishedRanges(board, targetRev, publication.previousRev, original, before, remainder.ranges)) continue;

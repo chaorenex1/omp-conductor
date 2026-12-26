@@ -5,7 +5,7 @@ import { closeSync, constants as fs, fstatSync, lstatSync, mkdirSync, mkdtempSyn
 import { constants as os, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { prepareBaseline } from '../src/baseline.ts';
-import { fileMode, objectWriter } from '../src/baseline-files.ts';
+import { directoryMode, executableMode, fileMode, objectWriter } from '../src/baseline-files.ts';
 import { digest, git } from '../src/baseline-git.ts';
 import type { FileDelta } from '../src/contribution-replay.ts';
 import { PosixWorktree } from '../src/posix-worktree.ts';
@@ -201,7 +201,7 @@ posix('T-A121: pins do not stop content writers, name reoccupation, or parent su
   expect(() => probe.verify()).toThrow(expect.objectContaining({ signal: 'handle-loss' }));
 }));
 
-posix('T-A121: rejects a mixed publication before changing project files or native Git state', () => fixture(async root => {
+posix('publishes a mixed batch under one worktree lock, reopens the journal and leaves HEAD and the index untouched', () => fixture(async root => {
   writeFileSync(join(root, 'replace'), 'old');
   writeFileSync(join(root, 'delete'), 'remove');
   writeFileSync(join(root, 'source'), 'move');
@@ -216,6 +216,8 @@ posix('T-A121: rejects a mixed publication before changing project files or nati
   const moved = { ...before('source'), fileId: 'fixture-move' };
   const deltas: FileDelta[] = [
     { path: 'create', before: null, after: entry('create', 'create') },
+    { path: 'sub', before: null, after: { path: 'sub', mode: directoryMode, object: null, size: 0 } },
+    { path: 'sub/执行', before: null, after: { ...entry('sub/执行', 'tool'), mode: executableMode } },
     { path: 'replace', before: before('replace'), after: entry('replace', 'new') },
     { path: 'delete', before: before('delete'), after: null },
     { path: 'source', before: moved, after: null },
@@ -225,18 +227,67 @@ posix('T-A121: rejects a mixed publication before changing project files or nati
     contents: ['replace', 'delete', 'source'].map(path => ({ path, inode: inode(root, path), bytes: readFileSync(join(root, path), 'utf8') })),
     head: git(root, ['rev-parse', 'HEAD']).text(), index: digest(readFileSync(baseline.repository.indexPath)) });
   const initial = state();
-  const rejection = await protectDisk(baseline, deltas).catch((error: unknown) => error);
-  expect(rejection).toMatchObject({ code: 'UNSUPPORTED' });
-  if (!(rejection instanceof Error)) throw new Error('A mixed POSIX batch reached the write window');
-  for (const blocker of ['create create', 'replace replace', 'delete delete', 'move source -> target']) expect(rejection.message).toContain(blocker);
-  await expect(inspectDisk(baseline, deltas)).rejects.toHaveProperty('code', 'UNSUPPORTED');
-  await expect(protectDisk(baseline, [])).rejects.toHaveProperty('code', 'UNSUPPORTED');
-  expect(() => inspectPublicationDisk(baseline, [], [])).toThrow(expect.objectContaining({ code: 'UNSUPPORTED' }));
-  const final = state();
-  expect(final).toEqual(initial);
-  gate.push({ source: 'protectDisk', production: false, result: 'rejected before protected write window', reason: rejection.message,
-    headBefore: initial.head, headAfter: final.head, indexBefore: initial.index, indexAfter: final.index });
-  files.push({ scenario: 'mixed-unsupported', before: initial, after: final });
+  const invalid = { path: 'bad', before: null, after: { ...entry('bad', 'bad'), object: '0'.repeat(64) } };
+  await expect(protectDisk(baseline, [...deltas, invalid])).rejects.toThrow(/Content object/);
+  expect(state()).toEqual(initial);
+  const inspection = await inspectDisk(baseline, deltas);
+  try {
+    expect(inspection.entries.get('replace')?.entry).toEqual(before('replace'));
+    expect(inspection.entries.get('sub/执行')?.entry).toBeNull();
+    inspection.verify();
+    await expect(protectDisk(baseline, [])).rejects.toHaveProperty('code', 'BUSY');
+  } finally { await inspection.close(); }
+  const source = inode(root, 'source');
+  const first = await protectDisk(baseline, deltas);
+  const { items } = first;
+  const receipts = [];
+  try {
+    expect(state()).toEqual(initial);
+    const cutoff = items.findIndex(item => item.path === 'sub/执行');
+    expect(cutoff).toBeGreaterThan(0);
+    for (const item of items.slice(0, cutoff)) receipts.push(await first.apply(item.index));
+  } finally { await first.close(); }
+  const current = inspectPublicationDisk(baseline, deltas, items);
+  try {
+    for (const receipt of receipts) {
+      const actual = current.observations[receipt.index];
+      expect(actual.issue).toBeUndefined();
+      expect(actual.live?.identity ?? null).toBe(receipt.afterIdentity);
+      expect(actual.live?.fingerprint ?? null).toBe(receipt.afterFingerprint);
+    }
+    current.verify();
+  } finally { current.close(); }
+  const next = await protectDisk(baseline, deltas, { continuation: { items, receipts } });
+  try {
+    for (const item of next.items.slice(receipts.length)) receipts.push(await next.apply(item.index));
+    next.verify();
+  } finally { await next.close(); }
+  expect(readFileSync(join(root, 'create'), 'utf8')).toBe('create');
+  expect(readFileSync(join(root, 'replace'), 'utf8')).toBe('new');
+  expect(readFileSync(join(root, 'sub/执行'), 'utf8')).toBe('tool');
+  expect(lstatSync(join(root, 'sub/执行')).mode & 0o100).toBeTruthy();
+  expect(readdirSync(root)).not.toContain('delete');
+  expect(readdirSync(root)).not.toContain('source');
+  expect(inode(root, 'target')).toBe(source);
+  expect(readFileSync(join(root, 'target'), 'utf8')).toBe('move');
+  const head = git(root, ['rev-parse', 'HEAD']).text(), index = digest(readFileSync(baseline.repository.indexPath));
+  expect(head).toBe(initial.head);
+  expect(index).toBe(initial.index);
+  const identities = Object.fromEntries(receipts.map(row => [row.path, row.afterIdentity]));
+  const replacement = await protectDisk(baseline, [
+    { path: 'sub/执行', before: deltas[2].after, after: entry('sub/执行', 'non-executable') },
+    { path: 'target', before: { ...moved, path: 'target' }, after: null },
+    { path: 'edited', before: null, after: { ...entry('edited', 'short'), fileId: moved.fileId } },
+  ], { identities });
+  try {
+    for (const item of replacement.items) await replacement.apply(item.index);
+    replacement.verify();
+  } finally { await replacement.close(); }
+  expect(lstatSync(join(root, 'sub/执行')).mode & 0o100).toBe(0);
+  expect(readFileSync(join(root, 'edited'), 'utf8')).toBe('short');
+  expect(inode(root, 'edited')).toBe(source);
+  gate.push({ source: 'protectDisk', production: true, result: 'cooperative publication', head, index });
+  files.push({ scenario: 'mixed-publication', before: initial, receipts });
 }));
 
 test.skipIf(!(unix && lp64) && !(process.platform === 'win32' && process.arch === 'x64'))('observes matching live process identity from another process, then exit without signals', async () => {

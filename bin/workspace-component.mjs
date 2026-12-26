@@ -16,8 +16,8 @@ export const backend = backendFor(process.platform);
 export const driver = backend === 'winfsp' ? 'WinFsp 2.x Core' : backend === 'macfuse' ? 'macFUSE (allow it in Privacy & Security)' :
   'FUSE3, fusermount3, libcrypto and permission to use /dev/fuse';
 // Release decisions are code, not an opt-in bit supplied by a binary or a project.
-export const qualified = ['win32-x64'];
-export const enabled = qualified.includes(target);
+const supported = /^(win32-x64|(?:darwin|linux)-(?:arm64|x64))$/;
+export const enabled = supported.test(target);
 export const filename = process.platform === 'win32' ? 'omp-workspace.exe' : 'omp-workspace';
 export const dist = join(native, 'dist', target);
 export const build = join(native, 'build', filename);
@@ -47,7 +47,7 @@ function machine(bytes, backend, arch) {
 }
 
 export function componentManifest(path, platformTarget = target) {
-  if (!/^(win32-x64|(?:darwin|linux)-(?:arm64|x64))$/.test(platformTarget))
+  if (!supported.test(platformTarget))
     throw new WorkspaceError('WORKSPACE_PLATFORM', `No shared workspace provider for ${platformTarget}.`);
   const [platform, arch] = platformTarget.split('-');
   const backend = backendFor(platform);
@@ -56,7 +56,7 @@ export function componentManifest(path, platformTarget = target) {
     throw new WorkspaceError('WORKSPACE_COMPONENT', `Invalid workspace executable or execute permission for ${platformTarget}.`);
   const bytes = readFileSync(path);
   if (!machine(bytes, backend, arch)) throw new WorkspaceError('WORKSPACE_ARCH', `Wrong workspace binary architecture or file format for ${platformTarget}.`);
-  return { platform, arch, backend, protocol, enabled: qualified.includes(platformTarget),
+  return { platform, arch, backend, protocol, enabled: true,
     sha256: createHash('sha256').update(bytes).digest('hex') };
 }
 

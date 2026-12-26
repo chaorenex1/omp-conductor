@@ -42,7 +42,7 @@ export function findBaselineExclusion(exclusions: readonly Exclusion[], path: st
 
 export const directoryMode = 0o040000;
 export const fileMode = 0o100644;
-const executableMode = 0o100755;
+export const executableMode = 0o100755;
 const maxFile = 64 * 1024 * 1024;
 const windows = process.platform === 'win32';
 const generated = new Set(['node_modules', '.venv', '__pycache__', '.pytest_cache', '.mypy_cache', '.next', '.nuxt', '.turbo', '.cache', 'coverage', 'dist', 'build']);

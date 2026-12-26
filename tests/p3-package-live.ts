@@ -1,6 +1,6 @@
 // Opt-in T005-R evidence; no build, lifecycle script, or publish is performed here.
 // First run bun run build:workspace, then:
-// bun tests/p3-package-live.ts [evidence-root] [both|local|isolated] [all|checks|scenario] [existing.tgz]
+// bun tests/p3-package-live.ts [evidence-root] [both|local|isolated] [all|checks|p2|preview|scenario] [existing.tgz]
 // npm_config_offline=true uses a pre-populated npm cache; otherwise npm may resolve declared dependencies.
 // The POSIX lsp scenario additionally needs the cached TypeScript language server used by p0-live.ts.
 import { strict as assert } from 'node:assert';
@@ -24,13 +24,12 @@ const arch = process.arch;
 const windows = platform === 'win32';
 const target = `${platform}-${arch}`;
 const backend = windows ? 'winfsp' : platform === 'linux' ? 'fuse3' : platform === 'darwin' ? 'macfuse' : null;
-const enabled = target === 'win32-x64';
 const native = 'native/workspace';
 const dist = `${native}/dist/${target}`;
 const filename = windows ? 'omp-workspace.exe' : 'omp-workspace';
 const launcherPath = 'bin/omp-conductor.mjs';
 const packageName = '@chaorenex1/omp-conductor';
-const p0Scenarios = ['shared', 'workers', 'lsp'];
+const p0Scenarios = windows ? [] : ['shared', 'workers', 'lsp'];
 
 type Install = { launcher: string; executable: string; manifest: string };
 type PackReport = {
@@ -118,7 +117,7 @@ function install(staging: string, evidence: string): Install {
   const executable = join(pkg, dist, filename);
   const manifest = join(pkg, dist, 'manifest.json');
   const metadata = JSON.parse(readFileSync(manifest, 'utf8'));
-  assert.deepEqual(metadata, { platform, arch, backend, protocol: 5, sha256: sha256(readFileSync(executable)), enabled });
+  assert.deepEqual(metadata, { platform, arch, backend, protocol: 5, sha256: sha256(readFileSync(executable)), enabled: true });
   if (!windows) assert(lstatSync(executable).mode & 0o111, 'npm stripped provider execute permission');
   dump(join(evidence, 'installed.json'), { packageName, target, launcher, manifest: metadata, executable, dependencies });
   return { launcher, executable, manifest };
@@ -128,8 +127,7 @@ async function componentRefusals(root: string, mode: Evidence['mode'], staged: I
   const { launcher, executable, manifest } = staged;
   const expected = readFileSync(manifest);
   const program = readFileSync(executable);
-  const phase = enabled ? undefined : 'P0';
-  const reject = (name: string, reason: RegExp) => refused(root, name, mode, launcher, reason, phase);
+  const reject = (name: string, reason: RegExp) => refused(root, name, mode, launcher, reason);
   for (const [name, path] of [['missing-provider', executable], ['missing-manifest', manifest]] as const) {
     const held = `${path}.acceptance-original`;
     renameSync(path, held);
@@ -151,7 +149,7 @@ async function componentRefusals(root: string, mode: Evidence['mode'], staged: I
     writeFileSync(manifest, expected);
   }
   for (const [field, value] of [['arch', arch === 'x64' ? 'arm64' : 'x64'], ['protocol', 6],
-    ['backend', backend === 'winfsp' ? 'fuse3' : 'winfsp'], ['enabled', !enabled]] as const) {
+    ['backend', backend === 'winfsp' ? 'fuse3' : 'winfsp'], ['enabled', false]] as const) {
     dump(manifest, { ...JSON.parse(expected.toString()), [field]: value });
     try { await reject(`wrong-manifest-${field}`, new RegExp(`Workspace component ${field} mismatch`, 'i')); }
     finally { writeFileSync(manifest, expected); }
@@ -164,10 +162,12 @@ if (import.meta.main) {
   const execution = process.argv[3] ?? 'both';
   assert(execution === 'both' || execution === 'local' || execution === 'isolated', `Unknown execution mode: ${execution}`);
   const modes: Evidence['mode'][] = execution === 'both' ? ['local', 'isolated'] : [execution];
-  const available = enabled ? p2Scenarios : p0Scenarios;
+  const available = [...p2Scenarios, ...p0Scenarios];
   const selection = process.argv[4] ?? 'all';
-  assert(['all', 'checks', ...available].includes(selection), `Unknown package scenario for ${target}: ${selection}`);
-  const scenarios = selection === 'checks' ? [] : selection === 'all' ? available : [selection];
+  assert(['all', 'checks', 'p2', ...(!windows ? ['preview'] : []), ...available].includes(selection),
+    `Unknown package scenario for ${target}: ${selection}. Available: ${available.join(', ')}.`);
+  const scenarios = selection === 'checks' ? [] : selection === 'all' ? available :
+    selection === 'p2' ? p2Scenarios : selection === 'preview' ? p0Scenarios : [selection];
   mkdirSync(root, { recursive: true });
   console.log(`T005-R ${target} package evidence: ${root}`);
   const staging = realpathSync.native(mkdtempSync(join(tmpdir(), 'omp-p3-package-')));
@@ -186,10 +186,11 @@ if (import.meta.main) {
       const runs: [string, () => Promise<void>][] = [];
       if (selection === 'checks' || selection === 'all') {
         runs.push(['component-refusals', () => componentRefusals(root, mode, staged)],
-          ['compatibility', () => compatibility(root, mode, staged.launcher, enabled)]);
+          ['compatibility', () => compatibility(root, mode, staged.launcher)]);
       }
       for (const scenario of scenarios) {
-        runs.push([scenario, () => (enabled ? runP2Live : runP0Live)(scenario, root, mode, staged.launcher)]);
+        const runLive = p0Scenarios.includes(scenario) ? runP0Live : runP2Live;
+        runs.push([scenario, () => runLive(scenario, root, mode, staged.launcher)]);
       }
       for (const [scenario, run] of runs) {
         try { await run(); outcomes.push({ mode, scenario, result: 'observed' }); }
@@ -201,7 +202,7 @@ if (import.meta.main) {
     }
     assert(outcomes.every(item => item.result === 'observed'), `Some package cases failed; see ${root}`);
   } finally {
-    dump(join(root, 'matrix.json'), { target, enabled, selection, modes, stageError, outcomes });
+    dump(join(root, 'matrix.json'), { target, enabled: true, selection, modes, stageError, outcomes });
     rmSync(staging, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 }

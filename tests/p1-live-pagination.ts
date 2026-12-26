@@ -7,6 +7,7 @@ import { call, json, read, rootIdentity, rpc, write, type Driver, type Fixture, 
 import {
   arrived, assertFiles, board, branches, dispatch, duty, finished, group, handoff, ids, marked, native, object, project, prompt,
   payload, publication, rejected, result, rows, run, scripted, sessionEnd, snapshot, string, ticket, unchangedGit, wait, winfsp,
+  workspaceProvider,
 } from './p1-live-driver.ts';
 import { assertWireRole, reviewAssignment } from './p1-live-wire.ts';
 import { assertCommitted, worktreeTokens } from './p2-live-git.ts';
@@ -157,7 +158,7 @@ export async function pagination(f: Fixture) {
       yield* run(ticket('B', 'frontend', [frontend], { criteria: ['units'], covers: ['Client'], submissionCheck: 'units' }));
       yield* run(ticket('V', 'backend', [], { access: 'inspect', phase: 'verify', required: false, criteria: [criterion] }));
       yield* native(dispatch(d, 'dispatch-publishers', 'A', 'B'));
-      winfsp(yield* snapshot(f, project('status', {}, 'pagination-winfsp')));
+      workspaceProvider(yield* snapshot(f, project('status', {}, 'pagination-provider')));
       await finished(d, 'A');
       await finished(d, 'B');
       yield* native(wait('initial-producers-terminal'));
@@ -224,7 +225,7 @@ export async function pagination(f: Fixture) {
         assert.equal(actual.unstaged, '');
         assert.deepEqual(worktreeTokens(f, 'after-pagination-delivery', [...paths, localOnly]), tokens);
         // Re-run the identical request against blobs exported from the actual verified Git tree.
-        // Neither the WinFsp mount nor the real working copy is the source for this replay.
+        // Neither the workspace mount nor the real working copy is the source for this replay.
         const root = join(f.dir, 'actual-git-tree');
         mkdirSync(join(root, 'src'), { recursive: true });
         for (const path of paths) writeFileSync(join(root, path), f.git('show', `${tree}:${path}`));

@@ -1,4 +1,4 @@
-# Conductor shared workspaces · Windows P0
+# Conductor shared workspaces · P0
 
 Use `task({goal:"..."})` to launch the workspace coordinator, or `task({resume:true})` for a drained goal. Preserve the user's goal and scope. Use `board` to see the coordinator and current workspace state. Do not implement tickets yourself or use the real project as a production checkout.
 

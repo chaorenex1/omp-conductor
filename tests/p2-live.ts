@@ -1,4 +1,4 @@
-// Opt-in real launcher evidence. Windows x64, WinFsp Core, and native/workspace/build.cmd required.
+// Opt-in real launcher evidence. Requires a built workspace provider and WinFsp Core, FUSE3, or macFUSE.
 // bun tests/p2-live.ts <scenario> [evidence-root] [isolated|local]
 import { strict as assert } from 'node:assert';
 import { existsSync, readFileSync } from 'node:fs';
@@ -10,22 +10,29 @@ import { pagination } from './p1-live-pagination.ts';
 import { panelNavigation } from './p1-live-pty.ts';
 import { finishNet } from './p2-live-finish.ts';
 
+const windows = process.platform === 'win32';
+const posix = process.platform === 'linux' || process.platform === 'darwin';
 const scenarios = {
   pagination, mixed: external, 'external-controls': externalControls, pty: panelNavigation,
   clean: (f: Fixture) => finishNet(f, 'clean'),
   'no-change': (f: Fixture) => finishNet(f, 'no-change'),
   overlap: (f: Fixture) => finishNet(f, 'overlap'),
 };
-export const p2Scenarios = Object.keys(scenarios);
+// The external-controls case exercises Windows-only disk guarantees.
+export const p2Scenarios = Object.keys(scenarios).filter(scenario => windows || scenario !== 'external-controls');
 
 export async function runP2Live(scenario: string, root: string, mode: Evidence['mode'], installedLauncher?: string) {
   assert(Object.hasOwn(scenarios, scenario), `Unknown P2 live scenario: ${scenario}`);
   assert(mode === 'isolated' || mode === 'local', `Unknown P2 execution mode: ${mode}`);
   const evidence = new Evidence(root, scenario, mode, installedLauncher);
   console.log(`P2 ${scenario} ${mode}: ${evidence.dir}`);
-  if (process.platform !== 'win32' || process.arch !== 'x64' ||
-      (!installedLauncher && !existsSync(resolve(import.meta.dir, '../native/workspace/build/omp-workspace.exe')))) {
-    const reason = 'P2 live acceptance needs Windows x64, WinFsp Core, and a built native provider.';
+  const supported = (windows || posix) && (process.arch === 'x64' || (posix && process.arch === 'arm64'));
+  const program = windows ? 'omp-workspace.exe' : 'omp-workspace';
+  if (!supported || !p2Scenarios.includes(scenario) ||
+      (!installedLauncher && !existsSync(resolve(import.meta.dir, '../native/workspace/build', program)))) {
+    const reason = !supported || !p2Scenarios.includes(scenario)
+      ? `No P2 ${scenario} case for ${process.platform}-${process.arch}.`
+      : 'Build the native provider with bun run build:workspace and supply WinFsp Core, FUSE3, or macFUSE.';
     evidence.saveStatus('not-executed', reason);
     throw Error(reason);
   }

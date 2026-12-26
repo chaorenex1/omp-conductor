@@ -5,7 +5,7 @@ import { isolateDaemonForSmokeTest } from '@oh-my-pi/pi-coding-agent/daemon/clie
 import { call, edit, read, terminal, x, type Driver, type Fixture, type Json } from './p0-driver.ts';
 import {
   arrived, assertFiles, board, dispatch, finished, group, handoff, marked, native, project, prompt, publication, result,
-  run, scripted, sessionEnd, snapshot, ticket, unchangedGit, wait, winfsp,
+  run, scripted, sessionEnd, snapshot, ticket, unchangedGit, wait, workspaceProvider,
 } from './p1-live-driver.ts';
 
 export async function panelNavigation(f: Fixture) {
@@ -32,7 +32,7 @@ export async function panelNavigation(f: Fixture) {
       yield* run(group('terminalteam'));
       yield* run(ticket('A', 'terminalteam', [x]));
       yield* native(dispatch(d, 'terminal-dispatch', 'A'));
-      winfsp(yield* snapshot(f, project('status', {}, 'pty-winfsp')));
+      workspaceProvider(yield* snapshot(f, project('status', {}, 'pty-provider')));
       await arrived(d, 'terminal-physical-batch');
       const stable = yield* snapshot(f, board('pty-before-reopen', boardScope));
       await panelClosed.promise;

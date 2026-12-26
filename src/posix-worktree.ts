@@ -6,14 +6,21 @@ import { basename, resolve } from 'node:path';
 const darwin = process.platform === 'darwin';
 const supportedAbi = (darwin || process.platform === 'linux') && (process.arch === 'x64' || process.arch === 'arm64');
 const atCwd = darwin ? -2 : -100;
-const directoryFlags = fs.O_DIRECTORY | fs.O_NOFOLLOW | (darwin ? 0x1000000 : 0x80000); // O_CLOEXEC
+const noFollow = fs.O_NOFOLLOW | (darwin ? 0x1000000 : 0x80000); // O_CLOEXEC
+const directoryFlags = fs.O_DIRECTORY | noFollow;
 const openAt = { args: ['i32', 'ptr', 'i32'], returns: 'i32' } as const;
 const statFs = { args: ['i32', 'ptr'], returns: 'i32' } as const;
 const errnoLocation = { args: [], returns: 'ptr' } as const;
+const flock = { args: ['i32', 'i32'], returns: 'i32' } as const;
+const mkdirat = { args: ['i32', 'ptr', 'u32'], returns: 'i32' } as const;
+const rename = { args: ['i32', 'ptr', 'i32', 'ptr', 'u32'], returns: 'i32' } as const;
 
 type Libc = {
   open(parent: number, path: Buffer, flags: number): number;
   stat(fd: number, buffer: Buffer): number;
+  lock(fd: number, flags: number): number;
+  mkdir(parent: number, path: Buffer, mode: number): number;
+  move(parent: number, leaf: Buffer, destination: number, name: Buffer, flags: number): number;
   errno(): Pointer | bigint | null;
   close(): void;
 };
@@ -21,17 +28,23 @@ function openLibc(): Libc {
   if (!supportedAbi) throw new Error('No dirfd probe ABI for this platform and architecture');
   if (darwin) {
     const path = '/usr/lib/libSystem.B.dylib';
-    const common = { openat: openAt, __error: errnoLocation };
+    const common = { openat: openAt, flock, mkdirat, renameatx_np: rename, __error: errnoLocation };
     // Darwin x86-64 exports both statfs layouts; arm64 has only the modern one.
     if (process.arch === 'x64') {
       const library = dlopen(path, { ...common, 'fstatfs$INODE64': statFs });
-      return { open: library.symbols.openat, stat: library.symbols['fstatfs$INODE64'], errno: library.symbols.__error, close: () => library.close() };
+      const api = library.symbols;
+      return { open: api.openat, stat: api['fstatfs$INODE64'], lock: api.flock, mkdir: api.mkdirat,
+        move: api.renameatx_np, errno: api.__error, close: () => library.close() };
     }
     const library = dlopen(path, { ...common, fstatfs: statFs });
-    return { open: library.symbols.openat, stat: library.symbols.fstatfs, errno: library.symbols.__error, close: () => library.close() };
+    const api = library.symbols;
+    return { open: api.openat, stat: api.fstatfs, lock: api.flock, mkdir: api.mkdirat,
+      move: api.renameatx_np, errno: api.__error, close: () => library.close() };
   }
-  const library = dlopen('libc.so.6', { openat: openAt, fstatfs: statFs, __errno_location: errnoLocation });
-  return { open: library.symbols.openat, stat: library.symbols.fstatfs, errno: library.symbols.__errno_location, close: () => library.close() };
+  const library = dlopen('libc.so.6', { openat: openAt, fstatfs: statFs, flock, mkdirat, renameat2: rename, __errno_location: errnoLocation });
+  const api = library.symbols;
+  return { open: api.openat, stat: api.fstatfs, lock: api.flock, mkdir: api.mkdirat,
+    move: api.renameat2, errno: api.__errno_location, close: () => library.close() };
 }
 
 type Signal = 'path-lookup' | 'identity-changed' | 'mount-changed' | 'handle-loss' | 'probe-unavailable';
@@ -47,14 +60,14 @@ type Binding = { fd: number; observation: PosixDirectory; details: Details };
 export type PosixNameSample = { name: string; result: 'same-directory' | 'different-directory' | 'absent' | 'unresolved' };
 
 export const posixProtection = {
-  create: { mechanism: 'openat(O_CREAT | O_EXCL) or mkdirat checks destination absence at the syscall',
+  create: { mechanism: 'Exclusive installation of a synced file or mkdirat under the cooperative worktree lock',
     gap: 'No continuous protection for ancestors, the new name, or the created object and its contents.' },
-  replace: { mechanism: 'A dirfd and inode identify the observed object; rename is not conditional on that identity',
+  replace: { mechanism: 'Recheck inode and content, then atomically rename a synced file under the cooperative worktree lock',
     gap: 'No conditional replacement that preserves the expected inode, name, contents, and writable mappings through settlement.' },
   move: { mechanism: darwin ? 'renameatx_np(RENAME_EXCL) can check destination absence on a supporting volume' :
     'renameat2(RENAME_NOREPLACE) can check destination absence on a supporting volume',
     gap: 'The no-replace primitive does not compare the source inode or retain either name, parent chain, or subtree.' },
-  delete: { mechanism: 'unlinkat removes the name currently bound in the dirfd, without an expected inode',
+  delete: { mechanism: 'Exclusive rename of the verified original to private recovery storage under the cooperative worktree lock',
     gap: 'Neither the compared object nor continued absence is protected against another writer.' },
 } as const;
 export const posixLossSignals = ['path-lookup', 'identity-changed', 'mount-changed', 'handle-loss', 'probe-unavailable', 'unobservable-name-or-content-race'] as const;
@@ -67,7 +80,12 @@ function utf8(name: string) {
   return bytes;
 }
 
-/** Temporary read-only observation. Keeping it open does not make any path safe to mutate. */
+function leaf(name: string) {
+  if (!name || name.includes('/') || name === '.' || name === '..') throw new Error('Expected one POSIX path component');
+  return utf8(name);
+}
+
+/** Holds actual directory descriptors. Serialization is explicit and covers cooperating publishers only. */
 export class PosixWorktree {
   readonly #libc: Libc;
   readonly #bindings: Binding[] = [];
@@ -176,6 +194,40 @@ export class PosixWorktree {
   }
 
   get rootFd() { return this.#last().fd; }
+
+  serialize() {
+    const fd = this.rootFd;
+    const errno = this.#libc.errno();
+    if (this.#libc.lock(fd, 6) !== 0) { // LOCK_EX | LOCK_NB; released on close
+      throw new PosixProbeError(this.root, 'handle-loss', 'Cannot acquire the worktree publication lock', errno ? read.i32(errno) : undefined);
+    }
+  }
+
+  child(parent: number, name: string, kind: 'directory' | 'file' | 'update') {
+    this.#last();
+    const flags = kind === 'directory' ? directoryFlags : noFollow | fs.O_NONBLOCK | (kind === 'update' ? fs.O_RDWR : fs.O_RDONLY);
+    const errno = this.#libc.errno();
+    const fd = this.#libc.open(parent, leaf(name), flags);
+    if (fd >= 0) return fd;
+    const code = errno ? read.i32(errno) : undefined;
+    if (code === os.errno.ENOENT) return;
+    throw new PosixProbeError(name, 'path-lookup', `Cannot open ${kind} without following links (errno ${code}): ${name}`, code);
+  }
+
+  mkdir(parent: number, name: string) {
+    this.#last();
+    const errno = this.#libc.errno();
+    if (this.#libc.mkdir(parent, leaf(name), 0o777) !== 0)
+      throw new Error(`Cannot create worktree directory (errno ${errno && read.i32(errno)}): ${name}`);
+  }
+
+  rename(from: number, oldName: string, to: number, newName: string, replace = false) {
+    this.#last();
+    const errno = this.#libc.errno();
+    const flags = replace ? 0 : darwin ? 4 : 1; // RENAME_EXCL (Darwin) / RENAME_NOREPLACE (Linux)
+    if (this.#libc.move(from, leaf(oldName), to, leaf(newName), flags) !== 0)
+      throw new Error(`Cannot rename worktree entry (errno ${errno && read.i32(errno)}): ${oldName} -> ${newName}`);
+  }
 
   volume() {
     const { serial, mount, fileSystem, flags } = this.#last().details;

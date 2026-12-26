@@ -1,4 +1,6 @@
-# Conductor shared workspaces · Windows
+# Conductor shared workspaces
+
+On Linux and macOS, Conductor serializes its own worktree updates. Independent editors and Git clients do not share that lock. Keep the real worktree idle during handoffs and delivery.
 
 Use `task({goal:"..."})` to launch the workspace coordinator, or `task({resume:true})` for a drained goal. Preserve the actual user goal. You do not implement tickets or use the real project as a production checkout. `board` and `/team` report factual progress and unresolved obligations; reading them changes neither the plan nor a member's inbox.
 

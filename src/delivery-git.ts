@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { closeSync, fsyncSync, linkSync, mkdtempSync, openSync, readdirSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, fchmodSync, fsyncSync, linkSync, mkdtempSync, openSync, readdirSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { readStable } from './baseline-files.ts';
@@ -40,7 +40,7 @@ export type GitJournal = {
   postHookExit?: number | null;
 };
 
-type IndexContents = { proof: FileProof; bytes: Buffer };
+type IndexContents = { proof: FileProof; bytes: Buffer; permissions: number };
 const beforeIndex = (binding: FreezeBinding): FileProof | null => binding.indexFingerprint === null ? null : {
   fingerprint: binding.indexFingerprint, identity: binding.indexIdentity!, version: binding.indexVersion!,
 };
@@ -51,7 +51,8 @@ function fileImage(path: string): IndexContents | null {
   if (!info) return null;
   if (!info.isFile() || !info.ino) throw new Error(`Cannot verify Git metadata file: ${path}`);
   const bytes = readStable(path, info);
-  return { bytes, proof: { identity: identity(info), fingerprint: digest(bytes), version: `${info.mtimeNs}:${info.ctimeNs}` } };
+  return { bytes, permissions: Number(info.mode & 0o777n),
+    proof: { identity: identity(info), fingerprint: digest(bytes), version: `${info.mtimeNs}:${info.ctimeNs}` } };
 }
 
 const fileProof = (path: string) => fileImage(path)?.proof ?? null;
@@ -293,7 +294,11 @@ function prepareIndexes(baseline: Baseline, journal: GitJournal, before: IndexCo
   }
   if (!isDeepStrictEqual(gitIndexEntries(root, future), expected)) throw new Error('The proposed Git index does not preserve the existing user entries and flags.');
   const fd = openSync(future, 'r+');
-  try { fsyncSync(fd); } finally { closeSync(fd); }
+  try {
+    // The scratch index becomes the actual index; do not let the current umask broaden its permissions.
+    if (before && process.platform !== 'win32') fchmodSync(fd, before.permissions);
+    fsyncSync(fd);
+  } finally { closeSync(fd); }
   const after = fileProof(future)!;
   const preparedIndex = { identity: after.identity, fingerprint: after.fingerprint };
   return { candidate, preparedIndex, indexAfter: before && !futureRows.size ? before.proof : preparedIndex,

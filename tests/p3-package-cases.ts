@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSy
 import { dirname, join } from 'node:path';
 import { Database } from 'bun:sqlite';
 import { isolateDaemonForSmokeTest } from '@oh-my-pi/pi-coding-agent/daemon/client';
-import { Driver, Evidence, Fixture, original, read, rpc, terminal, x } from './p0-driver.ts';
+import { Driver, Evidence, Fixture, terminal } from './p0-driver.ts';
 
 export const sha256 = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 const controlFile = (f: Fixture) => join(f.cwd, '.omp', 'conductor', 'state.db');
@@ -59,17 +59,15 @@ async function withFixture(root: string, name: string, mode: Evidence['mode'], l
 }
 
 export function refused(root: string, name: string, mode: Evidence['mode'], launcher: string,
-  reason: RegExp, phase?: 'P0' | 'P1' | 'P2', setup?: (f: Fixture) => void) {
+  reason: RegExp, setup?: (f: Fixture) => void) {
   return withFixture(root, name, mode, launcher, async f => {
     setup?.(f);
     const before = fixtureSnapshots(f);
     const beforeGit = f.gitState('before-refusal');
-    const env = f.launchEnv();
-    if (phase) env[`OMP_CONDUCTOR_${phase}`] = '1';
-    const proc = Bun.spawn([...f.args(), '--mode', 'rpc'], { cwd: f.cwd, env,
+    const proc = Bun.spawn([...f.args(), '--mode', 'rpc'], { cwd: f.cwd, env: f.launchEnv(),
       stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', signal: AbortSignal.timeout(30_000) });
     const [exit, stdout, stderr] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
-    f.evidence.note('startup-result', { exit, signal: proc.signalCode, stdout, stderr, explicitPhase: phase ?? null });
+    f.evidence.note('startup-result', { exit, signal: proc.signalCode, stdout, stderr });
     preserveSnapshots(f, 'after-refusal', before);
     assert.deepEqual(f.gitState('after-refusal'), beforeGit);
     assert.equal(proc.signalCode, null, 'The launcher must refuse without a signal or timeout');
@@ -104,46 +102,19 @@ function previewGoal(f: Fixture) {
     goalRev: 0, mode: f.evidence.mode, root: f.cwd, rootIdentity } } }));
 }
 
-export async function compatibility(root: string, mode: Evidence['mode'], launcher: string, enabled: boolean) {
-  const shared = enabled ? undefined : 'P0';
-  await refused(root, 'unknown-schema', mode, launcher, /Unknown conductor control database schema/i, undefined, data);
+export async function compatibility(root: string, mode: Evidence['mode'], launcher: string) {
+  await refused(root, 'unknown-schema', mode, launcher, /Unknown conductor control database schema/i, data);
   await refused(root, 'unknown-format', mode, launcher, /(?:Unsupported conductor state format|不支持的协调器状态格式)[：:]\s*99/i,
-    shared, f => data(f, 99, '{}'));
+    f => data(f, 99, '{}'));
   await refused(root, 'unknown-workspace-protocol', mode, launcher, /Invalid or unsupported conductor workspace protocol/i,
-    shared, f => data(f, 2, JSON.stringify({ board: { ...board, workspace: { protocol: 99 } } })));
+    f => data(f, 2, JSON.stringify({ board: { ...board, workspace: { protocol: 99 } } })));
   await refused(root, 'legacy-in-progress', mode, launcher, /Close the existing legacy goal with its original protocol first/i,
-    shared, f => data(f, 1, JSON.stringify({ board })));
-  if (enabled) {
-    await refused(root, 'preview-in-progress', mode, launcher, /Workspace phase mismatch: resume with the P0 launcher/i,
-      undefined, previewGoal);
-  } else {
-    // The same installed POSIX launcher must not reopen shared data as legacy.
-    await refused(root, 'no-downgrade-to-legacy', mode, launcher, /不支持的协调器状态格式[：:]\s*2/i,
-      undefined, previewGoal);
-    for (const phase of ['P1', 'P2'] as const) {
-      await refused(root, `unqualified-${phase.toLowerCase()}`, mode, launcher,
-        /Shared-workspace publication is not qualified/i, phase);
-    }
-    await withFixture(root, 'legacy-default', mode, launcher, async f => {
-      const before = f.gitState('before-legacy');
-      const driver = new Driver(f, ({ actor, index, tools, previous }) => {
-        assert.equal(actor, 'Main');
-        assert(!tools.includes('project'), 'The unqualified default loaded shared-workspace project tools');
-        if (index === 0) return read(x);
-        assert.notEqual(previous?.error, true);
-        assert(previous && original.trim().split('\n').every(line => previous.text.includes(line)),
-          'Legacy native read did not reach the project');
-      });
-      try { await rpc(driver, prompt); }
-      finally { driver.stop(); }
-      assert.match(readFileSync(join(f.evidence.dir, 'stderr.txt'), 'utf8'), /传统工作区协议，未启用共享工作区/);
-      assert.deepEqual(f.gitState('after-legacy'), before);
-    });
-  }
-  await legacyArchive(root, mode, launcher, enabled);
+    f => data(f, 1, JSON.stringify({ board })));
+  await refused(root, 'preview-in-progress', mode, launcher, /Workspace phase mismatch: resume with the P0 launcher/i, previewGoal);
+  await legacyArchive(root, mode, launcher);
 }
 
-async function legacyArchive(root: string, mode: Evidence['mode'], launcher: string, shared: boolean) {
+async function legacyArchive(root: string, mode: Evidence['mode'], launcher: string) {
   await withFixture(root, 'legacy-archive', mode, launcher, async f => {
     const project = `native-${randomUUID()}`;
     const repo = join(privateControl(f), 'native', project, 'versions.git');
@@ -172,13 +143,10 @@ async function legacyArchive(root: string, mode: Evidence['mode'], launcher: str
     try {
       await terminal(driver, prompt, false, async (send, painted) => {
         await painted('main settled before inspecting history', 'P0 finished Main');
-        if (shared) {
-          send('/team-history\r');
-          await painted('original archive', `#1 ${commit} · ${goal}`, true);
-        }
-        send(`/export-team ${shared ? '--goal=1 ' : ''}${destination}\r`);
-        await painted('export confirmation', shared ? `Exported ${paths.length} files from the verified Git tree.` :
-          `已导出版本 ${commit} 到`, true);
+        send('/team-history\r');
+        await painted('original archive', `#1 ${commit} · ${goal}`, true);
+        send(`/export-team --goal=1 ${destination}\r`);
+        await painted('export confirmation', `Exported ${paths.length} files from the verified Git tree.`, true);
       }, { cols: 200, rows: 42 });
     } finally {
       driver.stop();

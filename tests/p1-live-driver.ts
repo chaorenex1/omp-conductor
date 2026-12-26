@@ -103,9 +103,16 @@ export function assertFiles(fixture: Fixture, label: string, root: string, expec
   for (const [path, value] of Object.entries(expected)) assert.equal(files[path]?.bytes ?? null, value, `${label}: ${path}`);
 }
 
-export function winfsp(status: Json) {
+const backends: Partial<Record<NodeJS.Platform, string>> = { win32: 'winfsp', linux: 'fuse3', darwin: 'macfuse' };
+
+export function workspaceProvider(status: Json, backend = backends[process.platform]) {
+  assert(backend, `No workspace provider for ${process.platform}`);
   const provider = object(status.provider);
-  assert.equal(provider.backend, 'winfsp');
+  assert.equal(provider.backend, backend);
   assert.equal(status.recovery, undefined);
   return provider;
+}
+
+export function winfsp(status: Json) {
+  return workspaceProvider(status, 'winfsp');
 }

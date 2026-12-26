@@ -1,11 +1,12 @@
-import { closeSync, fsyncSync, openSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, fsyncSync, fstatSync, openSync, unlinkSync, writeFileSync, type BigIntStats } from 'node:fs';
 import { dirname, join, parse, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { checkPath, digest, fold, git, headEntries, identity, indexEntries, inspectRepository, stat, type GitEntry } from './baseline-git.ts';
+import { checkPath, digest, directoryIdentity, fold, git, headEntries, identity, indexEntries, inspectRepository, stat, type GitEntry } from './baseline-git.ts';
 import { fileMode, objectWriter, readGitObjects, readStable } from './baseline-files.ts';
 import type { Baseline, SourceEntry } from './baseline.ts';
 import { ContributionError } from './checkpoints.ts';
 import { contributionObjects, diffSpans, type FileDelta, type Span, type Tree, type TreeEntry } from './contribution-replay.ts';
+import { PosixWorktree } from './posix-worktree.ts';
 import { NtfsHandles, type NtfsObject } from './protected-ntfs.ts';
 
 function checkedHead(baseline: Baseline): string {
@@ -141,7 +142,92 @@ export interface ProtectedGitInput {
   close(): void;
 }
 
-/** Pin the actual Git inputs without creating Git locks or modifying metadata. */
+function ntfsGitPins() {
+  const nt = new NtfsHandles();
+  const drives = new Map<string, NtfsObject>(), parents = new Map<string, NtfsObject>(), files: NtfsObject[] = [];
+  function directory(path: string): NtfsObject {
+    const known = parents.get(path);
+    if (known) return known;
+    const { root, base } = parse(path);
+    if (!/^[a-z]:\\$/i.test(root)) throw new ContributionError('UNSUPPORTED_GIT_INPUT', 'Git metadata requires a verified local NTFS path.');
+    if (path === root) {
+      const drive = nt.drive(root);
+      drives.set(root, drive);
+      parents.set(root, drive);
+      return drive;
+    }
+    const result = nt.child(directory(dirname(path)), base, path, true, 'content-directory', false);
+    parents.set(path, result);
+    return result;
+  }
+  return {
+    pin(path: string) {
+      const { base, dir } = parse(path);
+      const result = nt.child(directory(dir), base, path, false, 'read');
+      files.push(result);
+      return result;
+    },
+    verify() {
+      for (const drive of drives.values()) nt.checkDrive(drive);
+      for (const parent of parents.values()) nt.check(parent, false);
+      for (const file of files) nt.check(file, false);
+    },
+    close() { nt.close(); },
+  };
+}
+
+function posixGitPins(baseline: Baseline) {
+  const parents = new Map<string, PosixWorktree>();
+  const files: { path: string; fd: number; stamp: string }[] = [];
+  let closed = false;
+  const stamp = (info: BigIntStats) => `${identity(info)}:${info.mode}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+  const changed = (path: string) =>
+    new ContributionError('STALE_GIT_INPUT', `The retained Git metadata changed: ${path}`);
+  return {
+    pin(path: string) {
+      const { dir, base } = parse(path);
+      let parent = parents.get(dir);
+      if (!parent) parents.set(dir, parent = new PosixWorktree(dir));
+      const info = stat(path);
+      if (!info?.isFile() || !info.ino) throw changed(path);
+      const fd = parent.child(parent.rootFd, base, 'file');
+      if (fd === undefined) throw changed(path);
+      const initial = stamp(info);
+      files.push({ path, fd, stamp: initial });
+      if (stamp(fstatSync(fd, { bigint: true })) !== initial) throw changed(path);
+      return { path, identity: identity(info) };
+    },
+    verify() {
+      if (closed) throw new ContributionError('STALE_GIT_INPUT', 'The Git input observation has closed.');
+      try {
+        for (const parent of parents.values()) parent.verify();
+      } catch (error) {
+        throw new ContributionError('STALE_GIT_INPUT', `The retained Git directory binding changed: ${String(error)}`);
+      }
+      const { worktree, worktreeIdentity, gitDir, gitIdentity, commonDir, commonIdentity } = baseline.repository;
+      if (directoryIdentity(worktree) !== worktreeIdentity || directoryIdentity(gitDir) !== gitIdentity ||
+          directoryIdentity(commonDir) !== commonIdentity) throw changed(gitDir);
+      for (const file of files) {
+        const actual = stat(file.path);
+        if (!actual || stamp(actual) !== file.stamp || stamp(fstatSync(file.fd, { bigint: true })) !== file.stamp) {
+          throw changed(file.path);
+        }
+      }
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      const errors: unknown[] = [];
+      for (const { fd } of files) try { closeSync(fd); } catch (error) { errors.push(error); }
+      files.length = 0;
+      for (const parent of parents.values()) try { parent.close(); } catch (error) { errors.push(error); }
+      parents.clear();
+      if (errors.length) throw new AggregateError(errors, 'Cannot release POSIX Git input observations.');
+    },
+  };
+}
+
+/** Retain the actual Git inputs under the worktree mutex, without creating Git locks. */
 export function retainPublicationGitInput(baseline: Baseline): ProtectedGitInput {
   const { worktree, gitDir, commonDir, indexPath } = baseline.repository;
   if (git(worktree, ['rev-parse', '--show-ref-format']).text() !== 'files' ||
@@ -153,30 +239,8 @@ export function retainPublicationGitInput(baseline: Baseline): ProtectedGitInput
   if (!stat(targetPath)?.isFile() || !stat(indexPath)?.isFile()) {
     throw new ContributionError('UNSUPPORTED_GIT_INPUT', 'Cannot retain an absent loose branch ref or index for protected publication.');
   }
-  const nt = new NtfsHandles();
+  const { pin, verify, close } = process.platform === 'win32' ? ntfsGitPins() : posixGitPins(baseline);
   try {
-    const drives = new Map<string, NtfsObject>(), parents = new Map<string, NtfsObject>(), files: NtfsObject[] = [];
-    function directory(path: string): NtfsObject {
-      const known = parents.get(path);
-      if (known) return known;
-      const { root, base } = parse(path);
-      if (!/^[a-z]:\\$/i.test(root)) throw new ContributionError('UNSUPPORTED_GIT_INPUT', 'Git metadata requires a verified local NTFS path.');
-      if (path === root) {
-        const drive = nt.drive(root);
-        drives.set(root, drive);
-        parents.set(root, drive);
-        return drive;
-      }
-      const result = nt.child(directory(dirname(path)), base, path, true, 'content-directory', false);
-      parents.set(path, result);
-      return result;
-    }
-    function pin(path: string) {
-      const { base, dir } = parse(path);
-      const result = nt.child(directory(dir), base, path, false, 'read');
-      files.push(result);
-      return result;
-    }
     const head = pin(join(gitDir, 'HEAD'));
     const branch = pin(targetPath);
     const index = pin(indexPath);
@@ -189,9 +253,7 @@ export function retainPublicationGitInput(baseline: Baseline): ProtectedGitInput
     }
     return {
       assertHeld(input) {
-        for (const drive of drives.values()) nt.checkDrive(drive);
-        for (const parent of parents.values()) nt.check(parent, false);
-        for (const file of files) nt.check(file, false);
+        verify();
         const liveHead = checkedIndex(head.path);
         const liveBranch = checkedIndex(branch.path);
         const rawHead = `ref: ${baseline.targetRef}`;
@@ -201,10 +263,10 @@ export function retainPublicationGitInput(baseline: Baseline): ProtectedGitInput
           throw new ContributionError('STALE_GIT_INPUT', 'The retained Git HEAD, direct branch or index does not match the verified input.');
         }
       },
-      close() { nt.close(); },
+      close,
     };
   } catch (error) {
-    try { nt.close(); }
+    try { close(); }
     catch (closeError) { throw new AggregateError([error, closeError], 'Git input admission and handle release failed.'); }
     throw error;
   }

@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { chmodSync, copyFileSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { backend, build, componentManifest, dist, filename, native, packagedProvider, protocol, qualified, target } from '../../bin/workspace-component.mjs';
+import { backend, build, componentManifest, dist, filename, native, packagedProvider, protocol, target } from '../../bin/workspace-component.mjs';
 
 function probe(exe) {
   const result = execFileSync(exe, ['--probe'], { cwd: native, encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'inherit'] });
@@ -10,10 +10,10 @@ function probe(exe) {
 }
 
 if (process.argv[2] === '--verify') {
-  // A host-only probe must not allow a release missing another enabled platform.
+  // Validate every staged target; only execute the build for the host ABI.
   const staged = readdirSync(join(native, 'dist'), { withFileTypes: true })
     .filter(entry => entry.isDirectory()).map(entry => entry.name);
-  for (const name of new Set([...qualified, ...staged, target])) {
+  for (const name of new Set([target, ...staged])) {
     const exe = packagedProvider(name);
     if (name === target) probe(exe);
   }
@@ -27,5 +27,5 @@ if (process.argv[2] === '--verify') {
   copyFileSync(build, packaged);
   if (!windows) chmodSync(packaged, 0o755);
   writeFileSync(join(dist, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
-  console.log(`${target} ${backend} protocol ${protocol}: ${manifest.enabled ? 'shared' : 'preview only'}`);
+  console.log(`${target} ${backend} protocol ${protocol}: shared`);
 }

@@ -3,7 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { call, original, read, rpc, write, x, y, type Driver, type Fixture } from './p0-driver.ts';
 import {
   assertFiles, board, branches, dispatch, finished, group, handoff, marked, native, object, project, prompt, publication,
-  rows, run, scripted, snapshot, string, ticket, unchangedGit, wait, winfsp,
+  rows, run, scripted, snapshot, string, ticket, unchangedGit, wait, workspaceProvider,
 } from './p1-live-driver.ts';
 import { assertCommitted, worktreeTokens } from './p2-live-git.ts';
 
@@ -44,7 +44,7 @@ export async function finishNet(f: Fixture, variant: 'clean' | 'no-change' | 'ov
       yield* run(group('delivery', { covers: ['Net'] }));
       yield* run(ticket('A', 'delivery', [x, y], { covers: ['Net'], criteria: ['net'], submissionCheck: 'net' }));
       yield* native(dispatch(d, 'dispatch-net-team', 'A'));
-      winfsp(yield* snapshot(f, project('status', {}, 'net-winfsp')));
+      workspaceProvider(yield* snapshot(f, project('status', {}, 'net-provider')));
       await finished(d, 'A');
       yield* native(wait('producer-settled-before-net-delivery'));
       let submitted = false;

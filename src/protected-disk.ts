@@ -4,7 +4,8 @@ import { directoryMode, fileMode, findBaselineExclusion, objectWriter, possibleS
 import { checkPath, fold, isControl } from './baseline-git.ts';
 import type { FileDelta } from './contribution-replay.ts';
 import { NtfsHandles, type NtfsInheritedDirectory, type NtfsObject } from './protected-ntfs.ts';
-import { posixProtection } from './posix-worktree.ts';
+import type { posixProtection } from './posix-worktree.ts';
+import { inspectPosix, observePosix, protectPosix } from './protected-posix.ts';
 import { DiskProtectionError, ntfsProtection } from './worktree-capabilities.ts';
 
 export { DiskProtectionError };
@@ -24,7 +25,7 @@ export type DiskItem = Readonly<{
   afterFingerprint: string | null;
   temporary: string | null;
   movePeer: string | null;
-  mechanism: typeof ntfsProtection[keyof typeof ntfsProtection];
+  mechanism: typeof ntfsProtection[keyof typeof ntfsProtection] | typeof posixProtection[keyof typeof posixProtection]['mechanism'];
   volumeSerial: string;
 }>;
 export type DiskReceipt = DiskItem & Readonly<{ afterIdentity: string | null; parentIdentity: string }>;
@@ -42,7 +43,7 @@ export type DiskInspection = {
 };
 
 type Entry = NonNullable<FileDelta['before']>;
-type Plan = {
+export type Plan = {
   delta: FileDelta; path: string; parentPath: string; leaf: string; operation: DiskItem['operation']; directory: boolean;
   movePeer?: string; temporary?: string;
 };
@@ -77,14 +78,16 @@ function inputPlans(baseline: Baseline, files: readonly FileDelta[]) {
   for (const delta of files) {
     const { path, before, after } = delta;
     checkPath(path);
-    if (path.split('/').some(component => component.length > 255)) throw new Error(`NTFS path component exceeds 255 UTF-16 units: ${path}`);
+    if (path.split('/').some(component => (process.platform === 'linux' ? Buffer.byteLength(component) : component.length) > 255))
+      throw new Error(`Worktree path component exceeds the volume limit: ${path}`);
     if (isControl(path) || privatePath(path) || findBaselineExclusion(baseline.workingTree.exclusions, path)) {
       throw new Error(`Excluded original worktree path: ${path}`);
     }
     if (paths.has(fold(path)) || (!before && !after)) throw new Error(`Duplicate or empty original worktree operation: ${path}`);
     if (before) validate(before, path);
     if (after) validate(after, path);
-    if (before && after && (before.mode !== after.mode || before.mode === directoryMode)) {
+    if (before && after && (before.mode === directoryMode || after.mode === directoryMode ||
+        (process.platform === 'win32' && before.mode !== after.mode))) {
       throw new Error(`Unsupported original object type, directory identity or mode replacement: ${path}`);
     }
     const directory = (before ?? after)!.mode === directoryMode;
@@ -122,7 +125,7 @@ function planFiles(baseline: Baseline, files: readonly FileDelta[]) {
       if (plan.directory) throw new Error(`Unsupported original directory deletion: ${plan.path}`);
       plan.temporary = `.omp/conductor/retired-${crypto.randomUUID()}`;
       if (plan.movePeer) paths.get(fold(plan.movePeer))!.temporary = plan.temporary;
-    } else if (plan.operation === 'create' && plan.delta.after!.mode === 0o100755 && !plan.movePeer) {
+    } else if (process.platform === 'win32' && plan.operation === 'create' && plan.delta.after!.mode === 0o100755 && !plan.movePeer) {
       throw new Error(`Cannot install executable mode in the original Windows worktree: ${plan.path}`);
     }
     for (let dir = plan.parentPath; dir; dir = parentOf(dir)) {
@@ -243,42 +246,14 @@ function withWorktree<T>(baseline: Baseline, options: DiskOptions, createdDirect
   }
 }
 
-function rejectUnprotectedPosix(files: readonly FileDelta[], purpose: string) {
-  if (process.platform !== 'linux' && process.platform !== 'darwin') return;
-  const destinations = new Map<string, string>();
-  for (const { path, before, after } of files) {
-    if (after?.fileId !== undefined && after.fileId !== before?.fileId) destinations.set(after.fileId, path);
-  }
-  const moves = new Map<string, string>();
-  const movedTo = new Set<string>();
-  for (const { path, before, after } of files) {
-    if (before?.fileId === undefined || before.fileId === after?.fileId) continue;
-    const destination = destinations.get(before.fileId);
-    if (destination !== undefined && destination !== path) {
-      moves.set(path, destination);
-      movedTo.add(destination);
-    }
-  }
-  const blockers = files.flatMap(({ path, before, after }) => {
-    const operation = before ? after ? 'replace' : 'delete' : 'create';
-    const to = moves.get(path);
-    const reasons = [];
-    if (to !== undefined) reasons.push(`move ${path} -> ${to}: ${posixProtection.move.gap}`);
-    if (operation === 'replace' || (operation === 'delete' ? to === undefined : !movedTo.has(path))) {
-      reasons.push(`${operation} ${path}: ${posixProtection[operation].gap}`);
-    }
-    return reasons;
-  });
-  throw new DiskProtectionError('UNSUPPORTED', `Original worktree ${purpose} is not protected on ${process.platform}. ` +
-    (blockers.length ? blockers.join(' ') : 'No verified real-worktree lease for name bindings, contents, and settlement.'));
-}
+const posix = process.platform === 'linux' || process.platform === 'darwin';
 
 /** Inspect only selected original paths without authorizing or performing any project file writes. */
 export async function inspectDisk(baseline: Baseline, files: readonly FileDelta[], options: DiskOptions = {}): Promise<DiskInspection> {
-  rejectUnprotectedPosix(files, 'inspection');
   let plans: Map<string, Plan>;
   try { plans = inputPlans(baseline, files); }
   catch (error) { throw new DiskProtectionError('UNSUPPORTED', errorMessage(error), { cause: error }); }
+  if (posix) return inspectPosix(baseline, plans, options);
   const createdDirectories = new Set([...plans.values()].filter(row => row.operation === 'create' && row.directory).map(row => row.path));
   return withWorktree(baseline, options, createdDirectories, new Set(), ({
     nt, directories, expectedIdentity, bindDirectory, bindControl, checkEntry, getContent, verifyBindings,
@@ -371,8 +346,8 @@ export type PublicationDiskInspection = {
 /** Collect the entire journaled write set under the real-worktree mutex, without trusting current bytes as attribution. */
 export function inspectPublicationDisk(baseline: Baseline, files: readonly FileDelta[], items: readonly DiskItem[],
   options: DiskOptions = {}): PublicationDiskInspection {
-  rejectUnprotectedPosix(files, 'recovery');
   const plans = inputPlans(baseline, files);
+  if (posix) return observePosix(baseline, plans, items, options);
   if (plans.size !== items.length) throw new DiskProtectionError('STALE', 'Publication write set does not match its journal');
   const creates = new Set([...plans.values()].filter(plan => plan.directory && plan.operation === 'create').map(plan => plan.path));
   return withWorktree(baseline, options, creates, new Set(), ({
@@ -473,9 +448,8 @@ export function inspectPublicationDisk(baseline: Baseline, files: readonly FileD
   });
 }
 
-/** Hold verified NTFS names, content, and real-worktree serialization through the caller's control transaction. */
+/** Hold real-worktree serialization through the caller's control transaction. POSIX writers cooperate via flock. */
 export async function protectDisk(baseline: Baseline, files: readonly FileDelta[], options: DiskOptions = {}): Promise<DiskWindow> {
-  rejectUnprotectedPosix(files, 'publication');
   let plans: Plan[];
   try { plans = planFiles(baseline, files); }
   catch (error) { throw new DiskProtectionError('UNSUPPORTED', errorMessage(error), { cause: error }); }
@@ -495,6 +469,7 @@ export async function protectDisk(baseline: Baseline, files: readonly FileDelta[
       if (index < issued) (identities as Record<string, string | null>)[row.path] = continuation.receipts[index]!.afterIdentity;
     }
   }
+  if (posix) return protectPosix(baseline, plans, { ...options, identities });
   const moveParents = new Set(plans.slice(issued).filter(row => row.operation === 'create' && row.movePeer).map(row => row.parentPath));
   const createdDirectories = new Set(plans.slice(issued).filter(row => row.operation === 'create' && row.directory).map(row => row.path));
   for (const parent of moveParents) {

@@ -9,15 +9,17 @@
 | 安装平台 | 新目标 | 条件与限制 |
 | --- | --- | --- |
 | Windows x64 | 共享工作区，两种模式均启用 | 需 WinFsp 2.x Core 和可验证的本地 NTFS 项目。组件缺失、协议或架构错误、无法保护文件或父目录时停止，不自动安装或改走旧流程。 |
-| Linux x64 / arm64 | 传统工作区 | FUSE3 仅供验证共享视图。目录描述符、排他创建和禁止覆盖的改名不能持续保护真实目录，不开放共享协议自动落盘。 |
-| macOS x64 / arm64 | 传统工作区 | macFUSE 适配面向 APFS，尚无真机验收和真实目录持续保护证明。需用户自行安装、批准驱动，程序不代为授权。 |
+| Linux x64 / arm64 | 共享工作区，两种模式均自动落盘 | 需 FUSE3、glibc、procfs、`/dev/fuse` 和支持 `flock`、`renameat2` 的本地工作树。 |
+| macOS x64 / arm64 | 共享工作区，两种模式均自动落盘 | 需 APFS 和已安装并获授权的 macFUSE。尚未经 macOS 真机验证。 |
 | 其他系统或架构 | 传统工作区 | 不加载其他架构的原生组件。 |
 
-**共享协议：** 同组共用分支，跨组草稿隔离。保存不是交件；通过检查的 `handoff(ready)` 和 `handoff(submit)` 会更新真实工作树，暂不提交 Git。`project finish` 核实团队净变化及用户暂存和未暂存改动，提交到原本地分支，无净变化不造空提交，不推送。无法保护的操作（包括移动或删除真实目录）在写前拒绝。挂载不是安全沙箱。
+**共享协议：** 同组共用分支，跨组草稿隔离。保存不是交件；通过检查的 `handoff(ready)` 和 `handoff(submit)` 会更新真实工作树，暂不提交 Git。`project finish` 核实团队净变化及用户暂存和未暂存改动，提交到原本地分支，无净变化不造空提交，不推送。不支持移动或删除真实目录。挂载不是安全沙箱。
+
+**Linux 与 macOS：** 自动落盘按 Git 工作树串行。协作锁只约束 Conductor；交件和结项期间请勿让其他程序同时改动项目或 Git 元数据。系统核对路径、身份、权限和内容后逐项写入，同步并核实回执。普通文件替换使用新 inode，保留常规权限位，不承诺保留扩展属性或 ACL。整批不是一个原子操作；中途失败请用 `/reconcile` 核对已落盘项目，不要直接重试覆盖。
 
 `/team` 查看进度，`/reconcile` 核对中断的操作，`/export-team [--goal=ID] <空目录绝对路径>` 导出已验证的树。旧协议在途目标先用原版本收口，归档保留原格式只读查阅和导出。未知格式不自动迁移或清理。
 
-**源码与打包：** 源码入口默认保留传统流程。`bun run build:workspace` 构建本机组件并探测驱动。将各目标的 `native/workspace/dist/<平台>-<架构>` 目录汇集后运行 `npm pack`，缺少已启用平台的组件或清单不匹配时拒绝打包。包含 POSIX 组件时在保留执行位的文件系统上打包。Windows 构建需 Visual Studio x64 C++ 工具和 WinFsp Developer；Linux 需 C++17、pkg-config、libfuse3-dev、libssl-dev、fusermount3 和可访问的 `/dev/fuse`；macOS 需 Xcode 命令行工具和 macFUSE 开发头。只在开发环境用 `OMP_CONDUCTOR_P0=1` 验证共享预览，不等同于正式交付。
+**源码与打包：** 源码入口默认保留传统流程；`OMP_CONDUCTOR_P2=1` 运行完整共享协议，`OMP_CONDUCTOR_P0=1` 单独启用预览。`bun run build:workspace` 构建本机组件并探测驱动。将各目标的 `native/workspace/dist/<平台>-<架构>` 目录汇集后运行 `npm pack`，校验本机及所有随包组件。缺少当前平台组件的包不能在该平台启动共享工作区。包含 POSIX 组件时在保留执行位的文件系统上打包。Windows 构建需 Visual Studio x64 C++ 工具和 WinFsp Developer；Linux 需 C++17、pkg-config、libfuse3-dev、libssl-dev、fusermount3 和可访问的 `/dev/fuse`；macOS 需 Xcode 命令行工具和 macFUSE 开发头。
 
 ## C+ 传统工作空间
 

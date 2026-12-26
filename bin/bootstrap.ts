@@ -30,8 +30,9 @@ plugin({
             await assertWorkspaceAvailable();
             if (process.env.OMP_CONDUCTOR_P1 === '1') {
               const { issue, volume } = worktreeCapabilities(root);
-              if (issue || volume?.fileSystem !== 'NTFS')
-                throw new Error(`Protected workspace publication requires a verifiable NTFS root. ${issue?.reason ?? volume?.fileSystem ?? ''}`);
+              const required = process.platform === 'win32' ? 'NTFS' : process.platform === 'darwin' ? 'apfs' : undefined;
+              if (issue || !volume || (required && volume.fileSystem !== required))
+                throw new Error(`Workspace publication requires a verifiable ${required ?? 'POSIX'} root. ${issue?.reason ?? volume?.fileSystem ?? ''}`);
             }
             setInitializationApproval(process.env.OMP_CONDUCTOR_P0_INIT_APPROVAL);
             delete process.env.OMP_CONDUCTOR_P0_INIT_APPROVAL;

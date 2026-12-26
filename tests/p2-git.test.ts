@@ -125,6 +125,19 @@ if test "$1" = prepared && git symbolic-ref HEAD refs/heads/untouched 2>.git/ref
   expect(existsSync(join(gitDir, journal.scratch.name))).toBe(false);
 }), 25_000);
 
+test.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('delivery preserves private permissions on the replaced POSIX index', () => fixture(baseline => {
+  const { indexPath } = baseline.repository;
+  const previous = process.umask(0o022);
+  try {
+    chmodSync(indexPath, 0o600);
+    const { binding, entries } = trackedUpdate(baseline);
+    const journal = executeGitDelivery(baseline, binding, message, entries, observer(baseline, ['source.txt']).callbacks);
+    expect(journal.installIndex).toBe(true);
+    expect(stat(indexPath)!.mode & 0o777n).toBe(0o600n);
+    expect(git(baseline.root, ['show', ':source.txt']).out.toString()).toBe(team);
+  } finally { process.umask(previous); }
+}), 25_000);
+
 // T-A101/T-A126: user additions and deletions, persisted index flags and independent unstaged edits survive.
 test('isolated delivery preserves both user layers, untracked/intent-to-add data and index flags', () => fixture(baseline => {
   const { root } = baseline;

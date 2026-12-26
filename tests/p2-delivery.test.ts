@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { git, identity, stat } from '../src/baseline-git.ts';
@@ -12,12 +12,15 @@ import { reconcileWorkspace } from '../src/shared-recovery.ts';
 import { sharedDelivery } from '../src/shared-panel-data.ts';
 import { openWorkspaceStore, type WorkspaceStore } from '../src/workspace-store.ts';
 import { checked, checks, combined, initial, staged, user } from './p2-interrupt.ts';
+import { posixP2, waitForStoppedProvider } from './p2-recovery-fixture.ts';
 
-const live = test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_P2 !== '1');
+const enabled = process.env.OMP_CONDUCTOR_P2 === '1';
+const live = test.skipIf(!enabled || (process.platform !== 'win32' && !posixP2));
+const windowsLive = test.skipIf(process.platform !== 'win32' || !enabled);
 
 async function interrupted(mode: 'local' | 'isolated', stage: string,
   inspect: (store: WorkspaceStore, root: string, scratch: string) => Promise<void>) {
-  const scratch = mkdtempSync(join(tmpdir(), 'conductor-p2-stop-'));
+  const scratch = realpathSync(mkdtempSync(join(tmpdir(), 'conductor-p2-stop-')));
   const root = join(scratch, 'project');
   const previous = process.env.OMP_CONDUCTOR_P0_CHECKS;
   const home = process.env.HOME;
@@ -62,17 +65,20 @@ async function interrupted(mode: 'local' | 'isolated', stage: string,
     writeFileSync(path, initial);
     if (!stage.startsWith('init')) {
       git(root, ['add', '--', 'source.txt']).check();
-      git(root, ['commit', '-qm', 'Initial']).check();
-      writeFileSync(path, staged);
-      git(root, ['add', '--', 'source.txt']).check();
-      writeFileSync(path, user);
-      writeFileSync(join(root, 'local.txt'), 'Untracked user text');
+      git(root, ['-c', 'commit.gpgsign=false', 'commit', '-qm', 'Initial']).check();
+      if (stage !== 'clean') {
+        writeFileSync(path, staged);
+        git(root, ['add', '--', 'source.txt']).check();
+        writeFileSync(path, user);
+        writeFileSync(join(root, 'local.txt'), 'Untracked user text');
+      }
     }
     process.env.OMP_CONDUCTOR_P0_CHECKS = checks;
     const result = spawnSync(process.execPath, args,
       { encoding: 'utf8', windowsHide: true, timeout: 60_000 });
     if (result.status !== 73) throw new Error(`Fixture failed at ${stage}: ${result.error ?? result.stderr} ${result.stdout}`);
     store = openWorkspaceStore(root, mode);
+    await waitForStoppedProvider(store);
     await inspect(store, root, scratch);
   } finally {
     if (home === undefined) delete process.env.HOME;
@@ -100,8 +106,11 @@ for (const mode of ['local', 'isolated'] as const) {
     });
   }, 60_000);
 
-  for (const stage of ['prepared', 'advanced', 'installed', 'verified', 'closed', 'overlap']) {
-    live(`${mode}: exit at ${stage} recovers one verified commit, no worktree replay and export from the Git tree`, async () => {
+  for (const stage of ['prepared', 'advanced', 'installed', 'verified', 'closed', 'overlap', 'clean']) {
+    const clean = stage === 'clean';
+    const scenario = clean ? 'clean delivery closes on one verified local commit'
+      : `exit at ${stage} recovers one verified commit, no worktree replay and export from the Git tree`;
+    live(`${mode}: ${scenario}`, async () => {
       await interrupted(mode, stage, async (store, root, scratch) => {
         const before = store.view();
         const source = join(root, 'source.txt');
@@ -109,10 +118,11 @@ for (const mode of ['local', 'isolated'] as const) {
         const delivery = before.delivery!;
         const commit = delivery.state === 'pending' ? delivery.journal!.commit : delivery.commit;
         const baseline = store.baseline();
-        expect(before.closed).toBe(stage === 'closed' || stage === 'overlap');
+        expect(before.closed).toBe(clean || stage === 'closed' || stage === 'overlap');
         if (stage === 'advanced') expect(() => collectWorkspaceObjects(store)).toThrow('settled');
         expect(git(root, ['rev-parse', 'HEAD']).text()).toBe(stage === 'prepared' ? baseline.head : commit!);
         if (stage === 'advanced') expect(git(root, ['show', ':source.txt']).check().toString()).toBe(staged);
+        if (clean) expect(git(root, ['status', '--porcelain', '--untracked-files=no']).text()).toBe('');
         const outcome = await reconcileWorkspace(store);
         if (!store.view().closed) throw new Error(`Recovery did not close: ${JSON.stringify(outcome)}`);
         await reconcileWorkspace(store);
@@ -122,9 +132,9 @@ for (const mode of ['local', 'isolated'] as const) {
         expect(sharedDelivery(after).state).toContain('Local Git commit verified');
         expect(git(root, ['rev-list', '--parents', '-1', 'HEAD']).text()).toBe(`${commit} ${baseline.head}`);
         expect(git(root, ['show', 'HEAD:source.txt']).check().toString()).toBe(checked);
-        expect(git(root, ['show', ':source.txt']).check().toString()).toBe(staged.replace('south=0', 'south=2'));
-        expect(readFileSync(source, 'utf8')).toBe(combined);
-        expect(readFileSync(join(root, 'local.txt'), 'utf8')).toBe('Untracked user text');
+        expect(git(root, ['show', ':source.txt']).check().toString()).toBe(clean ? checked : staged.replace('south=0', 'south=2'));
+        expect(readFileSync(source, 'utf8')).toBe(clean ? checked : combined);
+        if (!clean) expect(readFileSync(join(root, 'local.txt'), 'utf8')).toBe('Untracked user text');
         expect(identity(stat(source)!)).toBe(identity(stamp));
         expect(stat(source)!.mtimeNs).toBe(stamp.mtimeNs);
         assertWorktreePublicationClear(baseline);
@@ -156,7 +166,7 @@ for (const mode of ['local', 'isolated'] as const) {
   }
 
   for (const drift of ['index', 'descendant', 'work', 'published-file']) {
-    live(`${mode}: ${drift} after reference advance is not overwritten or reported as delivered`, async () => {
+    windowsLive(`${mode}: ${drift} after reference advance is not overwritten or reported as delivered`, async () => {
       await interrupted(mode, 'advanced', async (store, root) => {
         const real = store.baseline().repository;
         const commit = git(root, ['rev-parse', 'HEAD']).text();
@@ -182,7 +192,7 @@ for (const mode of ['local', 'isolated'] as const) {
     }, 45_000);
   }
 
-  live(`${mode}: a replaced repository cannot inherit an initial approval`, async () => {
+  windowsLive(`${mode}: a replaced repository cannot inherit an initial approval`, async () => {
     await interrupted(mode, 'init-replaced', async (store, root) => {
       const repo = join(root, '.git');
       renameSync(repo, join(root, '..', 'original.git'));

@@ -1,9 +1,10 @@
 import { Database } from 'bun:sqlite';
-import { readdirSync } from 'node:fs';
+import { readdirSync, unlinkSync } from 'node:fs';
 import { join, parse } from 'node:path';
 import { digest, directoryIdentity, identity, optionalFile, stat } from './baseline-git.ts';
 import { readStable } from './baseline-files.ts';
-import { NtfsHandles } from './protected-ntfs.ts';
+import { PosixWorktree } from './posix-worktree.ts';
+import { NtfsHandles, type NtfsObject } from './protected-ntfs.ts';
 import { assertWorktreePublicationClear } from './publication-input.ts';
 import { controlLocation, latestControlGoal, readControlBoard } from './store.ts';
 import type { WorkspaceStore } from './workspace-store.ts';
@@ -15,8 +16,14 @@ export function collectWorkspaceObjects(store: WorkspaceStore, approval?: string
   const objectDir = join(directory, 'objects');
   const checkpoints = join(directory, 'checkpoints');
   const current = store.view().workspace!;
-  const db = new Database(file, { readwrite: true, strict: true });
+  const worktree = process.platform === 'win32' ? undefined : new PosixWorktree(baseline.repository.worktree);
   try {
+    // Keep the same lock order as publication: real worktree, then the archive transaction.
+    worktree?.serialize();
+    if (worktree && directoryIdentity(worktree.root) !== baseline.repository.worktreeIdentity) {
+      throw new Error('Git worktree identity changed.');
+    }
+    using db = new Database(file, { readwrite: true, strict: true });
     // No provider can start while this transaction owns the latest, already drained archive.
     return db.transaction(() => {
       const row = latestControlGoal(db).get();
@@ -31,15 +38,21 @@ export function collectWorkspaceObjects(store: WorkspaceStore, approval?: string
         throw new Error('Collection requires all writers, pending intents and mounts to have been settled.');
       }
       assertWorktreePublicationClear(baseline);
-      const nt = new NtfsHandles();
+      const nt = worktree ? undefined : new NtfsHandles();
+      let control: NtfsObject | undefined, objects: NtfsObject | undefined;
+      let posixObjects: PosixWorktree | undefined, posixCheckpoints: PosixWorktree | undefined;
+      const verifyPosix = () => { worktree?.verify(); posixObjects?.verify(); posixCheckpoints?.verify(); };
       try {
-        const drive = parse(root).root;
-        let parent = nt.drive(drive);
-        for (const part of root.slice(drive.length).split('\\').filter(Boolean)) parent = nt.child(parent, part, part, true, 'read', false);
-        if (parent.identity !== ws.rootIdentity) throw new Error('Workspace root identity changed.');
-        const omp = nt.child(parent, '.omp', '.omp', true, 'content-directory');
-        const control = nt.child(omp, 'conductor', directory, true, 'content-directory');
-        const objects = nt.child(control, 'objects', objectDir, true, 'content-directory');
+        if (nt) {
+          const drive = parse(root).root;
+          let parent = nt.drive(drive);
+          for (const part of root.slice(drive.length).split('\\').filter(Boolean)) parent = nt.child(parent, part, part, true, 'read', false);
+          if (parent.identity !== ws.rootIdentity) throw new Error('Workspace root identity changed.');
+          const omp = nt.child(parent, '.omp', '.omp', true, 'content-directory');
+          control = nt.child(omp, 'conductor', directory, true, 'content-directory');
+          objects = nt.child(control, 'objects', objectDir, true, 'content-directory');
+        } else posixObjects = new PosixWorktree(objectDir);
+        const objectIdentity = objects?.identity ?? directoryIdentity(objectDir);
         const marked = new Set<string>();
         const mark = (value: string) => {
           for (const match of value.matchAll(/[a-f0-9]{64}/g)) marked.add(match[0]);
@@ -53,7 +66,8 @@ export function collectWorkspaceObjects(store: WorkspaceStore, approval?: string
         }
         mark(optionalFile(join(directory, 'initialization.json'))?.toString() ?? '');
         if (stat(checkpoints)) {
-          nt.child(control, 'checkpoints', checkpoints, true, 'content-directory');
+          if (nt && control) nt.child(control, 'checkpoints', checkpoints, true, 'content-directory');
+          else posixCheckpoints = new PosixWorktree(checkpoints);
           for (const name of readdirSync(checkpoints)) {
             if (!name.endsWith('.checkpoint')) continue;
             const path = join(checkpoints, name);
@@ -70,23 +84,50 @@ export function collectWorkspaceObjects(store: WorkspaceStore, approval?: string
           if (marked.has(name) || !/^[a-f0-9]{64}$/.test(name)) continue;
           const path = join(objectDir, name);
           const info = stat(path);
-          if (!info?.isFile() || info.nlink !== 1n || info.size > 64n * 1024n * 1024n || digest(readStable(path, info)) !== name) continue;
+          if (!info?.isFile() || !info.ino || info.nlink !== 1n || info.size > 64n * 1024n * 1024n || digest(readStable(path, info)) !== name) continue;
           candidates.push({ name, identity: identity(info), size: Number(info.size) });
           if (candidates.length === 128) break;
         }
-        const token = digest(JSON.stringify([ws.goalId, ws.runEpoch, ws.goalRev, objects.identity, candidates]));
+        verifyPosix();
+        const token = digest(JSON.stringify([ws.goalId, ws.runEpoch, ws.goalRev, objectIdentity, candidates]));
         if (!approval) return { candidates: candidates.length, bytes: candidates.reduce((n, item) => n + item.size, 0), approval: token };
         if (approval !== token) throw new Error('The archive or unreferenced objects changed; request a fresh collection.');
-        const retired = candidates.map(item => {
-          const handle = nt.child(objects, item.name, item.name, false, 'retire');
-          if (handle.identity !== item.identity || nt.check(handle, false, true) !== BigInt(item.size) || nt.hash(handle, item.size) !== item.name) {
-            throw new Error('An unreferenced object changed before collection.');
+        if (nt && objects) {
+          const objectDirectory = objects;
+          const retired = candidates.map(item => {
+            const handle = nt.child(objectDirectory, item.name, item.name, false, 'retire');
+            if (handle.identity !== item.identity || nt.check(handle, false, true) !== BigInt(item.size) || nt.hash(handle, item.size) !== item.name) {
+              throw new Error('An unreferenced object changed before collection.');
+            }
+            return handle;
+          });
+          for (const handle of retired) nt.retireObject(handle);
+        } else {
+          const checked = candidates.map(item => {
+            const path = join(objectDir, item.name), info = stat(path);
+            if (!info?.isFile() || info.nlink !== 1n || identity(info) !== item.identity || info.size !== BigInt(item.size) ||
+                digest(readStable(path, info)) !== item.name) throw new Error('An unreferenced object changed before collection.');
+            return { path, info, identity: item.identity };
+          });
+          // POSIX rechecks the observed names under the cooperative worktree lock.
+          verifyPosix();
+          for (const item of checked) {
+            const current = stat(item.path);
+            if (!current?.isFile() || current.nlink !== 1n || identity(current) !== item.identity || current.size !== item.info.size ||
+                current.ctimeNs !== item.info.ctimeNs || current.mtimeNs !== item.info.mtimeNs) {
+              throw new Error('An unreferenced object changed before collection.');
+            }
+            unlinkSync(item.path);
           }
-          return handle;
-        });
-        for (const handle of retired) nt.retireObject(handle);
-        return { collected: retired.length };
-      } finally { nt.close(); }
+        }
+        return { collected: candidates.length };
+      } finally {
+        try { posixCheckpoints?.close(); }
+        finally {
+          try { posixObjects?.close(); }
+          finally { nt?.close(); }
+        }
+      }
     }).immediate();
-  } finally { db.close(); }
+  } finally { worktree?.close(); }
 }

@@ -1,6 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
 import { lstatSync } from 'node:fs';
+import { isAbsolute, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { directoryIdentity, identity, inspectRepository } from './baseline-git.ts';
 import type { GitRepository } from './baseline-git.ts';
@@ -147,7 +148,9 @@ function checkProvider(workspace: WorkspaceState): void {
     if (workspace.p2 && (typeof provider.instance !== 'string' || !provider.instance ||
         (provider.pid === undefined ? provider.identity !== undefined
           : !Number.isSafeInteger(provider.pid) || provider.pid < 1 || !validProcessIdentity(provider.identity)) ||
-        (provider.state === 'mounted' && (typeof provider.mountRoot !== 'string' || !/^[A-Z]:\\$/i.test(provider.mountRoot) ||
+        (provider.state === 'mounted' && (typeof provider.mountRoot !== 'string' ||
+          (process.platform === 'win32' ? !/^[A-Z]:\\$/i.test(provider.mountRoot) :
+            !isAbsolute(provider.mountRoot) || provider.mountRoot === '/' || resolve(provider.mountRoot) !== provider.mountRoot) ||
           typeof provider.rootIdentity !== 'string' || !provider.rootIdentity.startsWith(`${provider.instance}:`))))) {
       throw new Error('Invalid P2 provider identity.');
     }

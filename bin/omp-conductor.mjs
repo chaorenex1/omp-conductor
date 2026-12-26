@@ -9,7 +9,8 @@ import { fileURLToPath } from 'node:url';
 const asset = path => fileURLToPath(new URL(`../${path}`, import.meta.url));
 const args = process.argv.slice(2);
 const options = args.slice(0, args.includes('--') ? args.indexOf('--') : args.length);
-if (!source && enabled) process.env.OMP_CONDUCTOR_P2 = '1';
+if (!source && enabled && process.env.OMP_CONDUCTOR_P0 !== '1' && process.env.OMP_CONDUCTOR_P1 !== '1')
+  process.env.OMP_CONDUCTOR_P2 = '1';
 const p2 = process.env.OMP_CONDUCTOR_P2 === '1';
 if (p2) process.env.OMP_CONDUCTOR_P1 = '1';
 const p1 = process.env.OMP_CONDUCTOR_P1 === '1';
@@ -32,10 +33,12 @@ if (options.some(arg => /^--(?:native|(?:no-)?layerfs)(?:=|$)/.test(arg))) {
   process.exit(2);
 }
 if (p1 && !enabled) {
-  console.error(`Shared-workspace publication is not qualified on ${target}. No protected worktree writes or Git delivery are enabled.`);
+  console.error(`Shared-workspace publication is unavailable on ${target}.`);
   process.exit(2);
 }
 if (!help && !shared && !source) console.error(`Conductor · ${target} · 传统工作区协议，未启用共享工作区。`);
+if (p1 && backend !== 'winfsp')
+  console.error(`Conductor · ${target} · 自动落盘使用协作锁，不能阻止其他程序写入。交件期间请勿同时修改工作树。`);
 const flags = [
   '--trusted-extension', asset(shared ? 'src/shared-host.ts' : 'src/index.ts'),
   '--append-system-prompt', asset(p1 ? 'prompts/shared-main-p1.md' : shared ? 'prompts/shared-main.md' : 'prompts/main.md'),

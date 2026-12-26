@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import { git } from '../src/baseline-git.ts';
 import { prepareBaseline } from '../src/baseline.ts';
 import { contributionObjects, overlayTree, type FileDelta } from '../src/contribution-replay.ts';
-import { assertWorktreePublicationClear, checkPublicationInput, guardWorktreePublication } from '../src/publication-input.ts';
+import { assertWorktreePublicationClear, checkPublicationInput, guardWorktreePublication, readPublicationGitInput,
+  retainPublicationGitInput } from '../src/publication-input.ts';
 
 test('two user layers that cancel on disk block overlapping edits, not a disjoint change in the same file', () => {
   const root = mkdtempSync(join(tmpdir(), 'conductor-p1-user-layers-'));
@@ -81,6 +82,61 @@ test.skipIf(process.platform !== 'win32')('matches staged deletion to the retain
     expect(() => checkPublicationInput(baseline, work, [{ path: before.path, before, after }])).toThrow('USER_LAYER_OVERLAP');
     expect(readFileSync(join(root, 'SOURCE.txt'), 'utf8')).toBe('user bytes\n');
     expect(git(root, ['diff', '--cached', '--name-status']).text()).toBe('D\tsource.txt');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+const posix = test.skipIf(process.platform !== 'linux' && process.platform !== 'darwin');
+
+posix('retains linked-worktree Git inputs and rejects a byte-identical index replacement and shared config drift', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'conductor-posix-git-input-'));
+  try {
+    const root = join(dir, 'primary'), linked = join(dir, 'linked');
+    git(dir, ['init', '-b', 'main', '--template=', root]).check();
+    writeFileSync(join(root, 'source.txt'), 'linked worktree input\n');
+    git(root, ['add', '--', 'source.txt']).check();
+    git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-m', 'initial']).check();
+    git(root, ['worktree', 'add', '-b', 'linked', linked]).check();
+    const baseline = prepareBaseline(linked);
+    const { indexPath, commonDir } = baseline.repository;
+    let guard = retainPublicationGitInput(baseline);
+    try {
+      const input = readPublicationGitInput(baseline);
+      guard.assertHeld(input);
+      const replacement = `${indexPath}.replacement`;
+      writeFileSync(replacement, readFileSync(indexPath));
+      renameSync(replacement, indexPath);
+      const replaced = readPublicationGitInput(baseline);
+      expect(replaced.head).toBe(input.head);
+      expect(() => guard.assertHeld(replaced)).toThrow('STALE_GIT_INPUT');
+    } finally { guard.close(); }
+    guard = retainPublicationGitInput(baseline);
+    try {
+      const input = readPublicationGitInput(baseline);
+      const config = join(commonDir, 'config');
+      writeFileSync(config, `${readFileSync(config, 'utf8')}\n# changed while retained\n`);
+      expect(readPublicationGitInput(baseline)).toEqual(input);
+      expect(() => guard.assertHeld(input)).toThrow('STALE_GIT_INPUT');
+    } finally { guard.close(); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+posix('publication refuses a split index and a packed-only target without rewriting Git inputs', () => {
+  const root = mkdtempSync(join(tmpdir(), 'conductor-posix-git-policy-'));
+  try {
+    git(root, ['init', '-b', 'fixture', '--template=']).check();
+    writeFileSync(join(root, 'source.txt'), 'original data\n');
+    git(root, ['add', '--', 'source.txt']).check();
+    git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-m', 'initial']).check();
+    const baseline = prepareBaseline(root);
+    git(root, ['update-index', '--split-index']).check();
+    expect(() => retainPublicationGitInput(baseline)).toThrow('standalone index');
+    expect(git(root, ['rev-parse', '--shared-index-path']).text()).toContain('sharedindex.');
+    git(root, ['update-index', '--no-split-index']).check();
+    git(root, ['pack-refs', '--all', '--prune']).check();
+    const packed = join(baseline.repository.commonDir, 'packed-refs');
+    const before = readFileSync(packed);
+    expect(() => retainPublicationGitInput(baseline)).toThrow('absent loose branch ref');
+    expect(readFileSync(packed)).toEqual(before);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

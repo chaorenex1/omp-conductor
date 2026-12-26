@@ -259,7 +259,7 @@ async function adoptExternalInput(store: WorkspaceStore, workspace: Workspace, b
       for (const [path, { entry, identity }] of actual.entries) {
         const file = paths.get(path)!;
         // The planned preimage binds a V0 virtual file ID from the checked selection.
-        // inspectDisk independently proves the same production NTFS object at its original path.
+        // inspectDisk independently checks the physical object at its original path.
         const before = file.before;
         if (!before || !entry || before.object === entry.object && before.size === entry.size) continue;
         const delta = describeDelta({ path, before, after: entry }, objects);

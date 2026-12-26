@@ -1,8 +1,8 @@
 import { expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { git } from '../src/baseline-git.ts';
+import { directoryIdentity, git, identity } from '../src/baseline-git.ts';
 import { prepareBaseline } from '../src/baseline.ts';
 import { revisionTree } from '../src/branch-state.ts';
 import { fragmentHistory, readLedger, recoverGroup } from '../src/checkpoints.ts';
@@ -18,6 +18,7 @@ import { assertWorktreePublicationClear, publishContribution, type PublicationPa
 import { mountWorkspace, type Workspace } from '../src/workspace.ts';
 import { openWorkspaceStore, type WorkspaceIntent, type WorkspaceStore } from '../src/workspace-store.ts';
 import { fileURLToPath } from 'node:url';
+import { posixP2, waitForReleasedWriters, waitForStoppedProvider } from './p2-recovery-fixture.ts';
 
 const fixture = { 'dead.txt': 'retire this\n', 'independent.txt': 'still independent\n', 'move.txt': 'retain identity\n', 'x.txt': 'x=0\n',
   'y.txt': 'y=0\nunchanged section\nrepair=0\n', 'z.txt': 'z=0\n' };
@@ -27,7 +28,10 @@ const payload: PublicationPayload = { outcome: 'ready', summary: 'Publication re
 const roles = { writer: 'Fixture writer' };
 const { CONDUCTOR_PUBLICATION_CRASH: crashArgs } = process.env;
 const mode = process.env.OMP_CONDUCTOR_TEST_MODE === 'local' ? 'local' : 'isolated';
-const live = test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_P2 !== '1' || !!crashArgs);
+const enabled = process.env.OMP_CONDUCTOR_P2 === '1' && !crashArgs;
+const windows = process.platform === 'win32';
+const live = test.skipIf(!enabled || (!windows && !posixP2));
+const windowsLive = test.skipIf(!enabled || !windows);
 const CRASHED = 71;
 
 function intentFor(store: WorkspaceStore, attempt: SharedAssignment, opKey = 'original') {
@@ -41,6 +45,7 @@ async function save(store: WorkspaceStore, workspace: Workspace, attempt: Shared
   const call = crypto.randomUUID();
   await beginOperation(store, workspace, attempt, call, paths);
   write();
+  await waitForReleasedWriters(workspace, attempt.group);
   const result = await endOperation(store, workspace, attempt, call, true);
   if (result.status !== 'succeeded') throw new Error(`Fixture save did not settle: ${JSON.stringify(result)}`);
 }
@@ -144,24 +149,29 @@ async function crash(root: string, point: string, argument: boolean | string) {
 }
 
 async function withCrash(point: string, simple: boolean,
-  run: (root: string, store: WorkspaceStore, original: WorkspaceIntent) => Promise<void>) {
-  const root = mkdtempSync(join(tmpdir(), 'conductor-p2-publication-'));
+  run: (root: string, store: WorkspaceStore, original: WorkspaceIntent, before: { replaced: string; moved: string } | false) => Promise<void>) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'conductor-p2-publication-')));
   let store: WorkspaceStore | undefined;
   try {
     git(root, ['init', '-b', 'fixture']).check();
     for (const [path, bytes] of Object.entries(fixture)) writeFileSync(join(root, path), bytes);
     git(root, ['add', ...Object.keys(fixture)]).check();
-    git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-m', 'baseline']).check();
+    git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', '-c', 'commit.gpgsign=false', 'commit', '-m', 'baseline']).check();
+    const before = posixP2 && !simple && {
+      replaced: identity(statSync(join(root, 'x.txt'), { bigint: true })),
+      moved: identity(statSync(join(root, 'move.txt'), { bigint: true })),
+    };
     await crash(root, point, simple);
     const original = JSON.parse(readFileSync(join(root, '.omp', 'conductor', 'fixture-intent.json'), 'utf8')) as WorkspaceIntent;
     store = openWorkspaceStore(root, mode);
-    await run(root, store, original);
+    await waitForStoppedProvider(store);
+    await run(root, store, original, before);
   } finally { store?.close(); rmSync(root, { recursive: true, force: true }); }
 }
 
 for (const point of ['prepared', 'issued', 'witness', 'prefix', 'verified', 'committed']) {
   live(`T-A115: recover real add/replace/move/delete after ${point}`, async () => {
-    await withCrash(point, false, async (root, store, original) => {
+    await withCrash(point, false, async (root, store, original, before) => {
       const baseline = store.baseline();
       const index = readFileSync(baseline.repository.indexPath);
       const head = git(root, ['rev-parse', 'HEAD']).text();
@@ -179,6 +189,18 @@ for (const point of ['prepared', 'issued', 'witness', 'prefix', 'verified', 'com
       expect(readFileSync(join(root, 'renamed.txt'), 'utf8')).toBe(fixture['move.txt']);
       expect(existsSync(join(root, 'dead.txt'))).toBe(false);
       expect(existsSync(join(root, 'move.txt'))).toBe(false);
+      if (before) {
+        expect(baseline.rootIdentity).toBe(directoryIdentity(root));
+        const replaced = identity(statSync(join(root, 'x.txt'), { bigint: true }));
+        const moved = identity(statSync(join(root, 'renamed.txt'), { bigint: true }));
+        expect(replaced).not.toBe(before.replaced);
+        expect(moved).toBe(before.moved);
+        const { diskReceipts } = store.view().publications![0]!;
+        expect(diskReceipts).toContainEqual(expect.objectContaining({ path: 'x.txt', operation: 'replace',
+          beforeIdentity: before.replaced, afterIdentity: replaced, parentIdentity: baseline.rootIdentity }));
+        expect(diskReceipts).toContainEqual(expect.objectContaining({ path: 'renamed.txt',
+          afterIdentity: moved, movePeer: 'move.txt', parentIdentity: baseline.rootIdentity }));
+      }
       expect(git(root, ['rev-parse', 'HEAD']).text()).toBe(head);
       expect(readFileSync(baseline.repository.indexPath)).toEqual(index);
       const delivered = collaborationBoard(store, { groupId: 'source', view: 'changes' });
@@ -188,7 +210,7 @@ for (const point of ['prepared', 'issued', 'witness', 'prefix', 'verified', 'com
   }, 25_000);
 }
 
-live('T-A116: desired bytes without an effect witness do not establish authorship or unlock later writes', async () => {
+windowsLive('T-A116: desired bytes without an effect witness do not establish authorship or unlock later writes', async () => {
   await withCrash('effect-gap', true, async (root, store) => {
     const baseline = store.baseline();
     writeFileSync(join(root, 'y.txt'), userY('user'));
@@ -204,6 +226,7 @@ live('T-A116: desired bytes without an effect witness do not establish authorshi
 
 live('T-A116: a same-name replacement is not a trusted before-image, even with equal bytes', async () => {
   await withCrash('witness', true, async (root, store) => {
+    // Change the stopped worktree before starting recovery, with no concurrent writer.
     const path = join(root, 'y.txt');
     const replacement = join(root, 'replacement.txt');
     const priorIdentity = statSync(path, { bigint: true }).ino;
@@ -222,7 +245,7 @@ live('T-A116: a same-name replacement is not a trusted before-image, even with e
   });
 }, 25_000);
 
-live('T-A120: third-value confirmation binds the exact scene and reconstructs the owner and the remaining drafts', async () => {
+windowsLive('T-A120: third-value confirmation binds the exact scene and reconstructs the owner and the remaining drafts', async () => {
   await withCrash('witness', true, async (root, store, original) => {
     const baseline = store.baseline();
     const index = readFileSync(baseline.repository.indexPath);

@@ -1,5 +1,5 @@
 import { strict as assert } from 'node:assert';
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { submitGroup } from '../src/agreements.ts';
 import { git } from '../src/baseline-git.ts';
@@ -11,6 +11,7 @@ import { bindAttempt, createPlanGroup, createPlanTicket, reservePlan, reviseGoal
 import { publishContribution } from '../src/publication.ts';
 import { WorkspaceOwner } from '../src/shared-dispatch.ts';
 import { openWorkspaceStore } from '../src/workspace-store.ts';
+import { waitForReleasedWriters } from './p2-recovery-fixture.ts';
 
 export const initial = 'north=0\nunchanged first boundary\ncenter=0\nunchanged second boundary\nsouth=0\n';
 export const staged = initial.replace('north=0', 'north=1');
@@ -54,7 +55,9 @@ export async function interrupt(root: string, mode: string, boundary: string) {
     return bindAttempt(board, startAttempt(board, slot!, view.cwd, view.rootIdentity), 'writer-session');
   }, lease);
   await beginOperation(store, provider, author, 'edit', ['source.txt']);
-  writeFileSync(join(view.cwd, 'source.txt'), combined);
+  const source = join(view.cwd, 'source.txt');
+  writeFileSync(source, readFileSync(source, 'utf8').replace('south=0', 'south=2'));
+  await waitForReleasedWriters(provider, 'values');
   assert.equal((await endOperation(store, provider, author, 'edit', true)).status, 'succeeded');
   const submitted = await publishContribution(store, provider, author, {
     goalId: lease.goalId, runEpoch: lease.runEpoch, actorSid: author.sid!, attemptId: author.attemptId,
@@ -92,6 +95,6 @@ export async function interrupt(root: string, mode: string, boundary: string) {
     return result;
   };
   const delivered = await deliverProject(store, provider, lease, 'finish', input);
-  if ((boundary === 'closed' || boundary === 'overlap') && store.view().closed) process.exit(73);
+  if ((boundary === 'closed' || boundary === 'overlap' || boundary === 'clean') && store.view().closed) process.exit(73);
   throw new Error(`Missed ${boundary}: ${JSON.stringify(delivered)}`);
 }
