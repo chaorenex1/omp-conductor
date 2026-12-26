@@ -235,7 +235,7 @@ test('a protected publication retry closes only external and unknown disputes wh
   const requested = change(path, original, text(1));
   const blocked = store.mutate((board, db) => [true, false].map(external => recordDisputes(board, db, {
     operation: 'publication', groupId: author.group, baseRev: start, targetRev: start, workRev: 0, attempt: author,
-    key: external ? 'staged-overlap' : 'disk-drift', external, publicationRetry: requested,
+    key: external ? 'staged-overlap' : 'disk-drift', external, publicationRetries: [requested],
     conflicts: [{ kind: external ? 'overlap' : 'identity', path, paths: [path], reason: 'Original worktree precheck failed.',
       base: requested.before, ours: requested.after, theirs: null, spans: requested.spans, contributors: [] }],
   }).conflicts[0]!));
@@ -281,7 +281,7 @@ test('revised creation closes a verified absent-target dispute for the same draf
   const [dispute, differentIdentity] = store.mutate((board, db) =>
     [draft, { ...draft, fileId: 'former-draft' }].map(after => recordDisputes(board, db, {
       operation: 'publication', groupId: author.group, baseRev: previousRev, targetRev: previousRev, workRev: 1, attempt: author,
-      key: `occupied-create:${after.fileId}`, publicationRetry: { path, before: null, after },
+      key: `occupied-create:${after.fileId}`, publicationRetries: [{ path, before: null, after }],
       conflicts: [{ kind: 'identity', path, paths: [path], reason: 'Original path was occupied.',
         base: null, ours: after, theirs: null, contributors: [] }],
     }).conflicts[0]!));

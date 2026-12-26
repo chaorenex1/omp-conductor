@@ -111,6 +111,10 @@ export class NtfsHandles {
       fileId: id.toString('hex', 8, 24), volume: serial.toString(16).padStart(16, '0') };
   }
 
+  volumePath(object: NtfsObject) {
+    return this.#name(object.handle, object.path, 1); // VOLUME_NAME_GUID
+  }
+
   #name(handle: bigint, path: string, flags: number) {
     const size = this.#kernel.symbols.GetFinalPathNameByHandleW(handle, this.#path, this.#path.length / 2, flags);
     if (!size || size >= this.#path.length / 2) this.#win(path, 'Read normalized NTFS name');
@@ -142,15 +146,15 @@ export class NtfsHandles {
   drive(path: string): NtfsObject {
     const handle = this.#openDrive(path);
     this.#handles.push(handle);
-    const name = this.#name(handle, path, 1); // VOLUME_NAME_GUID
-    if (!/^\\\\\?\\Volume\{[0-9a-f-]+\}\\$/i.test(name)) throw new Error(`Not a physical volume root: ${path}`);
+    const object = this.#object(handle, path, true);
+    if (!/^\\\\\?\\Volume\{[0-9a-f-]+\}\\$/i.test(this.volumePath(object))) throw new Error(`Not a physical volume root: ${path}`);
     const type = Buffer.alloc(32);
     if (!this.#kernel.symbols.GetVolumeInformationByHandleW(handle, null, 0, null, null, null, type, type.length / 2)) {
       this.#win(path, 'Read filesystem type');
     }
     if (type.toString('utf16le').split('\0', 1)[0] !== 'NTFS') throw new Error(`Original worktree protection requires NTFS: ${path}`);
     this.#simpleNamespace(handle, path);
-    return this.#object(handle, path, true);
+    return object;
   }
 
   checkDrive(drive: NtfsObject) {
@@ -247,7 +251,7 @@ export class NtfsHandles {
   }
 
   checkSpace(drive: NtfsObject, growth: bigint) {
-    const volume = this.#name(drive.handle, drive.path, 1);
+    const volume = this.volumePath(drive);
     if (!this.#kernel.symbols.GetDiskFreeSpaceExW(wide(volume), this.#result, null, null)) {
       this.#win(drive.path, 'Read available NTFS disk quota');
     }
@@ -371,6 +375,20 @@ export class NtfsHandles {
       fn(chunk, read);
       count -= read;
     }
+  }
+
+  readBytes(object: NtfsObject, size: number) {
+    const bytes = Buffer.allocUnsafe(size);
+    const api = this.#kernel.symbols;
+    this.#seek(object);
+    for (let offset = 0; offset < size;) {
+      const remaining = bytes.subarray(offset);
+      if (!api.ReadFile(object.handle, remaining, remaining.length, this.#result, null)) this.#win(object.path, 'Read protected original bytes');
+      const count = this.#result.readUInt32LE();
+      if (!count) throw new Error(`Unexpected end of original file: ${object.path}`);
+      offset += count;
+    }
+    return bytes;
   }
 
   hash(object: NtfsObject, size: number) {

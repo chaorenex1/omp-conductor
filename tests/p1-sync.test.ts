@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Settings } from '@oh-my-pi/pi-coding-agent/config/settings';
 import { ReadTool } from '@oh-my-pi/pi-coding-agent/tools/read';
+import { consumeOutput, inputStage } from '../src/agreements.ts';
 import { prepareBaseline } from '../src/baseline.ts';
 import { git } from '../src/baseline-git.ts';
 import { advanceBranch, saveRevision } from '../src/branch-state.ts';
@@ -11,10 +12,13 @@ import { fragmentHistory, ledger, recoverGroup } from '../src/checkpoints.ts';
 import { collaborationBoard, saveCollaboration } from '../src/collaboration.ts';
 import { overlayTree, type Fragment } from '../src/contribution-replay.ts';
 import { acquireBranchFence, beginOperation, endOperation } from '../src/contributions.ts';
+import { mainlineSteps } from '../src/external-input.ts';
 import { assertWriteObservation, beginReadObservation, recordReadObservation } from '../src/observations.ts';
 import { branchWakeVersion } from '../src/operation-queue.ts';
-import { bindAttempt, closeAttempt, createPlanGroup, createPlanTicket, planTicket, reservePlan, startAttempt, type SharedAssignment } from '../src/plan.ts';
+import { bindAttempt, closeAttempt, createPlanGroup, createPlanTicket, planTicket, reservePlan, startAttempt,
+  type PlanOutput, type SharedAssignment } from '../src/plan.ts';
 import { publishContribution, type Publication } from '../src/publication.ts';
+import { consumerWake } from '../src/shared-wakes.ts';
 import { designateSyncResolver, resolveSync, syncConsumers, syncGroup, syncStatus, type SyncDecision } from '../src/sync.ts';
 import { mountWorkspace, type Workspace } from '../src/workspace.ts';
 import { openWorkspaceStore, type WorkspaceStore } from '../src/workspace-store.ts';
@@ -28,7 +32,7 @@ const update = (n: number) => initial.replace('0', String(n));
 const original = 'initial\n';
 const roles = { builder: 'P1 synchronization expert' };
 
-async function fixture(resources = scope) {
+async function fixture(resources = scope, stageOutputs?: { source: PlanOutput[]; other: PlanOutput[] }, observeSource = false) {
   const root = mkdtempSync(join(tmpdir(), 'conductor-p1-sync-'));
   let store: WorkspaceStore | undefined;
   let workspace: Workspace | undefined;
@@ -50,14 +54,16 @@ async function fixture(resources = scope) {
     const provider = workspace = await mountWorkspace(baseline, lease.runEpoch);
     const ids = control.mutate(board => {
       for (const name of ['source', 'consumer', 'other', 'offline']) createPlanGroup(board, name);
-      const experts: [string, string[]][] = [['source', scope], ['consumer', resources], ['consumer', ['rest.txt', x]], ['other', scope]];
-      return experts.map(([group, grants], i) => createPlanTicket(board, { group, title: `Expert ${i}`,
+      const experts: [string, string[], PlanOutput[]?][] = [['source', scope, stageOutputs?.source],
+        ['consumer', resources], ['consumer', ['rest.txt', x]], ['other', ['rest.txt'], stageOutputs?.other]];
+      if (observeSource) experts.push(['source', [x]]);
+      return experts.map(([group, grants, outputs], i) => createPlanTicket(board, { group, title: `Expert ${i}`,
         taskSummary: `Expert${i}`, reviewSummary: `Review${i}`, brief: 'Record an authored operation.', role: 'builder', reviewer: '',
-        access: 'produce', criteria: ['Preserve authorship.'], resources: grants, depends: [] }, roles).id);
+        access: 'produce', criteria: ['Preserve authorship.'], resources: grants, depends: [], outputs }, roles).id);
     }, lease);
     const views = new Map<string, { cwd: string; rootIdentity: string }>();
     for (const groupId of ['source', 'consumer', 'other']) views.set(groupId, await recoverGroup(control, provider, groupId));
-    const [source, a, b, other] = control.mutate((board, db) => reservePlan(board, db, ids, lease.session, roles).map((claim, i) => {
+    const [source, a, b, other, sourceObserver] = control.mutate((board, db) => reservePlan(board, db, ids, lease.session, roles).map((claim, i) => {
       const { cwd, rootIdentity } = views.get(claim.group)!;
       return bindAttempt(board, startAttempt(board, claim, cwd, rootIdentity), `sync-expert-${i}`);
     }), lease);
@@ -92,7 +98,17 @@ async function fixture(resources = scope) {
         return next;
       } finally { fence.release(); }
     }
-    return { root, baseline, store: control, lease, workspace: provider, source: source!, a: a!, b: b!, other: other!, save, publish,
+    async function land(attempt: SharedAssignment, fragments: Fragment[], outputs?: string[]) {
+      const now = control.view().workspace!;
+      return publishContribution(control, provider, attempt, {
+        kind: 'contribution', goalId: now.goalId, runEpoch: now.runEpoch, actorSid: attempt.sid!, attemptId: attempt.attemptId,
+        authRev: attempt.authRev, mountGeneration: attempt.generation, rootIdentity: attempt.rootIdentity!,
+        opKey: `real-source-publication-${++sequence}`, expectedRevision: now.goalRev,
+      }, { outcome: 'ready', summary: 'Publish the selected result.', evidence: ['verified fixture'],
+        changeIds: fragments.map(fragment => fragment.id), outputs });
+    }
+    return { root, baseline, store: control, lease, workspace: provider, source: source!, a: a!, b: b!, other: other!,
+      sourceObserver, save, publish, land,
       drafts: (group = 'consumer') => ledger(control, group, tx => fragmentHistory(tx), lease),
       close: async () => { await provider.close(); control.close(); rmSync(root, { recursive: true, force: true }); } };
   } catch (error) {
@@ -106,17 +122,11 @@ async function fixture(resources = scope) {
 live('a protected source publication advances only the published bytes in an actual consumer mount', async () => {
   const f = await fixture();
   try {
-    const { root, store, workspace, source, a, save, drafts } = f;
+    const { root, store, workspace, source, a, save, drafts, land } = f;
     const released = await save(source, x, update(1));
     await save(source, 'batch.txt', 'source private draft\n');
     const own = await save(a, 'rest.txt', 'consumer private draft\n');
-    const now = store.view().workspace!;
-    const intent = { kind: 'contribution' as const, goalId: now.goalId, runEpoch: now.runEpoch,
-      actorSid: source.sid!, attemptId: source.attemptId, authRev: source.authRev, mountGeneration: source.generation,
-      rootIdentity: source.rootIdentity!, opKey: 'p1-real-source-publication', expectedRevision: now.goalRev };
-    const receipt = await publishContribution(store, workspace, source, intent, {
-      outcome: 'ready', summary: 'Publish only the selected source result.', evidence: ['verified fixture'], changeIds: [released.id],
-    });
+    const receipt = await land(source, [released]);
     expect(receipt).toMatchObject({ state: 'succeeded' });
     await syncConsumers(store, workspace, { lease: f.lease });
     expect(content(root, x)).toBe(update(1));
@@ -126,6 +136,277 @@ live('a protected source publication advances only the published bytes in an act
     expect(drafts().map(fragment => fragment.id)).toEqual([own.id]);
   } finally { await f.close(); }
 }, 10_000);
+
+live('a protected external revision and a team batch catch up independently with correctly attributed consumer conflicts', async () => {
+  const f = await fixture();
+  try {
+    const { root, store, workspace, source, a, b, other, save, land, drafts } = f;
+    const user = initial.replace('other: a', 'other: user');
+    const local = initial.replace('other: a', 'other: consumer');
+    const reader = new ReadTool({ cwd: b.cwd!, settings: Settings.isolated(), hasUI: false,
+      getSessionFile: () => null, getSessionSpawns: () => '*' });
+    const read = await beginReadObservation(store, workspace, b, 'pre-external-read', 'read', { path: x }, [x]);
+    await recordReadObservation(store, workspace, b, read, await reader.execute('pre-external-read', { path: x }));
+    const own = await save(a, x, local);
+    const unrelated = await save(other, 'rest.txt', 'independent consumer draft\n');
+    const selected = await save(source, x, update(1));
+    writeFileSync(join(root, x), user);
+    const landed = await land(source, [selected]);
+    expect(landed).toMatchObject({ state: 'succeeded' });
+    const board = store.view();
+    const [external, team] = mainlineSteps(board, f.baseline.tree, board.workspace!.head!);
+    if (!external || 'batchId' in external || !team || !('batchId' in team)) throw new Error('Expected separate protected user and team revisions.');
+    expect(team.previousRev).toBe(external.revision);
+    expect(team.fragments.map(fragment => fragment.attemptId)).toEqual([source.attemptId]);
+    const combined = user.replace('decision: 0', 'decision: 1');
+    expect(content(root, x)).toBe(combined);
+    await syncConsumers(store, workspace, { lease: f.lease });
+    expect(content(other.cwd!, x)).toBe(combined);
+    expect(drafts('other').map(fragment => fragment.id)).toEqual([unrelated.id]);
+    expect(syncStatus(store, a.group)).toMatchObject({ status: 'conflict', targetRev: team.publishedRev });
+    expect(content(a.cwd!, x)).toBe(local);
+    const inbox = collaborationBoard(store, { attempt: a, cursor: 0 }).items;
+    const notice = inbox.find(item => item.kind === 'external');
+    expect(notice).toMatchObject({ targetRev: external.revision, paths: [x] });
+    expect(notice).not.toHaveProperty('sourceGroup');
+    expect(notice).not.toHaveProperty('diff');
+    expect(collaborationBoard(store, { attempt: other, cursor: 0 }).items.some(item => item.kind === 'external')).toBe(false);
+    const dispute = inbox.find(item => item.dispute?.operation === 'sync')?.dispute;
+    expect(dispute).toMatchObject({ scope: 'external', externalRevisions: [external.revision], status: 'open' });
+    expect(dispute).not.toHaveProperty('theirsRef');
+    expect(dispute?.contributors.map(author => author.attemptId)).toEqual([a.attemptId]);
+    expect(drafts(a.group).map(fragment => fragment.id)).toEqual([own.id]);
+    const decision = await resolveSync(store, workspace, a,
+      { action: 'propose', conflictId: dispute!.conflictId, choice: 'mainline' }) as SyncDecision;
+    expect(await resolveSync(store, workspace, a, { action: 'apply', decisionId: decision.id }))
+      .toMatchObject({ status: 'synced', head: team.publishedRev });
+    expect(content(a.cwd!, x)).toBe(combined);
+    expect(drafts(a.group)).toHaveLength(0);
+
+    const error = await assertWriteObservation(store, workspace, b, 'edit',
+      { path: x, old_string: 'other: a', new_string: 'other: stale' }, [x], 'replace').catch((error: unknown) => error);
+    expect(error).toMatchObject({ code: 'STALE_WRITE' });
+    const [rejection] = saveCollaboration(store, b, 'stale-across-external', error);
+    expect(rejection?.dispute).toMatchObject({ scope: 'external', externalRevisions: [external.revision] });
+    expect(rejection?.dispute).not.toHaveProperty('theirsRef');
+  } finally { await f.close(); }
+}, 10_000);
+
+live('the owner catches up consumers without racing source reselection after external adoption', async () => {
+  const f = await fixture();
+  try {
+    const { root, store, workspace, source, other, save, land, lease } = f;
+    const selected = await save(source, x, update(1));
+    const user = initial.replace('other: a', 'other: user');
+    writeFileSync(join(root, x), user);
+    const original = workspace.capture.bind(workspace);
+    const entered = Promise.withResolvers<boolean>(), release = Promise.withResolvers<void>();
+    workspace.capture = async groupId => {
+      if (groupId === source.group && store.view().externalSource?.groupId === groupId) {
+        entered.resolve(true);
+        await release.promise;
+      }
+      return original(groupId);
+    };
+    const publication = land(source, [selected]).finally(() => entered.resolve(false));
+    try {
+      expect(await entered.promise).toBe(true);
+      const reservation = store.view().externalSource!;
+      expect(consumerWake(store, lease)?.key).not.toContain(`"${source.group}"`);
+      await syncConsumers(store, workspace, { lease });
+      expect(syncStatus(store, other.group)).toMatchObject({ status: 'current', head: reservation.revision });
+      expect(content(other.cwd!, x)).toBe(user);
+      expect(syncStatus(store, source.group)).toMatchObject({ status: 'pending', reason: 'WAITING_FOR_SYNC', targetRev: reservation.revision });
+    } finally {
+      release.resolve();
+      expect(await publication).toMatchObject({ state: 'succeeded' });
+    }
+    expect(store.view().externalSource).toBeUndefined();
+    await syncConsumers(store, workspace, { lease });
+    expect(content(other.cwd!, x)).toBe(user.replace('decision: 0', 'decision: 1'));
+  } finally { await f.close(); }
+}, 10_000);
+
+live('external input invalidates a stage and its dependents but preserves other published agreements across catch-up', async () => {
+  const f = await fixture(scope, {
+    source: [{ name: 'K', paths: [x], allowedGroups: ['other'] }, { name: 'U', paths: ['batch.txt'], allowedGroups: ['offline'] }],
+    other: [{ name: 'D', paths: ['rest.txt'], allowedGroups: ['consumer'] }],
+  });
+  try {
+    const { root, store, workspace, source, a, other, save, land, lease } = f;
+    const first = await save(source, x, update(1));
+    const independent = await save(source, 'batch.txt', 'verified stage U\n');
+    expect(await land(source, [first, independent], ['K', 'U'])).toMatchObject({ state: 'succeeded' });
+    expect(await syncGroup(store, workspace, other.group)).toMatchObject({ status: 'synced' });
+    store.mutate((board, db) => consumeOutput(board, db, other, {
+      groupId: other.group, providerTicketId: source.id, output: 'K', generation: 1,
+    }), lease);
+    expect(await land(other, [await save(other, 'rest.txt', 'stage D consumed K\n')], ['D'])).toMatchObject({ state: 'succeeded' });
+    expect(await syncGroup(store, workspace, a.group)).toMatchObject({ status: 'synced' });
+    expect(inputStage(store.view(), a.group, { ticketId: other.id, output: 'D' })).toMatchObject({ generation: 1 });
+    expect(inputStage(store.view(), 'offline', { ticketId: source.id, output: 'U' })).toBeUndefined();
+    expect(await syncGroup(store, workspace, source.group)).toMatchObject({ status: 'synced' });
+
+    const team = await save(source, x, update(2));
+    writeFileSync(join(root, x), update(1).replace('other: a', 'other: user'));
+    expect(await land(source, [team])).toMatchObject({ state: 'succeeded' });
+    const board = store.view();
+    const rev = board.externalInputs!.at(-1)!.revision;
+    const stages = board.groupAgreements!.stages;
+    expect(stages.find(stage => stage.output === 'K')?.superseded).toMatchObject({ mainRev: rev });
+    expect(stages.find(stage => stage.output === 'D')?.superseded).toMatchObject({ mainRev: rev });
+    expect(inputStage(board, a.group, { ticketId: other.id, output: 'D' })).toBeUndefined();
+    expect(stages.find(stage => stage.output === 'U')?.superseded).toBeUndefined();
+    await syncConsumers(store, workspace, { lease });
+    expect(inputStage(store.view(), 'offline', { ticketId: source.id, output: 'U' })).toMatchObject({ generation: 1 });
+    const notices = collaborationBoard(store, { attempt: a, view: 'inputs' }).items;
+    expect(notices).toContainEqual(expect.objectContaining({ kind: 'outdated', targetRev: rev, summary: expect.stringContaining('/D@1') }));
+    expect(notices.some(item => item.kind === 'outdated' && item.summary.includes('/U@1'))).toBe(false);
+  } finally { await f.close(); }
+}, 12_000);
+
+live("a stale source read keeps the original author's timing after a disjoint external rebase", async () => {
+  const f = await fixture(scope, undefined, true);
+  try {
+    const { root, store, workspace, source, save, land } = f;
+    const observer = f.sourceObserver!;
+    const reader = new ReadTool({ cwd: observer.cwd!, settings: Settings.isolated(), hasUI: false,
+      getSessionFile: () => null, getSessionSpawns: () => '*' });
+    async function read(attempt: SharedAssignment, call: string) {
+      const observation = await beginReadObservation(store, workspace, attempt, call, 'read', { path: x }, [x]);
+      await recordReadObservation(store, workspace, attempt, observation, await reader.execute(call, { path: x }));
+    }
+    await read(observer, 'read-before-team');
+    const longDecision = '123456789';
+    const selected = await save(source, x, initial.replace('decision: 0', `decision: ${longDecision}`));
+    await read(source, 'read-after-team');
+    const user = initial.replace('other: a', 'other: user');
+    writeFileSync(join(root, x), user);
+    expect(await land(source, [selected])).toMatchObject({ state: 'succeeded' });
+
+    const anchored = { path: x, old_string: 'decision: 0', new_string: 'decision: revised' };
+    const olderError = await assertWriteObservation(store, workspace, observer, 'edit', anchored, [x], 'replace')
+      .catch((error: unknown) => error);
+    expect(olderError).toMatchObject({ code: 'STALE_WRITE' });
+    const [older] = saveCollaboration(store, observer, 'stale-before-team', olderError);
+    expect(older?.dispute).toMatchObject({ scope: 'same-group-mainline',
+      contributors: [{ attemptId: source.attemptId, changeId: selected.id, origin: 'published' }] });
+
+    const newerError = await assertWriteObservation(store, workspace, source, 'edit',
+      { path: x, old_string: 'other: a', new_string: 'other: revised' }, [x], 'replace').catch((error: unknown) => error);
+    expect(newerError).toMatchObject({ code: 'STALE_WRITE' });
+    const [newer] = saveCollaboration(store, source, 'stale-after-team', newerError);
+    expect(newer?.dispute).toMatchObject({ scope: 'external', contributors: [],
+      externalRevisions: [store.view().externalInputs!.at(-1)!.revision] });
+
+    const statusOf = (challenge: string) => collaborationBoard(store, { attempt: observer, view: 'disputes' }).items
+      .find(item => item.dispute?.conflictId === challenge)?.dispute?.status;
+    expect(statusOf(newer!.dispute!.conflictId)).toBe('open');
+    await read(source, 'verified-external-repair-read');
+    const published = user.replace('decision: 0', `decision: ${longDecision}`);
+    const externalRepair = published.replace('other: user', 'other: revised');
+    await assertWriteObservation(store, workspace, source, 'write', { path: x, content: externalRepair }, [x]);
+    await save(source, x, externalRepair);
+    expect(statusOf(newer!.dispute!.conflictId)).toBe('resolved');
+    expect(statusOf(older!.dispute!.conflictId)).toBe('open');
+    expect(content(root, x)).toBe(published);
+  } finally { await f.close(); }
+}, 10_000);
+
+live('the first protected retry closes each V0 worktree rejection only when that file is written', async () => {
+  const f = await fixture();
+  try {
+    const { root, store, source, save, land } = f;
+    const otherPath = 'batch.txt';
+    const first = await save(source, x, update(2));
+    const second = await save(source, otherPath, 'team\n');
+    writeFileSync(join(root, x), update(4));
+    writeFileSync(join(root, otherPath), 'user\n');
+    expect(await land(source, [first, second])).toMatchObject({ state: 'aborted', result: { code: 'EXTERNAL_CONFLICT' } });
+    expect(store.view().workspace?.head).toBe(f.baseline.tree);
+    expect(content(root, x)).toBe(update(4));
+    expect(content(root, otherPath)).toBe('user\n');
+    const disputes = () => collaborationBoard(store, { attempt: source, view: 'disputes' }).items
+      .filter(item => item.dispute?.operation === 'publication').map(item => item.dispute!);
+    expect(disputes().map(dispute => [dispute.paths[0], dispute.status]).sort()).toEqual([[otherPath, 'open'], [x, 'open']]);
+
+    writeFileSync(join(root, x), initial);
+    expect(await land(source, [first])).toMatchObject({ state: 'succeeded' });
+    expect(disputes().map(dispute => [dispute.paths[0], dispute.status]).sort()).toEqual([[otherPath, 'open'], [x, 'resolved']]);
+    expect(content(root, otherPath)).toBe('user\n');
+
+    writeFileSync(join(root, otherPath), original);
+    expect(await land(source, [second])).toMatchObject({ state: 'succeeded' });
+    expect(disputes().map(dispute => [dispute.paths[0], dispute.status]).sort()).toEqual([[otherPath, 'resolved'], [x, 'resolved']]);
+    expect(content(root, x)).toBe(update(2));
+    expect(content(root, otherPath)).toBe('team\n');
+  } finally { await f.close(); }
+}, 12_000);
+
+live('a protected retry revalidates an unselected conflicting teammate draft without publishing it', async () => {
+  const f = await fixture(scope, undefined, true);
+  try {
+    const { root, store, source, save, land, drafts } = f;
+    const teammate = f.sourceObserver!;
+    const selected = await save(source, x, update(1));
+    const live = update(1).replace('other: a', 'other: teammate');
+    const remainder = await save(teammate, x, live);
+    const unrelated = await save(source, 'batch.txt', 'unrelated publication\n');
+    const user = initial.replace('other: a', 'other: user');
+    writeFileSync(join(root, x), user);
+    expect(await land(source, [selected])).toMatchObject({ state: 'aborted', result: { code: 'EXTERNAL_CONFLICT' } });
+    const readDisputes = (claim: SharedAssignment) => collaborationBoard(store, { attempt: claim, view: 'disputes' }).items
+      .map(item => item.dispute!).filter(dispute => dispute.operation === 'publication');
+    const [old] = readDisputes(source);
+    expect(old).toMatchObject({ scope: 'external', status: 'open', paths: [x],
+      contributors: [{ attemptId: teammate.attemptId, changeId: remainder.id }] });
+    expect(old).not.toHaveProperty('theirsRef');
+    expect(content(root, x)).toBe(user);
+    expect(content(source.cwd!, x)).toBe(live);
+    expect(store.view().externalInputs ?? []).toHaveLength(0);
+
+    expect(await land(source, [unrelated])).toMatchObject({ state: 'succeeded' });
+    expect(readDisputes(source)[0]).toMatchObject({ conflictId: old!.conflictId, status: 'open' });
+    expect(content(root, x)).toBe(user);
+
+    writeFileSync(join(root, x), initial);
+    expect(await land(source, [selected])).toMatchObject({ state: 'succeeded' });
+    expect(readDisputes(source)[0]).toMatchObject({ conflictId: old!.conflictId, status: 'resolved' });
+    expect(readDisputes(teammate)[0]).toMatchObject({ conflictId: old!.conflictId, status: 'resolved' });
+    expect(content(root, x)).toBe(update(1));
+    expect(content(teammate.cwd!, x)).toBe(live);
+    expect(drafts(source.group).map(fragment => [fragment.id, fragment.attemptId])).toEqual([[remainder.id, teammate.attemptId]]);
+
+    expect(await land(teammate, [remainder])).toMatchObject({ state: 'succeeded' });
+    expect(content(root, x)).toBe(live);
+    expect(drafts(source.group)).toHaveLength(0);
+  } finally { await f.close(); }
+}, 12_000);
+
+live('a protected retry resolves an old worktree rejection through a later disjoint external revision', async () => {
+  const f = await fixture();
+  try {
+    const { root, store, source, save, land } = f;
+    expect(await land(source, [await save(source, x, update(1))])).toMatchObject({ state: 'succeeded' });
+    const selected = await save(source, x, update(2));
+    writeFileSync(join(root, x), update(4));
+    const rejected = await land(source, [selected]);
+    expect(rejected).toMatchObject({ state: 'aborted', result: { code: 'EXTERNAL_CONFLICT' } });
+    expect(store.view().externalInputs ?? []).toHaveLength(0);
+    const disputes = () => collaborationBoard(store, { attempt: source, view: 'disputes' }).items
+      .filter(item => item.dispute?.operation === 'publication').map(item => item.dispute!);
+    const [previous] = disputes();
+    expect(previous).toMatchObject({ status: 'open', scope: 'external' });
+    expect(content(root, x)).toBe(update(4));
+
+    const user = update(1).replace('other: a', 'other: user');
+    writeFileSync(join(root, x), user);
+    expect(await land(source, [selected])).toMatchObject({ state: 'succeeded' });
+    expect(store.view().externalInputs).toHaveLength(1);
+    expect(content(root, x)).toBe(user.replace('decision: 1', 'decision: 2'));
+    expect(disputes()).toContainEqual(expect.objectContaining({ conflictId: previous!.conflictId, status: 'resolved' }));
+  } finally { await f.close(); }
+}, 12_000);
 
 live('a stale-save dispute can be repaired after a disjoint sync shifts the consumer draft', async () => {
   const f = await fixture();

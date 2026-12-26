@@ -1,13 +1,13 @@
 import { expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { prepareBaseline, type Baseline } from '../src/baseline.ts';
 import { directoryMode, fileMode, objectWriter } from '../src/baseline-files.ts';
-import { git, inspectRepository } from '../src/baseline-git.ts';
+import { digest, git, inspectRepository } from '../src/baseline-git.ts';
 import type { FileDelta } from '../src/contribution-replay.ts';
-import { protectDisk } from '../src/protected-disk.ts';
+import { inspectDisk, protectDisk } from '../src/protected-disk.ts';
 
 const windows = test.skipIf(process.platform !== 'win32' || process.arch !== 'x64');
 
@@ -332,10 +332,88 @@ async function withMapping(path: string, writable: boolean, run: () => Promise<v
 
 windows('an outstanding external writable mapping blocks acquisition even after its file handle closes', () => fixture(async baseline => {
   await withMapping(join(baseline.root, 'parent/b.txt'), true, async () => {
-    await expect(protectDisk(baseline, [delta(baseline, 'a.txt', 'planned'), delta(baseline, 'parent/b.txt', 'planned')]))
-      .rejects.toThrow(/Open protected NTFS object .*0xc0000043/);
+    const changes = [delta(baseline, 'a.txt', 'planned'), delta(baseline, 'parent/b.txt', 'planned')];
+    await expect(protectDisk(baseline, changes)).rejects.toThrow(/Open protected NTFS object .*0xc0000043/);
+    await expect(inspectDisk(baseline, changes)).rejects.toMatchObject({ code: 'BUSY' });
     expect(readFileSync(join(baseline.root, 'a.txt'), 'utf8')).toBe('before');
   });
+}));
+
+windows('protected inspection stores same-object external content and excludes external writes through verification', () => fixture(async baseline => {
+  const { root } = baseline;
+  const actual = 'updated by user';
+  const path = 'parent/b.txt';
+  const before = { ...delta(baseline, path, 'team').before!, fileId: '42', revision: '8' };
+  const changed = delta(baseline, path, 'team');
+  const untracked = 'proposed.txt';
+  const changes = [{ ...changed, before }, delta(baseline, untracked, 'new')];
+  writeFileSync(join(root, path), actual);
+  writeFileSync(join(root, 'a.txt'), 'unselected user bytes');
+  const inspection = await inspectDisk(baseline, changes);
+  const object = digest(actual);
+  const file = join(root, '.omp/conductor/objects', object);
+  try {
+    expect([...inspection.entries.keys()]).toEqual([path, untracked]);
+    expect(inspection.entries.get(path)).toEqual({
+      identity: baseline.diskIdentities![path], entry: { ...before, size: Buffer.byteLength(actual), object },
+    });
+    expect(inspection.entries.get(untracked)).toEqual({ identity: null, entry: null });
+    expect(readFileSync(file, 'utf8')).toBe(actual);
+    expect(() => readFileSync(join(root, '.omp/conductor/objects', digest('unselected user bytes')))).toThrow(/ENOENT/);
+    expect(outside(root, `
+      const actions = [
+        () => writeFileSync('parent/b.txt', 'cannot race'),
+        () => renameSync('parent', 'old-parent'),
+        () => writeFileSync(${JSON.stringify(file)}, 'cannot modify captured bytes'),
+      ];
+      console.log(JSON.stringify(actions.map(action => { try { action(); return true; } catch { return false; } })));
+    `)).toEqual([false, false, false]);
+    await expect(protectDisk(baseline, [delta(baseline, 'a.txt', 'team edit')])).rejects.toMatchObject({ code: 'BUSY' });
+    inspection.verify();
+  } finally { await inspection.close(); }
+  expect(() => inspection.verify()).toThrow(/no longer active/);
+  expect(readFileSync(join(root, path), 'utf8')).toBe(actual);
+  await expect(protectDisk(baseline, [changed])).rejects.toMatchObject({ code: 'STALE' });
+}));
+
+windows('protected inspection rejects occupied targets and later arrivals at an absent ancestor', () => fixture(async baseline => {
+  const { root } = baseline;
+  const path = 'a-missing';
+  const changes = [delta(baseline, `${path}/nested/new.txt`, 'planned'),
+    ...[path, `${path}/nested`].map(path => ({ path, before: null, after: { path, mode: directoryMode, size: 0, object: null } }))];
+  const inspection = await inspectDisk(baseline, changes);
+  try {
+    inspection.verify();
+    outside(root, `mkdirSync('a-missing'); writeFileSync('a-missing/external.txt', 'third'); console.log('true');`);
+    expect(() => inspection.verify()).toThrow(/Expected absent original path/);
+  } finally { await inspection.close(); }
+  expect(readFileSync(join(root, path, 'external.txt'), 'utf8')).toBe('third');
+  await expect(inspectDisk(baseline, changes)).rejects.toMatchObject({ code: 'STALE' });
+}));
+
+windows('protected inspection fails closed on file replacement, missing targets and substituted parents', () => fixture(async baseline => {
+  const { root } = baseline;
+  const changes = [delta(baseline, 'parent/b.txt', 'team')];
+  outside(root, `renameSync('parent/b.txt', 'parent/saved'); console.log('true');`);
+  await expect(inspectDisk(baseline, changes)).rejects.toMatchObject({ code: 'STALE' });
+  outside(root, `writeFileSync('parent/b.txt', 'before'); console.log('true');`);
+  await expect(inspectDisk(baseline, changes)).rejects.toThrow(/Original object identity changed/);
+  outside(root, `renameSync('parent', 'old-parent'); mkdirSync('parent'); writeFileSync('parent/b.txt', 'before'); console.log('true');`);
+  await expect(inspectDisk(baseline, changes)).rejects.toThrow(/Original parent identity changed/);
+}));
+
+windows('protected inspection never captures excluded paths or newly detected credential content', () => fixture(async baseline => {
+  const { root } = baseline;
+  const path = 'parent/b.txt';
+  const changes = [delta(baseline, path, 'team')];
+  const secret = `API_KEY=${'x'.repeat(32)}\n`;
+  writeFileSync(join(root, path), secret);
+  await expect(inspectDisk(baseline, changes)).rejects.toThrow(/may contain a credential/);
+  expect(() => readFileSync(join(root, '.omp/conductor/objects', digest(secret)))).toThrow(/ENOENT/);
+  await expect(inspectDisk(baseline, [delta(baseline, '.env', 'placeholder')])).rejects.toThrow(/Excluded original worktree path/);
+  rmSync(join(root, 'parent'), { recursive: true });
+  symlinkSync(join(root, 'empty'), join(root, 'parent'), 'junction');
+  await expect(inspectDisk(baseline, changes)).rejects.toThrow(/Reparse point in protected path/);
 }));
 
 windows('a read-only mapping blocks shrink without modifying the prefix and permits equal-size writes', () => fixture(async baseline => {

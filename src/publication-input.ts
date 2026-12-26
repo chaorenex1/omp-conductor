@@ -39,18 +39,25 @@ function overlapsTwoLayers(staged: readonly Span[], unstaged: readonly Span[], t
 
 export type PublicationGitInput = { head: string; index: string | null };
 
-export function checkPublicationInput(baseline: Baseline, work: Tree, files: readonly FileDelta[]): PublicationGitInput {
-  const { worktree, scope, indexPath, objectFormat } = baseline.repository;
+export function readPublicationGitInput(baseline: Baseline): PublicationGitInput {
+  const { worktree, indexPath } = baseline.repository;
   const head = checkedHead(baseline);
   if (head !== baseline.head) {
     const ancestry = git(worktree, ['merge-base', '--is-ancestor', baseline.head, head]);
     if (ancestry.code === 1) throw new ContributionError('STALE_GIT_INPUT', 'The real branch no longer descends from the starting commit.');
     ancestry.check();
   }
-  const index = checkedIndex(indexPath);
+  return { head, index: checkedIndex(indexPath).token };
+}
+
+export function checkPublicationInput(baseline: Baseline, work: Tree, files: readonly FileDelta[]): PublicationGitInput {
+  const { worktree, scope, objectFormat } = baseline.repository;
+  const input = readPublicationGitInput(baseline);
+  const { head, index } = input;
   const beforeHead = head === baseline.head ? baseline.headTree.entries :
     headEntries(baseline.repository, git(worktree, ['rev-parse', `${head}^{tree}`]).text());
-  const beforeIndex = index.digest === baseline.index.fingerprint ? baseline.index.entries : indexEntries(worktree, scope);
+  const beforeIndex = (index?.slice(index.lastIndexOf(':') + 1) ?? null) === baseline.index.fingerprint ?
+    baseline.index.entries : indexEntries(worktree, scope);
   const writes = new Map<string, FileDelta>();
   const parents = new Set<string>();
   for (const file of files) {
@@ -119,7 +126,6 @@ export function checkPublicationInput(baseline: Baseline, work: Tree, files: rea
         { path: actualPath, layers: ['index', 'working-tree'] });
     }
   }
-  const input = { head, index: index.token };
   assertPublicationInput(baseline, input);
   return input;
 }

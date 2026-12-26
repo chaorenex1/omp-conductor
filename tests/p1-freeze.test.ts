@@ -1,19 +1,22 @@
+import { Database } from 'bun:sqlite';
 import { expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { requestGroupReview, recordGroupRun, settleGroupReview, submitGroup } from '../src/agreements.ts';
-import { directoryIdentity, git } from '../src/baseline-git.ts';
+import { directoryIdentity, git, identity, stat } from '../src/baseline-git.ts';
 import { prepareBaseline, type Baseline } from '../src/baseline.ts';
-import { revisionTree } from '../src/branch-state.ts';
+import { revisionTree, saveRevision } from '../src/branch-state.ts';
 import { recoverGroup } from '../src/checkpoints.ts';
-import { contributionObjects, overlayTree, portableDelta, treeDeltas, type Tree } from '../src/contribution-replay.ts';
+import { contributionObjects, describeDelta, overlayTree, portableDelta, treeDeltas, type Tree } from '../src/contribution-replay.ts';
 import { beginOperation, endOperation } from '../src/contributions.ts';
 import { buildGitCandidate, gitFreezeBinding, readGitFreezeInput } from '../src/freeze-git.ts';
-import { finishWorkspace, freezeReviewContext, freezeReviewSnapshot, recordFreezeReviewCheck, reviewRepairOwners, settleFreezeReview } from '../src/freeze.ts';
+import { finishWorkspace, freezeReviewContext, freezeReviewSnapshot, recordFreezeReviewCheck, reviewRepairOwners, settleFreezeReview, teamProof } from '../src/freeze.ts';
 import type { Board, Ticket } from '../src/model.ts';
 import { bindAttempt, createPlanGroup, createPlanTicket, recordPlanArtifact, reservePlan, reviseGoalPlan, startAttempt } from '../src/plan.ts';
 import { publishContribution } from '../src/publication.ts';
+import { preparePublication, savePublicationPlan, type PublicationPlan } from '../src/publication-state.ts';
+import { ntfsProtection } from '../src/worktree-capabilities.ts';
 import { syncGroup } from '../src/sync.ts';
 import { mountWorkspace, type Workspace } from '../src/workspace.ts';
 import { openWorkspaceStore, type WorkspaceIntent, type WorkspaceStore } from '../src/workspace-store.ts';
@@ -187,6 +190,128 @@ test('an external undo of a published edit or a rewritten parent blocks verifica
   git(root, ['update-ref', 'refs/heads/fixture', rewrite, baseline.head]).check();
   expect(() => prepareCandidate(baseline, main)).toThrow(/STALE_GIT_INPUT.*no longer descends/);
 }));
+
+const accumulatedSource = 'a=0;b=0;c=0\n';
+test('freeze keeps two same-line external rounds out of the candidate while preserving both user layers', () => fixture(root => {
+  const path = 'source.txt';
+  const baseline = prepareBaseline(root);
+  const diskPath = join(root, path);
+  const physicalIdentity = identity(stat(diskPath)!);
+  baseline.diskIdentities ??= { [path]: physicalIdentity };
+  const original = overlayTree(baseline.entries, []);
+  const objects = contributionObjects(root);
+  const db = new Database(':memory:');
+  const board: Board = { goal: 'Verify external edit provenance', paused: false, closed: false, decisions: [], tickets: [],
+    workspace: { goalId: 'fixture', protocol: 1, mode: 'isolated', phase: 'P1', root, rootIdentity: baseline.rootIdentity,
+      runEpoch: 1, goalRev: 0, head: baseline.tree } };
+  let main = original;
+  function advance(body: string, revision: string, author: 'user' | 'team') {
+    const previousRev = board.workspace!.head!;
+    const bytes = Buffer.from(body);
+    const next = new Map(main);
+    const fileId = 'native-baseline-id', bindsBaseline = !revisionTree(db, baseline, previousRev).get(path)?.fileId;
+    next.set(path, { ...main.get(path)!, object: objects.write(bytes), size: bytes.length, fileId,
+      ...(bindsBaseline ? { baseFileId: fileId } : {}) });
+    const files = treeDeltas(main, next).map(file => describeDelta(file, objects));
+    saveRevision(db, baseline, revision, next);
+    const observed = { head: baseline.head, index: null };
+    if (author === 'user') {
+      (board.externalInputs ??= []).push({ previousRev, revision, files, identities: { [path]: physicalIdentity }, observed, observedByGroup: 'team' });
+    } else {
+      const { before, after } = files[0]!;
+      const receipt = { index: 0, operation: 'replace', path, parentPath: '', parentIdentity: baseline.rootIdentity,
+        beforeIdentity: physicalIdentity, afterIdentity: physicalIdentity, beforeFingerprint: `${before!.mode}:${before!.size}:${before!.object}`,
+        afterFingerprint: `${after!.mode}:${after!.size}:${after!.object}`, temporary: null, movePeer: null,
+        mechanism: ntfsProtection.replace, volumeSerial: 'fixture' } as const;
+      const plan: PublicationPlan = { id: revision, intent: { attemptId: revision, actorSid: 'producer', runEpoch: 1, goalId: 'fixture',
+        kind: 'contribution', opKey: revision, expectedRevision: 0 }, sourceGroup: 'team', executor: { pid: 1, providerInstance: 'fixture' },
+        expectedMain: previousRev, workRev: 1, checkpointId: 'checkpoint', durableSeq: 2, fenceToken: 'fixture',
+        attemptIds: [revision], selected: [], nextTree: portableDelta(original, next), treeRef: revision, remaining: [], checks: [],
+        git: observed, items: [receipt], receipts: [receipt], state: 'applying' };
+      preparePublication(board, db, plan);
+      plan.state = 'published';
+      plan.verified = true;
+      savePublicationPlan(board, db, plan);
+      (board.publications ??= []).push({ batchId: revision, publishedRev: revision, previousRev, sourceGroup: 'team', paths: [path],
+        treeRef: revision, attemptIds: [revision], files, fragments: [], diskReceipts: [receipt] });
+    }
+    board.workspace!.head = revision;
+    main = next;
+  }
+  try {
+    const firstUser = accumulatedSource.replace('a=0', 'a=longer-user-v1');
+    const firstTeam = firstUser.replace('b=0', 'b=team-v1');
+    advance(firstUser, 'external-1', 'user');
+    advance(firstTeam, 'publication-1', 'team');
+    const staged = firstUser;
+    write(root, path, staged);
+    git(root, ['add', '--', path]).check();
+    const unstaged = staged.replace('c=0', 'c=unstaged-user-v2');
+    const final = unstaged.replace('b=0', 'b=team-v2');
+    advance(unstaged.replace('b=0', 'b=team-v1'), 'external-2', 'user');
+    advance(final, 'publication-2', 'team');
+    write(root, path, final);
+    const indexBefore = readFileSync(baseline.repository.indexPath);
+    const provenance = teamProof(board, db, baseline);
+    const input = readGitFreezeInput(baseline, provenance.files);
+    const result = buildGitCandidate(baseline, input, provenance.main, provenance.files, provenance.physical, provenance.userImages);
+    expect(body(baseline, result.checkout)).toBe(accumulatedSource.replace('b=0', 'b=team-v2'));
+    expect(body(baseline, new Map([[path, provenance.userImages.get(path)!.entry]]))).toBe(unstaged);
+    expect(provenance.externalPaths).toEqual([path]);
+    expect(provenance.attempts).toEqual(['publication-1', 'publication-2']);
+    expect(result.stagedPaths).toEqual([path]);
+    expect(result.unstagedPaths).toEqual([path]);
+    expect(result.equivalent).toBe(false);
+    expect(readFileSync(diskPath, 'utf8')).toBe(final);
+    expect(readFileSync(baseline.repository.indexPath)).toEqual(indexBefore);
+    expect(git(root, ['show', `:${path}`]).text()).toBe(staged.trimEnd());
+    expect(git(root, ['rev-parse', 'HEAD']).text()).toBe(baseline.head);
+
+    // User unstages a without touching disk: unstaged a and c now surround the published b.
+    git(root, ['read-tree', baseline.head]).check();
+    const cleanIndex = readFileSync(baseline.repository.indexPath);
+    const allUnstaged = buildGitCandidate(baseline, readGitFreezeInput(baseline, provenance.files),
+      provenance.main, provenance.files, provenance.physical, provenance.userImages);
+    expect(allUnstaged.tree).toBe(result.tree);
+    expect(allUnstaged.stagedPaths).toEqual([]);
+    expect(allUnstaged.unstagedPaths).toEqual([path]);
+    expect(readFileSync(diskPath, 'utf8')).toBe(final);
+    expect(readFileSync(baseline.repository.indexPath)).toEqual(cleanIndex);
+
+    const observation = board.externalInputs![1]!;
+    const proof = observation.files[0]!;
+    observation.files[0] = { ...proof, before: { ...proof.before!, fileId: 'a different virtual file' } };
+    expect(() => teamProof(board, db, baseline)).toThrow('does not prove an edit to the original object');
+    observation.files[0] = proof;
+    observation.identities[path] = 'a replacement file';
+    expect(() => teamProof(board, db, baseline)).toThrow('does not prove an edit to the original object');
+    observation.identities[path] = physicalIdentity;
+
+    advance(unstaged, 'publication-reverts-team', 'team');
+    advance(accumulatedSource, 'external-restores-v0', 'user');
+    expect(revisionTree(db, baseline, 'external-restores-v0').get(path)?.fileId).toBeUndefined();
+    const restored = teamProof(board, db, baseline);
+    expect(restored.files).toEqual([]);
+    expect(restored.externalPaths).toEqual([]);
+    const restore = board.externalInputs!.at(-1)!;
+    restore.identities[path] = 'a replacement file with V0 bytes';
+    expect(() => teamProof(board, db, baseline)).toThrow('does not prove an edit to the original object');
+    restore.identities[path] = physicalIdentity;
+    const rebound = accumulatedSource.replace('a=0', 'a=rebound-user');
+    advance(rebound, 'external-rebinds-v0', 'user');
+    const afterRebound = rebound.replace('b=0', 'b=team-v3');
+    advance(afterRebound, 'publication-after-rebind', 'team');
+    write(root, path, afterRebound);
+    const reverified = teamProof(board, db, baseline);
+    const reboundCandidate = buildGitCandidate(baseline, readGitFreezeInput(baseline, reverified.files),
+      reverified.main, reverified.files, reverified.physical, reverified.userImages);
+    expect(body(baseline, reboundCandidate.checkout)).toBe(accumulatedSource.replace('b=0', 'b=team-v3'));
+    expect(readFileSync(diskPath, 'utf8')).toBe(afterRebound);
+    expect(readFileSync(baseline.repository.indexPath)).toEqual(cleanIndex);
+    advance(rebound, 'external-overlap', 'user');
+    expect(() => teamProof(board, db, baseline)).toThrow('touches previously published team content');
+  } finally { db.close(); }
+}, { 'source.txt': accumulatedSource }), 12_000);
 
 test('candidate uses real Git blob normalization and preserves files outside the authorized scope', () => fixture(root => {
   const project = join(root, 'project');

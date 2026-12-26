@@ -54,7 +54,7 @@ export function privatePath(path: string) {
     /(?:^|[-_])private[-_]?key(?:\.|$)|\.(?:p12|pfx)$/.test(name);
 }
 
-function possibleSecret(bytes: Buffer) {
+export function possibleSecret(bytes: Buffer) {
   // This is a conservative admission check, not a general secret detector.
   const prefix = bytes.subarray(0, Math.min(bytes.length, 8192));
   const candidate = Boolean(bytes.includes('PRIVATE KEY-----') || bytes.includes('AKIA') || bytes.includes('ASIA') ||

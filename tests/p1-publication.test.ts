@@ -8,6 +8,7 @@ import { revisionTree } from '../src/branch-state.ts';
 import { ContributionError, fragmentHistory, ledger, recoverGroup } from '../src/checkpoints.ts';
 import { contributionObjects } from '../src/contribution-replay.ts';
 import { acquireBranchFence, beginOperation, endOperation } from '../src/contributions.ts';
+import { mainlineSteps } from '../src/external-input.ts';
 import { branchWakeVersion } from '../src/operation-queue.ts';
 import { bindAttempt, createPlanGroup, createPlanTicket, reservePlan, startAttempt, type SharedAssignment } from '../src/plan.ts';
 import { assertWorktreePublicationClear, publishContribution, type PublicationPayload } from '../src/publication.ts';
@@ -34,7 +35,7 @@ function repository() {
 }
 
 interface Fixture { baseline: Baseline; store: WorkspaceStore; workspace: Workspace; a: SharedAssignment; b: SharedAssignment }
-async function mounted(groups: readonly [string, string], run: (fixture: Fixture) => Promise<void>) {
+async function mounted(groups: readonly [string, string], run: (fixture: Fixture) => Promise<void>, submissionCheck?: string) {
   const baseline = repository();
   const store = openWorkspaceStore(baseline.root, 'isolated');
   let workspace: Workspace | undefined;
@@ -48,6 +49,7 @@ async function mounted(groups: readonly [string, string], run: (fixture: Fixture
       return groups.map((group, i) => createPlanTicket(board, {
         group, title: `Fixture ${i}`, taskSummary: `Work${i}`, reviewSummary: `Review${i}`, brief: 'Edit within the fixture scope.',
         reviewer: '', role: 'writer', access: 'produce', criteria: ['Keep unrelated edits.'], resources: tracked, depends: [],
+        ...(i === 0 && submissionCheck ? { submissionCheck } : {}),
       }, roles).id);
     }, lease);
     workspace = await mountWorkspace(baseline, lease.runEpoch);
@@ -106,6 +108,188 @@ live('automatically lands an entire batch while preserving unselected drafts, HE
     expect(store.view().tickets.find(ticket => ticket.id === a.id)?.active?.attemptId).toBe(a.attemptId);
     expect(store.beginIntent(intent, payload)).toEqual({ created: false, receipt: response });
     assertWorktreePublicationClear(baseline);
+  });
+}, timeout);
+
+live('adopts disjoint post-baseline Git layers before the real submission check, then publishes only team bytes', async () => {
+  const key = 'OMP_CONDUCTOR_P0_CHECKS', registry = process.env[key];
+  process.env[key] = JSON.stringify({ 'requires-current-user-layers': [process.execPath, '--no-env-file', '--eval',
+    `const fs = require('node:fs'); const text = fs.readFileSync('first.txt','utf8');
+     if (!text.includes('one=1') || !text.includes('separator: user-unstaged') || !text.includes('three=2')) process.exit(9);`] });
+  try {
+    await mounted(['team', 'team'], async fixture => {
+      const { baseline, store, workspace, a, b } = fixture;
+      const original = before['first.txt'];
+      const staged = original.replace('one=0', 'one=1');
+      const user = staged.replace('separator: north', 'separator: user-unstaged');
+      const combined = user.replace('three=0', 'three=2');
+      const privateDraft = await save(fixture, b, 'second.txt', 'teammate private draft\n');
+      const selected = await save(fixture, a, 'first.txt', original.replace('three=0', 'three=2'));
+      writeFileSync(join(baseline.root, 'first.txt'), staged);
+      git(baseline.root, ['add', '--', 'first.txt']).check();
+      writeFileSync(join(baseline.root, 'first.txt'), user);
+      const index = readFileSync(baseline.repository.indexPath);
+
+      const receipt = await publishContribution(store, workspace, a, contributionIntent(store, a), payload);
+      expect(receipt).toMatchObject({ state: 'succeeded', result: { disposition: 'published', selectedIds: [selected.id],
+        checks: [{ name: 'requires-current-user-layers', outcome: 'passed' }] } });
+      const board = store.view();
+      const [external, land] = mainlineSteps(board, baseline.tree, board.workspace!.head!);
+      if (!external || 'batchId' in external || !land || !('batchId' in land)) throw new Error('Missing split external/team lineage.');
+      const objects = contributionObjects(baseline.root);
+      const text = (entry: NonNullable<typeof land.files[number]['after']>) => objects.read(entry).toString();
+      expect(external.files.map(file => [file.path, text(file.before!), text(file.after!)]))
+        .toEqual([['first.txt', original, user]]);
+      expect(land.files.map(file => [file.path, text(file.before!), text(file.after!)]))
+        .toEqual([['first.txt', user, combined]]);
+      expect(land.fragments.map(fragment => [fragment.id, fragment.attemptId])).toEqual([[selected.id, a.attemptId]]);
+      expect(bytes(baseline.root, 'first.txt')).toBe(combined);
+      expect(bytes(a.cwd!, 'first.txt')).toBe(combined);
+      expect(bytes(a.cwd!, 'second.txt')).toBe('teammate private draft\n');
+      expect(bytes(baseline.root, 'second.txt')).toBe(before['second.txt']);
+      expect(readFileSync(baseline.repository.indexPath)).toEqual(index);
+      expect(git(baseline.root, ['rev-parse', 'HEAD']).text()).toBe(baseline.head);
+      expect(ledger(store, a.group, tx => fragmentHistory(tx)).map(fragment => fragment.id)).toEqual([privateDraft.id]);
+      const final = store.view().workspace!.head;
+      await save(fixture, a, 'first.txt', combined.replace('separator: user-unstaged', 'separator: north'));
+      await save(fixture, a, 'other.txt', 'other team work must not land\n');
+      const snapshot = workspace.snapshot.bind(workspace);
+      let previews = 0;
+      workspace.snapshot = (id, changes) => { previews++; return snapshot(id, changes); };
+      const undo = await publishContribution(store, workspace, a, contributionIntent(store, a), payload);
+      expect(undo).toMatchObject({ state: 'aborted', result: { code: 'USER_LAYER_OVERLAP',
+        conflicts: [expect.objectContaining({ paths: ['first.txt'], scope: 'external' })] } });
+      expect(previews).toBe(0);
+      expect(bytes(baseline.root, 'first.txt')).toBe(combined);
+      expect(bytes(baseline.root, 'other.txt')).toBe(before['other.txt']);
+      expect(readFileSync(baseline.repository.indexPath)).toEqual(index);
+      expect(store.view().workspace!.head).toBe(final);
+      expect(store.view().publications).toHaveLength(1);
+    }, 'requires-current-user-layers');
+  } finally {
+    if (registry === undefined) delete process.env[key];
+    else process.env[key] = registry;
+  }
+}, timeout);
+
+live('known overlapping edits and unknown untracked occupants block the entire batch before any check', async () => {
+  await mounted(['team', 'team'], async fixture => {
+    const { baseline, store, workspace, a } = fixture;
+    const files = ['first.txt', 'other.txt'];
+    await save(fixture, a, 'first.txt', before['first.txt'].replace('one=0', 'one=2'));
+    await save(fixture, a, 'other.txt', 'team other edit\n');
+    const user = before['first.txt'].replace('one=0', 'one=7');
+    writeFileSync(join(baseline.root, 'first.txt'), user);
+    const snapshot = workspace.snapshot.bind(workspace);
+    let checks = 0;
+    workspace.snapshot = (id, changes) => { checks++; return snapshot(id, changes); };
+    const blocked = await publishContribution(store, workspace, a, contributionIntent(store, a), { ...payload, paths: files });
+    expect(blocked).toMatchObject({ state: 'aborted', result: { code: 'EXTERNAL_CONFLICT',
+      conflicts: [expect.objectContaining({ paths: ['first.txt'], scope: 'external' })] } });
+    expect(bytes(baseline.root, 'first.txt')).toBe(user);
+    expect(bytes(baseline.root, 'other.txt')).toBe(before['other.txt']);
+    expect(store.view().workspace!.head).toBe(baseline.tree);
+    expect(checks).toBe(0);
+
+    writeFileSync(join(baseline.root, 'first.txt'), before['first.txt']);
+    const path = 'own-new.txt', call = crypto.randomUUID();
+    store.mutate(board => { board.tickets.find(ticket => ticket.id === a.id)!.resources = [...tracked, path]; });
+    await beginOperation(store, workspace, a, call, [path]);
+    writeFileSync(join(a.cwd!, path), 'planned team creation\n');
+    expect((await endOperation(store, workspace, a, call, true)).status).toBe('succeeded');
+    writeFileSync(join(baseline.root, path), 'untracked user occupant\n');
+    const occupied = await publishContribution(store, workspace, a, contributionIntent(store, a), { ...payload, paths: [path, 'other.txt'] });
+    expect(occupied).toMatchObject({ state: 'aborted', result: { code: 'STALE' } });
+    expect(bytes(baseline.root, path)).toBe('untracked user occupant\n');
+    expect(bytes(baseline.root, 'other.txt')).toBe(before['other.txt']);
+    expect(store.view().publications).toBeUndefined();
+    expect(store.view().externalInputs).toBeUndefined();
+    expect(checks).toBe(0);
+  });
+}, timeout);
+
+live('a failed real check does not charge the producer when the protected original input changed during the check', async () => {
+  const key = 'OMP_CONDUCTOR_P0_CHECKS', registry = process.env[key];
+  const checked = Promise.withResolvers<void>(), corrected = Promise.withResolvers<void>();
+  using barrier = Bun.serve({
+    hostname: '127.0.0.1', port: 0,
+    async fetch() { checked.resolve(); await corrected.promise; return new Response(null, { status: 204 }); },
+  });
+  process.env[key] = JSON.stringify({ 'physical-input-check': [process.execPath, '--no-env-file', '--eval',
+    `const fs = require('node:fs');
+    const text = fs.readFileSync('first.txt','utf8');
+    if (text.includes('one=1')) {
+      await fetch(${JSON.stringify(barrier.url.href)});
+      process.exit(9);
+    }
+    if (!text.includes('one=7') || !text.includes('three=2')) process.exit(8);`] });
+  try {
+    await mounted(['team', 'team'], async fixture => {
+      const { baseline, store, workspace, a } = fixture;
+      const original = before['first.txt'];
+      const selected = await save(fixture, a, 'first.txt', original.replace('three=0', 'three=2'));
+      writeFileSync(join(baseline.root, 'first.txt'), original.replace('one=0', 'one=1'));
+      const attempt = publishContribution(store, workspace, a, contributionIntent(store, a), payload);
+      try {
+        await Promise.race([checked.promise, attempt.then(receipt => {
+          throw new Error(`Configured check did not reach its barrier: ${JSON.stringify(receipt.result)}`);
+        })]);
+        // The configured check is running on the old immutable snapshot. The original is not fenced.
+        writeFileSync(join(baseline.root, 'first.txt'), original.replace('one=0', 'one=7'));
+      } finally { corrected.resolve(); }
+      const bounded = await attempt;
+      expect(bounded).toMatchObject({ state: 'aborted', result: { code: 'BUSY' } });
+      const board = store.view();
+      expect(board.externalInputs).toHaveLength(1);
+      expect(board.control?.failures ?? []).toEqual([]);
+      expect(board.tickets.find(ticket => ticket.id === a.id)?.active?.attemptId).toBe(a.attemptId);
+      expect(bytes(baseline.root, 'first.txt')).toBe(original.replace('one=0', 'one=7'));
+      const receipt = await publishContribution(store, workspace, a, contributionIntent(store, a), payload);
+      expect(receipt).toMatchObject({ state: 'succeeded', result: { disposition: 'published', selectedIds: [selected.id],
+        checks: [{ name: 'physical-input-check', outcome: 'passed' }] } });
+      expect(store.view().externalInputs).toHaveLength(2);
+      expect(bytes(baseline.root, 'first.txt')).toBe(original.replace('one=0', 'one=7').replace('three=0', 'three=2'));
+    }, 'physical-input-check');
+  } finally {
+    if (registry === undefined) delete process.env[key];
+    else process.env[key] = registry;
+  }
+}, timeout);
+
+live('screening rejects staged cancellation and overwrite of an older publication before any submission check', async () => {
+  await mounted(['team', 'team'], async fixture => {
+    const { baseline, store, workspace, a } = fixture;
+    const original = before['first.txt'];
+    const staged = original.replace('one=0', 'one=1');
+    const team = original.replace('one=0', 'one=2');
+    writeFileSync(join(baseline.root, 'first.txt'), staged);
+    git(baseline.root, ['add', '--', 'first.txt']).check();
+    writeFileSync(join(baseline.root, 'first.txt'), original);
+    await save(fixture, a, 'first.txt', team);
+    const snapshot = workspace.snapshot.bind(workspace);
+    let previews = 0;
+    workspace.snapshot = (id, changes) => { previews++; return snapshot(id, changes); };
+    const blocked = await publishContribution(store, workspace, a, contributionIntent(store, a), payload);
+    expect(blocked).toMatchObject({ state: 'aborted', result: { code: 'USER_LAYER_OVERLAP',
+      conflicts: [expect.objectContaining({ paths: ['first.txt'], scope: 'external' })] } });
+    expect(previews).toBe(0);
+    expect(bytes(baseline.root, 'first.txt')).toBe(original);
+    expect(store.view().externalInputs).toBeUndefined();
+
+    git(baseline.root, ['add', '--', 'first.txt']).check();
+    expect(await publishContribution(store, workspace, a, contributionIntent(store, a), payload)).toMatchObject({ state: 'succeeded' });
+    const published = store.view().workspace!.head;
+    const publishedPreviews = previews;
+    await save(fixture, a, 'first.txt', team.replace('three=0', 'three=6'));
+    const unauthorized = team.replace('one=2', 'one=9');
+    writeFileSync(join(baseline.root, 'first.txt'), unauthorized);
+    const lost = await publishContribution(store, workspace, a, contributionIntent(store, a), payload);
+    expect(lost).toMatchObject({ state: 'aborted', result: { code: 'EXTERNAL_CONFLICT',
+      conflicts: [expect.objectContaining({ paths: ['first.txt'], scope: 'external' })] } });
+    expect(previews).toBe(publishedPreviews);
+    expect(bytes(baseline.root, 'first.txt')).toBe(unauthorized);
+    expect(store.view().workspace!.head).toBe(published);
+    expect(store.view().externalInputs).toBeUndefined();
   });
 }, timeout);
 

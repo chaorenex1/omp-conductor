@@ -9,9 +9,11 @@ import type { ReadToolDetails } from '@oh-my-pi/pi-coding-agent/tools/details/re
 import type { GrepToolDetails } from '@oh-my-pi/pi-coding-agent/tools/details/grep';
 import { directoryMode, objectWriter } from './baseline-files.ts';
 import { checkPath, isControl } from './baseline-git.ts';
-import { fragmentHistory, getCall, ledger, unfinished, type LedgerTransaction } from './checkpoints.ts';
+import { ContributionError, fragmentHistory, getCall, ledger, unfinished, type LedgerTransaction } from './checkpoints.ts';
 import { recordCollaborationReads } from './collaboration.ts';
 import { contributionObjects, describeDelta, type FileDelta, type Fragment, type Span, type Tree } from './contribution-replay.ts';
+import { mainlineSteps } from './external-input.ts';
+import { externalLineage } from './external-lineage.ts';
 import { mergeTrees, type MergeConflict, type MergeContributor } from './merge.ts';
 import type { Assignment } from './model.ts';
 import { requireActiveAttempt } from './plan.ts';
@@ -459,30 +461,41 @@ function textForAnchors(bytes: Buffer) {
   return { text: value.replace(/\r\n/g, '\n'), crlf: true };
 }
 
-function staleHistory(tx: LedgerTransaction, seen: PresentEvidence, current: File): Fragment[] {
+function staleHistory(tx: LedgerTransaction, seen: PresentEvidence, current: File) {
   const sameFile = (file: FileDelta) => file.after?.fileId === current.fileId;
   const afterRead = (fragment: Fragment) => {
-    if (!fragment.files.some(file => sameFile(file) && file.after?.revision !== undefined &&
-      BigInt(file.after.revision) > BigInt(seen.file.revision) && BigInt(file.after.revision) <= BigInt(current.revision))) return false;
-    if (!seen.head || !fragment.attemptId) return true;
-    const call = getCall(tx, fragment.attemptId, fragment.callId);
-    // Provider sequence numbers can restart on a new mount.
-    return call?.attempt.runEpoch === tx.epoch && call.attempt.generation === tx.group.mountGeneration;
+    // Rebase changes the fragment's byte coordinates, and its carried tree can
+    // lose provider revision metadata. Only the original settled write dates it.
+    const call = fragment.attemptId && getCall(tx, fragment.attemptId, fragment.callId);
+    const settled = call && call.phase === 'settled' && call.attempt.runEpoch === tx.epoch &&
+      call.attempt.generation === tx.group.mountGeneration ?
+      call.result?.changes.find(change => change.id === fragment.id) : undefined;
+    return settled?.files.some(file => sameFile(file) && file.after?.revision !== undefined &&
+      BigInt(file.after.revision) > BigInt(seen.file.revision) && BigInt(file.after.revision) <= BigInt(current.revision)) ?? false;
   };
-  let head = seen.head;
-  const published: Fragment[] = [];
-  // Foreign file revisions are provider-local. Only use batches proved to be
-  // between the observed and the currently installed branch bases.
-  if (head && head !== tx.group.head) for (const batch of tx.board.publications ?? []) {
-    if (batch.previousRev !== head) continue;
-    for (const fragment of batch.fragments) {
-      if (batch.sourceGroup === tx.key.groupId ? afterRead(fragment) : fragment.files.some(sameFile)) published.push(fragment);
+  const fragments: Fragment[] = [];
+  const authoredAfterRead = new Set<string>();
+  const add = (fragment: Fragment, local: boolean) => {
+    if (!fragment.files.some(sameFile)) return;
+    // An already observed or undated local operation may still translate the
+    // offsets of another origin in the current bytes. Filter only its credit.
+    fragments.push(fragment);
+    if (!local || afterRead(fragment)) authoredAfterRead.add(fragment.id);
+  };
+  // Foreign provider revisions do not compare to this mount's sequence.
+  if (seen.head && seen.head !== tx.group.head) {
+    try {
+      for (const step of mainlineSteps(tx.board, seen.head, tx.group.head)) {
+        if ('batchId' in step) {
+          for (const fragment of step.fragments) add(fragment, step.sourceGroup === tx.key.groupId);
+        } else add(externalLineage(step), false);
+      }
+    } catch (error) {
+      if (!(error instanceof ContributionError && error.code === 'SYNC_GAP')) throw error;
     }
-    head = batch.publishedRev;
-    if (head === tx.group.head) break;
   }
-  const pending = fragmentHistory(tx).filter(afterRead);
-  return published.length && head === tx.group.head ? [...published, ...pending] : pending;
+  for (const fragment of fragmentHistory(tx)) add(fragment, true);
+  return { fragments, authoredAfterRead };
 }
 
 function compareStale(store: WorkspaceStore, scope: Scope, root: string, path: string, current: File, seen: PresentEvidence,
@@ -502,7 +515,10 @@ function compareStale(store: WorkspaceStore, scope: Scope, root: string, path: s
   const ours: Tree = new Map(base).set(path, proposed);
   const theirs: Tree = new Map(base).set(path, live);
   const history = ledger(store, scope.group, tx => staleHistory(tx, seen, current));
-  const comparison = mergeTrees(base, ours, theirs, objects, { theirs: history, oursSpans: new Map([[path, [requested]]]) });
+  const comparison = mergeTrees(base, ours, theirs, objects, { theirs: history.fragments, oursSpans: new Map([[path, [requested]]]) });
+  for (const conflict of comparison.conflicts) {
+    conflict.contributors = conflict.contributors.filter(author => author.side === 'ours' || history.authoredAfterRead.has(author.id));
+  }
   return { comparison, objects, entry, proposed, live, history };
 }
 
@@ -519,7 +535,7 @@ async function overwriteConflicts(store: WorkspaceStore, scope: Scope, root: str
   // A whole-file replacement also discards concurrent changes when its bytes
   // equal the old read, which is a no-op only in a three-way patch merge.
   const change = describeDelta({ path, before: proof.entry, after: proof.live }, proof.objects);
-  const contributors: MergeContributor[] = proof.history.map(fragment => ({
+  const contributors: MergeContributor[] = proof.history.fragments.filter(fragment => proof.history.authoredAfterRead.has(fragment.id)).map(fragment => ({
     id: fragment.id, changeId: fragment.id, attemptId: fragment.attemptId, ticketId: fragment.ticketId, member: fragment.member,
     specRev: fragment.specRev, revision: fragment.revision, seq: fragment.seq, callId: fragment.callId, side: 'theirs',
     paths: fragment.files.filter(file => file.after?.fileId === current.fileId).map(file => file.path),

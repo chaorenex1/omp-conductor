@@ -1,15 +1,16 @@
 import type { Database } from 'bun:sqlite';
 import { privatePath } from './baseline-files.ts';
 import { checkPath, digest, isControl } from './baseline-git.ts';
-import { fragmentHistory, ledgerTransaction, workspaceSaves } from './checkpoints.ts';
+import { ContributionError, fragmentHistory, ledgerTransaction, workspaceSaves } from './checkpoints.ts';
 import { coversPath, describeDelta, type ContributionObjects, type FileDelta, type Fragment, type Span, type TreeEntry } from './contribution-replay.ts';
+import { mainlineSteps, type ExternalInput } from './external-input.ts';
 import type { MergeConflict } from './merge.ts';
 import type { Assignment, Board } from './model.ts';
 import { requireActiveAttempt, type SharedAssignment } from './plan.ts';
 import type { Publication } from './publication-state.ts';
 import type { WorkspaceStore } from './workspace-store.ts';
 
-type Kind = 'saved' | 'reverted' | 'risk' | 'published' | 'pending' | 'synced' | 'conflict' | 'resolved' | 'ready' | 'outdated' | 'blocked';
+type Kind = 'saved' | 'reverted' | 'risk' | 'published' | 'external' | 'pending' | 'synced' | 'conflict' | 'resolved' | 'ready' | 'outdated' | 'blocked';
 type Scope = 'same-group-draft' | 'same-group-mainline' | 'cross-group-mainline' | 'external' | 'unknown';
 type Side = 'ours' | 'theirs';
 type Interval = Pick<Span, 'start' | 'end'>;
@@ -25,10 +26,10 @@ export type Dispute = {
   scope: Scope; sources: Scope[]; groupId: string; baseRev: string; targetRev: string; workRev: number;
   paths: string[]; fileId?: string; spans?: Span[]; coordinates?: MergeConflict['coordinates'];
   baseRef?: Reference | null; oursRef?: Reference | null; theirsRef?: Reference | null;
-  contributors: Source[]; owner?: string; status: Status; reason: string; nextAction: string;
+  contributors: Source[]; externalRevisions?: string[]; owner?: string; status: Status; reason: string; nextAction: string;
 };
 export type ChangeNotice = {
-  seq: number; eventId: string; kind: Kind; groupId: string; sourceGroup: string; paths: string[];
+  seq: number; eventId: string; kind: Kind; groupId: string; sourceGroup?: string; paths: string[];
   summary: string; baseRev?: string; targetRev?: string; workRev?: number; callId?: string; batchId?: string;
   contributors?: Source[]; diff?: FileDelta[]; dispute?: Dispute; earlier?: string[]; wakeOn?: string | number;
   ranges?: { path: string; spans?: Span[] }[];
@@ -195,7 +196,7 @@ function crossSources(sources: readonly Source[], groupId: string) {
     { ...source, changeId: undefined });
 }
 
-function relevant(board: Board, db: Database, sourceGroup: string, paths: string[]): Delivery[] {
+function relevant(board: Board, db: Database, sourceGroup: string | undefined, paths: string[]): Delivery[] {
   const readers = new Map<string, Set<string>>();
   const goal = board.workspace!.goalId;
   const byTicket = new Map(board.tickets.map(ticket => [ticket.id, ticket]));
@@ -409,7 +410,7 @@ function recordSave(board: Board, db: Database, draft: Draft) {
 }
 
 function retractDraftNotices(db: Database, goal: string, saves: readonly string[],
-  update: Pick<Notice, 'sourceGroup' | 'summary' | 'baseRev' | 'workRev' | 'targetRev'> & { kind: 'reverted' | 'outdated' }, key: string) {
+  update: Pick<Notice, 'summary' | 'baseRev' | 'workRev' | 'targetRev'> & { sourceGroup: string; kind: 'reverted' | 'outdated' }, key: string) {
   // Only recipients who received the earlier warning can receive its retraction.
   const watchers = db.query<{ group_id: string; ticket_id: string; payload: string; event_id: string }, [string, string, string]>(`
     SELECT e.group_id,e.ticket_id,e.payload,e.event_id FROM workspace_collab_events e
@@ -522,10 +523,46 @@ export function recordPublication(board: Board, db: Database, publication: Publi
   return result;
 }
 
+/** Record an external input once at adoption; notify only affected experts and drafts. */
+export function recordExternalInput(board: Board, db: Database, input: ExternalInput): void {
+  if (!isP1(board) || board.workspace!.head !== input.revision) return;
+  recordSaves(board, db);
+  const goal = board.workspace!.goalId;
+  const paths = filePaths(input.files);
+  const ids = fileIds(input.files.filter(file => filePaths([file]).length));
+  if (!paths.length) return;
+  const id = eventId('external', input.revision);
+  const base = { kind: 'external' as const, baseRev: input.previousRev, targetRev: input.revision,
+    summary: 'A protected user worktree change was verified. It was not a team publication.' };
+  emit(db, goal, id, { ...base, groupId: input.observedByGroup, paths }, { origin: true });
+  const groupDrafts = new Map<string, Set<string>>();
+  for (const draft of drafts(db, goal, input.observedByGroup, paths, ids)) {
+    if (!groupAvailable(board, draft.groupId)) continue;
+    const affected = groupDrafts.get(draft.groupId) ?? new Set<string>();
+    for (const path of draft.paths) if (hasPath(paths, path)) affected.add(path);
+    groupDrafts.set(draft.groupId, affected);
+  }
+  for (const [groupId, affected] of groupDrafts) {
+    emit(db, goal, id, { ...base, groupId, paths: [...affected], risk: 'comparison-needed' });
+  }
+  for (const recipient of relevant(board, db, undefined, paths)) {
+    if (recipient.groupId === input.observedByGroup) continue;
+    const affected = recipient.paths.filter(path => !groupDrafts.get(recipient.groupId)?.has(path));
+    if (affected.length) emit(db, goal, id, { ...base, groupId: recipient.groupId, paths: affected }, { ticket: recipient.ticketId });
+  }
+}
+
+export type PublicationRemainderRetry = {
+  delta: FileDelta;
+  physicalIdentity: string;
+  drafts: readonly { id: string; attemptId: string }[];
+};
+
 export type DisputeInput = {
   operation: Dispute['operation']; groupId: string; baseRev: string; targetRev: string; workRev: number;
   conflicts: readonly MergeConflict[]; attempt?: Assignment; external?: boolean; key?: string; callId?: string;
-  publicationRetry?: FileDelta; // Expected protected write, not the untrusted external image.
+  publicationRetries?: readonly FileDelta[]; // Expected protected writes, not the untrusted external images.
+  publicationRemainders?: readonly PublicationRemainderRetry[];
   supersededConflictIds?: readonly string[];
 };
 
@@ -533,8 +570,14 @@ function conflictsFor(board: Board, input: DisputeInput, conflict: MergeConflict
   const { groupId, baseRev, targetRev, workRev, operation, attempt, callId } = input;
   const contributors: Source[] = [];
   const sources = new Set<Scope>();
+  const externalRevisions = new Set<string>();
   for (const row of conflict.contributors) {
     if (row.side === 'theirs') {
+      if (!row.attemptId && board.externalInputs?.some(input => input.revision === row.changeId)) {
+        sources.add('external');
+        externalRevisions.add(row.changeId);
+        continue;
+      }
       // A merge contributor alone does not prove publication. Match its durable batch by change and attempt.
       const published = board.publications?.find(batch => batch.fragments.some(fragment =>
         fragment.id === row.changeId && fragment.attemptId === row.attemptId));
@@ -565,6 +608,7 @@ function conflictsFor(board: Board, input: DisputeInput, conflict: MergeConflict
     paths, ...(whollyVisible ? { fileId: conflict.fileId, spans: conflict.spans, coordinates: conflict.coordinates,
       baseRef: refs(conflict.base), oursRef: refs(conflict.ours),
       ...(scope !== 'unknown' && scope !== 'external' ? { theirsRef: refs(conflict.theirs) } : {}) } : {}),
+    ...(whollyVisible && externalRevisions.size ? { externalRevisions: [...externalRevisions] } : {}),
     contributors, owner, status: 'open', reason: whollyVisible ? conflict.reason : 'A restricted path requires review.', nextAction: due };
 }
 
@@ -624,7 +668,8 @@ function closeVerifiedWrites(board: Board, db: Database, group: string, operatio
   closeDisputes(board, db, [...closed], target, 'resolved');
 }
 
-type PublicationRetry = { targetRev: string; delta: FileDelta };
+type PublicationRetry = { targetRev: string; delta: FileDelta;
+  remainder?: Omit<PublicationRemainderRetry, 'delta'> & { ranges: Interval[] } };
 
 function provesRanges(spans: Span[] | undefined, ranges: Interval[]): boolean {
   return !!spans && ranges.every(range => spans.some(span =>
@@ -652,11 +697,14 @@ function translatePublishedRanges(board: Board, from: string, previousRev: strin
   if (!originalRanges.length || !original.fileId || !before || before.fileId !== original.fileId) return;
   let ranges = originalRanges;
   let input = original;
-  let rev = from;
-  for (const batch of board.publications ?? []) {
-    if (rev === previousRev) break;
-    if (batch.previousRev !== rev) continue;
-    const change = batch.files.find(file => matchPath(file.path, original.path));
+  let steps: ReturnType<typeof mainlineSteps>;
+  try { steps = mainlineSteps(board, from, previousRev); }
+  catch (error) {
+    if (error instanceof ContributionError && error.code === 'SYNC_GAP') return;
+    throw error;
+  }
+  for (const step of steps) {
+    const change = step.files.find(file => matchPath(file.path, original.path));
     if (change) {
       if (!equality(input, change.before) || !change.after || change.after.fileId !== before.fileId ||
         change.after.mode !== input.mode || !change.spans?.length) return;
@@ -665,9 +713,25 @@ function translatePublishedRanges(board: Board, from: string, previousRev: strin
       ranges = translated;
       input = change.after;
     }
-    rev = batch.publishedRev;
   }
-  if (rev === previousRev && equality(input, before)) return ranges;
+  if (equality(input, before)) return ranges;
+}
+
+function remainderRanges(proof: PublicationRemainderRetry, conflict: MergeConflict): Interval[] | undefined {
+  const { delta, drafts, physicalIdentity } = proof;
+  const { fileId } = conflict;
+  if (conflict.kind !== 'overlap' || !physicalIdentity || !fileId || !drafts.length ||
+    delta.before?.fileId !== fileId || delta.after?.fileId !== fileId ||
+    !equality(delta.before, conflict.base) || !equality(delta.after, conflict.ours) || !conflict.coordinates?.length) return;
+  const contributors = conflict.contributors.filter(author => author.side === 'ours');
+  if (contributors.length !== drafts.length || !contributors.every(author => author.attemptId &&
+    drafts.some(draft => draft.id === author.id && draft.attemptId === author.attemptId))) return;
+  const ranges: Interval[] = [];
+  for (const { ours, theirs } of conflict.coordinates) {
+    if (!ours || !theirs) return;
+    ranges.push({ start: Math.min(ours.start, theirs.start), end: Math.max(ours.end, theirs.end) });
+  }
+  return ranges;
 }
 
 function closeReverifiedPublications(board: Board, db: Database, publication: Publication) {
@@ -675,21 +739,46 @@ function closeReverifiedPublications(board: Board, db: Database, publication: Pu
   const goal = board.workspace!.goalId;
   if (db.query(`SELECT 1 FROM workspace_collab_events WHERE goal_id=? AND event_id=? AND origin=1`)
     .get(goal, eventId('published', publication.batchId))) return;
-  const query = db.query<{ dispute_id: string; delta: string }, [string, string, string]>(`SELECT r.dispute_id,r.delta
+  const query = db.query<{ dispute_id: string; delta: string; actor: string | null }, [string, string]>(`
+    SELECT r.dispute_id,r.delta,e.actor_id AS actor
     FROM workspace_collab_publication_retries r JOIN workspace_collab_disputes d USING(goal_id,dispute_id)
     JOIN workspace_collab_events e ON e.goal_id=r.goal_id AND e.event_id=r.dispute_id AND e.origin=1
-    WHERE r.goal_id=? AND d.group_id=? AND d.status='open' AND e.actor_id=?`);
+    WHERE r.goal_id=? AND d.group_id=? AND d.status='open'`);
   const resolved: string[] = [];
   let writes: Map<string, FileDelta> | undefined;
   let receipts: Map<string, Publication['diskReceipts'][number]> | undefined;
-  for (const attempt of publication.attemptIds) for (const row of query.all(goal, publication.sourceGroup, attempt)) {
+  let settledDrafts: Map<string, Fragment> | undefined;
+  for (const row of query.all(goal, publication.sourceGroup)) {
+    const { targetRev, delta: expected, remainder } = JSON.parse(row.delta) as PublicationRetry;
+    if (!remainder && (!row.actor || !publication.attemptIds.includes(row.actor))) continue;
     writes ??= new Map(publication.files.map(file => [pathKey(file.path), file]));
     receipts ??= new Map(publication.diskReceipts.map(receipt => [pathKey(receipt.path), receipt]));
-    const { targetRev, delta: expected } = JSON.parse(row.delta) as PublicationRetry;
     const path = pathKey(expected.path);
     const actual = writes.get(path), receipt = receipts.get(path);
     if (!actual || !receipt) continue;
     const samePreimage = equality(actual.before, expected.before);
+    if (remainder) {
+      const { before, after } = actual;
+      const original = expected.before;
+      const fileId = original?.fileId;
+      if (!fileId || !before?.object || !after?.object || before.fileId !== fileId || after.fileId !== fileId ||
+        before.mode !== original.mode || after.mode !== before.mode || receipt.operation !== 'replace' ||
+        receipt.beforeIdentity !== remainder.physicalIdentity || receipt.afterIdentity !== remainder.physicalIdentity ||
+        receipt.beforeFingerprint !== `${before.mode}:${before.size}:${before.object}` ||
+        receipt.afterFingerprint !== `${after.mode}:${after.size}:${after.object}`) continue;
+      if (!samePreimage && !translatePublishedRanges(board, targetRev, publication.previousRev, original, before, remainder.ranges)) continue;
+      // Settlement proved the complete selected/remainder partition against the
+      // checkpoint. A protected write at this file reverified its disk input,
+      // even when the conflicting range belongs to a still-unselected author.
+      settledDrafts ??= new Map([...fragmentHistory(ledgerTransaction(board, db, publication.sourceGroup)), ...publication.fragments]
+        .map(fragment => [fragment.id, fragment]));
+      if (remainder.drafts.every(({ id, attemptId }) => {
+        const fragment = settledDrafts!.get(id);
+        return fragment?.attemptId === attemptId && fragment.status === 'eligible' && fragment.files.some(file =>
+          matchPath(file.path, path) && file.before?.fileId === fileId && file.after?.fileId === fileId);
+      })) resolved.push(row.dispute_id);
+      continue;
+    }
     const exclusiveCreate = expected.before === null && actual.before === null &&
       receipt.operation === 'create' && receipt.beforeIdentity === null && !!receipt.afterIdentity &&
       !!expected.after?.fileId && actual.after?.fileId === expected.after.fileId && actual.after.mode === expected.after.mode;
@@ -725,6 +814,8 @@ export function recordDisputes(board: Board, db: Database, input: DisputeInput):
   schema(db);
   const goal = board.workspace!.goalId;
   const comparison = eventId(baseRev, targetRev, workRev);
+  const retries = input.publicationRetries && new Map(input.publicationRetries.map(file => [pathKey(file.path), file]));
+  const remainders = input.publicationRemainders && new Map(input.publicationRemainders.map(proof => [pathKey(proof.delta.path), proof]));
   if (operation === 'sync') {
     const previous = db.query<{ dispute_id: string }, [string, string, string]>(`SELECT dispute_id
       FROM workspace_collab_disputes WHERE goal_id=? AND group_id=? AND operation='sync' AND status='open' AND comparison_key<>?`)
@@ -736,12 +827,27 @@ export function recordDisputes(board: Board, db: Database, input: DisputeInput):
     const { conflictId, paths, contributors } = dispute;
     const inserted = db.run(`INSERT INTO workspace_collab_disputes VALUES (?,?,?,?,?,?,'open') ON CONFLICT(goal_id,dispute_id) DO NOTHING`,
       [goal, conflictId, groupId, operation, comparison, key ?? null]);
-    const retry = input.publicationRetry;
-    if (inserted.changes && operation === 'publication' && retry && matchPath(retry.path, conflict.path) &&
-      (dispute.scope === 'external' || dispute.scope === 'unknown') &&
-      equality(retry.before, conflict.base) && equality(retry.after, conflict.ours)) {
-      const proof: PublicationRetry = { delta: retry, targetRev };
-      db.run('INSERT INTO workspace_collab_publication_retries VALUES (?,?,?)', [goal, conflictId, JSON.stringify(proof)]);
+    // A verified external preimage can support a later same-group stale-save repair,
+    // but its object reference is not part of the public dispute.
+    if (inserted.changes && operation === 'save' && dispute.externalRevisions?.length && conflict.theirs?.fileId) {
+      const ranges = conflict.coordinates?.flatMap(({ theirs }) =>
+        theirs ? [{ start: theirs.outputStart, end: theirs.outputEnd }] : []) ?? [];
+      const proof: SaveRecheck = { targetRev, image: conflict.theirs, ranges };
+      db.run('INSERT INTO workspace_collab_save_rechecks VALUES (?,?,?)', [goal, conflictId, JSON.stringify(proof)]);
+    }
+    if (inserted.changes && operation === 'publication' && (dispute.scope === 'external' || dispute.scope === 'unknown')) {
+      const path = pathKey(conflict.path);
+      const retry = retries?.get(path);
+      const remainder = remainders?.get(path);
+      const ranges = remainder && dispute.scope === 'external' && remainderRanges(remainder, conflict);
+      let proof: PublicationRetry | undefined;
+      if (ranges && remainder) {
+        const { delta, drafts, physicalIdentity } = remainder;
+        proof = { targetRev, delta, remainder: { drafts, physicalIdentity, ranges } };
+      } else if (retry && equality(retry.before, conflict.base) && equality(retry.after, conflict.ours)) {
+        proof = { delta: retry, targetRev };
+      }
+      if (proof) db.run('INSERT INTO workspace_collab_publication_retries VALUES (?,?,?)', [goal, conflictId, JSON.stringify(proof)]);
     }
     const base = { kind: 'conflict' as const, sourceGroup: groupId, paths, baseRev, targetRev, workRev, summary: dispute.reason };
     const own = emit(db, goal, conflictId, { ...base, groupId, dispute }, { origin: true, actor: attempt?.attemptId, call: callId });
@@ -803,7 +909,7 @@ function rebaseSaveRechecks(db: Database, goal: string, group: string, targetRev
 }
 
 export function recordSync(board: Board, db: Database, input: SyncInput & {
-  conflictIds?: readonly string[]; working?: SyncWorkingImages;
+  conflictIds?: readonly string[]; working?: SyncWorkingImages; externalRevisions?: readonly string[];
 }): void {
   if (!isP1(board)) return;
   schema(db);
@@ -818,11 +924,12 @@ export function recordSync(board: Board, db: Database, input: SyncInput & {
   const superseded = db.query<{ dispute_id: string }, [string, string]>(`SELECT dispute_id FROM workspace_collab_disputes
     WHERE goal_id=? AND group_id=? AND operation='sync' AND status='open'`).all(goal, groupId);
   closeDisputes(board, db, superseded.map(row => row.dispute_id), targetRev, 'superseded');
+  const reached = [targetRev, ...(input.externalRevisions ?? [])];
   if (ids.length || superseded.length || db.query(`SELECT 1 FROM workspace_collab_events
-    WHERE goal_id=? AND group_id=? AND kind IN ('published','pending','conflict','risk')
-      AND json_extract(payload,'$.targetRev')=? LIMIT 1`).get(goal, groupId, targetRev)) {
+    WHERE goal_id=? AND group_id=? AND kind IN ('published','external','pending','conflict','risk')
+      AND json_extract(payload,'$.targetRev') IN (SELECT value FROM json_each(?)) LIMIT 1`).get(goal, groupId, JSON.stringify(reached))) {
     emit(db, goal, eventId('synced', groupId, baseRev, targetRev, workRev), { kind: 'synced', groupId, sourceGroup: groupId,
-      paths: [], baseRev, targetRev, workRev, summary: 'This branch caught up to the published target.' }, { origin: true });
+      paths: [], baseRev, targetRev, workRev, summary: 'This branch caught up to the verified mainline target.' }, { origin: true });
   }
 }
 

@@ -2,12 +2,15 @@ import type { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { assertGroupsComplete, inputStage } from './agreements.ts';
-import { digest } from './baseline-git.ts';
+import { fileMode } from './baseline-files.ts';
+import { digest, fold } from './baseline-git.ts';
 import type { Baseline } from './baseline.ts';
 import { revisionTree } from './branch-state.ts';
 import { ContributionError, fragmentHistory, ledgerTransaction, unfinished } from './checkpoints.ts';
-import { overlayTree, portableDelta, treeDeltas, treeHash, type FileDelta, type Tree, type TreeEntry } from './contribution-replay.ts';
+import { contributionObjects, overlayTree, portableDelta, provenSpans, treeDeltas, treeHash,
+  type ContributionObjects, type FileDelta, type Tree, type TreeEntry } from './contribution-replay.ts';
 import { assertControlFinishable, excludedAlternative, recordQualityFailure } from './control.ts';
+import { ExternalOwnership, mainlineSteps, type ExternalInput, type ExternalUserImage } from './external-input.ts';
 import { freezeControlFingerprint, freezeVerificationCurrent } from './freeze-binding.ts';
 import { buildGitCandidate, gitFreezeBinding, readGitFreezeInput, type GitCandidate, type GitFreezeInput } from './freeze-git.ts';
 import { requiredGroupCandidateChecks } from './group-checks.ts';
@@ -139,22 +142,93 @@ function verifyBatch(db: Database, baseline: Baseline, board: Board, batch: Publ
   return next;
 }
 
-function teamProof(board: Board, db: Database, baseline: Baseline) {
+function verifyExternal(baseline: Baseline, step: ExternalInput, v0: Tree, previous: Tree, next: Tree, objects: ContributionObjects,
+  physical: ReadonlyMap<string, DiskReceipt>, tracked: ReadonlySet<string>) {
+  const known = new Map(treeDeltas(previous, next).map(file => [file.path, file]));
+  const oidLength = baseline.repository.objectFormat === 'sha1' ? 40 : 64;
+  if (!known.size || step.files.length !== known.size || Object.keys(step.identities).length !== known.size ||
+      !step.observedByGroup || step.observed?.head?.length !== oidLength || !/^[a-f\d]+$/.test(step.observed.head) ||
+      (step.observed.index !== null && (typeof step.observed.index !== 'string' || !step.observed.index))) {
+    proofError(`External revision ${step.revision} is missing its scoped Git observation.`);
+  }
+  for (const file of step.files) {
+    const { path, before, after, spans } = file;
+    const expected = known.get(path);
+    const receipt = physical.get(path);
+    const identity = receipt ? receipt.afterIdentity : baseline.diskIdentities?.[path];
+    const prior = previous.get(path);
+    const saved = next.get(path);
+    const boundId = before?.fileId;
+    const initial = v0.get(path);
+    // A sparse revision can elide V0's original image in either direction. Only that same
+    // physically verified original can omit its virtual ID; any actual binding must agree.
+    const sameOriginal = !!identity && identity === baseline.diskIdentities?.[path] && !!initial;
+    const priorMatches = prior?.fileId === boundId || (prior?.fileId === undefined && sameOriginal &&
+      receiptImage(prior ?? null) === receiptImage(initial) && saved?.baseFileId === boundId && after?.baseFileId === boundId);
+    const savedMatches = saved?.fileId === boundId || (saved?.fileId === undefined && sameOriginal &&
+      receiptImage(saved ?? null) === receiptImage(initial) && prior?.fileId === boundId);
+    if (!expected || !before?.object || !after?.object || before.mode !== after.mode ||
+        (before.mode !== fileMode && before.mode !== 0o100755) || before.object === after.object || !tracked.has(fold(path)) ||
+        !priorMatches || !savedMatches || after.fileId !== boundId ||
+        receiptImage(expected.before) !== receiptImage(before) || receiptImage(expected.after) !== receiptImage(after) ||
+        !identity || !Object.hasOwn(step.identities, path) || step.identities[path] !== identity) {
+      proofError(`External revision ${step.revision} does not prove an edit to the original object at ${path}.`, { path });
+    }
+    const prev = objects.read(before);
+    const observed = objects.read(after);
+    if (!spans?.length || !provenSpans(prev, observed, spans)) {
+      proofError(`External revision ${step.revision} does not prove the observed text changes at ${path}.`, { path });
+    }
+    known.delete(path);
+  }
+}
+
+/** Rebuild the owned delta without replaying a single original worktree write. */
+export function teamProof(board: Board, db: Database, baseline: Baseline) {
   const original = overlayTree(baseline.entries, []);
   let main = original;
   let rev = baseline.tree;
+  const external = new Set(board.externalInputs?.flatMap(step => step.files.map(file => file.path)));
+  const objects = external.size ? contributionObjects(baseline.root) : undefined;
+  const ownership = objects && new ExternalOwnership(new Map([...original].filter(([path]) => external.has(path))), objects);
+  const tracked = objects && new Set(baseline.headTree.entries.map(entry => fold(entry.path)));
   const physical = new Map<string, DiskReceipt>();
   const attempts = new Set<string>();
-  for (const batch of board.publications ?? []) {
-    main = verifyBatch(db, baseline, board, batch, rev, main);
-    rev = batch.publishedRev;
-    for (const receipt of batch.diskReceipts) physical.set(receipt.path, receipt);
-    for (const id of batch.attemptIds) attempts.add(id);
+  const steps = mainlineSteps(board, baseline.tree, board.workspace!.head!);
+  if (steps.length !== (board.publications?.length ?? 0) + (board.externalInputs?.length ?? 0)) {
+    proofError('The freeze ledger has revisions outside the verified mainline chain.');
+  }
+  for (const step of steps) {
+    if ('batchId' in step) {
+      const next = verifyBatch(db, baseline, board, step, rev, main);
+      ownership?.publish(step.files.filter(file => external.has(file.path)));
+      main = next;
+      rev = step.publishedRev;
+      for (const receipt of step.diskReceipts) physical.set(receipt.path, receipt);
+      for (const id of step.attemptIds) attempts.add(id);
+    } else {
+      if (step.previousRev !== rev || step.revision === rev) proofError('External observations are not in mainline order.');
+      const next = revisionTree(db, baseline, step.revision);
+      if (!objects || !ownership || !tracked) proofError('External revision is missing file ownership evidence.');
+      verifyExternal(baseline, step, original, main, next, objects, physical, tracked);
+      ownership.adopt(step.files);
+      main = next;
+      rev = step.revision;
+    }
   }
   if (rev !== board.workspace?.head) proofError('The published ledger does not reach the current mainline.');
-  const files = treeDeltas(original, main);
+  const projection = ownership ? new Map(main) : main;
+  const userImages = new Map<string, ExternalUserImage>();
+  for (const path of external) {
+    const clean = ownership!.team.get(path);
+    if (clean) projection.set(path, clean);
+    else projection.delete(path);
+    const userImage = ownership!.userImage(path);
+    if (userImage) userImages.set(path, userImage);
+  }
+  const files = treeDeltas(original, projection);
   for (const file of files) if (!physical.has(file.path)) proofError(`No physical publication evidence for ${file.path}.`);
-  return { main, files, physical, attempts: [...attempts] };
+  return { main, files, physical, userImages, externalPaths: [...userImages.keys()], attempts: [...attempts] };
 }
 
 function reviewInputs(board: Board, review: Ticket) {
@@ -216,7 +290,7 @@ function audit(board: Board, db: Database, reviewTicketId?: string, final = fals
     controlFingerprint: freezeControlFingerprint(board),
     feedbackHigh: board.control?.feedback.at(-1)?.feedbackId ?? 0, provider: board.workspace!.provider,
     auditSeq: digest(JSON.stringify([board.goalPlan, board.control, stableAgreements, board.groupChecks, scopedTickets,
-      inputRevs, ledger, board.publications?.map(batch => batch.batchId)])) };
+      inputRevs, ledger, board.publications?.map(batch => batch.batchId), board.externalInputs])) };
 }
 
 function assertProvider(status: WorkspaceStatus, expected: Map<string, { generation: number; cwd: string; rootIdentity: string; seq: number }>,
@@ -275,12 +349,10 @@ export function reviewRepairOwners(board: Board, review: Ticket, commands: Revie
   }));
 }
 
-function userInputMissing(baseline: Baseline, published: Tree, candidate: Tree) {
-  return baseline.workingTree.origins.some(origin => {
-    if (origin.staged === 'unchanged' && (origin.unstaged === 'unchanged' || origin.unstaged === 'excluded')) return false;
-    const checkout = candidate.get(origin.path), original = published.get(origin.path);
-    return checkout?.object !== original?.object || checkout?.mode !== original?.mode;
-  });
+function userInputMissing(baseline: Baseline, published: Tree, candidate: Tree, externalPaths: readonly string[]) {
+  const differs = (path: string) => receiptImage(candidate.get(path) ?? null) !== receiptImage(published.get(path) ?? null);
+  return externalPaths.some(differs) || baseline.workingTree.origins.some(origin => differs(origin.path) &&
+    (origin.staged !== 'unchanged' || (origin.unstaged !== 'unchanged' && origin.unstaged !== 'excluded')));
 }
 
 function claimCurrent(board: Board, lease: WorkspaceLease, id: string) {
@@ -360,7 +432,7 @@ export async function finishWorkspace(store: WorkspaceStore, workspace: Workspac
       } finally { await lock.close(); }
     };
     const candidate = await gather(input => {
-      const candidate = buildGitCandidate(baseline, input, planned.main, planned.files, planned.physical);
+      const candidate = buildGitCandidate(baseline, input, planned.main, planned.files, planned.physical, planned.userImages);
       candidateBinding = { ...gitFreezeBinding(input), targetRef: baseline.targetRef, tree: candidate.tree, mainRev: planned.mainRev,
         goalRev: planned.goalRev, feedbackHigh: planned.feedbackHigh, controlFingerprint: planned.controlFingerprint,
         inputRevs: planned.inputRevs, auditSeq: planned.auditSeq };
@@ -417,7 +489,7 @@ export async function finishWorkspace(store: WorkspaceStore, workspace: Workspac
         const { name, exitCode } = error.failure;
         const source = checksToRun.get(name)!;
         const owners = [...source.owners.values()];
-        const finding = userInputMissing(baseline, planned.main, candidate.checkout) ? 'user-input' :
+        const finding = userInputMissing(baseline, planned.main, candidate.checkout, planned.externalPaths) ? 'user-input' :
           source.missingOwner || owners.length !== 1 || exitCode <= 0 || exitCode >= 126 ? 'needs-diagnosis' : 'quality';
         checkFailure = { code: error.code, reason: error.message, check: { name, exitCode, tree: binding.tree,
           rootIdentity: root.rootIdentity, owners, finding },

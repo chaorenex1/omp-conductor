@@ -1,8 +1,10 @@
 import type { Database } from 'bun:sqlite';
 import { digest } from './baseline-git.ts';
+import { ContributionError } from './checkpoints.ts';
 import { recordCollaborationInput } from './collaboration.ts';
-import { coversPath, type Tree } from './contribution-replay.ts';
+import { coversPath, type FileDelta, type Tree } from './contribution-replay.ts';
 import { controlEntryBlockers, excludedAlternative } from './control.ts';
+import { mainlineSteps, type ExternalInput } from './external-input.ts';
 import type { Board, Ticket } from './model.ts';
 import { assertCommitmentTransfer, logicalGroup, planTicket, PlanError, refreshPlan, requireActiveAttempt, type GroupPromise, type MilestoneRef,
   type PlanOutput, type SharedAssignment } from './plan.ts';
@@ -101,15 +103,11 @@ function activeGroup(board: Board, id: string) {
 }
 function head(board: Board) { return board.workspace!.head!; }
 function reaches(board: Board, revision: string, target: string) {
-  if (revision === target) return true;
-  const publications = board.publications ?? [];
-  for (let i = publications.length - 1; i >= 0; i--) {
-    const batch = publications[i]!;
-    if (batch.publishedRev !== revision) continue;
-    revision = batch.previousRev;
-    if (revision === target) return true;
+  try { mainlineSteps(board, target, revision); return true; }
+  catch (error) {
+    if (error instanceof ContributionError && error.code === 'SYNC_GAP') return false;
+    throw error;
   }
-  return false;
 }
 
 /** Floating references may follow a recorded successor; explicitly pinned versions never alias. */
@@ -155,7 +153,11 @@ function stageUsers(board: Board, stage: StageOutput) {
   return [...new Set([stage.groupId, ...output?.allowedGroups ?? []])];
 }
 function stageSubscribers(board: Board, stage: StageOutput) {
-  const subscribers = new Set([stage.groupId]);
+  // All named recipients were notified that the generation was ready or waiting for sync.
+  const subscribers = new Set(stageUsers(board, stage).filter(groupId => {
+    const group = board.groups?.find(group => group.groupId === groupId);
+    return group && group.state !== 'discarded' && !excludedAlternative(board, groupId);
+  }));
   for (const item of board.groupAgreements?.consumption ?? []) {
     if (item.providerTicketId === stage.ticketId && item.output === stage.output && item.generation === stage.generation) subscribers.add(item.groupId);
   }
@@ -220,9 +222,24 @@ export function reconcileGroupPublications(board: Board, db: Database) {
   const latest = board.publications?.at(-1);
   if (!latest || latest.publishedRev !== head(board)) return;
   for (const stage of board.groupAgreements?.stages ?? []) {
-    if (!stage.superseded && stage.mainRev !== latest.publishedRev &&
-        latest.files.some(file => [file.path, file.before?.path, file.after?.path].some(path => path && stage.paths.some(scope => hasScope(scope, path))))) {
+    if (!stage.superseded && stage.mainRev !== latest.publishedRev && stageTouched(stage, latest.files)) {
       invalidate(board, db, stage, 'A published change intersected the output scope.');
+    }
+  }
+  reconcileGroupInputs(board, db);
+}
+
+function stageTouched(stage: StageOutput, files: readonly FileDelta[]) {
+  return files.some(file => [file.path, file.before?.path, file.after?.path]
+    .some(path => path && stage.paths.some(scope => hasScope(scope, path))));
+}
+
+/** Withdraw only stages whose bytes or pinned inputs were changed, not their historical consumption. */
+export function reconcileExternalInputs(board: Board, db: Database, input: ExternalInput): void {
+  if (board.workspace?.phase !== 'P1' || input.revision !== head(board)) return;
+  for (const stage of board.groupAgreements?.stages ?? []) {
+    if (!stage.superseded && stage.mainRev !== input.revision && stageTouched(stage, input.files)) {
+      invalidate(board, db, stage, 'A verified user worktree change intersected the output scope.');
     }
   }
   reconcileGroupInputs(board, db);

@@ -8,8 +8,10 @@ import { directoryMode, fileMode, findBaselineExclusion, objectWriter, privatePa
 import { checkPath, digest, fold, git, headEntries, identity, indexEntries, inspectRepository, nul, optionalFile, order, records, stat,
   type GitEntry } from './baseline-git.ts';
 import type { Baseline } from './baseline.ts';
+import type { ExternalUserImage } from './external-input.ts';
 import { ContributionError } from './checkpoints.ts';
-import { contributionObjects, mergeContent, overlayTree, relatedPaths, type FileDelta, type Tree } from './contribution-replay.ts';
+import { composeSpans, contributionObjects, diffSpans, mergeContent, overlayTree, provenSpans, relatedPaths,
+  type FileDelta, type Span, type Tree } from './contribution-replay.ts';
 
 const attributes = ['text', 'crlf', 'eol', 'filter', 'ident', 'working-tree-encoding'] as const;
 const conversionValues = [
@@ -135,7 +137,8 @@ export function gitFreezeBinding(input: GitFreezeInput) {
 type Contents = { mode: number; bytes: Buffer } | null;
 const same = (a: Contents, b: Contents) => a === b || (!!a && !!b && a.mode === b.mode && a.bytes.equals(b.bytes));
 
-function compose(path: string, base: Contents, team: Contents, other: Contents, label: string, equivalent = false): Contents {
+function compose(path: string, base: Contents, team: Contents, other: Contents, label: string, equivalent = false,
+  known?: { ours?: readonly Span[]; theirs?: readonly Span[] }): Contents {
   if (same(base, team)) return other;
   if (same(base, other)) return team;
   const conflict = () => new ContributionError('USER_LAYER_OVERLAP', `Cannot separate the verified team change at ${path} from ${label}.`, { path, layer: label });
@@ -147,9 +150,47 @@ function compose(path: string, base: Contents, team: Contents, other: Contents, 
   if (base.mode !== team.mode && base.mode !== other.mode && (!equivalent || team.mode !== other.mode)) throw conflict();
   const mode = team.mode === base.mode ? other.mode : team.mode;
   if (!base.bytes.equals(team.bytes) && team.bytes.equals(other.bytes) && !equivalent) throw conflict();
-  const merge = mergeContent(base.bytes, team.bytes, other.bytes);
+  const merge = mergeContent(base.bytes, team.bytes, other.bytes, known);
   if (merge.conflicts || (!equivalent && merge.equivalent.length)) throw conflict();
   return { mode, bytes: merge.bytes };
+}
+
+/** Map byte offsets only for a verified CRLF-to-LF normalization; do not guess other conversions. */
+function cleanOffsets(raw: Buffer, cleaned: Buffer, points: readonly number[]) {
+  if (raw.equals(cleaned)) return points;
+  const offsets: number[] = [];
+  let from = 0, to = 0, next = 0;
+  while (from <= raw.length) {
+    if (points[next] === from) {
+      if (from && raw[from - 1] === 13 && raw[from] === 10) return;
+      do { offsets.push(to); next++; } while (points[next] === from);
+    }
+    if (from === raw.length) break;
+    const byte = raw[from++]!;
+    if (byte === 13 && raw[from] === 10) continue;
+    if (cleaned[to++] !== byte) return;
+  }
+  if (to === cleaned.length && next === points.length) return offsets;
+}
+
+function retainedUnstagedSpans(futureIndex: NonNullable<Contents>, team: NonNullable<Contents>, integrated: NonNullable<Contents>,
+  working: NonNullable<Contents>, teamRaw: NonNullable<Contents>, integratedRaw: NonNullable<Contents>, proof: ExternalUserImage) {
+  if (futureIndex.mode !== team.mode || team.mode !== integrated.mode || integrated.mode !== working.mode) return;
+  const { withoutExternal } = proof;
+  const from = cleanOffsets(integratedRaw.bytes, integrated.bytes, withoutExternal.flatMap(span => [span.start, span.end]));
+  const to = cleanOffsets(teamRaw.bytes, team.bytes, withoutExternal.flatMap(span => [span.outputStart, span.outputEnd]));
+  if (!from || !to) return;
+  const external = withoutExternal.map((span, n) => ({ ...span, start: to[2 * n]!, end: to[2 * n + 1]!,
+    outputStart: from[2 * n]!, outputEnd: from[2 * n + 1]! }));
+  if (!provenSpans(team.bytes, integrated.bytes, external)) return;
+  const indexed = diffSpans(futureIndex.bytes, team.bytes), later = diffSpans(integrated.bytes, working.bytes);
+  if (!Array.isArray(indexed) || !Array.isArray(later)) return;
+  // This is FI → team-only → integrated → W, keeping retained edits separate from the spaces between them.
+  let combined = indexed.length ? composeSpans(indexed, external) : external;
+  if (later.length) combined = composeSpans(combined, later);
+  const sparse = combined.filter(span => !futureIndex.bytes.subarray(span.start, span.end)
+    .equals(working.bytes.subarray(span.outputStart, span.outputEnd)));
+  if (provenSpans(futureIndex.bytes, working.bytes, sparse)) return sparse;
 }
 
 export type GitCandidate = {
@@ -192,7 +233,8 @@ function checkoutTree(root: string, baseline: Baseline, tree: string, published:
 
 /** Build P + proven team changes with a private repository/index. Never create an object in the original Git directory. */
 export function buildGitCandidate(baseline: Baseline, input: GitFreezeInput, published: Tree, files: readonly FileDelta[],
-  physical: ReadonlyMap<string, { afterIdentity: string | null; parentIdentity: string }>): GitCandidate {
+  physical: ReadonlyMap<string, { afterIdentity: string | null; parentIdentity: string }>,
+  externalUserImages?: ReadonlyMap<string, ExternalUserImage>): GitCandidate {
   const scratch = mkdtempSync(join(tmpdir(), 'omp-freeze-'));
   const repo = baseline.repository;
   const format = repo.objectFormat;
@@ -280,6 +322,7 @@ export function buildGitCandidate(baseline: Baseline, input: GitFreezeInput, pub
       const receipt = physical.get(path);
       const work = input.work.get(path);
       const from = original.get(path);
+      const integrated = published.get(path);
       if (!receipt || hidden(path) || (work && !isRegular(work.mode)) ||
           (work ? input.identities.get(path) !== receipt.afterIdentity : receipt.afterIdentity !== null) ||
           (parentOf(path) ? input.identities.get(parentOf(path)) : baseline.rootIdentity) !== receipt.parentIdentity) {
@@ -294,9 +337,17 @@ export function buildGitCandidate(baseline: Baseline, input: GitFreezeInput, pub
       }
       const baseRaw = from ? { mode: from.mode, bytes: objects.read(from) } : null;
       const teamRaw = after ? { mode: after.mode, bytes: objects.read(after) } : null;
-      const workRaw = work && work.object === after?.object && work.mode === after.mode ? teamRaw : work ? actual(work) : null;
-      // A successful old receipt does not mean the team effect is still on disk.
-      compose(path, teamRaw, baseRaw, workRaw, 'later changes to the published worktree');
+      const integratedRaw = integrated?.object === after?.object && integrated?.mode === after?.mode ? teamRaw :
+        integrated?.object ? { mode: integrated.mode, bytes: objects.read(integrated) } : null;
+      const workRaw = work && work.object === integrated?.object && work.mode === integrated.mode ? integratedRaw : work ? actual(work) : null;
+      // First recover the integrated no-team image, then check later disk changes against the protected effect.
+      // Comparing the disk directly with the team-only image can conflate adjacent external and team ranges.
+      const retained = externalUserImages?.get(path);
+      if (!same(integratedRaw, workRaw)) {
+        const userBase = retained ? { mode: retained.entry.mode, bytes: objects.read(retained.entry) } :
+          compose(path, teamRaw, baseRaw, integratedRaw, 'adopted external edits');
+        compose(path, integratedRaw, userBase, workRaw, 'later changes to the published worktree', false, { ours: retained?.withoutTeam });
+      }
       const parent = originalGit(committed), index = matchEntry(committed, staged) ? parent : originalGit(staged);
       const base = clean(candidatePath, baseRaw);
       const team = same(baseRaw, teamRaw) ? base : clean(candidatePath, teamRaw);
@@ -304,8 +355,24 @@ export function buildGitCandidate(baseline: Baseline, input: GitFreezeInput, pub
       const candidate = compose(path, base, team, parent, 'the actual parent commit', true);
       // Prove both post-commit layers by commuting only the selected team contribution.
       const futureIndex = compose(path, parent, candidate, index, 'the current user index');
-      const userWork = compose(path, futureIndex, index, working, 'the current unstaged changes');
-      if (!same(compose(path, index, futureIndex, userWork, 'the current unstaged changes'), working)) {
+      let userWork: Contents;
+      let unstaged: readonly Span[] | undefined;
+      const integratedClean = retained && (same(workRaw, integratedRaw) ? working : clean(candidatePath, integratedRaw));
+      const sparse = retained && futureIndex && team && integratedClean && working && teamRaw && integratedRaw &&
+        retainedUnstagedSpans(futureIndex, team, integratedClean, working, teamRaw, integratedRaw, retained);
+      if (sparse && futureIndex && index && working && index.mode === futureIndex.mode &&
+          !same(index, futureIndex) && !same(working, futureIndex)) {
+        const subtract = mergeContent(futureIndex.bytes, working.bytes, index.bytes, { ours: sparse });
+        if (same(working, index) || subtract.conflicts || subtract.equivalent.length ||
+            !provenSpans(index.bytes, subtract.bytes, subtract.spans)) {
+          throw new ContributionError('USER_LAYER_OVERLAP', `Cannot preserve the unstaged layer at ${path}.`, { path });
+        }
+        userWork = { mode: working.mode, bytes: subtract.bytes };
+        unstaged = subtract.spans;
+      } else {
+        userWork = compose(path, futureIndex, index, working, 'the current unstaged changes');
+      }
+      if (!same(compose(path, index, futureIndex, userWork, 'the current unstaged changes', false, { theirs: unstaged }), working)) {
         throw new ContributionError('USER_LAYER_OVERLAP', `Cannot preserve the unstaged layer at ${path}.`, { path });
       }
       if (!same(index, userWork)) {

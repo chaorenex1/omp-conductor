@@ -9,6 +9,8 @@ import { recordDisputes, recordSync, recordSyncPending } from './collaboration.t
 import { contributionObjects, coversPath, inheritBaselineIdentities, overlayTree, portableDelta, proveReplay, relatedPaths, treeDeltas,
   type Fragment, type Tree } from './contribution-replay.ts';
 import { acquireBranchFence, SelectionRetryBudget, type BranchFence } from './contributions.ts';
+import { mainlineSteps } from './external-input.ts';
+import { externalLineage } from './external-lineage.ts';
 import { rebaseDrafts, type DraftRebase, type MergeConflict, type MergeProvenance } from './merge.ts';
 import type { Assignment, Board } from './model.ts';
 import { branchWakeVersion } from './operation-queue.ts';
@@ -36,7 +38,7 @@ type Decision = { id: string; conflictId: string; resolver: Grant; designationRe
 export type SyncDecision = Omit<Decision, 'resolver' | 'resultRef' | 'confirmations' | 'designationRev' | 'allowed'> &
   { resolverAttemptId: string; confirmed: string[] };
 type Inputs = { binding: Binding; base: Tree; work: Tree; target: Tree; drafts: Fragment[]; incoming: Fragment[];
-  board: Board; grants: Map<string, PathGrant> };
+  board: Board; grants: Map<string, PathGrant>; externalRevisions: string[] };
 type Comparison = { inputs: Inputs; result: Pick<DraftRebase, 'tree' | 'fragments' | 'equivalent' | 'conflicts'> };
 
 function schema(tx: LedgerTransaction) {
@@ -119,19 +121,6 @@ function pending(store: WorkspaceStore, groupId: string, reason: string, options
   }, options.lease);
 }
 
-function incomingFor(board: Board, from: string, to: string): Fragment[] {
-  let head = from;
-  const fragments: Fragment[] = [];
-  for (const batch of board.publications ?? []) {
-    if (head === to) break;
-    if (batch.previousRev !== head) continue;
-    fragments.push(...batch.fragments);
-    head = batch.publishedRev;
-  }
-  if (head !== to) throw new ContributionError('SYNC_GAP', 'The group is missing a verified publication after its last synchronized version.');
-  return fragments;
-}
-
 function isAuthorized(board: Board, attemptId: string, expected: Pick<Fragment, 'ticketId' | 'specRev' | 'member'>,
   paths: readonly string[], generated = false): boolean {
   const ticket = board.tickets.find(ticket => ticket.id === expected.ticketId);
@@ -182,7 +171,14 @@ function readInputs(tx: LedgerTransaction, baseline: Baseline): Inputs {
     const origin = originGrant(tx, fragment);
     if (origin) grants.set(fragment.id, origin);
   }
-  return { binding, base, target, work, drafts, incoming: incomingFor(tx.board, baseRev, targetRev), board: tx.board, grants };
+  const steps = mainlineSteps(tx.board, baseRev, targetRev);
+  const externalRevisions: string[] = [];
+  const incoming = steps.flatMap(step => {
+    if ('batchId' in step) return step.fragments;
+    externalRevisions.push(step.revision);
+    return [externalLineage(step)];
+  });
+  return { binding, base, target, work, drafts, incoming, externalRevisions, board: tx.board, grants };
 }
 
 function parent(tree: Tree, path: string) {
@@ -343,6 +339,7 @@ async function install(store: WorkspaceStore, workspace: Workspace, groupId: str
       const applied = status(tx, 'synced', { conflictIds });
       recordStatus(tx, applied);
       recordSync(tx.board, tx.db, { groupId, baseRev, targetRev, workRev: tx.group.workRev, conflictIds,
+        externalRevisions: inputs.externalRevisions,
         working: installed && { before: inputs.work, after: installed, objects: contributionObjects(baseline.root) } });
       for (const decision of decisions ?? []) saveDecision(tx, { ...decision, receipt: applied });
       return applied;
@@ -370,7 +367,17 @@ async function install(store: WorkspaceStore, workspace: Workspace, groupId: str
   } finally { if (retain) heldFences.add(fence); }
 }
 
-export async function syncGroup(store: WorkspaceStore, workspace: Workspace, groupId: string, options: SyncOptions = {}): Promise<SyncResult> {
+export function canSyncConsumer(board: Board, groupId: string): boolean {
+  const source = board.externalSource;
+  return !source || source.runEpoch !== board.workspace?.runEpoch || source.groupId !== groupId;
+}
+
+export function syncGroup(store: WorkspaceStore, workspace: Workspace, groupId: string, options: SyncOptions = {}): Promise<SyncResult> {
+  return attemptSyncGroup(store, workspace, groupId, options, false);
+}
+
+async function attemptSyncGroup(store: WorkspaceStore, workspace: Workspace, groupId: string, options: SyncOptions,
+  background: boolean): Promise<SyncResult> {
   const baseline = store.baseline();
   const budget = options.retryBudget ?? new SelectionRetryBudget();
   let wait = false;
@@ -383,6 +390,7 @@ export async function syncGroup(store: WorkspaceStore, workspace: Workspace, gro
         const read = ledger(store, groupId, tx => {
           schema(tx);
           if (tx.group.syncedRev === tx.board.workspace!.head || tx.group.state === 'discarded') return status(tx, 'current');
+          if (background && !canSyncConsumer(tx.board, groupId)) return status(tx, 'pending', { reason: 'EXTERNAL_SOURCE_BUSY' });
           if (tx.board.publicationPending || tx.board.paused || tx.group.state === 'paused') {
             return status(tx, 'pending', { reason: tx.board.publicationPending ? 'PUBLICATION_PENDING' : 'PAUSED' });
           }
@@ -390,11 +398,15 @@ export async function syncGroup(store: WorkspaceStore, workspace: Workspace, gro
           if (tx.group.view?.epoch !== tx.epoch && fragmentHistory(tx).length) return status(tx, 'pending', { reason: 'RECOVERY_REQUIRED' });
           return readInputs(tx, baseline);
         }, options.lease);
-        if ('status' in read) return read.status === 'pending' ? pending(store, groupId, read.reason!, options) : read;
+        if ('status' in read) {
+          return read.status === 'pending' && read.reason !== 'EXTERNAL_SOURCE_BUSY' ? pending(store, groupId, read.reason!, options) : read;
+        }
         preview = compare(read, baseline);
       }
       fence = await acquireBranchFence(store, workspace, groupId, { ...options, wait });
       const ready = ledger(store, groupId, tx => {
+        if (tx.group.syncedRev === tx.board.workspace!.head) return status(tx, 'current');
+        if (background && !canSyncConsumer(tx.board, groupId)) return status(tx, 'pending', { reason: 'EXTERNAL_SOURCE_BUSY' });
         const compared = carrySuffix(tx, preview!, baseline, fence!);
         return compared.result.conflicts.length ? rememberConflicts(tx, compared, baseline) : compared;
       }, options.lease);
@@ -431,7 +443,7 @@ export async function syncConsumers(store: WorkspaceStore, workspace: Workspace,
   const board = store.view();
   if (!board.workspace?.head || board.closed) return;
   const outcomes = await Promise.allSettled((board.groups ?? []).filter(group => group.state !== 'discarded' &&
-    group.syncedRev !== board.workspace!.head).map(async group => {
+    group.syncedRev !== board.workspace!.head && canSyncConsumer(board, group.groupId)).map(async group => {
     const { groupId } = group;
     if (group.state !== 'paused' && !board.paused && !board.publicationPending && group.view?.epoch !== board.workspace!.runEpoch &&
       ledger(store, groupId, tx => fragmentHistory(tx).length !== 0, options.lease)) {
@@ -443,7 +455,7 @@ export async function syncConsumers(store: WorkspaceStore, workspace: Workspace,
         throw error;
       }
     }
-    return syncGroup(store, workspace, groupId, { ...options, retryBudget: undefined });
+    return attemptSyncGroup(store, workspace, groupId, { ...options, retryBudget: undefined }, true);
   }));
   const failed = outcomes.find(result => result.status === 'rejected');
   if (failed?.status === 'rejected') throw failed.reason;

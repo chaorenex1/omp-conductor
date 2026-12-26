@@ -53,11 +53,29 @@ export class VerifiedSubmissionCheckFailure extends Error {
   }
 }
 
+export type SelectionBinding = Omit<ContributionSelection, 'cwd' | 'check' | 'additionalChecks'>;
+
 export interface SelectionOptions {
   changeIds?: string[];
+  beforeChecks?: (selection: SelectionBinding) => Promise<void>;
   check?: (cwd: string) => void | Promise<void>;
   signal?: AbortSignal;
   retryBudget?: SelectionRetryBudget;
+  checkCache?: SelectionCheckCache;
+}
+
+export class SelectionCheckCache {
+  private readonly entries = new Map<string, SubmissionCheckProof[]>();
+
+  async run(tickets: readonly Board['tickets'][number][], cwd: string, tree: string, signal?: AbortSignal) {
+    const key = JSON.stringify([tree, tickets.map(ticket => [ticket.id, ticket.active?.attemptId, ticket.version,
+      ticket.submissionCheck, ticket.submissionCheckDigest])]);
+    const previous = this.entries.get(key);
+    if (previous) return previous;
+    const checked = await runSubmissionChecks(tickets, cwd, tree, signal);
+    this.entries.set(key, checked);
+    return checked;
+  }
 }
 
 export class SelectionRetryBudget {
@@ -472,7 +490,7 @@ export function assertSelectionBoard(board: Board, attempt: Assignment, selectio
 }
 
 /** Verify-only settlement is for an already applied, protected write, not authorization to enter production. */
-export function assertSelectionTransaction(board: Board, db: Database, attempt: Assignment, selection: ContributionSelection,
+export function assertSelectionTransaction(board: Board, db: Database, attempt: Assignment, selection: SelectionBinding,
   fenceToken?: string, verifyOnly = false) {
   assertSelectionLedger(ledgerTransaction(board, db, attempt.group!), attempt, selection, fenceToken, verifyOnly);
 }
@@ -526,7 +544,6 @@ function selectionContention(error: unknown): boolean {
   return error instanceof ContributionError && ['STALE_SELECTION', 'BUSY', 'WORKSPACE_BUSY', 'WRITERS_PENDING'].includes(error.code);
 }
 
-type SelectionBinding = Omit<ContributionSelection, 'cwd' | 'check' | 'additionalChecks'>;
 type Confirmation = SelectionBinding & { confirmations: string[] };
 
 function readConfirmation(tx: LedgerTransaction, id: string): Confirmation | undefined {
@@ -669,7 +686,7 @@ function selectionEntries(tx: LedgerTransaction, baseline: Baseline, selected: r
 }
 
 async function selectAtCheckpoint(store: WorkspaceStore, workspace: Workspace, attempt: Assignment,
-  scope: string[] | undefined, { check, signal }: SelectionOptions, run: SelectionRun): Promise<ContributionSelection> {
+  scope: string[] | undefined, { beforeChecks, check, checkCache, signal }: SelectionOptions, run: SelectionRun): Promise<ContributionSelection> {
   signal?.throwIfAborted();
   const { groupId, attemptId } = keys(attempt);
   await settleWindows(store, workspace, groupId);
@@ -750,6 +767,7 @@ async function selectAtCheckpoint(store: WorkspaceStore, workspace: Workspace, a
   if (confirmation.missing.length) throw new ContributionError('NEEDS_CONFIRMATION', 'Every author must confirm the same checkpoint and fragment list.', {
     id, selected: selected.map(change => change.id), missing: confirmation.missing,
   });
+  if (beforeChecks) await beforeChecks(binding);
   const cwd = await workspace.snapshot(id, binding.changes);
   if ((check || confirmation.checkTickets.length) && run.checkedTree !== proof.candidateTree) {
     ledger(store, groupId, tx => {
@@ -763,7 +781,8 @@ async function selectAtCheckpoint(store: WorkspaceStore, workspace: Workspace, a
     });
     if (confirmation.checkTickets.length) {
       try {
-        run.checks = await runSubmissionChecks(confirmation.checkTickets, cwd, proof.candidateTree, signal);
+        run.checks = await (checkCache ? checkCache.run(confirmation.checkTickets, cwd, proof.candidateTree, signal) :
+          runSubmissionChecks(confirmation.checkTickets, cwd, proof.candidateTree, signal));
       } catch (error) {
         if (confirmation.phase !== 'P1' || !(error instanceof SubmissionCheckError) || !error.failure) throw error;
         if (await workspace.snapshot(id, binding.changes) !== cwd) {

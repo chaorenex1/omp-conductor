@@ -1,6 +1,6 @@
 import { ledgerTransaction, unfinished } from './checkpoints.ts';
 import { branchWakeVersion } from './operation-queue.ts';
-import { syncStatus } from './sync.ts';
+import { canSyncConsumer, syncStatus } from './sync.ts';
 import type { WorkspaceLease, WorkspaceStore } from './workspace-store.ts';
 
 /** Only durable branch progress, or a BUSY wait's own ledger wake, restarts a consumer pass. */
@@ -9,7 +9,7 @@ export function consumerWake(store: WorkspaceStore, lease: WorkspaceLease) {
   const head = board.workspace?.head;
   if (!head || board.closed || board.workspace?.phase !== 'P1' || board.paused || board.publicationPending) return;
   const groups = (board.groups ?? []).filter(group => group.state === 'active' || group.state === 'planning')
-    .filter(group => group.syncedRev !== head);
+    .filter(group => group.syncedRev !== head && canSyncConsumer(board, group.groupId));
   if (!groups.length) return;
   const waiting = groups.flatMap(group => {
     const status = syncStatus(store, group.groupId, lease);

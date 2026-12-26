@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { prepareBaseline } from '../src/baseline.ts';
 import { git } from '../src/baseline-git.ts';
-import { collaborationBoard, recordCollaborationInput, recordDisputes, recordSyncPending } from '../src/collaboration.ts';
+import { collaborationBoard, recordCollaborationInput, recordDisputes, recordExternalInput, recordSyncPending } from '../src/collaboration.ts';
 import { receiveFeedback } from '../src/control.ts';
 import type { Fragment } from '../src/contribution-replay.ts';
 import { freezeControlFingerprint } from '../src/freeze-binding.ts';
@@ -14,7 +14,7 @@ import { createPanelRenderer } from '../src/panel.ts';
 import { acceptProductionEvidence, bindAttempt, closeAttempt, createPlanGroup, createPlanTicket, reservePlan, reviseGoalPlan, startAttempt } from '../src/plan.ts';
 import { preparePublication, savePublicationPlan, type PublicationPlan } from '../src/publication-state.ts';
 import { registerSharedPanel, sharedPanelSource } from '../src/shared-panel.ts';
-import { sharedDelivery } from '../src/shared-panel-data.ts';
+import { createSharedPanelData, sharedDelivery } from '../src/shared-panel-data.ts';
 import { openWorkspaceStore, type WorkspaceStore } from '../src/workspace-store.ts';
 import { ntfsProtection } from '../src/worktree-capabilities.ts';
 
@@ -129,6 +129,34 @@ test('keyboard drills through logged group, member, ticket and output consumer w
       reopen.key('3');
       expect(reopen.screen()).toContain('Inbox unread: 54 · Read cursor: 0');
     } finally { reopen.dispose(); }
+  } finally { term.dispose(); }
+}));
+
+test('external change details identify the worktree without creating a source-group link', () => fixture(({ writer, reader, start }) => {
+  writer.mutate((board, db) => {
+    createPlanGroup(board, 'backend');
+    createPlanGroup(board, 'frontend');
+    recordCollaborationInput(board, db, {
+      kind: 'ready', groupId: 'frontend', sourceGroup: 'backend', key: 'team-stage', summary: 'A team output is ready.',
+    });
+    const previousRev = board.workspace!.head!;
+    board.workspace!.head = 'external-fixture-revision';
+    const entry = { path: 'result.txt', mode: 0o100644, fileId: 'file', object: '1'.repeat(64), size: 9 };
+    recordExternalInput(board, db, { previousRev, revision: board.workspace!.head, observedByGroup: 'backend',
+      observed: { head: start, index: null }, identities: { [entry.path]: 'physical-file' },
+      files: [{ path: entry.path, before: entry, after: { ...entry, object: '2'.repeat(64) } }] });
+  });
+  const rows = reader.read((board, db) => createSharedPanelData(board, db, start)(5)!.rows);
+  const external = rows.find(row => row.title.startsWith('external #'))!;
+  expect(external.links?.()).toEqual([{ tab: 1, key: 'backend', label: 'Group backend' }]);
+  const team = rows.find(row => row.title.startsWith('ready #'))!;
+  expect(team.links?.().map(link => link.key)).toEqual(['frontend', 'backend']);
+  const term = terminal(reader);
+  try {
+    term.key('6');
+    term.key('\r');
+    expect(term.screen()).toContain('Source: External worktree edit · Group: backend');
+    expect(term.screen()).not.toContain('undefined');
   } finally { term.dispose(); }
 }));
 

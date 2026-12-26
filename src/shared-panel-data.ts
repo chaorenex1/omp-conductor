@@ -317,14 +317,17 @@ export function createSharedPanelData(board: Board, db?: Database, startingCommi
   }
   for (const event of events) {
     const key = id('event', event.eventId);
+    const source = event.sourceGroup;
+    const sourceLabel = event.kind === 'external' ? 'External worktree edit' : source ?? unknown;
     const authors = unique(event.contributors?.map(item => item.ticketId).filter(t => byTicket.has(t)) ?? []);
     add(views.change, row(key, `${event.kind} #${event.seq}`, `${event.groupId} · ${event.summary}`, () => [
-      event.summary, `Source: ${event.sourceGroup} · Group: ${event.groupId}`, `Paths: ${paths(event.paths)}`,
+      event.summary, `Source: ${sourceLabel} · Group: ${event.groupId}`, `Paths: ${paths(event.paths)}`,
       `From: ${event.baseRev ?? unknown} · Target: ${event.targetRev ?? unknown} · Work: ${event.workRev ?? unknown}`,
       ...(event.callId ? [`Operation: ${event.callId}`] : []), ...(event.wakeOn !== undefined ? [`Wake: ${event.wakeOn}`] : []),
       ...(event.ranges?.filter(item => pathVisible(item.path)).flatMap(item => [`${item.path}: ${item.spans?.map(span).join(', ') || 'byte alignment not proven'}`]) ?? []),
       ...(event.dispute ? disputeDetails(event.dispute) : (event.contributors ?? []).map(c => `${c.member} · ${c.ticketId} · ${c.revision}`)),
-    ], () => links([groupLink(event.groupId), ...(event.groupId !== event.sourceGroup ? [groupLink(event.sourceGroup)] : []), ...authors.map(ticketLink)])));
+    ], () => links([groupLink(event.groupId),
+      ...(source && source !== event.groupId && registered.has(source) ? [groupLink(source)] : []), ...authors.map(ticketLink)])));
     associate(changeLink(key, `${event.kind} #${event.seq}`), event.groupId);
     for (const author of authors) associate(changeLink(key, `${event.kind} #${event.seq}`), undefined, author);
   }
