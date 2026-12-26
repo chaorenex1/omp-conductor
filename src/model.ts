@@ -82,6 +82,7 @@ export interface Spec {
   blockedByDecisions?: string[];
   phase?: Assignment['phase'];
   successorOf?: string;
+  submissionCheck?: string;
 }
 export interface Assignment {
   id: string; // ticket
@@ -130,6 +131,7 @@ export interface Ticket extends Spec {
   groupId?: string;
   readySeq?: number;
   planArtifacts?: Record<string, PlanArtifact>;
+  submissionCheckDigest?: string;
 }
 export interface Coordinator {
   member: string;

@@ -15,8 +15,9 @@ import type { ToolGate } from './shared-boundary.ts';
 import { reconcileBashJobs, type NativeJobAudit } from './shared-jobs.ts';
 import { nativeIntent } from './shared-policy.ts';
 import { assertHealthyView } from './shared-provider.ts';
+import { SubmissionCheckError } from './submission-check.ts';
 import { WorkspaceError, type Workspace } from './workspace.ts';
-import type { WorkspaceIntent, WorkspaceStore } from './workspace-store.ts';
+import type { WorkspaceIntent, WorkspaceReceipt, WorkspaceStore } from './workspace-store.ts';
 
 const localTools = ['board', 'team_todo', 'wait', 'yield', 'handoff'];
 
@@ -230,13 +231,19 @@ export function applyExpertReport(store: WorkspaceStore, intent: WorkspaceIntent
   });
 }
 
+function handoffReceipt(receipt: WorkspaceReceipt) {
+  const result = receipt.result as { code?: string; reason?: string } | undefined;
+  if (receipt.state === 'aborted' && result?.code === 'CHECK_FAILED') throw Object.assign(new Error(result.reason), { code: result.code });
+  return response({ ...result, state: receipt.state, attemptId: receipt.attemptId, opKey: receipt.opKey });
+}
+
 export function registerHandoff(pi: ExtensionAPI, expert: () => SharedExpert) {
   const z = pi.zod;
   const parameters = z.object({ outcome: z.enum(['ready', 'submit', 'blocked']), summary: z.string(), evidence: z.array(z.string()),
     paths: z.array(z.string()).optional(), changeIds: z.array(z.string()).optional(), opKey: z.string().optional() }).strict();
   pi.registerTool<typeof parameters>({
     name: 'handoff', label: 'Seal a workspace duty', loadMode: 'essential', approval: 'write', parameters,
-    description: 'Use ready to preview selected changes without closing your duty, submit to finish when no unresolved drafts of yours remain, or blocked to report a blocker. Repeating the same opKey and payload only reads its original result. A preview is not a publication.',
+    description: 'Use ready to preview selected changes without closing your duty, submit to finish when no unresolved drafts of yours remain, or blocked to report a blocker. Ticket submission checks run on the selected snapshot and cannot be supplied or overridden here. Repeating the same opKey and payload only reads its original result. A preview is not a publication.',
     async execute(call, { opKey = call, ...payload }, signal, _update, ctx) {
       const session = expert();
       const { store, workspace, attempt } = session;
@@ -248,7 +255,7 @@ export function registerHandoff(pi: ExtensionAPI, expert: () => SharedExpert) {
       const normalized = JSON.parse(JSON.stringify(payload));
       if (previous) {
         if (!Bun.deepEquals(previous.payload, normalized)) throw new Error('KEY_REUSED: operation key has different content.');
-        return response({ ...(previous.result as object | undefined), state: previous.state, attemptId: attempt.attemptId, opKey });
+        return handoffReceipt(previous);
       }
       const ticket = planTicket(board, attempt.id);
       const produces = payload.outcome !== 'blocked' && ticket.access === 'produce';
@@ -264,12 +271,12 @@ export function registerHandoff(pi: ExtensionAPI, expert: () => SharedExpert) {
       if (!produces) {
         const receipt = applyExpertReport(store, intent, attempt, { outcome: payload.outcome === 'blocked' ? 'blocked' : 'submit',
           summary: payload.summary, evidence: payload.evidence });
-        return response({ ...(receipt.result as object | undefined), state: receipt.state, attemptId: attempt.attemptId, opKey });
+        return handoffReceipt(receipt);
       }
       const opened = store.beginIntent(intent, normalized);
-      if (!opened.created) return response({ ...(opened.receipt.result as object | undefined), state: opened.receipt.state, attemptId: attempt.attemptId, opKey });
+      if (!opened.created) return handoffReceipt(opened.receipt);
       try {
-        const selection = await selectContribution(store, workspace, attempt, payload.paths, { changeIds: payload.changeIds });
+        const selection = await selectContribution(store, workspace, attempt, payload.paths, { changeIds: payload.changeIds, signal });
         assertSelectionCurrent(store, attempt, selection);
         await session.health(ctx.cwd);
         signal?.throwIfAborted();
@@ -287,7 +294,8 @@ export function registerHandoff(pi: ExtensionAPI, expert: () => SharedExpert) {
         const receipt = store.settleContribution(intent, result, publish);
         return response({ ...result, state: receipt.state });
       } catch (error) {
-        store.settleIntent(intent, 'aborted', { reason: String(error) });
+        store.settleIntent(intent, 'aborted', error instanceof SubmissionCheckError
+          ? { code: error.code, reason: error.message } : { reason: String(error) });
         throw error;
       }
     },

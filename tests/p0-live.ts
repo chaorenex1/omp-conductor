@@ -1,7 +1,7 @@
 // Opt-in, never part of `bun test tests`. P0 evidence only: no automatic publication or final Git delivery.
-// Windows x64, installed WinFsp Core, built provider: bun tests/p0-live.ts [shared|fault|pty|init|workers|lsp] [evidence-root]
+// Windows x64, installed WinFsp Core, built provider: bun tests/p0-live.ts [shared|fault|pty|init|workers|lsp|check] [evidence-root]
 import { strict as assert } from 'node:assert';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -22,10 +22,11 @@ const marked = (step: Step, label: string): Step => ({ ...step, label });
 const board = (label: string) => call('board', {}, label);
 const project = (action: string, rest: Json = {}, label = action) => call('project', { action, ...rest }, label);
 const group = (name: string) => call('group', { action: 'create', name, purpose: 'Disposable P0 verification only' }, `group-${name}`);
-const ticket = (actor: string, group: string, access: 'produce' | 'inspect', resources: string[]) => call('ticket', {
+const ticket = (actor: string, group: string, access: 'produce' | 'inspect', resources: string[], submissionCheck?: string) => call('ticket', {
   action: 'create', spec: { group, access, resources, title: `Fixture ${actor}`, taskSummary: `Fixture${actor}`,
     brief: `${p0(actor)}: Follow the scripted fixture only.`, role: 'task', roleSource: 'temporary', roleLabel: 'Fixture expert',
-    criteria: ['Verify only the prescribed fixture operations and paths.'], depends: [] },
+    criteria: ['Verify only the prescribed fixture operations and paths.'], depends: [],
+    ...(submissionCheck === undefined ? {} : { submissionCheck }) },
 }, `ticket-${actor}`);
 const submit = (actor: string, paths: string[], outcome: 'ready' | 'submit' = 'submit', seal = false) => call('handoff', {
   outcome, summary: `Verify fixture author ${actor}`, evidence: [`Checked only ${paths.join(', ')}`],
@@ -531,6 +532,215 @@ async function shared(fixture: Fixture, mode: 'shared' | 'fault' | 'workers' | '
   assert.deepEqual(fixture.gitState('after-second-launch'), initial);
 }
 
+async function checkedSelection(fixture: Fixture) {
+  const e = fixture.evidence;
+  const use = 'src/check-use.ts', helper = 'src/check-helper.ts';
+  const draft = 'export const helper = () => "B draft";\n';
+  const imports = 'import { helper } from "./check-helper";';
+  const replacement = 'const helper = () => "A independent";';
+  const dependent = `${imports}\nexport const use = helper();\n`;
+  const corrected = `${replacement}\nexport const use = helper();\n`;
+  const paths = [use, helper];
+  const initial = fixture.gitState('check-before-launch');
+  const real = e.observe('check-real-before', fixture.cwd, [...paths, 'user.txt', 'untracked.txt']);
+  assert.equal(real[use], null);
+  assert.equal(real[helper], null);
+  const assertRealUntouched = (label: string) => {
+    assert.deepEqual(e.observe(label, fixture.cwd, [...paths, 'user.txt', 'untracked.txt']), real);
+    assert.deepEqual(fixture.gitState(label), initial);
+  };
+
+  // Launcher-owned executable and audit path are outside the project and all
+  // views. The same compiler and argv are used in the shared and checked roots.
+  const wrapper = join(fixture.dir, 'check.cjs');
+  const audit = join(fixture.dir, 'check.jsonl');
+  writeFileSync(audit, '');
+  writeFileSync(wrapper, `
+const fs = require('node:fs');
+const [audit, tsc, entry, helperPath] = process.argv.slice(2);
+const source = fs.readFileSync(entry, 'utf8');
+let helper = null;
+try { helper = fs.readFileSync(helperPath, 'utf8'); }
+catch (error) { if (error.code !== 'ENOENT') throw error; }
+let writeDenied = null;
+try { fs.closeSync(fs.openSync(entry, 'r+')); }
+catch (error) { writeDenied = error.code; }
+const cwd = fs.realpathSync('.');
+let diagnostics = '';
+for (const stream of [process.stdout, process.stderr]) {
+  const write = stream.write.bind(stream);
+  stream.write = (chunk, ...args) => {
+    diagnostics += chunk.toString();
+    return write(chunk, ...args);
+  };
+}
+process.once('exit', status => {
+  fs.appendFileSync(audit, JSON.stringify({ cwd, source, helper, writeDenied, status, diagnostics }) + '\\n');
+});
+process.argv = [process.execPath, tsc, '--noEmit', '--strict', '--skipLibCheck', '--pretty', 'false', entry];
+require(tsc);
+`);
+  const argv = [fixture.node, wrapper, audit, fileURLToPath(import.meta.resolve('typescript/bin/tsc')), use, helper];
+  fixture.env.OMP_CONDUCTOR_P0_CHECKS = JSON.stringify({ typecheck: argv });
+  const observedCompile = (label: string, count: number, source: string, expectedHelper: string | null, passed: boolean) => {
+    const attempts = readFileSync(audit, 'utf8').split('\n').filter(Boolean).map(json);
+    assert.equal(attempts.length, count, `${label} must execute exactly ${count} total compiles`);
+    const run = attempts[count - 1]!;
+    e.note('typecheck-process-observed', { label, ...run });
+    assert.equal(run.source, source);
+    assert.equal(run.helper, expectedHelper);
+    const exit = number(run.status);
+    assert.equal(exit === 0, passed, `${label}: ${run.diagnostics}`);
+    return run;
+  };
+  const failed = call('handoff', { outcome: 'submit', summary: 'Submit only A, without the peer helper',
+    evidence: ['The mounted group compiled successfully.'], paths: [use], opKey: 'p0-check-failed' }, 'check-failed');
+  const correctedKey = 'p0-check-corrected';
+  let attemptA = '', attemptB = '', sharedRoot = '', rejectedRoot = '', abortedAudit = '';
+  const prep = [project('analyze'), project('prepare'), group('backend'),
+    ticket('A', 'backend', 'produce', [use], 'typecheck'), ticket('B', 'backend', 'produce', [helper])];
+  const d: Driver = new Driver(fixture, async ({ actor, index, previous }) => {
+    if (actor === 'Main') {
+      if (index === 0) return call('task', { goal }, 'check-launch');
+      output(d.need('check-launch'));
+      await waitCompleted(d, 'Coordinator');
+      return;
+    }
+    if (actor === 'Coordinator') {
+      if (index > 0) output(previous!);
+      if (index < prep.length) return prep[index];
+      if (index === prep.length) return dispatch(d, 'A', 'B');
+      if (index === prep.length + 1) return project('status', {}, 'check-provider');
+      if (index === prep.length + 2) {
+        await waitCompleted(d, 'A', 'B');
+        return call('wait', {}, 'check-jobs-terminal');
+      }
+      if (index === prep.length + 3) {
+        return call('board', { action: 'receipt', attemptId: attemptA, key: correctedKey }, 'check-succeeded-receipt');
+      }
+      const persisted = object(result(d, 'check-succeeded-receipt').receipt);
+      e.snapshot('board', { label: 'check-succeeded-receipt', receipt: persisted });
+      assert.equal(persisted.state, 'succeeded');
+      assert.deepEqual(object(persisted.result).selection, proof(d, 'A').selection);
+      return;
+    }
+    if (actor === 'B') {
+      if (index === 0) return marked(write(helper, draft), 'check-B-write');
+      if (index === 1) {
+        output(d.need('check-B-write'));
+        return marked(read(helper), 'check-B-draft');
+      }
+      if (index === 2) {
+        matches(d, 'check-B-draft', '"B draft"');
+        await waitResult(d, 'proof-A');
+        return blocked('check-B-keeps-draft');
+      }
+      output(d.need('check-B-keeps-draft'));
+      return;
+    }
+    assert.equal(actor, 'A');
+    switch (index) {
+      case 0: await waitResult(d, 'check-B-draft'); return marked(write(use, dependent), 'check-A-write');
+      case 1: {
+        output(d.need('check-A-write'));
+        const command = argv.map(arg => `'${arg.replaceAll('\\', '/').replaceAll("'", "'\\''")}'`).join(' ');
+        return marked(shell(command), 'check-shared-compile');
+      }
+      case 2: {
+        output(d.need('check-shared-compile'));
+        const run = observedCompile('shared', 1, dependent, draft, true);
+        assert.equal(run.writeDenied, null);
+        sharedRoot = string(run.cwd);
+        await waitResult(d, 'check-provider');
+        const mount = provider(d, 'check-provider');
+        assert.deepEqual(rootIdentity(sharedRoot), rootIdentity(string(object(object(mount.views).backend).cwd)));
+        return failed;
+      }
+      case 3: {
+        denied(d, 'check-failed', /CHECK_FAILED/);
+        const run = observedCompile('selected-failed', 2, dependent, null, false);
+        assert.match(string(run.diagnostics), /TS2307: Cannot find module ['"]\.\/check-helper['"]/);
+        string(run.writeDenied);
+        rejectedRoot = string(run.cwd);
+        assert.notEqual(rejectedRoot, sharedRoot);
+        assert.notEqual(rejectedRoot, fixture.cwd);
+        const files = e.observe('check-rejected-candidate', rejectedRoot, paths);
+        assert.equal(files[use]?.bytes, dependent);
+        assert.equal(files[helper], null);
+        return board('check-after-failure');
+      }
+      case 4: {
+        const current = state(d, 'check-after-failure');
+        const [a, b] = ids(d, 'A', 'B').map(id => object(rows(current.tickets).find(row => row.id === id)?.active));
+        assert.equal(a!.state, 'active');
+        assert.equal(b!.state, 'active');
+        attemptA = string(a!.attemptId);
+        attemptB = string(b!.attemptId);
+        assert.notEqual(attemptA, attemptB);
+        const files = e.observe('check-drafts-after-failure', sharedRoot, paths);
+        assert.equal(files[use]?.bytes, dependent);
+        assert.equal(files[helper]?.bytes, draft);
+        assertRealUntouched('check-real-after-failure');
+        return call('board', { action: 'receipt', attemptId: attemptA, key: failed.args.opKey }, 'check-aborted-receipt');
+      }
+      case 5: {
+        const aborted = object(result(d, 'check-aborted-receipt').receipt);
+        e.snapshot('board', { label: 'check-aborted-receipt', receipt: aborted });
+        assert.equal(aborted.state, 'aborted');
+        assert.equal(aborted.kind, 'contribution');
+        const failedResult = object(aborted.result);
+        assert.equal(failedResult.code, 'CHECK_FAILED');
+        assert.match(string(failedResult.reason), /CHECK_FAILED/);
+        abortedAudit = readFileSync(audit, 'utf8');
+        return marked(failed, 'check-failed-replay');
+      }
+      case 6:
+        denied(d, 'check-failed-replay', /CHECK_FAILED/);
+        assert.equal(readFileSync(audit, 'utf8'), abortedAudit, 'replaying an aborted key must not rerun the compiler');
+        return marked(read(use), 'check-A-read-before-fix');
+      case 7:
+        matches(d, 'check-A-read-before-fix', imports);
+        return marked(edit(use, imports, replacement), 'check-A-fix');
+      case 8:
+        output(d.need('check-A-fix'));
+        return call('handoff', { outcome: 'submit', summary: 'Submit A without reference to B draft',
+          evidence: ['Removed the dependency on unselected work.'], paths: [use], opKey: correctedKey }, 'proof-A');
+      case 9: {
+        const { payload, selection, candidate } = proof(d, 'A');
+        assert.equal(payload.state, 'succeeded');
+        assert.equal(payload.disposition, 'sealed');
+        assert.equal(payload.attemptId, attemptA);
+        assert.equal(payload.opKey, correctedKey);
+        const run = observedCompile('selected-corrected', 3, corrected, null, true);
+        assert.deepEqual(rootIdentity(string(run.cwd)), rootIdentity(candidate));
+        string(run.writeDenied);
+        assert.notEqual(candidate, sharedRoot);
+        assert.notEqual(candidate, fixture.cwd);
+        assert.notEqual(candidate, rejectedRoot);
+        const candidateTree = string(object(selection.proof).candidateTree);
+        assert.match(candidateTree, /^[a-f0-9]{64}$/);
+        assert.deepEqual(selection.check, { name: 'typecheck', candidateTree, outcome: 'passed' });
+        const selected = rows(selection.selected), remaining = rows(selection.remaining);
+        assert(selected.length > 0 && selected.every(fragment => fragment.attemptId === attemptA));
+        assert.deepEqual(remaining.map(fragment => fragment.attemptId), [attemptB]);
+        assert.deepEqual(rows(remaining[0]!.files).map(file => file.path), [helper]);
+        const files = e.observe('check-corrected-candidate', candidate, paths);
+        assert.equal(files[use]?.bytes, corrected);
+        assert.equal(files[helper], null);
+        const working = e.observe('check-drafts-after-success', sharedRoot, paths);
+        assert.equal(working[use]?.bytes, corrected);
+        assert.equal(working[helper]?.bytes, draft);
+        assertRealUntouched('check-real-after-success');
+        return;
+      }
+      default: throw Error(`Unplanned check request ${index}`);
+    }
+  });
+  try { await rpc(d, prompt); }
+  finally { d.stop(); }
+  assertRealUntouched('check-real-after-launch');
+}
+
 async function initialize(fixture: Fixture) {
   assert.equal(fixture.gitState('uninitialized').head, null);
   const e = fixture.evidence;
@@ -665,7 +875,7 @@ async function ptyComparison(root: string) {
 
 if (import.meta.main) {
   const mode = process.argv[2] ?? 'shared';
-  assert(['shared', 'fault', 'pty', 'init', 'workers', 'lsp'].includes(mode), `Unknown P0 evidence scenario: ${mode}`);
+  assert(['shared', 'fault', 'pty', 'init', 'workers', 'lsp', 'check'].includes(mode), `Unknown P0 evidence scenario: ${mode}`);
   const root = resolve(process.argv[3] ?? join(tmpdir(), 'omp-conductor-p0-evidence'));
   console.log(`P0 ${mode} evidence root: ${root}`);
   if (process.platform !== 'win32' || process.arch !== 'x64') {
@@ -685,6 +895,7 @@ if (import.meta.main) {
       const fixture = new Fixture(evidence, { history: mode !== 'init', workerThreads: mode === 'workers' ? 2 : 0, lsp: mode === 'lsp' });
       if (mode === 'lsp') await prepareTypeScriptLsp(fixture);
       if (mode === 'init') await initialize(fixture);
+      else if (mode === 'check') await checkedSelection(fixture);
       else if (mode === 'shared' || mode === 'fault' || mode === 'workers' || mode === 'lsp') await shared(fixture, mode);
       fixture.clean();
       evidence.saveStatus('observed');

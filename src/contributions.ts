@@ -10,6 +10,7 @@ import { contributionObjects, coversPath, overlayTree, proveReplay, type Fragmen
 import type { Assignment, Board } from './model.ts';
 import { acquireOperation, releaseOperation, releaseOperationTransaction } from './operation-queue.ts';
 import { logicalGroup, planTicket, requireActiveAttempt } from './plan.ts';
+import { runSubmissionChecks, type SubmissionCheckProof } from './submission-check.ts';
 import type { Workspace } from './workspace.ts';
 import type { WorkspaceLease, WorkspaceStore } from './workspace-store.ts';
 
@@ -31,10 +32,12 @@ export interface ContributionSelection {
   remaining: Fragment[];
   changes: ReplayProof['changes'];
   proof: ReplayProof;
+  check?: SubmissionCheckProof;
+  additionalChecks?: SubmissionCheckProof[];
 }
-export interface SelectionOptions { changeIds?: string[]; check?: (cwd: string) => void | Promise<void>; }
+export interface SelectionOptions { changeIds?: string[]; check?: (cwd: string) => void | Promise<void>; signal?: AbortSignal; }
 
-interface SelectionRun { pinned?: string[]; joint?: boolean; checkedTree?: string; }
+interface SelectionRun { pinned?: string[]; joint?: boolean; checkedTree?: string; checks?: SubmissionCheckProof[]; }
 
 function keys(attempt: Assignment, callId?: string) {
   if (!attempt.group || !attempt.attemptId || (callId !== undefined && !callId.trim())) {
@@ -307,7 +310,7 @@ export async function selectContribution(store: WorkspaceStore, workspace: Works
   const run: SelectionRun = { pinned: options.changeIds?.slice() };
   for (let retry = 0; ; retry++) {
     try {
-      return await selectAtCheckpoint(store, workspace, attempt, scope, options.check, run);
+      return await selectAtCheckpoint(store, workspace, attempt, scope, options, run);
     } catch (error) {
       if (!(error instanceof ContributionError) || error.code !== 'STALE_SELECTION' || run.joint) throw error;
       if (retry === 2) throw new ContributionError('WORKSPACE_BUSY', 'The group checkpoint changed repeatedly during the selection.', error);
@@ -316,7 +319,8 @@ export async function selectContribution(store: WorkspaceStore, workspace: Works
 }
 
 async function selectAtCheckpoint(store: WorkspaceStore, workspace: Workspace, attempt: Assignment,
-  scope: string[] | undefined, check: SelectionOptions['check'], run: SelectionRun): Promise<ContributionSelection> {
+  scope: string[] | undefined, { check, signal }: SelectionOptions, run: SelectionRun): Promise<ContributionSelection> {
+  signal?.throwIfAborted();
   const { groupId, attemptId } = keys(attempt);
   await settleWindows(store, workspace, groupId);
   const callId = `selection/${crypto.randomUUID()}`;
@@ -392,14 +396,22 @@ async function selectAtCheckpoint(store: WorkspaceStore, workspace: Workspace, a
     if (authors.includes(attemptId) && !confirmations.includes(attemptId)) confirmations.push(attemptId);
     tx.db.run(`INSERT INTO workspace_proof_selections VALUES (?,?,?,?) ON CONFLICT(goal_id,group_id,selection_id)
       DO UPDATE SET payload=excluded.payload`, [tx.key.goalId, groupId, id, JSON.stringify({ ...binding, confirmations })]);
-    return authors.filter(author => !confirmations.includes(author));
+    const missing = authors.filter(author => !confirmations.includes(author));
+    const ticket = planTicket(tx.board, attempt.id);
+    const checkTickets = ticket.submissionCheck === undefined ? [] : [ticket];
+    if (authors.length > 1) for (const coauthor of tx.board.tickets) {
+      if (coauthor !== ticket && coauthor.submissionCheck !== undefined && coauthor.active?.attemptId &&
+        authors.includes(coauthor.active.attemptId)) checkTickets.push(coauthor);
+    }
+    return { missing, checkTickets };
   });
-  if (confirmation.length) throw new ContributionError('NEEDS_CONFIRMATION', 'Every author must confirm the same checkpoint and fragment list.', {
-    id, selected: selected.map(change => change.id), missing: confirmation,
+  if (confirmation.missing.length) throw new ContributionError('NEEDS_CONFIRMATION', 'Every author must confirm the same checkpoint and fragment list.', {
+    id, selected: selected.map(change => change.id), missing: confirmation.missing,
   });
   const cwd = await workspace.snapshot(id, binding.changes);
-  if (check && run.checkedTree !== proof.candidateTree) {
-    await check(cwd);
+  if ((check || confirmation.checkTickets.length) && run.checkedTree !== proof.candidateTree) {
+    if (confirmation.checkTickets.length) run.checks = await runSubmissionChecks(confirmation.checkTickets, cwd, proof.candidateTree, signal);
+    await check?.(cwd);
     // The provider revalidates the frozen view's own fault latch on reacquisition.
     if (await workspace.snapshot(id, binding.changes) !== cwd) {
       throw new ContributionError('STALE_WORKSPACE', 'The verified snapshot root changed during checks.');
@@ -407,9 +419,13 @@ async function selectAtCheckpoint(store: WorkspaceStore, workspace: Workspace, a
     run.checkedTree = proof.candidateTree;
   }
   // Check the live root at a short safe point after computing the immutable candidate. Never hold it while running a check.
-  await acquireOperation(store, attempt, callId, null, undefined, () => settleWindows(store, workspace, groupId));
+  await acquireOperation(store, attempt, callId, null, signal, () => settleWindows(store, workspace, groupId));
   try {
-    const result = { ...binding, cwd };
+    const result: ContributionSelection = { ...binding, cwd };
+    if (run.checks?.[0]) {
+      result.check = run.checks[0];
+      if (run.checks.length > 1) result.additionalChecks = run.checks.slice(1);
+    }
     assertSelectionCurrent(store, attempt, result);
     const capture = await checkedCapture(workspace, groupId, result.runEpoch, before.root, false);
     const deltas = snapshotDeltas(baseline, before.checkpoint, capture);

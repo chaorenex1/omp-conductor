@@ -346,6 +346,44 @@ function toolFixture() {
   return { store, lease, execute, handoff };
 }
 
+test('registered ticket planning pins only launcher-defined production checks', async () => {
+  const { store, execute } = toolFixture();
+  const previous = process.env.OMP_CONDUCTOR_P0_CHECKS;
+  const command = [process.execPath, '--eval', '/* private launcher arguments */'];
+  const gated = { action: 'create', spec: spec('backend', { submissionCheck: 'typecheck' }) };
+  try {
+    await execute('group', 'group', { action: 'create', name: 'backend' });
+    process.env.OMP_CONDUCTOR_P0_CHECKS = JSON.stringify({ typecheck: 'node script' });
+    expect(await execute('ticket', 'shell', gated)).toMatchObject({ state: 'blocked' });
+    process.env.OMP_CONDUCTOR_P0_CHECKS = JSON.stringify({ typecheck: ['relative.exe'] });
+    expect(await execute('ticket', 'relative', gated)).toMatchObject({ state: 'blocked' });
+    process.env.OMP_CONDUCTOR_P0_CHECKS = JSON.stringify({ typecheck: command });
+    expect(await execute('ticket', 'read-only', { ...gated, spec: { ...gated.spec, ...inspect } }))
+      .toMatchObject({ state: 'blocked', message: expect.stringMatching(/only production/i) });
+    const created = await execute('ticket', 'gated', gated);
+    expect(created).toMatchObject({ id: 'T1', ticket: { submissionCheck: 'typecheck' } });
+    const { submissionCheckDigest } = store.view().tickets[0]!;
+    expect(submissionCheckDigest).toMatch(/^[a-f0-9]{64}$/);
+    const revise = { action: 'revise', id: 'T1', version: 1, spec: spec('backend', { title: 'New title' }) };
+    await expect(execute('ticket', 'expert-removal', revise, 'expert')).rejects.toThrow(/current coordinator/);
+    expect(await execute('ticket', 'omitted-check', revise)).toMatchObject({ ticket: { submissionCheck: 'typecheck', version: 2 } });
+    expect(await execute('ticket', 'read-only-revision', { ...revise, version: 2, spec: spec('backend', inspect) }))
+      .toMatchObject({ state: 'blocked', message: expect.stringMatching(/only production/i) });
+    process.env.OMP_CONDUCTOR_P0_CHECKS = JSON.stringify({ typecheck: [...command, 'different'] });
+    expect(await execute('ticket', 'drift', { ...revise, version: 2 }))
+      .toMatchObject({ state: 'blocked', message: expect.stringMatching(/differs/) });
+    expect(store.view().tickets[0]).toMatchObject({ submissionCheckDigest, version: 2 });
+    const view = JSON.stringify(await execute('board', 'public', {}));
+    for (const value of [JSON.stringify(created), view]) {
+      expect(value).not.toMatch(/submissionCheckDigest|private launcher arguments/);
+      expect(value).toContain('typecheck');
+    }
+  } finally {
+    if (previous === undefined) delete process.env.OMP_CONDUCTOR_P0_CHECKS;
+    else process.env.OMP_CONDUCTOR_P0_CHECKS = previous;
+  }
+});
+
 test('registered handoff advances delayed acceptance transitively but does not promote stale submissions', async () => {
   const { store, lease, execute, handoff } = toolFixture();
   store.mutate(state => reviseGoalPlan(state, 0, { text: state.goal, conditions: [{ id: 'Compat', text: 'Accept lost input.' }] }), lease);

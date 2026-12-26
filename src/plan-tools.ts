@@ -57,9 +57,9 @@ function publicGroup(group: LogicalGroup, board: Board, full: boolean) {
 }
 function publicTicket(ticket: Ticket, full: boolean) {
   const { id, title, groupId, status, version, reason, role, roleSource, roleLabel, reviewer, access, phase, priority, required,
-    covers, depends, edges, outputs, criteria, active, history, successorOf, planArtifacts } = ticket;
+    covers, depends, edges, outputs, criteria, active, history, successorOf, planArtifacts, submissionCheck } = ticket;
   return { id, title, group: groupId, groupId, status, version, reason: full ? reason : undefined, role, roleSource, roleLabel, reviewer: reviewer || undefined,
-    access, phase, priority, required, covers, depends, edges, outputs, criteria, successorOf, planArtifacts,
+    access, phase, priority, required, covers, depends, edges, outputs, criteria, successorOf, planArtifacts, submissionCheck,
     active: active && publicAttempt(active, full), history: history.map(entry => ({ ...publicAttempt(entry, full), reason: full ? entry.reason : undefined,
       report: full ? entry.report : undefined })),
     brief: full ? ticket.brief : undefined, resources: full ? ticket.resources : undefined, inputs: full ? ticket.inputs : undefined,
@@ -110,6 +110,7 @@ export function registerPlanTools(pi: ExtensionAPI, options: PlanTools) {
       criteria: decisionList, allowedGroups: decisionList })).optional(),
     integrator: z.string().optional(), priority: z.number().int().optional(), required: z.boolean().optional(),
     decisionRefs: decisionList, blockedByDecisions: decisionList, phase: z.enum(['work', 'review', 'verify']).optional(), successorOf: z.string().optional(),
+    submissionCheck: z.string().optional(),
   });
   const ticket = z.object({ action: z.enum(['create', 'revise', 'unblock', 'cancel']), id: z.string().optional(),
     version: z.number().int().positive().optional(), spec: spec.optional(), reason: z.string().nullable().optional() });
@@ -162,7 +163,7 @@ export function registerPlanTools(pi: ExtensionAPI, options: PlanTools) {
   });
   pi.registerTool<typeof ticket>({
     name: 'ticket', label: 'Plan a workspace duty', loadMode: 'essential', approval: 'write', parameters: ticket,
-    description: 'Create, revise, unblock, or cancel a duty. A duty has one group, a catalog role or temporary role task + roleLabel, inspect or produce access, criteria, and scoped write resources. Same-path collaboration is allowed; duplicate named outputs require one integrator. Changes require the current ticket version.',
+    description: 'Create, revise, unblock, or cancel a duty. A duty has one group, a catalog role or temporary role task + roleLabel, inspect or produce access, criteria, and scoped write resources. A production spec can name a launcher-configured submissionCheck; never supply a command. Omission on revision retains the pinned check. Same-path collaboration is allowed; duplicate named outputs require one integrator. Changes require the current ticket version.',
     async execute(call, input, _signal, _update, ctx) {
       const roles = options.roles();
       return mutate(ctx, call, 'ticket', input, state => {

@@ -1,6 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import type { Assignment, Board, Report, Spec, Ticket } from './model.ts';
 import { memberBase, relativeResource } from './store.ts';
+import { submissionCheckDefinition } from './submission-check.ts';
 
 export interface MilestoneRef { ticketId: string; output?: string; generation?: number }
 type MilestoneKind = 'start' | 'accept' | 'observe';
@@ -265,7 +266,7 @@ function roleFor(spec: Pick<Spec, 'roleSource' | 'role' | 'roleLabel'>, roles: H
   } else if (!roles || !Object.hasOwn(roles, spec.role)) throw new PlanError(`Host role ${spec.role} is unavailable; consult board.`);
   return spec.role;
 }
-function normalizeTicket(board: Board, spec: Spec, roles: HostRoles) {
+function normalizeTicket(board: Board, spec: Spec, roles: HostRoles, prior?: Ticket) {
   const group = logicalGroup(board, spec.group ?? '');
   if (group.state === 'discarded') throw new PlanError(`Group ${group.groupId} was discarded.`);
   roleFor(spec, roles);
@@ -277,6 +278,16 @@ function normalizeTicket(board: Board, spec: Spec, roles: HostRoles) {
   const isProducer = spec.access === 'produce';
   if (isProducer && (!resources.length || (spec.phase && spec.phase !== 'work'))) throw new PlanError('Production work requires explicit write resources and a work duty.');
   if (!isProducer && (resources.length || generated.length || spec.outputs?.length)) throw new PlanError('Read-only duties cannot declare production outputs or write resources.');
+  const submissionCheck = spec.submissionCheck ?? prior?.submissionCheck;
+  let submissionCheckDigest: string | undefined;
+  if (submissionCheck !== undefined) {
+    if (!isProducer) throw new PlanError('Only production duties can declare a submission check.');
+    submissionCheckDigest = submissionCheckDefinition(submissionCheck)?.digest;
+    if (!submissionCheckDigest) throw new PlanError('The submission check is not configured with a safe name and executable argument list. Ask the launcher operator.');
+    if (prior?.submissionCheck === submissionCheck && prior.submissionCheckDigest !== submissionCheckDigest) {
+      throw new PlanError('The submission check differs from the ticket plan. Restore its launcher definition or explicitly plan a different check.');
+    }
+  }
   const requireScope = (path: string) => {
     if (!resources.some(root => within(pathKey(path), pathKey(root)))) throw new PlanError(`Output ${path} is outside declared write resources.`);
   };
@@ -303,7 +314,7 @@ function normalizeTicket(board: Board, spec: Spec, roles: HostRoles) {
     ...spec, group: group.groupId, groupId: group.groupId, roleSource: spec.roleSource ?? 'catalog' as const,
     roleLabel: spec.roleSource === 'temporary' ? spec.roleLabel!.trim() : undefined,
     title: text(spec.title, 'Ticket title'), brief: text(spec.brief, 'Duty brief'), criteria, resources, generated, outputs,
-    depends: unique(spec.depends, 'legacy dependency'),
+    depends: unique(spec.depends, 'legacy dependency'), submissionCheck, submissionCheckDigest,
   };
 }
 
@@ -449,7 +460,7 @@ function editableTicket(board: Board, id: string, expectedRev: number | undefine
 }
 export function revisePlanTicket(board: Board, id: string, expectedRev: number | undefined, spec: Spec, roles?: HostRoles): Ticket {
   const prior = editableTicket(board, id, expectedRev);
-  const normalized = normalizeTicket(board, spec, roles);
+  const normalized = normalizeTicket(board, spec, roles, prior);
   if (prior.history.length && prior.groupId !== normalized.groupId) throw new PlanError(`Existing duty ${id} cannot move groups; create a successor.`);
   if (prior.status === 'done' || prior.status === 'submitted' || Object.values(prior.planArtifacts ?? {}).some(a => a.state === 'available')) {
     throw new PlanError(`Keep evidence and published outputs for ${id}; create a successor.`);
