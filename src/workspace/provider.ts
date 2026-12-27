@@ -46,7 +46,7 @@ function denied(): never {
 }
 
 export function serveProvider(workspace: Workspace, group: string, validate: () => void, departed?: () => void,
-  onPublished?: () => void, authorizeSnapshot?: (id: string, changes: readonly BaseEntry[]) => void,
+  onPublished?: () => void | Promise<void>, authorizeSnapshot?: (id: string, changes: readonly BaseEntry[]) => void,
   validateNotification = validate) {
   return relay(data => {
     if (data.op === 'published' || data.op === 'departed') validateNotification();
@@ -72,40 +72,10 @@ export function serveProvider(workspace: Workspace, group: string, validate: () 
         return workspace.switchView(group, data.generation, data.expectedSeq, data.changes);
       case 'published':
         if (!onPublished) return denied();
-        // Enqueue only; the publishing expert never waits for consumer work.
-        setImmediate(() => {
-          // Revocation between the response and the scheduled wake has no
-          // effect on the already durable publication receipt.
-          try { validateNotification(); } catch { return; }
-          onPublished();
-        });
-        return;
+        return onPublished();
       default: return denied();
     }
   });
-}
-
-export async function serveReviewProvider(workspace: Workspace, group: string, id: string, changes: readonly BaseEntry[],
-  validate: () => void, departed?: () => void) {
-  if (!workspace.snapshotRoot || !workspace.snapshotStatus || !workspace.inspectSnapshot) return denied();
-  validate();
-  const root = await workspace.snapshotRoot(id, changes);
-  validate();
-  const provider = relay(validate, async data => {
-    switch (data.op) {
-      case 'status': {
-        const status = await workspace.status();
-        const seen = await workspace.snapshotStatus!(id);
-        if (seen.cwd !== root.cwd || seen.rootIdentity !== root.rootIdentity)
-          throw new WorkspaceError('PROVIDER_LOST', 'The immutable review root changed.');
-        return { ...status, views: { [group]: { ...root, generation: 0, seq: 0, writableHandles: 0 } } };
-      }
-      case 'inspect': return workspace.inspectSnapshot!(id, data.paths);
-      case 'departed': return departed?.();
-      default: return denied();
-    }
-  });
-  return { root, ...provider };
 }
 
 export function connectProvider(capability: string, group: string) {

@@ -7,15 +7,17 @@ import { git } from '../src/baseline/baseline-git.ts';
 import { objectWriter } from '../src/baseline/baseline-files.ts';
 import { prepareBaseline, type Baseline } from '../src/baseline/baseline.ts';
 import { checkedCapture, commitWindows, fragmentHistory, getCall, ledger, prepareWindows, putCall, recordCheckpoint,
-  recoverGroup, type OperationRecord } from '../src/workspace/checkpoints.ts';
+  recoverGroup, type CheckpointWorkspace, type OperationRecord } from '../src/workspace/checkpoints.ts';
 import { contributionObjects, describeDelta, fragmentFiles, fragmentPrerequisites, overlayTree, proveReplay,
   treeDeltas, type ContributionObjects, type FileDelta, type Fragment } from '../src/collaboration/contribution-replay.ts';
-import { assertAttemptDrained, assertAttemptDrainedTransaction, beginOperation, endOperation, reconcileTerminalOperations,
-  selectContribution } from '../src/collaboration/contributions.ts';
-import { bindAttempt, createPlanGroup, createPlanTicket, reservePlan, startAttempt, type SharedAssignment } from '../src/planning/plan.ts';
+import { acquireBranchFence, assertAttemptDrained, assertAttemptDrainedTransaction, beginOperation, endOperation,
+  reconcileTerminalOperations, selectContribution } from '../src/collaboration/contributions.ts';
+import { bindAttempt, createPlanGroup, startAttempt, type SharedAssignment } from '../src/planning/plan.ts';
+import { beginExecution } from './execution-fixture.ts';
 import { epochRecoveryStatus, reconcileEpoch } from '../src/storage/epoch-recovery.ts';
 import { connectProvider, serveProvider } from '../src/workspace/provider.ts';
-import { mountWorkspace, type Workspace, type WorkspaceCheckpoint, type WorkspaceEntry } from '../src/workspace/workspace.ts';
+import { mountWorkspace, workspaceBackend, type Workspace, type WorkspaceCheckpoint, type WorkspaceEntry,
+  type WorkspaceStatus } from '../src/workspace/workspace.ts';
 import { openWorkspaceStore, type WorkspaceLease, type WorkspaceStore } from '../src/storage/workspace-store.ts';
 
 const roots: string[] = [];
@@ -39,7 +41,7 @@ function fixture() {
 
 async function withSnapshotAttempt(run: (input: {
   baseline: Baseline; store: WorkspaceStore; workspace: Workspace; lease: WorkspaceLease; attempt: SharedAssignment; cwd: string;
-}) => Promise<void>, sharedResources: string[] = []) {
+}) => Promise<void>) {
   const { root } = fixture();
   git(root, ['init', '-b', 'fixture']).check();
   mkdirSync(join(root, 'd', 'sub'), { recursive: true });
@@ -55,20 +57,13 @@ async function withSnapshotAttempt(run: (input: {
   store.start('Verified snapshot');
   const lease = store.claimCoordinator('coordinator');
   store.setBaseline(baseline, lease);
-  const ticketId = store.mutate(board => {
-    createPlanGroup(board, 'workers');
-    return createPlanTicket(board, { group: 'workers', title: 'Build candidate', name: 'BuildCandidate',
-      brief: 'Produce a verified snapshot.',
-      access: 'produce', criteria: ['The candidate matches the selected tree.'],
-      resources: ['d', 'temporary-sub', 'temporary-parent', 'note.txt'], sharedResources, depends: [],
-    }).id;
-  }, lease);
+  store.mutate(board => { createPlanGroup(board, 'workers', { memberNames: ['BuildCandidate'] }); }, lease);
   const workspace = await mountWorkspace(baseline, lease.runEpoch);
   try {
     const { cwd, rootIdentity } = await recoverGroup(store, workspace, 'workers');
-    const attempt = store.mutate((board, db) => {
-      const [reservation] = reservePlan(board, db, [ticketId], lease.session);
-      return bindAttempt(board, startAttempt(board, reservation!, cwd, rootIdentity), 'fixture-session');
+    const attempt = store.mutate(board => {
+      const reservation = beginExecution(board, { name: 'BuildCandidate', parentSid: lease.session });
+      return bindAttempt(board, startAttempt(board, reservation, cwd, rootIdentity), 'fixture-session');
     }, lease);
     await run({ baseline, store, workspace, lease, attempt, cwd });
   } finally { await workspace.close(); }
@@ -110,6 +105,29 @@ for (const reverse of [false, true]) test(`same-file selection in both direction
     expect(objects.read(proof.remainder[0]!.files[0]!.after!).toString()).toBe(both);
     expect(objects.read(work.get(path)!).toString()).toBe(both);
     expect(proof.changes[0]?.fileId).toBe('2');
+  }
+});
+
+test('disjoint edits on one line can be handed off separately with their authors intact', () => {
+  const { entry, objects } = fixture();
+  const path = 'source.txt';
+  const before = 'x=123; middle; y=789\n';
+  const onlyA = 'x=ABC; middle; y=789\n';
+  const onlyB = 'x=123; middle; y=XYZ\n';
+  const both = 'x=ABC; middle; y=XYZ\n';
+  const base = overlayTree([], [entry(path, before)]);
+  const first = overlayTree([], [entry(path, onlyA, '1')]);
+  const work = overlayTree([], [entry(path, both, '2')]);
+  const history: Fragment[] = [];
+  fragment('a', 'writer-a', treeDeltas(base, first), history, objects);
+  fragment('b', 'writer-b', treeDeltas(first, work), history, objects);
+  for (const [selected, own, other, author] of [['a', onlyA, 'b', 'writer-b'], ['b', onlyB, 'a', 'writer-a']] as const) {
+    const result = proveReplay(base, work, history, new Set([selected]), objects);
+    expect(objects.read(result.changes[0]!).toString()).toBe(own);
+    const [remaining] = result.remainder;
+    expect(remaining).toMatchObject({ id: other, author });
+    expect(objects.read(remaining!.files[0]!.before!).toString()).toBe(own);
+    expect(objects.read(remaining!.files[0]!.after!).toString()).toBe(both);
   }
 });
 
@@ -218,8 +236,8 @@ test('SQLite checkpoint preserves separate disjoint authors, failed writes and u
     entry('b.txt', 'failed expert\n', '2', '3', '3'), entry('outside.txt', 'unknown writer\n', '4', '4', '4')]);
   const key = { goalId: lease.goalId, groupId: 'workers' };
   const calls = ([['a.txt', 'SaveDraft'], ['b.txt', 'RejectedSave']] as const).map(([path, name], index): OperationRecord => ({
-    callId: `call-${index}`, paths: [path], resources: [path],
-    generated: [], start: { id: first.id, seq: 0 }, phase: 'terminal', terminalSeq: index + 1, success: !index,
+    callId: `call-${index}`, paths: [path],
+    start: { id: first.id, seq: 0 }, phase: 'terminal', terminalSeq: index + 1, success: !index,
     attempt: { id: `T${index}`, member: name,
       role: 'task', session: 'coordinator', phase: 'work', group: 'workers', attemptId: `writer-${index}`, version: 1, runEpoch: lease.runEpoch } }));
   const a = calls[0]!, b = calls[1]!;
@@ -230,7 +248,7 @@ test('SQLite checkpoint preserves separate disjoint authors, failed writes and u
   expect(pastTerminal.fragments.map(fragment => fragment.attemptId)).toEqual([null]);
   // Reversions and deletion of overlay-only files are absent from the net overlay.
   const priorDelta = checkpoint('d', 4, [entry('a.txt', 'old draft\n', '3', '2', '2'), entry('new.txt', 'new draft\n', '4', '5')]);
-  const scope = { ...a, paths: ['a.txt', 'new.txt'], resources: ['a.txt', 'new.txt'], start: { id: priorDelta.id, seq: 4 }, terminalSeq: 6 };
+  const scope = { ...a, paths: ['a.txt', 'new.txt'], start: { id: priorDelta.id, seq: 4 }, terminalSeq: 6 };
   const missing = prepareWindows(key, baseline, priorDelta, [], checkpoint('e', 8), [scope]);
   expect(missing.fragments.map(fragment => fragment.status)).toEqual(['unknown', 'unknown']);
   const afterTerminal = checkpoint('e', 8, [], [{ path: 'a.txt', revision: '7' }, { path: 'new.txt', revision: '8' }]);
@@ -271,7 +289,49 @@ test('SQLite checkpoint preserves separate disjoint authors, failed writes and u
   });
 });
 
-test('an exclusive command cannot select only a safe-looking part of an unauthorized batch', () => {
+test('an unattributed mounted change cannot be adopted at a branch fence', async () => {
+  const { entry, root } = fixture();
+  const path = 'App.ts';
+  git(root, ['init', '-b', 'fixture']).check();
+  writeFileSync(join(root, path), 'initial\n');
+  git(root, ['add', '--', path]).check();
+  git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'fixture']).check();
+  const store = openWorkspaceStore(root, 'isolated');
+  stores.add(store);
+  store.start('Verify non-team view input');
+  const lease = store.claimCoordinator('coordinator');
+  const baseline = prepareBaseline(root);
+  store.setBaseline(baseline, lease);
+  store.mutate(board => createPlanGroup(board, 'workers'), lease);
+  const mount = { cwd: root, rootIdentity: baseline.rootIdentity, generation: 1, epoch: lease.runEpoch };
+  const first = checkpoint('a', 0);
+  ledger(store, 'workers', tx => {
+    tx.group.view = mount;
+    recordCheckpoint(tx, first, false, []);
+  }, lease);
+  const live = checkpoint('b', 1, [entry(path, 'unattributed input\n', '1', '2', '2')]);
+  const provider = {
+    async status(): Promise<WorkspaceStatus> {
+      return { instance: 'fixture-provider', backend: workspaceBackend as WorkspaceStatus['backend'], pid: process.pid,
+        epoch: lease.runEpoch, mountRoot: root, rootIdentity: mount.rootIdentity,
+        views: { workers: { ...mount, seq: live.seq, writableHandles: 0 } } };
+    },
+    async capture() { return live; },
+    async checkpoint() { throw new Error('Unattributed bytes must never be checkpointed by a handoff fence.'); },
+  } satisfies CheckpointWorkspace;
+
+  await expect(acquireBranchFence(store, provider, 'workers', { lease })).rejects.toMatchObject({
+    code: 'AUDIT_UNKNOWN', evidence: { anomalies: [{ path, reason: 'unknown-author' }] },
+  });
+  ledger(store, 'workers', tx => {
+    expect(tx.state.checkpoint?.id).toBe(first.id);
+    expect(tx.state.issue?.id).toBe(live.id);
+    expect(tx.state.fence).toBeUndefined();
+    expect(fragmentHistory(tx)).toEqual([]);
+  }, lease);
+});
+
+test('a shell can create previously unlisted or ignored paths without losing actual attribution', () => {
   const { entry, root } = fixture();
   git(root, ['init', '-b', 'fixture']).check();
   writeFileSync(join(root, '.gitignore'), 'private.output\n');
@@ -288,56 +348,58 @@ test('an exclusive command cannot select only a safe-looking part of an unauthor
   ]);
   const call: OperationRecord = { callId: 'shell', attempt: { id: 'T1', role: 'task', member: 'A', session: 'coord',
     attemptId: 'writer', group: 'workers', version: 1, phase: 'work' }, paths: null,
-  resources: ['source.txt', 'private.output'], generated: [], start: { id: prior.id, seq: 0 }, phase: 'terminal', terminalSeq: 2, success: true };
-  const blocked = prepareWindows(key, baseline, prior, [], output, [call]);
-  expect(blocked.fragments.map(piece => [piece.files[0]?.path, piece.status])).toEqual([
-    ['private.output', 'unauthorized'], ['source.txt', 'unauthorized'],
+    start: { id: prior.id, seq: 0 }, phase: 'terminal', terminalSeq: 2, success: true };
+  const attributed = prepareWindows(key, baseline, prior, [], output, [call]);
+  expect(attributed.fragments.map(piece => [piece.files[0]?.path, piece.attemptId, piece.status])).toEqual([
+    ['private.output', 'writer', 'eligible'], ['source.txt', 'writer', 'eligible'],
   ]);
-  expect(blocked.results.get(call)?.anomalies).toEqual([{ path: 'private.output', reason: 'ignored-output' }]);
-  const declared = { ...call, generated: ['private.output'] };
-  const allowed = prepareWindows(key, baseline, prior, [], output, [declared]);
-  expect(allowed.fragments.map(piece => [piece.files[0]?.path, piece.status])).toEqual([
-    ['private.output', 'generated'], ['source.txt', 'eligible'],
-  ]);
+  expect(attributed.results.get(call)?.anomalies).toEqual([]);
 });
 
-test('a redacted baseline exclusion blocks recreated files and descendants without blocking a sibling', () => {
+test('an unlisted caller moved under a new directory stays one attributed fragment', () => {
+  const { entry, root } = fixture();
+  git(root, ['init', '-b', 'fixture']).check();
+  writeFileSync(join(root, 'caller.txt'), 'call Api()');
+  git(root, ['add', '--', 'caller.txt']).check();
+  git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-m', 'fixture']).check();
+  const baseline = prepareBaseline(root);
+  const key = { goalId: 'goal', groupId: 'workers' };
+  const prior = checkpoint('a', 0);
+  const call: OperationRecord = { callId: 'move', attempt: { id: 'T1', member: 'Mover', role: 'task', session: 'coord',
+    phase: 'work', group: 'workers', attemptId: 'writer', version: 1 }, paths: ['caller.txt', 'new/caller.txt'],
+    start: { id: prior.id, seq: 0 }, phase: 'terminal', terminalSeq: 3, success: true };
+  const directory: WorkspaceEntry = { path: 'new', mode: 0o040000, object: null, size: 0, fileId: '5', revision: '1' };
+  const gone: WorkspaceEntry = { path: 'caller.txt', mode: 0, object: null, size: 0, fileId: '7', revision: '2' };
+  const moved = entry('new/caller.txt', 'call NewApi()', '3', '7');
+  const output = checkpoint('b', 3, [directory, gone, moved]);
+  const verified = prepareWindows(key, baseline, prior, [], output, [call]);
+  expect(verified.results.get(call)?.status).toBe('succeeded');
+  expect(verified.fragments.map(piece => ({ author: piece.attemptId, files: piece.files.map(file => file.path).sort() })))
+    .toEqual([{ author: 'writer', files: ['caller.txt', 'new', 'new/caller.txt'] }]);
+
+  const unrelated = entry('new/unrelated.txt', 'not part of the move', '4', '9');
+  const ambiguous = prepareWindows(key, baseline, prior, [], checkpoint('c', 4, [...output.changes, unrelated]), [call]);
+  expect(ambiguous.fragments.map(piece => [piece.attemptId, piece.status])).toEqual([[null, 'unknown']]);
+  expect(ambiguous.results.get(call)?.anomalies).toContainEqual({ path: 'new/unrelated.txt', reason: 'unknown-author' });
+});
+
+test('a credential-looking sample has the same actual author and path protection as any working file', () => {
   const { entry, root } = fixture();
   git(root, ['init', '-b', 'fixture']).check();
   writeFileSync(join(root, 'config.ini'), 'enabled=true\n');
   git(root, ['add', '--', 'config.ini']).check();
   git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-m', 'fixture']).check();
   writeFileSync(join(root, 'config.ini'), `API_KEY=${'x'.repeat(24)}\n`);
-  const nested = join(root, 'nested-project');
-  mkdirSync(nested);
-  git(nested, ['init', '-b', 'nested']).check();
   const baseline = prepareBaseline(root);
-  expect(baseline.entries.some(file => file.path === 'config.ini' || file.path === 'nested-project')).toBe(false);
-  const labels = baseline.workingTree.exclusions.filter(exclusion => exclusion.review).map(exclusion => exclusion.path);
-  expect(labels).toHaveLength(2);
-  expect(labels.every(label => label.startsWith('review-path:'))).toBe(true);
-
-  const config = process.platform === 'win32' ? 'CONFIG.INI' : 'config.ini';
-  const nestedPath = process.platform === 'win32' ? 'NESTED-PROJECT' : 'nested-project';
-  const child = `${nestedPath}/fresh.txt`, sibling = `${nestedPath}-notes.txt`;
+  expect(baseline.entries.some(file => file.path === 'config.ini')).toBe(true);
   const prior = checkpoint('a', 0);
-  const output = checkpoint('b', 4, [
-    entry(config, 'replacement\n', '1', '3'),
-    { path: nestedPath, mode: 0o040000, object: null, size: 0, revision: '2', fileId: '4' },
-    entry(child, 'new descendant\n', '3', '5'), entry(sibling, 'independent work\n', '4', '6'),
-  ]);
-  const paths = [[config, 'ReplaceConfig'], [nestedPath, 'GenerateTree'], [sibling, 'WriteNotes']] as const;
-  const calls = paths.map(([path, name], index): OperationRecord => ({
-    callId: `call-${index}`, paths: [path], resources: [path], generated: index === 1 ? [path] : [],
-    start: { id: prior.id, seq: 0 }, phase: 'terminal', terminalSeq: index + 2, success: true,
-    attempt: { id: `T${index}`, member: name,
-      role: 'task', session: 'coordinator', phase: 'work', group: 'workers', attemptId: `writer-${index}`, version: 1 },
-  }));
-  const result = prepareWindows({ goalId: 'goal', groupId: 'workers' }, baseline, prior, [], output, calls);
-  expect(result.results.get(calls[0]!)?.changes.map(change => change.status)).toEqual(['unauthorized']);
-  expect(result.results.get(calls[1]!)?.anomalies.map(anomaly => anomaly.path)).toEqual([nestedPath, child]);
-  expect(result.results.get(calls[1]!)?.changes.map(change => change.status)).toEqual(['unauthorized']);
-  expect(result.results.get(calls[2]!)?.changes.map(change => change.status)).toEqual(['eligible']);
+  const output = checkpoint('b', 1, [entry('config.ini', 'replacement\n', '1', '1')]);
+  const call: OperationRecord = { callId: 'shell', attempt: { id: 'T1', role: 'task', member: 'A', session: 'coord',
+    attemptId: 'writer', group: 'workers', version: 1, phase: 'work' }, paths: ['config.ini'],
+    start: { id: prior.id, seq: 0 }, terminalSeq: 1, phase: 'terminal', success: true };
+  const result = prepareWindows({ goalId: 'goal', groupId: 'workers' }, baseline, prior, [], output, [call]);
+  expect(result.fragments.map(change => [change.attemptId, change.status, change.files[0]?.path]))
+    .toEqual([['writer', 'eligible', 'config.ini']]);
 });
 
 test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_LIVE !== '1')(
@@ -470,51 +532,39 @@ test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_LIVE !== '
 );
 
 test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_LIVE !== '1')(
-  'WinFsp coordinator drains an idle holder before another group claims a shared resource',
+  'WinFsp a pending writer in one group does not obstruct another group and both drafts remain attributed',
   () => withSnapshotAttempt(async ({ store, workspace, lease, attempt, cwd }) => {
-    const otherId = store.mutate(board => {
-      createPlanGroup(board, 'other');
-      return createPlanTicket(board, { group: 'other', title: 'Wait for port', name: 'WaitForPort',
-        brief: 'Use the shared port.',
-        access: 'produce', criteria: ['Both groups preserve their own changes.'], resources: ['note.txt'],
-        sharedResources: ['port:4200'], depends: [],
-      }).id;
-    }, lease);
+    store.mutate(board => { createPlanGroup(board, 'other', { memberNames: ['Independent'] }); }, lease);
     const otherView = await recoverGroup(store, workspace, 'other');
-    const other = store.mutate((board, db) => {
-      const [reserved] = reservePlan(board, db, [otherId], lease.session);
-      return bindAttempt(board, startAttempt(board, reserved!, otherView.cwd, otherView.rootIdentity), 'other-session');
+    const other = store.mutate(board => {
+      const reserved = beginExecution(board, { name: 'Independent', parentSid: lease.session });
+      return bindAttempt(board, startAttempt(board, reserved, otherView.cwd, otherView.rootIdentity), 'other-session');
     }, lease);
     const relay = serveProvider(workspace, 'other', () => store.assertLease(lease));
     const worker = connectProvider(relay.capability, 'other');
     try {
       expect(() => worker.checkpoint('workers')).toThrow(/not authorized for this group/);
-      await beginOperation(store, workspace, attempt, 'hold-port', ['note.txt']);
+      await beginOperation(store, workspace, attempt, 'held', ['note.txt']);
       writeFileSync(join(cwd, 'note.txt'), 'holder left a draft');
       const writer = openSync(join(cwd, 'note.txt'), 'r+');
-      let queued: Promise<void>;
-      let admitted = false;
       try {
-        expect((await endOperation(store, workspace, attempt, 'hold-port', true)).status).toBe('pending');
-        queued = beginOperation(store, worker, other, 'wait-port', ['note.txt'], AbortSignal.timeout(2_000))
-          .then(() => { admitted = true; });
-        await reconcileTerminalOperations(store, workspace, lease);
-        expect(admitted).toBe(false);
+        expect((await endOperation(store, workspace, attempt, 'held', true)).status).toBe('pending');
+        await beginOperation(store, worker, other, 'independent', ['note.txt'], AbortSignal.timeout(2_000));
+        writeFileSync(join(otherView.cwd, 'note.txt'), 'other group drafted independently');
+        const independentReceipt = await endOperation(store, worker, other, 'independent', true);
+        expect(independentReceipt.changes.map(change => change.attemptId)).toEqual([other.attemptId]);
+        expect(() => assertAttemptDrained(store, attempt)).toThrow(/WRITERS_PENDING/);
       } finally { closeSync(writer); }
       await reconcileTerminalOperations(store, workspace, lease);
-      await queued!;
-      writeFileSync(join(otherView.cwd, 'note.txt'), 'waiter drafted independently');
-      const waiterReceipt = await endOperation(store, worker, other, 'wait-port', true);
-      const holderReceipt = await endOperation(store, workspace, attempt, 'hold-port', true);
+      const holderReceipt = await endOperation(store, workspace, attempt, 'held', true);
       expect(holderReceipt.changes.map(change => change.attemptId)).toEqual([attempt.attemptId]);
-      expect(waiterReceipt.changes.map(change => change.attemptId)).toEqual([other.attemptId]);
       expect(readFileSync(join(cwd, 'note.txt'), 'utf8')).toBe('holder left a draft');
-      expect(readFileSync(join(otherView.cwd, 'note.txt'), 'utf8')).toBe('waiter drafted independently');
+      expect(readFileSync(join(otherView.cwd, 'note.txt'), 'utf8')).toBe('other group drafted independently');
     } finally {
       await worker.close();
       relay.close();
     }
-  }, ['port:4200']), 10_000,
+  }), 10_000,
 );
 
 test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_LIVE !== '1')(
@@ -534,19 +584,15 @@ test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_LIVE !== '
     store.start('Author snapshots');
     const lease = store.claimCoordinator('coordinator');
     store.setBaseline(baseline, lease);
-    const tickets = store.mutate(board => {
-      createPlanGroup(board, 'workers');
-      return ['WriteTop', 'WriteBottom'].map(name => createPlanTicket(board, {
-        group: 'workers', title: name, name, brief: 'Edit the assigned file.',
-        access: 'produce', criteria: ['Selected snapshot isolates this author.'],
-        resources: ['shared.txt', 'peer.txt', 'draft-only.txt'], depends: [],
-      }).id);
-    }, lease);
+    const members = ['WriteTop', 'WriteBottom'];
+    store.mutate(board => { createPlanGroup(board, 'workers', { memberNames: members }); }, lease);
     const provider = await mountWorkspace(baseline, lease.runEpoch);
     try {
       const mounted = await recoverGroup(store, provider, 'workers');
-      const [a, b] = store.mutate((board, db) => reservePlan(board, db, tickets, lease.session).map((reservation, index) =>
-        bindAttempt(board, startAttempt(board, reservation, mounted.cwd, mounted.rootIdentity), `session-${index}`)), lease);
+      const [a, b] = store.mutate(board => members.map((name, index) => {
+        const reservation = beginExecution(board, { name, parentSid: lease.session });
+        return bindAttempt(board, startAttempt(board, reservation, mounted.cwd, mounted.rootIdentity), `session-${index}`);
+      }), lease);
       const shared = join(mounted.cwd, 'shared.txt'), peer = join(mounted.cwd, 'peer.txt');
       await beginOperation(store, provider, a!, 'write-a', ['shared.txt']);
       store.mutate((board, db) => assertAttemptDrainedTransaction(board, db, b!), lease);
@@ -591,11 +637,10 @@ test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_LIVE !== '
       const impersonation = await selectContribution(store, provider, a!, undefined,
         { changeIds: [authors[1]!] }).catch(error => error);
       expect(impersonation).toMatchObject({ code: 'INVALID_SELECTION' });
-      const singleConfirmation = await selectContribution(store, provider, a!, undefined, { changeIds: authors }).catch(error => error);
-      expect(singleConfirmation).toMatchObject({ code: 'NEEDS_CONFIRMATION' });
-      const joint = await selectContribution(store, provider, b!, undefined, { changeIds: authors });
-      expect(readFileSync(join(joint.cwd, 'shared.txt'), 'utf8')).toBe(both);
-      expect(readFileSync(join(joint.cwd, 'peer.txt'), 'utf8')).toBe('peer');
+      await expect(selectContribution(store, provider, a!, undefined, { changeIds: authors }))
+        .rejects.toMatchObject({ code: 'INVALID_SELECTION' });
+      await expect(selectContribution(store, provider, b!, undefined, { changeIds: authors }))
+        .rejects.toMatchObject({ code: 'INVALID_SELECTION' });
 
       await beginOperation(store, provider, a!, 'background', null);
       const held = await endOperation(store, provider, a!, 'background', true, true, {

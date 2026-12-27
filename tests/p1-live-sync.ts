@@ -1,177 +1,189 @@
 import { strict as assert } from 'node:assert';
+import { appendFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { call, edit, json, optional, original, outside, read, rpc, shell, variant, x, y, type Driver, type Fixture, type Json } from './p0-driver.ts';
+import { edit, optional, original, outside, read, rpc, variant, write, x, y, type Driver, type Fixture } from './p0-driver.ts';
 import {
-  arrived, assertFiles, board, dispatch, finished, group, handoff, ids, marked, native, object, project, prompt,
-  publication, rejected, result, rows, run, scripted, snapshot, string, ticket, unchangedGit, wait, winfsp,
+  arrived, assertFiles, board, dispatch, execution, finished, group, handoff, launch, marked, native, object, prompt,
+  publication, rejected, rows, run, scripted, snapshot, string, wait, workspaceProvider,
 } from './p1-live-driver.ts';
 
-const update = (value: string) => `request=${value}\nresponse=old\n`;
-const remote = update('source'), local = update('consumer');
-const firstBatch = 'outside=first-publication\n', latestBatch = 'outside=latest-publication\n';
-const oldOutside = 'outside-unchanged\n', peer = 'peer-only\n';
-const oldVariant = 'export const branchValue = "baseline-p0";\n', ownVariant = 'export const branchValue = "independent";\n';
-const resolve = (resolution: string, fields: Json, label: string) => call('group', { action: 'resolve', resolution, ...fields }, label);
-
-async function observedValue(root: string, path: string, value: string) {
-  const fullPath = join(root, path);
-  const until = performance.now() + 4000;
+export async function observeViews(f: Fixture, label: string, roots: readonly string[], expected: Record<string, string | null>, budget = 1000) {
+  const started = performance.now();
   do {
-    if (optional(fullPath)?.toString() === value) return;
-    await delay(45);
-  } while (performance.now() < until);
-  assert.equal(optional(fullPath)?.toString(), value, `No real mount switch for ${path} at ${root}`);
+    if (roots.every(root => Object.entries(expected).every(([path, bytes]) =>
+      (optional(join(root, path))?.toString() ?? null) === bytes))) {
+      const elapsed = performance.now() - started;
+      assert(elapsed <= budget, `${label}: took ${elapsed} ms to open the new bytes`);
+      f.evidence.note('mounts-read-current', { label, elapsed, paths: Object.keys(expected) });
+      for (const root of roots) assertFiles(f, label, root, expected);
+      return;
+    }
+    await delay(15);
+  } while (performance.now() - started <= budget);
+  for (const root of roots) assertFiles(f, label, root, expected);
+  assert.fail(`${label}: views did not update within ${budget} ms`);
 }
 
-// Actual provider and native shell barrier: T-A112/113/114/119/128 representative boundary.
+const shift = (value: string) => original.replace('request=old', `request=${value}`);
+const external1 = shift('one'), external2 = shift('two');
+const teamOutside = 'outside=team\n';
+const watched = 'added/watch.txt', moved = 'added/moved.txt';
+const scratch = 'added/.atomic.tmp';
+const source = 'publish', consumer = 'observe', idle = 'idle';
+
+// T-A64,65,69–71: prove sync by reopening real mount paths without a new RPC tool request.
 export async function crossGroupSync(f: Fixture) {
-  const before = f.gitState('sync-before');
-  const held = Promise.withResolvers<number>(), resume = Promise.withResolvers<void>();
-  const roots = Promise.withResolvers<{ source: string; consumer: string; other: string }>();
-  const observeReal = (label: string, xx: string, yy: string, o: string, v = oldVariant) =>
-    assertFiles(f, label, f.cwd, { [x]: xx, [y]: yy, [outside]: o, [variant]: v });
+  const proceed = Promise.withResolvers<void>();
+  const afterForward = Promise.withResolvers<void>();
+  const firstHandoff = Promise.withResolvers<void>(), nextHandoff = Promise.withResolvers<void>();
+  const privateY = 'source private\n', privateVariant = 'consumer private\n';
+  const initialVariant = 'export const branchValue = "baseline-p0";\n';
+  const notices = new Map<string, Set<string>>();
+  const actorNotices = (actor: string) => notices.get(actor) ?? new Set<string>();
+  const forwarded = `IRC relay: please reopen ${x} before editing.`;
+  let relayObserved = false;
+  const fileNotice = (path: string) => `文件有变化：${path}`;
+  const outsideWrite = (program: string, ...args: string[]) => f.execute(f.node, ['-e', `const fs=require('node:fs');${program}`, ...args], f.cwd);
   const d: Driver = scripted(f, {
     async *Main() {
-      yield* native(call('task', { name: 'BranchSyncLead', goal: 'Verify automatic cross-group sync and scoped conflict resolution.' }, 'launch'));
+      yield* native(launch('BranchSyncLead', 'Observe real input across independent workspaces and retain unsubmitted drafts.'));
       await finished(d, 'Coordinator');
+      yield* snapshot(f, board('sync-main-final'));
     },
     async *Coordinator() {
-      yield* run(project('prepare'));
-      for (const name of ['source', 'consumer', 'other']) yield* run(group(name));
-      yield* run(ticket('A', 'PublishUpstreamRequest', 'source', [x, outside]));
-      yield* run(ticket('B', 'ResolveConsumerDrift', 'consumer', [x, y]));
-      yield* run(ticket('C', 'PublishConsumerResponse', 'consumer', [y]));
-      yield* run(ticket('D', 'PublishIndependentVariant', 'other', [variant]));
-      yield* native(dispatch(d, 'dispatch-three-groups', 'A', 'B', 'C', 'D'));
-      await arrived(d, 'D-draft');
-      await arrived(d, 'cross-group-risk');
-      const status = winfsp(yield* snapshot(f, project('status', {}, 'sync-provider')));
-      const mounted = object(status.views);
-      const known = { source: string(object(mounted.source).cwd), consumer: string(object(mounted.consumer).cwd),
-        other: string(object(mounted.other).cwd) };
-      assert.equal(new Set([f.cwd, ...Object.values(known)]).size, 4);
-      roots.resolve(known);
-      await held.promise;
-      await arrived(d, 'other-sync-observed');
-      // A BUSY receipt is emitted after the bounded safe point; the other branch may switch first.
-      const target = result(d, 'source-first').publishedRev;
-      let deferred = false;
-      for (let i = 0; i < 12 && !deferred; i++) {
-        const pending = yield* run(board(`busy-consumer-inputs-${i}`, { groupId: 'consumer', view: 'inputs', cursor: 0 }));
-        deferred = rows(pending.items).some(row => row.kind === 'pending' && row.targetRev === target && row.summary === 'BUSY');
-        if (deferred) f.evidence.snapshot('board', { label: 'busy-consumer-inputs', ...pending });
-        else await delay(75);
+      const tasks = [{ actor: 'A', name: 'PublishSelectedFile' }, { actor: 'B', name: 'RefreshExternalFile' }, { actor: 'I', name: 'OpenIdleView' }];
+      for (const [i, name] of [source, consumer, idle].entries()) yield* run(group(name, { memberNames: [tasks[i]!.name] }));
+      yield* native(dispatch('sync-dispatch', tasks));
+      await arrived(d, 'A-prepared-selected-file');
+      await arrived(d, 'B-old-read');
+      await finished(d, 'I');
+      const status = workspaceProvider(f, 'sync-provider');
+      const views = object(status.views);
+      const roots = [source, consumer, idle].map(id => string(object(views[id]).cwd));
+      assert.equal(new Set([f.cwd, ...roots]).size, 4);
+      const [a, b, idleRoot] = roots as [string, string, string];
+      assertFiles(f, 'draft-separation-A', a, { [y]: privateY, [variant]: initialVariant });
+      assertFiles(f, 'draft-separation-B', b, { [y]: 'other\n', [variant]: privateVariant });
+      assertFiles(f, 'idle-has-no-drafts', idleRoot, { [y]: 'other\n', [variant]: initialVariant });
+      const before = yield* snapshot(f, board('before-independent-real-events'));
+      const teamsBefore = rows(before.executions).map(row => [row.executionId, row.status]);
+      const bytes = 'a'.repeat(4096), changed = 'b'.repeat(4096), replaced = 'c'.repeat(4096);
+      outsideWrite(`fs.mkdirSync('added'); fs.writeFileSync(process.argv[1], process.argv[2]);`, watched, bytes);
+      await observeViews(f, 'external-create-in-new-directory', roots, { [watched]: bytes });
+      outsideWrite(`fs.writeFileSync(process.argv[1], process.argv[2]);`, watched, changed);
+      await observeViews(f, 'external-rewrite', roots, { [watched]: changed });
+      outsideWrite(`fs.writeFileSync(process.argv[1], process.argv[3]); fs.renameSync(process.argv[1],process.argv[2]);`, scratch, watched, replaced);
+      await observeViews(f, 'external-atomic-replacement', roots, { [watched]: replaced, [scratch]: null });
+      outsideWrite(`fs.renameSync(process.argv[1], process.argv[2]);`, watched, moved);
+      await observeViews(f, 'external-rename-both-paths', roots, { [watched]: null, [moved]: replaced });
+      outsideWrite(`fs.unlinkSync(process.argv[1]);`, moved);
+      await observeViews(f, 'external-delete', roots, { [moved]: null });
+      // T-A70 negative controls run between genuine model turns; do not treat absence in a board page as routing evidence.
+      outsideWrite(`const [p,t]=process.argv.slice(1); const b=fs.readFileSync(p); fs.utimesSync(p,1,1); fs.writeFileSync(p,b);
+        fs.writeFileSync(t,b); fs.renameSync(t,p);`, x, 'sync-scratch.tmp');
+      await delay(300);
+      const unchanged = yield* snapshot(f, board('unchanged-hash-after-event-reconciliation'));
+      assert.deepEqual(rows(unchanged.executions).map(row => [row.executionId, row.status]), teamsBefore);
+      assert(!actorNotices('Coordinator').has(fileNotice(x)), 'Identity or metadata change was reported as content');
+      outsideWrite(`const [p,b]=process.argv.slice(1); const s=fs.statSync(p); fs.writeFileSync(p,b); fs.utimesSync(p,s.atime,s.mtime);`, x, external1);
+      await observeViews(f, 'same-length-and-mtime-new-bytes', roots, { [x]: external1 });
+      f.git('add', '--', x);
+      const stage = f.gitState('external-index-only');
+      assert.equal(f.git('show', `:${x}`), external1);
+      firstHandoff.resolve();
+      await arrived(d, 'A-only-selected-file');
+      await observeViews(f, 'silent-team-echo-all-views', [f.cwd, ...roots], { [outside]: teamOutside });
+      await delay(300);
+      yield* snapshot(f, board('after-team-echo-before-user-save'));
+      assert(!actorNotices('Coordinator').has(fileNotice(outside)), 'Team writeback generated an external file notice');
+      outsideWrite(`fs.writeFileSync(process.argv[1], 'intermediate\\n'); fs.writeFileSync(process.argv[1], process.argv[2]);`, outside, 'outside-unchanged\n');
+      await observeViews(f, 'external-restore-historical-bytes', roots, { [outside]: 'outside-unchanged\n' });
+      outsideWrite(`fs.writeFileSync(process.argv[1],process.argv[2]);`, x, external2);
+      await observeViews(f, 'latest-user-write-with-no-tool', roots, { [x]: external2 });
+      assertFiles(f, 'source-still-owns-its-private-draft', a, { [y]: privateY, [variant]: initialVariant });
+      assertFiles(f, 'consumer-still-owns-its-private-draft', b, { [y]: 'other\n', [variant]: privateVariant });
+      nextHandoff.resolve();
+      await arrived(d, 'A-selected-second-file');
+      assertFiles(f, 'second-batch-landed-immediately', f.cwd, { [y]: privateY });
+      // Do not wait for notifications or stabilization before the next external save.
+      outsideWrite(`fs.writeFileSync(process.argv[1], 'transient user write\\n'); fs.writeFileSync(process.argv[1], 'other\\n');`, y);
+      await observeViews(f, 'writeback-plus-immediate-user-revert-converges', roots, { [y]: 'other\n' });
+      const finalGit = f.gitState('sync-did-not-touch-index-or-head');
+      assert.equal(finalGit.indexBytes, stage.indexBytes);
+      assert.equal(finalGit.head, stage.head);
+      for (let i = 0; i < 10 && ![x, outside, y].every(path => actorNotices('Coordinator').has(fileNotice(path))); i++) {
+        await delay(70);
+        yield* run(board(`notice-inbox-${i}`));
       }
-      assert(deferred, 'Held native shell did not produce a durable pending consumer notice');
-      assertFiles(f, 'held-consumer-preserves-full-old-batch', known.consumer, { [x]: local, [y]: peer, [outside]: oldOutside });
-      observeReal('first-batch-independent-original', remote, 'other\n', firstBatch);
-      resume.resolve();
+      assert(actorNotices('Coordinator').has(fileNotice(x)), 'Coordinator did not receive the exact path-only content notice');
+      assert(actorNotices('Coordinator').has(fileNotice(outside)), 'External restore matching historical bytes was wrongly suppressed');
+      assert(actorNotices('Coordinator').has(fileNotice(y)), 'The immediately following operator save was mistaken for a writeback echo');
+      assert([...actorNotices('Coordinator')].some(line => line.includes(watched) && line.includes(moved)), 'Rename must report both endpoints');
+      proceed.resolve();
+      await arrived(d, 'B-stale-write-denied');
+      assert.equal(actorNotices('B').size, 0, 'The expert received a direct system file notice before forwarding');
+      const roster = yield* snapshot(f, board('sync-recipient-roster'));
+      const member = object(execution(roster, 'RefreshExternalFile').active);
+      yield* native(marked(write(string(member.address), forwarded), 'coordinator-forwards-only-x-by-irc'));
+      afterForward.resolve();
       await finished(d, 'A');
       await finished(d, 'B');
-      await finished(d, 'C');
-      await finished(d, 'D');
       yield* native(wait('sync-native-jobs-terminal'));
-      yield* snapshot(f, board('sync-final-board'));
+      assert(relayObserved, 'The direct native IRC request did not appear in the existing expert’s model input');
+      assert.equal(actorNotices('B').size, 0, 'The expert received a direct system file notice');
+      assert.equal(actorNotices('A').size, 0);
+      assert.equal(actorNotices('I').size, 0);
     },
     async *A() {
-      yield* native(marked(read(x), 'source-read-x'));
-      yield* native(marked(edit(x, 'request=old', 'request=source'), 'source-draft-x'));
-      yield* native(marked(read(outside), 'source-read-outside'));
-      yield* native(marked(edit(outside, 'outside-unchanged', 'outside=first-publication'), 'source-draft-outside'));
-      await arrived(d, 'B-draft');
-      const risk = yield* snapshot(f, board('cross-group-risk', { view: 'changes', cursor: 0, limit: 50 }));
-      assert(rows(risk.items).some(item => item.risk === 'overlap' || item.risk === 'comparison-needed'), JSON.stringify(risk));
-      assert(!JSON.stringify(risk).includes('request=consumer'), 'Peer branch draft body crossed a tool boundary');
-      await held.promise;
-      observeReal('only-drafts-before-source', original, 'other\n', oldOutside);
-      publication(yield* snapshot(f, handoff('source-first', 'ready', { paths: [x, outside] })), [x, outside]);
-      await arrived(d, 'consumer-first-conflict');
-      yield* native(marked(read(outside), 'source-read-followup'));
-      yield* native(marked(edit(outside, 'outside=first-publication', 'outside=latest-publication'), 'source-followup-draft'));
-      publication(yield* snapshot(f, handoff('source-followup', 'submit', { paths: [outside] })), [outside], true);
+      yield* native(read(y));
+      yield* native(write(y, privateY));
+      yield* native(read(outside));
+      yield* native(marked(write(outside, teamOutside), 'A-prepared-selected-file'));
+      await firstHandoff.promise;
+      publication(yield* snapshot(f, handoff('A-only-selected-file', 'ready', { paths: [outside] })), [outside]);
+      await nextHandoff.promise;
+      assert.match(yield* native(marked(read(y), 'A-private-readback')), /source private/);
+      publication(yield* snapshot(f, handoff('A-selected-second-file', 'submit', { paths: [y] })), [y], true);
     },
     async *B() {
-      yield* native(marked(read(y), 'B-stale-y-read'));
-      await arrived(d, 'C-peer-draft');
-      const stale = yield marked(edit(y, 'other', 'B losing overwrite'), 'B-rejected-stale-edit');
-      rejected(stale, /stale|conflict|changed|overlap/i);
-      const attached = /^.*(\{"conductorCollaboration":.*\})$/m.exec(stale.text);
-      assert(attached, `No same-call collaboration event on rejected native write: ${stale.text}`);
-      const event = object(json(attached[1]!).conductorCollaboration);
-      assert.equal(event.callId, stale.id);
-      assert(rows(event.events).some(row => object(row.dispute).operation === 'save'));
-      yield* native(marked(read(x), 'consumer-read-x'));
-      yield* native(marked(edit(x, 'request=old', 'request=consumer'), 'B-draft'));
-      const { consumer } = await roots.promise;
-      // An unknown-write shell validates all the caller's read witnesses before entry.
-      yield* native(marked(read(x), 'consumer-refresh-own-x'));
-      yield* native(marked(read(y), 'consumer-refresh-peer-y'));
-      yield* native(marked(shell(`node probe.cjs hold '${d.server.url}hold'`), 'consumer-shell-terminates'));
-      const base = result(d, 'source-first').previousRev;
-      const firstTarget = result(d, 'source-first').publishedRev;
-      const dispute = async function* (target: unknown, prefix: string) {
-        for (let i = 0; i < 14; i++) {
-          const page = yield* run(board(`${prefix}-${i}`, { view: 'disputes', cursor: 0, limit: 50 }));
-          const found = rows(page.items).flatMap(item => item.dispute ? [object(item.dispute)] : [])
-            .find(row => row.operation === 'sync' && row.status === 'open' && row.targetRev === target);
-          if (found) return found;
-          await delay(75);
-        }
-        throw Error(`No durable sync dispute for ${target}`);
-      };
-      const first = yield* dispute(firstTarget, 'await-first-sync-dispute');
-      assert.equal(first.baseRev, base);
-      assert(rows(first.contributors).some(row => row.groupId === 'source' || row.attemptId === result(d, 'source-first').attemptId));
-      const conflict = yield* snapshot(f, handoff('consumer-first-conflict', 'submit', { paths: [x] }));
-      assert.equal(conflict.state, 'aborted');
-      assert(rows(conflict.conflicts).some(row => row.conflictId === first.conflictId), JSON.stringify(conflict));
-      assertFiles(f, 'actual-conflict-keeps-old-consumer-view', consumer, { [x]: local, [y]: peer, [outside]: oldOutside });
-      await arrived(d, 'source-followup');
-      const latest = result(d, 'source-followup').publishedRev;
-      const current = yield* dispute(latest, 'await-latest-sync-dispute');
-      assert.notEqual(current.conflictId, first.conflictId);
-      const proposed = yield* snapshot(f, resolve('propose', { conflictId: current.conflictId, choice: 'local' }, 'keep-local-decision'));
-      const decisionId = string(proposed.id);
-      const localAuthor = rows(current.contributors).find(row => row.ticketId === ids(d, 'B')[0]);
-      assert.deepEqual(proposed.authors, [string(localAuthor?.attemptId)]);
-      const apply = resolve('apply', { decisionId }, 'actual-sync-apply');
-      const applied = yield* snapshot(f, apply);
-      assert.equal(applied.status, 'synced');
-      assert.equal(applied.head, latest);
-      assert.deepEqual(yield* run(marked(apply, 'replay-sync-apply')), applied);
-      observeReal('sync-resolution-did-not-publish', remote, 'other\n', latestBatch);
-      assertFiles(f, 'resolved-view-preserves-local-and-peer', consumer, { [x]: local, [y]: peer, [outside]: latestBatch });
-      publication(yield* snapshot(f, handoff('consumer-later-publication', 'submit', { paths: [x] })), [x], true);
+      yield* native(read(variant));
+      yield* native(write(variant, privateVariant));
+      assert.match(yield* native(marked(read(x), 'B-old-read')), /request=old/);
+      await proceed.promise;
+      rejected(yield marked(write(x, shift('stale')), 'B-stale-write-denied'), /stale|changed|re.?read/i);
+      assertFiles(f, 'stale-write-left-disk-alone', f.cwd, { [x]: external2 });
+      await afterForward.promise;
+      assert.match(yield* native(marked(read(x), 'B-reopens-current-mount')), /request=two/);
+      yield* native(marked(edit(x, 'response=old', 'response=consumer'), 'B-writes-fresh-local-interval'));
+      publication(yield* snapshot(f, handoff('B-refreshed-result', 'submit', { paths: [x] })), [x], true);
     },
-    async *C() {
-      await arrived(d, 'B-stale-y-read');
-      yield* native(marked(read(y), 'C-read-y'));
-      yield* native(marked(edit(y, 'other', 'peer-only'), 'C-peer-draft'));
-      await arrived(d, 'consumer-later-publication');
-      publication(yield* snapshot(f, handoff('peer-y-publication', 'submit', { paths: [y] })), [y], true);
+    async *I() {
+      yield* native(marked(read(x), 'idle-first-open'));
+      yield* run(handoff('idle-inspection', 'submit'));
     },
-    async *D() {
-      yield* native(marked(read(variant), 'D-read-variant'));
-      yield* native(marked(edit(variant, 'baseline-p0', 'independent'), 'D-draft'));
-      const { other } = await roots.promise;
-      await arrived(d, 'source-first');
-      await observedValue(other, outside, firstBatch);
-      assertFiles(f, 'independent-view-advances-as-batch', other, { [x]: remote, [outside]: firstBatch, [variant]: ownVariant });
-      assert.match(yield* native(marked(read(outside), 'other-sync-observed')), /first-publication/);
-      await arrived(d, 'peer-y-publication');
-      publication(yield* snapshot(f, handoff('other-own-draft-publication', 'submit', { paths: [variant] })), [variant], true);
-    },
+  }, turn => {
+    const all = actorNotices(turn.actor);
+    notices.set(turn.actor, all);
+    for (const text of [turn.text, ...turn.wire.instructions]) {
+      if (!relayObserved && turn.actor === 'B' && text.includes(forwarded)) {
+        relayObserved = true;
+        appendFileSync(join(f.evidence.dir, 'model.jsonl'), `${JSON.stringify({ actor: turn.actor, turn: turn.index,
+          text: forwarded, input: text, source: 'native-irc' })}\n`);
+      }
+      for (const line of text.split(/\r?\n/).filter(line => line.startsWith('文件有变化：'))) {
+        assert.match(line, /^文件有变化：[\w./-]+(?:, [\w./-]+)*$/u);
+        assert.equal(turn.actor, 'Coordinator', 'Unexpected direct system file notice to a non-coordinator');
+        if (all.has(line)) continue;
+        all.add(line);
+        appendFileSync(join(f.evidence.dir, 'model.jsonl'), `${JSON.stringify({ actor: turn.actor, turn: turn.index,
+          text: line, input: text })}\n`);
+      }
+    }
   });
-  d.hold = async pid => {
-    f.evidence.note('native-busy-barrier-arrived', { pid });
-    held.resolve(pid);
-    await resume.promise;
-    f.evidence.note('native-busy-barrier-released', { pid });
-    return new Response('release');
-  };
   try { await rpc(d, prompt); }
-  finally { resume.resolve(); d.stop(); }
-  observeReal('all-independent-batches-post-launch', local, peer, latestBatch, ownVariant);
-  unchangedGit(f, 'sync-git-after', before);
+  finally { firstHandoff.resolve(); nextHandoff.resolve(); proceed.resolve(); afterForward.resolve(); d.stop(); }
+  assertFiles(f, 'real-bytes-after-fresh-expert-edit', f.cwd, {
+    [x]: external2.replace('response=old', 'response=consumer'), [y]: 'other\n', [variant]: initialVariant,
+  });
 }

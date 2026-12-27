@@ -4,26 +4,26 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { directoryIdentity, git, identity } from '../src/baseline/baseline-git.ts';
 import { prepareBaseline } from '../src/baseline/baseline.ts';
-import { revisionTree } from '../src/workspace/branch-state.ts';
 import { fragmentHistory, readLedger, recoverGroup } from '../src/workspace/checkpoints.ts';
-import { collaborationBoard } from '../src/collaboration/collaboration.ts';
-import { contributionObjects } from '../src/collaboration/contribution-replay.ts';
 import { beginOperation, endOperation } from '../src/collaboration/contributions.ts';
 import { reconcileEpoch } from '../src/storage/epoch-recovery.ts';
-import { teamProof } from '../src/delivery/freeze.ts';
-import { bindAttempt, createPlanGroup, createPlanTicket, reservePlan, startAttempt, unblockPlanTicket, type SharedAssignment } from '../src/planning/plan.ts';
-import { assertPublicationRepairsComplete, reconcilePublication, verifyRecoveryPublication } from '../src/publication/publication-recovery.ts';
-import { publicationPlan, recoveredSourceSeed } from '../src/publication/publication-state.ts';
+import { revokeChangedGoalInputs } from '../src/planning/control.ts';
+import { bindAttempt, closeAttempt, createPlanGroup, planExecution, startAttempt, type SharedAssignment } from '../src/planning/plan.ts';
+import { reconcilePublication } from '../src/publication/publication-recovery.ts';
+import { reconcileRealInputs } from '../src/publication/external-input.ts';
+import { publicationPlan } from '../src/publication/publication-state.ts';
 import { assertWorktreePublicationClear, publishContribution, type PublicationPayload } from '../src/publication/publication.ts';
 import { mountWorkspace, type Workspace } from '../src/workspace/workspace.ts';
 import { openWorkspaceStore, type WorkspaceIntent, type WorkspaceStore } from '../src/storage/workspace-store.ts';
 import { fileURLToPath } from 'node:url';
+import { beginExecution } from './execution-fixture.ts';
 import { posixP2, waitForReleasedWriters, waitForStoppedProvider } from './p2-recovery-fixture.ts';
 
 const fixture = { 'dead.txt': 'retire this\n', 'independent.txt': 'still independent\n', 'move.txt': 'retain identity\n', 'x.txt': 'x=0\n',
   'y.txt': 'y=0\nunchanged section\nrepair=0\n', 'z.txt': 'z=0\n' };
 const userY = (value: string) => fixture['y.txt'].replace('y=0', `y=${value}`);
-const resources = [...Object.keys(fixture), 'added.txt', 'renamed.txt'];
+const userCreated = 'a-user.txt';
+const userCreatedDraft = 'team edited the user-created file\n';
 const payload: PublicationPayload = { outcome: 'ready', summary: 'Publication recovery fixture', evidence: ['fixture inputs reviewed'] };
 const { CONDUCTOR_PUBLICATION_CRASH: crashArgs } = process.env;
 const mode = process.env.OMP_CONDUCTOR_TEST_MODE === 'local' ? 'local' : 'isolated';
@@ -55,13 +55,20 @@ async function crashExecutor(root: string, point: string, simple: boolean) {
   const lease = store.claimCoordinator('previous');
   const baseline = prepareBaseline(root);
   store.setBaseline(baseline, lease);
-  const ids = store.mutate(board => {
-    createPlanGroup(board, 'source');
+  if (point === 'user-created-witness') {
+    writeFileSync(join(root, userCreated), 'externally created after baseline\n');
+    reconcileRealInputs(store, { lease, paths: [userCreated] });
+  }
+  const attempts = store.mutate(board => {
+    const names = ['PrimaryWriter', 'TeammateWriter'];
+    if (point === 'superseded-verified') {
+      board.goalPlan = { text: 'Recover the primary result.', revision: 1, conditions: [
+        { id: 'primary', text: 'Original requirement.', memberNames: ['PrimaryWriter'], revision: 1 },
+      ] };
+    }
+    createPlanGroup(board, 'source', { memberNames: names });
     createPlanGroup(board, 'consumer');
-    return ['PrimaryWriter', 'TeammateWriter'].map((name, i) => createPlanTicket(board, { group: 'source', title: name, name,
-      brief: 'Edit within the fixture scope.', access: 'produce', criteria: ['Keep unrelated edits.'],
-      resources: i ? ['z.txt'] : resources.filter(path => path !== 'z.txt'), depends: [],
-    }).id);
+    return names.map(name => beginExecution(board, { name, parentSid: lease.session }));
   }, lease);
   const instance = crypto.randomUUID();
   store.mutate(board => { board.workspace!.provider = { state: 'starting', instance }; }, lease);
@@ -75,11 +82,13 @@ async function crashExecutor(root: string, point: string, simple: boolean) {
       board.workspace!.provider = { state: 'mounted', instance, pid: provider.pid!, identity: provider.identity, mountRoot, rootIdentity };
     }, lease);
     const mounted = await recoverGroup(store, workspace, 'source');
-    const [a, b] = store.mutate((board, db) => reservePlan(board, db, ids, lease.session, 'PublicationLead').map(attempt =>
+    const [a, b] = store.mutate(board => attempts.map(attempt =>
       bindAttempt(board, startAttempt(board, attempt, mounted.cwd, mounted.rootIdentity), `fixture-${attempt.id}`)), lease);
     if (!a || !b) throw new Error('Fixture attempts were not bound.');
     await save(store, workspace, b, ['z.txt'], () => writeFileSync(join(mounted.cwd, 'z.txt'), 'teammate draft\n'));
-    await save(store, workspace, a, ['x.txt'], () => writeFileSync(join(mounted.cwd, 'x.txt'), 'x=1\n'));
+    const firstPath = point === 'user-created-witness' ? userCreated : 'x.txt';
+    const firstText = point === 'user-created-witness' ? userCreatedDraft : 'x=1\n';
+    await save(store, workspace, a, [firstPath], () => writeFileSync(join(mounted.cwd, firstPath), firstText));
     await save(store, workspace, a, ['y.txt'], () => writeFileSync(join(mounted.cwd, 'y.txt'), userY('1')));
     if (!simple) {
       await save(store, workspace, a, ['dead.txt'], () => rmSync(join(mounted.cwd, 'dead.txt')));
@@ -88,10 +97,17 @@ async function crashExecutor(root: string, point: string, simple: boolean) {
       });
       await save(store, workspace, a, ['added.txt'], () => writeFileSync(join(mounted.cwd, 'added.txt'), 'new file\n'));
     }
-    const original = intentFor(store, a);
-    writeFileSync(join(root, '.omp', 'conductor', 'fixture-intent.json'), JSON.stringify(original));
+    const intent = intentFor(store, a);
+    writeFileSync(join(root, '.omp', 'conductor', 'fixture-intent.json'), JSON.stringify(intent));
     const update = store.updateContribution.bind(store);
     const readPlan = () => store.read((board, db) => board.publicationPending && publicationPlan(db, lease.goalId, board.publicationPending.batchId));
+    if (point === 'unissued-aborted') {
+      const status = workspace.status.bind(workspace);
+      workspace.status = async () => {
+        if (readPlan()?.state === 'prepared') throw new Error('Fixture provider failed before the first disk operation.');
+        return status();
+      };
+    }
     store.updateContribution = (...args) => {
       const prior = readPlan();
       // This hook sits between the native write and the durable effect witness.
@@ -99,20 +115,39 @@ async function crashExecutor(root: string, point: string, simple: boolean) {
         readFileSync(join(root, 'x.txt'), 'utf8') === 'x=1\n') process.exit(CRASHED);
       const receipt = update(...args);
       const plan = readPlan();
+      if (point === 'superseded-verified' && plan?.receipts.length && plan.receipts.length === plan.items.length) {
+        store.mutate(board => {
+          const original = board.goalPlan!;
+          board.goalPlan = { ...original, revision: 2,
+            conditions: [{ ...original.conditions[0]!, revision: 2, text: 'Superseding requirement.' }] };
+          revokeChangedGoalInputs(board, 2);
+        }, lease);
+        process.exit(CRASHED);
+      }
+      if (plan && ((point === 'retired-verified' && plan.receipts.length === plan.items.length) ||
+        (point === 'retired-prefix' && plan.receipts.length === 1))) {
+        store.mutate(board => {
+          // Recreate an archived producer from before closeAttempt checked the
+          // issued journal. Actual publication, disk proofs and recovery are used.
+          const pending = board.publicationPending!;
+          const issued = pending.issuedAttemptIds;
+          delete pending.issuedAttemptIds;
+          closeAttempt(board, a, 'blocked', 'Prior expert reported a blocked handoff.', ['fixture report']);
+          pending.issuedAttemptIds = issued;
+        }, lease);
+        process.exit(CRASHED);
+      }
       if (plan && ((point === 'prepared' && plan.state === 'prepared') ||
         (point === 'issued' && plan.inFlight === 0 && !plan.recovery?.witness) ||
-        (point === 'witness' && plan.inFlight === 0 && !!plan.recovery?.witness) ||
+        ((point === 'witness' || point === 'user-created-witness') && plan.inFlight === 0 && !!plan.recovery?.witness) ||
         (point === 'prefix' && plan.receipts.length === 1) ||
         (point === 'verified' && plan.receipts.length === plan.items.length))) process.exit(CRASHED);
+      if ((point === 'committed' && receipt.state === 'succeeded') ||
+        (point === 'unissued-aborted' && prior?.state === 'prepared' && !plan && receipt.state === 'aborted')) process.exit(CRASHED);
       return receipt;
     };
-    const settle = store.settleContribution.bind(store);
-    store.settleContribution = (...args) => {
-      const receipt = settle(...args);
-      if (point === 'committed' && receipt.state === 'succeeded') process.exit(CRASHED);
-      return receipt;
-    };
-    const receipt = await publishContribution(store, workspace, a, original, payload);
+    const receipt = await publishContribution(store, workspace, a, intent,
+      point === 'retired-verified' || point === 'superseded-verified' ? { ...payload, outcome: 'submit' } : payload);
     throw new Error(`Did not reach fault point ${point}: ${JSON.stringify(receipt.result)}`);
   } finally { await workspace.close(); store.close(); }
 }
@@ -148,7 +183,8 @@ async function crash(root: string, point: string, argument: boolean | string) {
 }
 
 async function withCrash(point: string, simple: boolean,
-  run: (root: string, store: WorkspaceStore, original: WorkspaceIntent, before: { replaced: string; moved: string } | false) => Promise<void>) {
+  run: (root: string, store: WorkspaceStore, intent: WorkspaceIntent,
+    before: { replaced: string; moved: string } | false) => Promise<void>) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'conductor-p2-publication-')));
   let store: WorkspaceStore | undefined;
   try {
@@ -161,16 +197,16 @@ async function withCrash(point: string, simple: boolean,
       moved: identity(statSync(join(root, 'move.txt'), { bigint: true })),
     };
     await crash(root, point, simple);
-    const original = JSON.parse(readFileSync(join(root, '.omp', 'conductor', 'fixture-intent.json'), 'utf8')) as WorkspaceIntent;
+    const intent = JSON.parse(readFileSync(join(root, '.omp', 'conductor', 'fixture-intent.json'), 'utf8')) as WorkspaceIntent;
     store = openWorkspaceStore(root, mode);
     await waitForStoppedProvider(store);
-    await run(root, store, original, before);
+    await run(root, store, intent, before);
   } finally { store?.close(); rmSync(root, { recursive: true, force: true }); }
 }
 
 for (const point of ['prepared', 'issued', 'witness', 'prefix', 'verified', 'committed']) {
   live(`T-A115: recover real add/replace/move/delete after ${point}`, async () => {
-    await withCrash(point, false, async (root, store, original, before) => {
+    await withCrash(point, false, async (root, store, intent, before) => {
       const baseline = store.baseline();
       const index = readFileSync(baseline.repository.indexPath);
       const head = git(root, ['rev-parse', 'HEAD']).text();
@@ -180,8 +216,10 @@ for (const point of ['prepared', 'issued', 'witness', 'prefix', 'verified', 'com
       expect(published).toMatchObject({ state: 'published', receipt: { state: 'succeeded' } });
       const again = await reconcilePublication(store, lease);
       expect(again.receipt).toEqual(published.receipt);
-      expect(store.beginIntent(original, payload)).toEqual({ created: false, receipt: published.receipt! });
+      expect(store.beginIntent(intent, payload)).toEqual({ created: false, receipt: published.receipt! });
       expect(store.view().publications).toHaveLength(1);
+      expect(store.view().sealedBatches).toHaveLength(1);
+      expect(store.view().worktreeWritebacks).toBeUndefined();
       expect(readFileSync(join(root, 'x.txt'), 'utf8')).toBe('x=1\n');
       expect(readFileSync(join(root, 'y.txt'), 'utf8')).toBe(userY('1'));
       expect(readFileSync(join(root, 'added.txt'), 'utf8')).toBe('new file\n');
@@ -202,8 +240,8 @@ for (const point of ['prepared', 'issued', 'witness', 'prefix', 'verified', 'com
       }
       expect(git(root, ['rev-parse', 'HEAD']).text()).toBe(head);
       expect(readFileSync(baseline.repository.indexPath)).toEqual(index);
-      const delivered = collaborationBoard(store, { groupId: 'source', view: 'changes' });
-      expect(JSON.stringify(delivered).match(/"kind":"published"/g)).toHaveLength(1);
+      expect(store.view().publications![0]!.attemptIds).toEqual([intent.attemptId]);
+      expect(readFileSync(join(root, 'z.txt'), 'utf8')).toBe(fixture['z.txt']);
       assertWorktreePublicationClear(baseline);
     });
   }, 25_000);
@@ -244,16 +282,114 @@ live('T-A116: a same-name replacement is not a trusted before-image, even with e
   });
 }, 25_000);
 
-windowsLive('T-A120: third-value confirmation binds the exact scene and reconstructs the owner and the remaining drafts', async () => {
-  await withCrash('witness', true, async (root, store, original) => {
+live('the first unissued failure closes its receipt before a crash can strand the journal', async () => {
+  await withCrash('unissued-aborted', true, async (root, store, intent) => {
+    const x = join(root, 'x.txt'), y = join(root, 'y.txt');
+    expect(readFileSync(x, 'utf8')).toBe(fixture['x.txt']);
+    expect(readFileSync(y, 'utf8')).toBe(fixture['y.txt']);
+    const receipt = store.receipt(intent, intent.attemptId, intent.opKey);
+    expect(receipt).toMatchObject({ state: 'aborted', result: { disposition: 'blocked', reason: expect.stringContaining('before the first') } });
+    expect(store.view().publicationPending).toBeUndefined();
+    const recovery = await reconcileEpoch(store, owner => reconcilePublication(store, owner));
+    expect(recovery).toMatchObject({ state: 'rotated', result: { state: 'aborted', receipt } });
+    expect(store.view().publications).toBeUndefined();
+    assertWorktreePublicationClear(store.baseline());
+    expect(readFileSync(x, 'utf8')).toBe(fixture['x.txt']);
+    expect(readFileSync(y, 'utf8')).toBe(fixture['y.txt']);
+  });
+}, 25_000);
+
+live('already-verified writes settle for an archived expert without reopening or replacing its blocked report', async () => {
+  await withCrash('retired-verified', true, async (root, store, intent) => {
+    const lease = store.beginEpochRecovery(() => {})!;
+    const x = join(root, 'x.txt'), y = join(root, 'y.txt');
+    const stamp = statSync(x, { bigint: true }).mtimeNs;
+    const recovered = await reconcilePublication(store, lease);
+    expect(recovered).toMatchObject({ state: 'published', receipt: { state: 'succeeded', result: {
+      disposition: 'published', worktreeApplied: true, sealed: false, issuerRetired: true, paths: ['x.txt', 'y.txt'],
+    } } });
+    const batch = store.view().sealedBatches![0]!;
+    expect(batch.producerAttemptId).toBe(intent.attemptId);
+    const execution = planExecution(store.view(), batch.ticketId);
+    expect(execution.active).toBeUndefined();
+    expect(execution.history).toMatchObject([{ attemptId: intent.attemptId, report: { outcome: 'blocked',
+      summary: 'Prior expert reported a blocked handoff.' } }]);
+    expect(readFileSync(x, 'utf8')).toBe('x=1\n');
+    expect(readFileSync(y, 'utf8')).toBe(userY('1'));
+    expect((await reconcilePublication(store, lease)).receipt).toEqual(recovered.receipt);
+    expect(statSync(x, { bigint: true }).mtimeNs).toBe(stamp);
+  });
+}, 25_000);
+
+live('recovery preserves already-issued effects without sealing a superseded condition', async () => {
+  await withCrash('superseded-verified', true, async (root, store, intent) => {
+    const lease = store.beginEpochRecovery(() => {})!;
+    const x = join(root, 'x.txt'), y = join(root, 'y.txt');
+    const stamp = statSync(x, { bigint: true }).mtimeNs;
+    const recovered = await reconcilePublication(store, lease);
+    expect(recovered).toMatchObject({ state: 'published', receipt: { state: 'succeeded', result: {
+      worktreeApplied: true, sealed: false, issuerSuperseded: true, paths: ['x.txt', 'y.txt'],
+      goalRevision: 1, conditionRevisions: { primary: 1 },
+    } } });
+    const batch = store.view().sealedBatches![0]!;
+    expect(batch).toMatchObject({ producerAttemptId: intent.attemptId, goalRevision: 1,
+      conditionRevisions: { primary: 1 }, issuerSuperseded: true });
+    const execution = planExecution(store.view(), batch.ticketId);
+    expect(execution.history.some(attempt => attempt.attemptId === intent.attemptId && attempt.state === 'sealed')).toBe(false);
+    expect(readFileSync(x, 'utf8')).toBe('x=1\n');
+    expect(readFileSync(y, 'utf8')).toBe(userY('1'));
+    expect((await reconcilePublication(store, lease)).receipt).toEqual(recovered.receipt);
+    expect(statSync(x, { bigint: true }).mtimeNs).toBe(stamp);
+  });
+}, 25_000);
+
+live('a retired expert cannot write an unissued path but verified partial effects can be approved', async () => {
+  await withCrash('retired-prefix', true, async (root, store) => {
+    const lease = store.beginEpochRecovery(() => {})!;
+    const x = join(root, 'x.txt'), y = join(root, 'y.txt');
+    const stamp = statSync(x, { bigint: true }).mtimeNs;
+    const inspected = await reconcilePublication(store, lease);
+    expect(inspected).toMatchObject({ state: 'approval_required',
+      items: [{ path: 'x.txt', state: 'applied' }, { path: 'y.txt', state: 'not_started' }] });
+    expect(readFileSync(y, 'utf8')).toBe(fixture['y.txt']);
+    expect(await reconcilePublication(store, lease, inspected.approval)).toMatchObject({ state: 'aborted_partial',
+      receipt: { state: 'aborted', result: { worktreeApplied: true, paths: ['x.txt'] } } });
+    expect(readFileSync(x, 'utf8')).toBe('x=1\n');
+    expect(statSync(x, { bigint: true }).mtimeNs).toBe(stamp);
+    expect(readFileSync(y, 'utf8')).toBe(fixture['y.txt']);
+  });
+}, 25_000);
+
+live('partial recovery uses the confirmed real preimage of a file created by a user after baseline', async () => {
+  await withCrash('user-created-witness', true, async (root, store) => {
+    const original = join(root, userCreated);
+    const stamp = statSync(original, { bigint: true }).mtimeNs;
+    expect(readFileSync(original, 'utf8')).toBe(userCreatedDraft);
+    writeFileSync(join(root, 'y.txt'), userY('external drift'));
+    const lease = store.beginEpochRecovery(() => {})!;
+    const inspected = await reconcilePublication(store, lease);
+    expect(inspected).toMatchObject({ state: 'approval_required',
+      items: [{ path: userCreated, state: 'applied' }, { path: 'y.txt', state: 'external' }] });
+    const recovered = await reconcilePublication(store, lease, inspected.approval);
+    expect(recovered).toMatchObject({ state: 'aborted_partial',
+      receipt: { state: 'aborted', result: { worktreeApplied: true, paths: [userCreated] } } });
+    expect(store.view().realInputs?.flatMap(step => step.writebackId ? step.files.map(file => file.path) : [])).toEqual([userCreated]);
+    expect(readFileSync(original, 'utf8')).toBe(userCreatedDraft);
+    expect(statSync(original, { bigint: true }).mtimeNs).toBe(stamp);
+    expect(readFileSync(join(root, 'y.txt'), 'utf8')).toBe(userY('external drift'));
+  });
+}, 25_000);
+
+windowsLive('a drift decision binds exact unissued bytes and never upgrades or repeats a partial handoff', async () => {
+  await withCrash('witness', true, async (root, store, intent) => {
     const baseline = store.baseline();
     const index = readFileSync(baseline.repository.indexPath);
     const appliedStamp = statSync(join(root, 'x.txt'), { bigint: true }).mtimeNs;
     writeFileSync(join(root, 'y.txt'), userY('user'));
     let lease = store.beginEpochRecovery(() => {})!;
     const first = await reconcilePublication(store, lease);
-    expect(first).toMatchObject({ state: 'approval_required', items: [{ path: 'x.txt', state: 'applied' }, { path: 'y.txt', state: 'external' }],
-      remaining: [expect.any(String)], conflicts: [{ changeId: expect.any(String), ticketId: expect.any(String), paths: ['y.txt'] }] });
+    expect(first).toMatchObject({ state: 'approval_required',
+      items: [{ path: 'x.txt', state: 'applied' }, { path: 'y.txt', state: 'external' }] });
     writeFileSync(join(root, 'y.txt'), userY('user again'));
     const second = await reconcilePublication(store, lease, first.approval);
     expect(second.state).toBe('approval_required');
@@ -261,74 +397,38 @@ windowsLive('T-A120: third-value confirmation binds the exact scene and reconstr
     expect(store.view().workspace!.head).toBe(baseline.tree);
     store.suspendEpochRecovery(lease);
     await crash(root, 'before-seal', second.approval!);
-    expect(store.view().workspace!.head).toBe(baseline.tree);
     expect(store.view().publicationPending?.batchId).toBe(second.batchId);
     await crash(root, 'after-seal', second.approval!);
     expect(store.view().publicationPending).toBeUndefined();
     lease = store.beginEpochRecovery(() => {})!;
     const ended = await reconcilePublication(store, lease, second.approval);
-    expect(ended).toMatchObject({ state: 'aborted_partial', receipt: { state: 'aborted', result: { disposition: 'aborted_partial' } } });
-    expect(store.beginIntent(original, payload)).toEqual({ created: false, receipt: ended.receipt! });
+    expect(ended).toMatchObject({ state: 'aborted_partial', receipt: { state: 'aborted', result: {
+      disposition: 'aborted_partial', batchId: second.batchId, paths: ['x.txt'],
+    } } });
+    expect(store.beginIntent(intent, payload)).toEqual({ created: false, receipt: ended.receipt! });
     expect((await reconcilePublication(store, lease, second.approval)).receipt).toEqual(ended.receipt);
-    expect(store.view().publications).toBeUndefined();
-    expect(() => assertPublicationRepairsComplete(store.view())).toThrow('RECOVERY_REPAIR_REQUIRED');
-    const receipts = store.read((board, db) => {
-      const step = board.externalInputs![0]!;
-      const prior = revisionTree(db, baseline, baseline.tree), next = revisionTree(db, baseline, step.revision);
-      expect(contributionObjects(root).read(next.get('y.txt')!).toString()).toBe(userY('user again'));
-      const tx = readLedger(board, db, 'source')!;
-      const [draft] = fragmentHistory(tx);
-      expect(draft).toMatchObject({ id: first.remaining![0], files: [{ path: 'z.txt' }] });
-      expect(draft!.attemptId).not.toBe(original.attemptId);
-      expect(recoveredSourceSeed(board, db, 'source')?.changes.map(row => row.path)).toEqual(['x.txt', 'y.txt', 'z.txt']);
-      return verifyRecoveryPublication(db, board, step, prior, next);
-    });
-    expect(receipts).toMatchObject({ fragments: [{ attemptId: original.attemptId, files: [{ path: 'x.txt' }] }],
-      diskReceipts: [{ path: 'x.txt' }] });
+    expect(store.view().externalInputs?.at(-1)?.recovery).toMatchObject({ batchId: second.batchId, diskReceipts: [{ path: 'x.txt' }] });
+    expect(store.view().sealedBatches).toBeUndefined();
     expect(statSync(join(root, 'x.txt'), { bigint: true }).mtimeNs).toBe(appliedStamp);
     expect(readFileSync(join(root, 'y.txt'), 'utf8')).toBe(userY('user again'));
     expect(readFileSync(join(root, 'z.txt'), 'utf8')).toBe(fixture['z.txt']);
     expect(readFileSync(baseline.repository.indexPath)).toEqual(index);
-    const delivered = collaborationBoard(store, { groupId: 'source', view: 'changes' });
-    expect(JSON.stringify(delivered).match(/A partial publication was terminated/g)).toHaveLength(1);
     assertWorktreePublicationClear(baseline);
     store.suspendEpochRecovery(lease);
     await expect(reconcileEpoch(store, async old => reconcilePublication(store, old))).resolves.toMatchObject({ state: 'rotated' });
     const next = store.claimCoordinator('new-epoch');
     const provider = await mountWorkspace(baseline, next.runEpoch);
     try {
+      reconcileRealInputs(store, { lease: next });
       const restored = await recoverGroup(store, provider, 'source');
       expect(readFileSync(join(restored.cwd, 'x.txt'), 'utf8')).toBe('x=1\n');
       expect(readFileSync(join(restored.cwd, 'y.txt'), 'utf8')).toBe(userY('user again'));
       expect(readFileSync(join(restored.cwd, 'z.txt'), 'utf8')).toBe('teammate draft\n');
-      const fresh = store.mutate((board, db) => {
-        const ticket = board.tickets.find(row => row.history.some(attempt => attempt.attemptId === original.attemptId))!;
-        unblockPlanTicket(board, ticket.id, ticket.version, 'The previous publication is sealed and the repaired source is available.');
-        const [attempt] = reservePlan(board, db, [ticket.id], next.session, 'RecoveryLead');
-        return bindAttempt(board, startAttempt(board, attempt!, restored.cwd, restored.rootIdentity), 'repair-author');
-      }, next);
-      expect(fresh.member).toBe('RecoveryLead.PrimaryWriter');
-      await save(store, provider, fresh, ['independent.txt'], () => writeFileSync(join(restored.cwd, 'independent.txt'), 'independent landed\n'));
-      const unrelated = await publishContribution(store, provider, fresh, intentFor(store, fresh, 'unrelated'), payload);
-      expect(unrelated).toMatchObject({ state: 'succeeded', result: { paths: ['independent.txt'] } });
-      const premature = await publishContribution(store, provider, fresh, intentFor(store, fresh, 'premature'),
-        { ...payload, outcome: 'submit' });
-      expect(premature).toMatchObject({ state: 'aborted', result: { code: 'RECOVERY_REPAIR_REQUIRED' } });
-      expect(() => assertPublicationRepairsComplete(store.view())).toThrow('RECOVERY_REPAIR_REQUIRED');
-      const fixed = userY('user again').replace('repair=0', 'repair=1');
-      await save(store, provider, fresh, ['y.txt'], () => writeFileSync(join(restored.cwd, 'y.txt'), fixed));
-      const repair = await publishContribution(store, provider, fresh, intentFor(store, fresh, 'repair'),
-        { ...payload, outcome: 'submit' });
-      expect(repair).toMatchObject({ state: 'succeeded', result: { sealed: true, paths: ['y.txt'] } });
-      expect(store.view().publicationRepairs).toMatchObject([{ verifiedBy: expect.any(String), disputeIds: [expect.any(String)] }]);
-      expect(collaborationBoard(store, { groupId: 'source', view: 'disputes' }).items).toContainEqual(expect.objectContaining({
-        dispute: expect.objectContaining({ correlation: second.batchId, status: 'resolved' }),
-      }));
-      assertPublicationRepairsComplete(store.view());
-      const proof = store.read((board, db) => teamProof(board, db, baseline));
-      expect(proof.files.map(file => file.path)).toEqual(['independent.txt', 'x.txt', 'y.txt']);
-      expect(contributionObjects(root).read(proof.files.find(file => file.path === 'y.txt')!.after!).toString())
-        .toBe(fixture['y.txt'].replace('repair=0', 'repair=1'));
+      const pending = store.read((board, db) => fragmentHistory(readLedger(board, db, 'source')!));
+      expect(pending.flatMap(fragment => fragment.files.map(file => file.path))).toEqual(['z.txt']);
+      expect(store.view().publications).toBeUndefined();
+      expect(readFileSync(join(root, 'y.txt'), 'utf8')).toBe(userY('user again'));
+      expect(statSync(join(root, 'x.txt'), { bigint: true }).mtimeNs).toBe(appliedStamp);
     } finally { await provider.close(); }
   });
 }, 30_000);

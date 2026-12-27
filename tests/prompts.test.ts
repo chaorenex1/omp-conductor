@@ -1,33 +1,94 @@
 import { expect, test } from 'bun:test';
-import { sharedCoordinatorPrompt, sharedExpertPrompt } from '../src/resources/prompts.ts';
+import { prompt, sharedCoordinatorPrompt, sharedExpertPrompt } from '../src/resources/prompts.ts';
 
-test('coordination distinguishes accepted batches from delivery and interpolates the parent literally', () => {
-  const parent = 'Main-{{initialization}}-$&';
-  const instructions = sharedCoordinatorPrompt(parent);
-  expect(instructions).toContain(`agent://${parent}`);
-  expect(instructions).toContain('A published batch is not a Git commit');
-  expect(instructions).toContain('Nothing is pushed');
-  expect(instructions).toContain('at most 32 ASCII letters or digits');
-  expect(instructions).toContain('awaitSnapshot:true');
-  expect(instructions).toContain('agent://<Parent.Name>');
-  expect(instructions).toContain('supervise({action:"resolve",reportId');
-  expect(instructions).not.toContain('board.roles');
+const main = prompt('main').replace(/^@\.\/(.+)\.md$/gm, (_line, module: string) => prompt(module));
+const coordinator = sharedCoordinatorPrompt();
+const expert = sharedExpertPrompt();
+
+test('team roles share guidance once, without deriving an expert role from a ticket', () => {
+  for (const module of ['principles', 'communication']) {
+    const shared = prompt(`collaboration/${module}`);
+    for (const role of [main, coordinator, expert]) expect(role.split(shared)).toHaveLength(2);
+  }
+  for (const module of ['assignments', 'supervision', 'delivery']) {
+    const shared = prompt(`collaboration/${module}`);
+    for (const role of [main, coordinator]) expect(role.split(shared)).toHaveLength(2);
+    expect(expert).not.toContain(shared);
+  }
+  for (const module of ['planning', 'coordination', 'conflicts', 'workspace', 'handoff']) {
+    const shared = prompt(`collaboration/${module}`);
+    for (const role of [coordinator, expert]) expect(role.split(shared)).toHaveLength(2);
+    expect(main).not.toContain(shared);
+  }
+  expect(main).toContain('Use native `todo` only for your own work.');
+  expect(expert).toContain('tools the host made available');
+  expect(expert).toContain('these are your only project actions');
+  expect(expert).not.toMatch(/ticket brief|listed resources|handoff.*share:true/);
+  const tracking = prompt('collaboration/planning');
+  expect(tracking).toContain('Before your first work call');
+  expect(tracking).toContain('initialization alone does not start a step');
 });
 
-test('expert prompts share ticket instructions and expose only the assigned capabilities', () => {
-  const producer = sharedExpertPrompt('produce', false);
-  const reader = sharedExpertPrompt('inspect', false);
-  const reviewer = sharedExpertPrompt('inspect', true);
-  expect(producer).toContain('Make changes only within the listed resources');
-  expect(producer).toContain('outcome:"ready"');
-  expect(reader).toContain('Do not write files or run commands');
-  expect(reviewer).toContain('review.snapshotId');
-  expect(reviewer).toContain('review_check(');
-  for (const instructions of [producer, reader, reviewer]) {
-    expect(instructions).toContain('The coordinator defines your work in the ticket brief');
-    expect(instructions).toContain('Write instructions and evidence in English');
-    expect(instructions).toContain('Use the exact live names shown by `board`');
-  }
-  for (const instructions of [producer, reader]) expect(instructions).not.toContain('review_check(');
-  for (const instructions of [reader, reviewer]) expect(instructions).not.toContain('outcome:"ready"');
+test('dispatch uses native task inputs, and restricted IRC is reported without a relay', () => {
+  expect(main).toContain('task({context:');
+  expect(main).toContain('tasks:[{name:"SearchLead",task:');
+  expect(main).toContain('solutionSpace:');
+  expect(coordinator).toContain('Give the recipient its own task, not a ticket ID');
+  expect(coordinator).toContain('an accepted job is not confirmed admission');
+  expect(coordinator).toContain('not resend it');
+  expect(coordinator).toContain('Ticket status, dependencies and cancellation neither launch nor stop native jobs');
+  expect(coordinator).toContain('Decide which to ignore, combine or pass on, to whom and when');
+  expect(expert).toContain('When your session has native OMP IRC, use `write({path:"agent://<id>",content:"..."})`');
+  expect(expert).toContain('report the actual limitation through the native task result');
+  expect(expert).toContain('A failed send is not proof that IRC is disabled.');
+  expect(expert).toContain('A message or decision is not permission to discard another author\'s work');
+  const removed = /task\(\{ids:|resume:true|review_check|action:"(?:discuss|reportConflict|resolve|confirmChanges|withdraw|retireDrafts|finish|writeback|requireCheck)"/;
+  for (const role of [main, coordinator, expert]) expect(role).not.toMatch(removed);
+  for (const tool of ['board', 'board-query', 'handoff', 'project', 'group', 'ticket', 'team-todo']) expect(prompt(`tools/${tool}`)).not.toMatch(removed);
+});
+
+test('goal origin, file persistence, Git reporting and initialization are independent', () => {
+  expect(coordinator).toContain('using the verbatim `original` field');
+  expect(coordinator).toContain('source:"feedback:<id>"');
+  expect(coordinator).toContain('Apply outstanding user directions from oldest to newest');
+  expect(coordinator).toContain('recapture a later checkout');
+  expect(coordinator).toContain('--approve-init=<digest>');
+  expect(coordinator).toContain('do not initialize with a shell or reuse old approval');
+  expect(expert).toContain('Successful three-way merges write the submitted changes to the real worktree immediately');
+  expect(expert).toContain('They do not stage files or commit to Git');
+  expect(coordinator).toContain('Unless the user explicitly says not to commit, make one local commit');
+  expect(coordinator).toContain('host-enabled native OMP execution');
+  expect(coordinator).toContain('leave out-of-scope index entries intact');
+  expect(coordinator).toContain('verify the actual new commit ID, parent and tree contents directly in Git');
+  expect(coordinator).toContain('Conductor does not independently verify it');
+  expect(coordinator).toContain('records only completion of the current goal version');
+  expect(prompt('tools/handoff')).toContain('choose `paths` or `changeIds`, not both');
+  expect(prompt('tools/handoff')).toContain('with `batchId` and no file selectors');
+  expect(prompt('tools/board-query', { detailInstructions: prompt('events/board-detail-instructions') })).toContain('No `detailVersion` is needed to start at offset 0');
+});
+
+test('role instructions and goal tool keep native member scopes separate from native capability', () => {
+  expect(coordinator).toContain('Omit `agent` for a temporary expert.');
+  expect(coordinator).toContain('board_query({action:"roles"})');
+  expect(expert).toContain('A named OMP Agent keeps its host-resolved native tools; a temporary expert keeps the host\'s native task tools.');
+  expect(expert).toContain('Expected paths are coordination hints, not permission lists');
+  expect(expert).toContain('Use the current conditions for your native member `name` and those for all members.');
+  const project = prompt('tools/project');
+  expect(project).toContain('pass the existing `goalPlan.text` unchanged');
+  expect(project).toContain('`memberNames` uses exact native task `name` values');
+  expect(project).toContain('`removeConditions:[id]` only for explicitly superseded conditions');
+  expect(project).toContain('`historicalOriginal` is superseded startup text');
+});
+
+test('Main can inspect a specific report without turning advice into an approval gate', () => {
+  expect(main).toContain('supervise({action:"inspect",goalId,reportId})');
+  expect(main).toContain('report you mean, not whichever report happens to be newest');
+  expect(main).toContain('Feedback #<id>: <original text>');
+  expect(coordinator).toContain('Advice from Main is not a user instruction or authorization');
+  expect(coordinator).toContain('Neither an unread report nor advice requires a reply');
+  expect(coordinator).toContain('Feedback progress #1,#2: ...');
+  const notice = prompt('events/supervision-notice', { id: '19' });
+  expect(notice).toContain('report #19');
+  expect(notice).toContain('not a user instruction or authorization');
+  expect(prompt('tools/supervise')).toContain('Feedback does not require a prior inspection.');
 });

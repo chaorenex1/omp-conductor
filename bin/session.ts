@@ -5,7 +5,7 @@ import { cfgModelRoleStorage } from '@oh-my-pi/pi-coding-agent/config/model-sett
 import { cfgWorkspaceAdditionalDirectories } from '@oh-my-pi/pi-coding-agent/session/context-settings';
 import {
   cfgTaskBatch, cfgTaskCrossInstance, cfgTaskIsolationEnabled,
-  cfgTaskMaxRecursionDepth, cfgTaskPeerMessaging, cfgTaskSpeculativeLaunch, cfgTaskPendingJobs,
+  cfgTaskMaxRecursionDepth, cfgTaskSpeculativeLaunch, cfgTaskPendingJobs,
   cfgTaskSteps,
 } from '@oh-my-pi/pi-coding-agent/task/settings';
 import { setExpertJobMode } from '../src/host/route.ts';
@@ -33,8 +33,15 @@ export async function globalSession(cwd: string, mode?: string) {
       return global.mirrorState();
     },
   }, global.mirrorState());
-  const detach = global.onLayersChange(() => parent.applyMirrorState(global.mirrorState()));
   const settings = parent.overlay();
+  const applyTaskDepth = () => {
+    const depth = cfgTaskMaxRecursionDepth.get(global);
+    cfgTaskMaxRecursionDepth.override(settings, depth < 0 ? depth : Math.max(2, depth));
+  };
+  const detach = global.onLayersChange(() => {
+    parent.applyMirrorState(global.mirrorState());
+    applyTaskDepth();
+  });
   await settings.reloadForCwd(cwd);
 
   // Conductor owns both view modes. Do not let OMP create a second workspace for a child.
@@ -42,10 +49,11 @@ export async function globalSession(cwd: string, mode?: string) {
   cfgTaskIsolationEnabled.override(settings, false);
   cfgTaskBatch.override(settings, true);
   cfgTaskSteps.override(settings, false);
-  cfgTaskMaxRecursionDepth.override(settings, 2);
+  // Main and the coordinator need two levels. Above that minimum, OMP's
+  // configured recursion depth still applies to delegated native work.
+  applyTaskDepth();
   cfgTaskSpeculativeLaunch.override(settings, false);
   cfgTaskCrossInstance.override(settings, false);
-  cfgTaskPeerMessaging.override(settings, true);
   cfgWorkspaceAdditionalDirectories.override(settings, []);
   setExpertJobMode(cfgTaskPendingJobs.get(global));
   cfgTaskPendingJobs.override(settings, 'block');

@@ -1,9 +1,10 @@
+import { constants as buffer } from 'node:buffer';
 import { accessSync, closeSync, constants, fchmodSync, fstatSync, fsyncSync, ftruncateSync, openSync, readFileSync,
   statfsSync, unlinkSync, writeFileSync, writeSync, type BigIntStats } from 'node:fs';
 import { constants as os } from 'node:os';
 import { join } from 'node:path';
 import type { Baseline } from '../baseline/baseline.ts';
-import { directoryMode, executableMode, fileMode, objectWriter, possibleSecret, type WriteObject } from '../baseline/baseline-files.ts';
+import { directoryMode, executableMode, fileMode, objectWriter, type WriteObject } from '../baseline/baseline-files.ts';
 import { digest, identity, stat } from '../baseline/baseline-git.ts';
 import { PosixProbeError, PosixWorktree, posixProtection } from './posix-worktree.ts';
 import { diskFingerprint, type DiskInspection, type DiskItem, type DiskOptions, type DiskReceipt, type DiskWindow,
@@ -24,8 +25,11 @@ const flags = constants.W_OK | constants.X_OK;
 function image(fd: number, path: string, directory: boolean, device: bigint, keep = false): Image {
   const info = fstatSync(fd, { bigint: true });
   if (!info.ino || info.dev !== device || (directory ? !info.isDirectory() :
-    !info.isFile() || info.nlink !== 1n || info.size > 64n * 1024n * 1024n || (info.mode & 0o7000n) !== 0n)) {
+    !info.isFile() || info.nlink !== 1n || (info.mode & 0o7000n) !== 0n)) {
     throw new DiskProtectionError('UNSUPPORTED', `Expected a same-volume directory or single-link regular file without special bits: ${path}`);
+  }
+  if (!directory && info.size > BigInt(buffer.MAX_LENGTH)) {
+    throw new DiskProtectionError('UNSUPPORTED', `Original file exceeds the runtime buffer limit: ${path}`);
   }
   const mode = directory ? directoryMode : info.mode & 0o100n ? executableMode : fileMode;
   const bytes = directory ? undefined : readFileSync(fd);
@@ -117,8 +121,8 @@ class Tree {
 
   capture(entry: Entry, live: Image) {
     if (diskFingerprint(entry) === live.fingerprint) return entry;
-    if (!live.bytes || live.mode !== entry.mode || possibleSecret(live.bytes)) {
-      throw new DiskProtectionError('UNSUPPORTED', `Cannot capture changed mode, directory or possible credential: ${entry.path}`);
+    if (!live.bytes || live.mode !== entry.mode) {
+      throw new DiskProtectionError('UNSUPPORTED', `Cannot capture changed mode or directory: ${entry.path}`);
     }
     this.writeObject ??= objectWriter(this.baseline.root);
     return { ...entry, size: live.bytes.length, object: this.writeObject(live.bytes) };

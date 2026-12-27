@@ -402,7 +402,7 @@ export class NtfsHandles {
     const api = this.#kernel.symbols;
     this.#seek(object);
     for (let offset = 0; offset < size;) {
-      const remaining = bytes.subarray(offset);
+      const remaining = bytes.subarray(offset, Math.min(offset + 1024 * 1024, size));
       if (!api.ReadFile(object.handle, remaining, remaining.length, this.#result, null)) this.#win(object.path, 'Read protected original bytes');
       const count = this.#result.readUInt32LE();
       if (!count) throw new Error(`Unexpected end of original file: ${object.path}`);

@@ -1,16 +1,15 @@
 import type { ToolPresenter, ToolResult, ToolViewState } from '@oh-my-pi/pi-coding-agent/ui/tools/contract';
-import { registerToolPresenter, toolPresenter } from '@oh-my-pi/pi-coding-agent/ui/tools/registry';
+import { registerToolPresenter, toolPresenter, toolPresenterNames } from '@oh-my-pi/pi-coding-agent/ui/tools/registry';
 import { jsx } from '@oh-my-pi/pi-tui/element';
 import { currentTheme } from '@oh-my-pi/pi-tui/theme/runtime';
-import { workspaceTools } from '../host/policy.ts';
 import { teamToolNames, toolDisplay } from './tool-renderer.ts';
+
+const nativeNames = toolPresenterNames();
 
 // Agent Hub and historical turn pickers resolve tools by name, without the
 // extension hooks used in the live session. Reuse the same rows for both.
 for (const name of teamToolNames) {
   const display = toolDisplay(name);
-  const native = name === 'task' ? toolPresenter(name) : undefined;
-  const nativeArgs = (args: unknown) => args && typeof args === 'object' && 'tasks' in args;
   const view = (args: unknown, state: ToolViewState, result?: ToolResult) => {
     const theme = currentTheme();
     const parts = [display.renderCall(args, state, theme)];
@@ -22,22 +21,22 @@ for (const name of teamToolNames) {
   };
   registerToolPresenter(name, {
     merge: true,
-    call: (args, state) => native && nativeArgs(args) ? native.call?.(args, state) : view(args, state),
-    result: (result, state, args) => native && nativeArgs(args) ? native.result?.(result, state, args) : view(args, state, result),
+    call: (args, state) => view(args, state),
+    result: (result, state, args) => view(args, state, result),
   });
 }
 
 // The last block is the model's collaboration envelope, not file or command
 // output. Never parse or replace a tool's own JSON, or mutate the stored result.
 function noticeSummary(result: ToolResult) {
-  const notices = (result.details as { conductorCollaboration?: { events: unknown[]; inbox: unknown[] } } | undefined)?.conductorCollaboration;
-  if (!notices || !Array.isArray(notices.events) || !Array.isArray(notices.inbox)) return;
+  const notices = (result.details as { conductorCollaboration?: { events: unknown[] } } | undefined)?.conductorCollaboration;
+  if (!notices || !Array.isArray(notices.events)) return;
   const last = result.content.at(-1);
   if (last?.type !== 'text' || !last.text?.startsWith('{"conductorCollaboration":')) return;
-  return `协作 · ${notices.events.length} 条变更 · ${notices.inbox.length} 条通知`;
+  return `协作 · 本次调用涉及 ${notices.events.length} 条记录`;
 }
 
-for (const name of [...workspaceTools, 'wait']) {
+for (const name of nativeNames) {
   const native = toolPresenter(name);
   if (!native?.result) continue;
   const presenter: ToolPresenter = {

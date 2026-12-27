@@ -20,15 +20,71 @@ export type Publication = {
   diskReceipts: DiskReceipt[];
 };
 
+export type SealedBatch = {
+  batchId: string;
+  historical?: true;
+  sourceGroup: string;
+  previousRev: string;
+  baseRev: string;
+  treeRef: string;
+  sharedRev?: string;
+  sharedPaths?: string[];
+  sharedFragmentIds?: string[];
+  realRev?: string;
+  paths: string[];
+  files: FileDelta[];
+  fragments: Fragment[];
+  attemptIds: string[];
+  checks: SubmissionCheckProof[];
+  outcome: 'ready' | 'submit';
+  goalRevision?: number;
+  conditionRevisions?: Record<string, number>;
+  issuerSuperseded?: true;
+  referencedBatchId?: string;
+  producerAttemptId: string;
+  ticketId: string;
+  ticketVersion: number;
+  receiptKey: string;
+};
+
+export type WritebackBatchEffect = {
+  batchId: string;
+  paths: string[];
+  complete: boolean;
+};
+
+export type WorktreeWriteback = {
+  id: string;
+  state: 'written_back' | 'aborted_partial';
+  batchIds: string[];
+  batchEffects: WritebackBatchEffect[];
+  userPaths: string[];
+  files: FileDelta[];
+  receipts: DiskReceipt[];
+  previousRealRev: string;
+  realRev: string;
+};
+
+export type PublicationSync = { status: 'synchronized' } |
+  { status: 'pending'; groups?: string[] } |
+  { status: 'failed'; code: string; reason: string };
+
 type PendingPublication = {
   batchId: string;
   sourceGroup: string;
   mainRev: string;
   state: 'prepared' | 'applying' | 'recovery_required';
+  issuedAttemptIds?: string[];
 };
 
 export type PublicationPlan = {
   id: string;
+  kind?: 'seal' | 'writeback' | 'handoff';
+  realRev?: string;
+  sourceHead?: string;
+  sourceTreeRef?: string;
+  settlementRev?: string;
+  writeback?: { realRev: string; batchIds: string[]; userPaths: string[]; userProof?: { groupId: string; checkpointId: string; workRev: number }[] };
   intent: WorkspaceIntent;
   sourceGroup: string;
   executor: { pid: number; providerInstance: string; identity?: string };
@@ -43,7 +99,7 @@ export type PublicationPlan = {
   treeRef: string;
   remaining: Fragment[];
   checks: SubmissionCheckProof[];
-  git: { head: string; index: string | null } | null;
+  git?: { head: string; index: string | null } | null;
   items: readonly DiskItem[];
   receipts: DiskReceipt[];
   inFlight?: number;
@@ -58,7 +114,8 @@ export type PublicationPlan = {
     seal?: {
       approval: string;
       revision: string;
-      git: NonNullable<PublicationPlan['git']>;
+      previousRev?: string;
+      git?: NonNullable<PublicationPlan['git']>;
       files: FileDelta[];
       fragments: Fragment[];
       remaining: string[];
@@ -94,6 +151,8 @@ type RecoveredSource = { head: string; workRev: number; changes: TreeEntry[]; op
 declare module '../planning/model.ts' {
   interface Board {
     publications?: Publication[];
+    sealedBatches?: SealedBatch[];
+    worktreeWritebacks?: WorktreeWriteback[];
     publicationPending?: PendingPublication;
     lastPublicationSettlement?: string;
     publicationRepairs?: PublicationRepair[];
@@ -104,7 +163,7 @@ export function assertNoPendingPublication(board: Board): void {
   const pending = board.publicationPending;
   if (!pending) return;
   if (pending.state === 'recovery_required') throw new ContributionError('RECOVERY_REQUIRED',
-    `Publication ${pending.batchId} requires recovery before any further publication or finish.`, pending);
+    `Publication ${pending.batchId} requires recovery before another handoff can publish.`, pending);
   throw new ContributionError('PUBLICATION_BUSY', `Publication ${pending.batchId} still owns the worktree window.`, pending);
 }
 
@@ -140,11 +199,32 @@ export function preparePublication(board: Board, db: Database, plan: Publication
   updateProjection(board, plan);
 }
 
+export function sealedSourceIds(board: Board, groupId: string): Set<string> {
+  const privateIds = new Set<string>();
+  for (const batch of board.sealedBatches ?? []) {
+    if (batch.sourceGroup !== groupId || (batch.sharedRev && !batch.sharedFragmentIds)) continue;
+    const shared = batch.sharedFragmentIds && new Set(batch.sharedFragmentIds);
+    for (const fragment of batch.fragments) if (!shared?.has(fragment.id)) privateIds.add(fragment.id);
+  }
+  return privateIds;
+}
+
+export function pendingWritebackPaths(board: Board, db: Database): ReadonlySet<string> {
+  const id = board.publicationPending?.batchId;
+  const plan = id && publicationPlan(db, board.workspace!.goalId, id);
+  return new Set(plan && plan.kind !== 'seal' ? plan.items.map(item => item.path) : []);
+}
+
+export function publicationIssued(plan: PublicationPlan): boolean {
+  return plan.inFlight !== undefined || plan.receipts.length !== 0 || plan.recovery?.witness !== undefined;
+}
+
 function updateProjection(board: Board, plan: PublicationPlan) {
   if (plan.state === 'published' || plan.state === 'aborted' || plan.state === 'aborted_partial') {
     delete board.publicationPending;
-    if (plan.recovery) board.lastPublicationSettlement = plan.id;
-  } else board.publicationPending = { batchId: plan.id, sourceGroup: plan.sourceGroup, mainRev: plan.expectedMain, state: plan.state };
+    if (plan.recovery && plan.kind !== 'seal') board.lastPublicationSettlement = plan.id;
+  } else board.publicationPending = { batchId: plan.id, sourceGroup: plan.sourceGroup, mainRev: plan.expectedMain, state: plan.state,
+    ...(publicationIssued(plan) && { issuedAttemptIds: plan.attemptIds }) };
 }
 
 export function saveRecoveredSource(board: Board, db: Database, groupId: string, source: RecoveredSource): void {
@@ -181,6 +261,7 @@ export function savePublicationPlan(board: Board, db: Database, plan: Publicatio
 /** The durable receipt records past verification, never a promise about current bytes. */
 export function publicationProgress(plan: PublicationPlan) {
   return { batchId: plan.id, mainRev: plan.expectedMain, disposition: plan.state,
+    ...(plan.writeback && { operation: 'writeback', batchIds: plan.writeback.batchIds, userPaths: plan.writeback.userPaths }),
     ...(plan.failure ?? {}), nextActions: plan.state === 'recovery_required' ? [actions.reconcile] : [],
     items: plan.items.map(item => ({ index: item.index, path: item.path, operation: item.operation,
       state: (plan.state === 'published' ? undefined : plan.recovery?.observed?.[item.index]?.state) ??
@@ -201,24 +282,3 @@ export function publicationRecovery(store: WorkspaceStore, lease: WorkspaceLease
   });
 }
 
-export function publishedDiskIdentities(board: Board): Record<string, string | null> {
-  const identities = Object.create(null) as Record<string, string | null>;
-  if (!board.externalInputs?.some(step => step.recovery)) {
-    for (const publication of board.publications ?? []) for (const receipt of publication.diskReceipts) {
-      identities[receipt.path] = receipt.afterIdentity;
-    }
-    return identities;
-  }
-  const history = new Map<string, { previousRev: string; diskReceipts?: DiskReceipt[] }>();
-  for (const step of board.publications ?? []) history.set(step.publishedRev, step);
-  for (const step of board.externalInputs) history.set(step.revision, { previousRev: step.previousRev, diskReceipts: step.recovery?.diskReceipts });
-  let rev = board.workspace?.head;
-  while (rev) {
-    const step = history.get(rev);
-    if (!step) break;
-    history.delete(rev);
-    for (const receipt of step.diskReceipts ?? []) if (!Object.hasOwn(identities, receipt.path)) identities[receipt.path] = receipt.afterIdentity;
-    rev = step.previousRev;
-  }
-  return identities;
-}

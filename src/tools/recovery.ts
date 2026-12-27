@@ -1,13 +1,15 @@
 import guidance from '../../prompts/guidance.json';
 import type { ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent';
-import { prepareBaseline } from '../baseline/baseline.ts';
+import { inspectRepository } from '../baseline/baseline-git.ts';
+import { initializationJournal } from '../baseline/baseline-init.ts';
+import { captureSealedInitialization } from '../baseline/baseline.ts';
 import { ContributionError } from '../workspace/checkpoints.ts';
-import { approveStagedOverlap, clearDeliveryGuard, deliveryStatus, reconcileDelivery } from '../delivery/delivery.ts';
-import { archivedGoals, exportDelivery } from '../delivery/delivery-archive.ts';
-import { epochRecoveryStatus, reconcileEpoch } from '../storage/epoch-recovery.ts';
+import { archivedGoals, exportDelivery, legacyGoalHistory } from '../delivery/delivery-archive.ts';
+import { epochRecoveryStatus, initializationReceiptDigest, reconcileEpoch } from '../storage/epoch-recovery.ts';
 import { prompt } from '../resources/prompts.ts';
 import { clean } from '../ui/text.ts';
 import { reconcilePublication, type PublicationRecoveryResult } from '../publication/publication-recovery.ts';
+import { currentGoalFormat, latestControlGoal } from '../storage/control-db.ts';
 import { collectWorkspaceObjects } from '../storage/workspace-collection.ts';
 import type { WorkspaceStore } from '../storage/workspace-store.ts';
 
@@ -19,24 +21,29 @@ export async function reconcileWorkspace(store: WorkspaceStore, decision?: Decis
   if (!board.workspace) throw new Error('No workspace to reconcile.');
   return reconcileEpoch(store, async lease => {
     const current = store.view();
-    if (current.closed) {
-      await clearDeliveryGuard(store);
-      return deliveryStatus(current);
-    }
+    if (current.closed) return { state: 'archived' };
     if (decision?.kind === 'abort' && !current.publicationPending) throw new Error('No unresolved publication to terminate.');
     const intent = store.pendingInitialization({ goalId: lease.goalId, runEpoch: lease.runEpoch, actorSid: lease.session });
     if (intent) {
-      if (current.paused || (current.control && current.control.mode !== 'running')) throw new Error('Initialization is paused.');
-      const { payload } = intent;
-      const digest = payload && typeof payload === 'object' && 'digest' in payload ? payload.digest : undefined;
-      if (typeof digest !== 'string' || !/^[0-9a-f]{64}$/.test(digest) || intent.opKey !== `initialize:${digest}`) {
-        throw new Error('Missing exact initialization approval.');
+      const digest = initializationReceiptDigest(intent);
+      if (!digest) throw new Error('Missing exact initialization approval.');
+      const root = current.workspace!.root;
+      const journal = initializationJournal(inspectRepository(root));
+      if (!journal) {
+        store.abortInitialization(intent, { reason: 'Stopped before Git initialization issued any effect.' });
+        return { state: 'aborted', initialization: digest };
       }
-      const baseline = prepareBaseline(current.workspace!.root, digest);
+      if (!journal.receipt || journal.receipt.plan !== digest) {
+        const format = store.read((_board, db) => latestControlGoal(db).get()!.format);
+        const action = format < currentGoalFormat ? `Use /reconcile under its original format ${format}.` :
+          `Restart with --approve-init=${digest} only if the original plan is still authorized.`;
+        throw new ContributionError('RECOVERY_REQUIRED', `Git initialization ${digest} has an unsettled on-disk journal. ${action}`);
+      }
+      // Only a sealed on-disk receipt can be bound here; no Git initialization is started.
+      const baseline = captureSealedInitialization(root, digest);
       store.setBaseline(baseline, lease, intent);
       return { state: 'prepared', initialization: baseline.initialization };
     }
-    if (current.delivery?.state === 'pending') return reconcileDelivery(store, lease);
     if (current.workspace!.baselineId) return reconcilePublication(store, lease, decision?.kind === 'abort' ? decision.digest : undefined);
     return { state: 'clear' };
   }, decision?.kind === 'discard' ? decision.digest : undefined);
@@ -46,12 +53,13 @@ function recoverySummary(status: ReturnType<typeof epochRecoveryStatus>) {
   if (!status) return '';
   const gaps = status.branches.filter(branch => branch.gap);
   return [
-    `第 ${status.runEpoch} 轮 · ${status.closed ? '已关闭' : status.recovering ? '恢复中' : '未关闭'} · ${status.branches.length} 组 · ${status.attempts.length} 个活动工单`,
+    `格式 ${status.format} · 第 ${status.runEpoch} 轮 · ${status.closed ? '已关闭' : status.recovering ? '恢复中' : '未关闭'} · ${status.branches.length} 组 · ${status.attempts.length} 个活动尝试`,
     ...[...status.blockers, ...status.restorationBlockers].map(reason => `阻塞：${clean(reason)}`),
     ...(gaps.length ? [`待核实分组：${gaps.map(branch => clean(branch.groupId)).join('、')}`] : []),
     status.initialization && `初始化：${status.initialization.state}`,
     status.publication && `工作树批次：${status.publication.batchId} · ${status.publication.state}`,
-    status.delivery && `Git：${status.delivery.state} · ${clean(status.delivery.target ?? '')} · ${status.delivery.commit ?? status.delivery.stage ?? ''}`,
+    status.delivery && (status.delivery.state === 'not_committed' ? 'Git：未提交' :
+      `Git：${status.delivery.state} · ${clean(status.delivery.target ?? '')} · ${status.delivery.commit ?? status.delivery.stage ?? ''}`),
     status.discardApproval && `放弃未确认尾部需核对范围：/reconcile discard ${status.discardApproval}`,
   ].filter(Boolean).join('\n');
 }
@@ -98,26 +106,15 @@ export function registerRecoveryCommands(pi: ExtensionAPI, main: (ctx: Extension
         const board = store.view();
         if (!board.workspace) throw new Error('No workspace to reconcile.');
         const command = args.trim();
-        const choice = /^(stage|abort|discard) ([a-f0-9]{64})$/.exec(command);
+        const choice = /^(abort|discard) ([a-f0-9]{64})$/.exec(command);
         if (command && command !== 'status' && !choice) throw new Error(guidance.reconcileUsage);
         const status = epochRecoveryStatus(store);
-        const overlap = board.freeze?.failure?.approval && { digest: board.freeze.failure.approval, ranges: board.freeze.failure.ranges };
         if (command === 'status') {
-          const stage = overlap ? `\n暂存区重叠 · ${overlap.ranges?.length ?? 0} 处，核对范围：/reconcile stage ${overlap.digest}` : '';
-          ctx.ui.notify(`Workspace recovery status\n${recoverySummary(status)}${stage}`, 'info');
+          ctx.ui.notify(`Workspace recovery status\n${recoverySummary(status)}`, 'info');
           return;
         }
         const kind = choice?.[1];
         const digest = choice?.[2];
-        if (kind === 'stage' && digest) {
-          if (overlap && overlap.digest === digest && ctx.hasUI &&
-              await ctx.ui.confirm(guidance.includeStage,
-                `${board.workspace.targetRef}\n${JSON.stringify(overlap, null, 2)}`) === true) {
-            approveStagedOverlap(main(ctx), ctx.sessionManager.getSessionId(), digest);
-            ctx.ui.notify(guidance.verifyApproved, 'info');
-          } else ctx.ui.notify('No staged changes were authorized.', 'warning');
-          return;
-        }
         let decision: Decision | undefined;
         if ((kind === 'abort' || kind === 'discard') && digest) {
           const title = kind === 'abort' ? guidance.terminateBatch : guidance.discardTail;
@@ -145,10 +142,28 @@ export function registerRecoveryCommands(pi: ExtensionAPI, main: (ctx: Extension
     async handler(args, ctx) {
       try {
         main(ctx);
-        const before = args.trim() ? Number(args.trim()) : Number.MAX_SAFE_INTEGER;
+        const command = args.trim();
+        const legacy = /^legacy(?:\s+([1-9]\d*)(?:\s+(\d+)(?:\s+(\d+))?)?)?$/.exec(command);
+        if (legacy) {
+          const id = legacy[1] === undefined ? undefined : Number(legacy[1]);
+          const cursor = Number(legacy[2] ?? 0), offset = Number(legacy[3] ?? 0);
+          if ((id !== undefined && !Number.isSafeInteger(id)) || !Number.isSafeInteger(cursor) || !Number.isSafeInteger(offset)) {
+            throw new Error(guidance.historyUsage);
+          }
+          const lines = legacyGoalHistory(ctx.cwd, id, cursor, offset);
+          ctx.ui.notify(lines.length ? lines.join('\n') : 'No matching legacy migration archive.', 'info');
+          return;
+        }
+        const before = command ? Number(command) : Number.MAX_SAFE_INTEGER;
         if (!Number.isSafeInteger(before) || before < 1) throw new Error(guidance.historyUsage);
         const rows = archivedGoals(ctx.cwd, before);
-        ctx.ui.notify(rows.length ? rows.map(row => `#${row.id} ${row.commitId ?? 'No Git delivery'} · ${row.goal}`).join('\n') : 'No archived goals.', 'info');
+        ctx.ui.notify(rows.length ? rows.map(row => {
+          const note = row.reportedGit;
+          const git = note
+            ? `Coordinator reported Git: ${note.state.replaceAll('_', ' ')}${note.state === 'committed' ? ` ${note.commit}` : ''} (not independently recorded)`
+            : row.commitId ? clean(row.commitId) : 'Git outcome not independently recorded';
+          return `#${row.id} ${git} · ${clean(row.goal)}`;
+        }).join('\n') : 'No archived goals.', 'info');
       } catch (error) { ctx.ui.notify(String(error), 'warning'); }
     },
   });

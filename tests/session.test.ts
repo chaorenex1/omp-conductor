@@ -4,13 +4,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 // Settings.init is process-wide. Give this process its own global store, including agent.db.
-test.each([true, false, undefined])('global isolation %s selects the workspace independently of project settings', enabled => {
+test.each([[true, 3], [false, -1], [undefined, 1]] as const)('global isolation %s and depth %s ignore project settings', (enabled, depth) => {
   const root = mkdtempSync(join(tmpdir(), 'conductor-settings-test-'));
   try {
     const agent = join(root, 'agent');
     mkdirSync(agent);
     const flag = enabled === undefined ? '' : `    enabled: ${enabled}\n`;
-    writeFileSync(join(agent, 'config.yml'), `task:\n  maxConcurrency: 13\n  isolation:\n    apply: true\n${flag}`);
+    writeFileSync(join(agent, 'config.yml'),
+      `task:\n  maxConcurrency: 13\n  maxRecursionDepth: ${depth}\n  peerMessaging: false\n  isolation:\n    apply: true\n${flag}`);
     for (const dir of ['first', 'next']) {
       const project = join(root, dir, '.omp');
       mkdirSync(project, { recursive: true });
@@ -22,14 +23,15 @@ test.each([true, false, undefined])('global isolation %s selects the workspace i
       import { join } from 'node:path';
       import { writeFileSync } from 'node:fs';
       import { cfgTaskMaxConcurrency, cfgTaskMaxIdleAgents, cfgTaskPendingJobs, cfgTaskIsolationEnabled,
-        cfgTaskMaxRecursionDepth } from '@oh-my-pi/pi-coding-agent/task/settings';
+        cfgTaskMaxRecursionDepth, cfgTaskPeerMessaging } from '@oh-my-pi/pi-coding-agent/task/settings';
       import { globalSession } from './bin/session.ts';
       const root = process.env.TEST_ROOT;
       const { settings, close, isolated } = await globalSession(join(root, 'first'));
       const expected = ${enabled ?? 'cfgTaskIsolationEnabled.definition.default'};
       assert.equal(isolated, expected);
       assert.equal(cfgTaskIsolationEnabled.get(settings), false);
-      assert.equal(cfgTaskMaxRecursionDepth.get(settings), 2);
+      assert.equal(cfgTaskMaxRecursionDepth.get(settings), ${depth === 1 ? 2 : depth});
+      assert.equal(cfgTaskPeerMessaging.get(settings), false);
       assert.equal(settings.getCwd(), join(root, 'first'));
       assert.equal(cfgTaskMaxConcurrency.get(settings), 13);
       assert.equal(settings.getProvenance(cfgTaskMaxIdleAgents), 'default');
@@ -41,6 +43,7 @@ test.each([true, false, undefined])('global isolation %s selects the workspace i
       const clone = await settings.cloneForCwd(next);
       assert.equal(clone.getCwd(), next);
       assert.equal(cfgTaskMaxConcurrency.get(clone), 19);
+      assert.equal(cfgTaskPeerMessaging.get(clone), cfgTaskPeerMessaging.definition.default);
       assert.equal(clone.getProvenance(cfgTaskMaxIdleAgents), 'default');
       assert.equal(cfgTaskIsolationEnabled.get(clone), false);
       assert.equal(cfgTaskPendingJobs.get(clone), 'block');
@@ -48,6 +51,7 @@ test.each([true, false, undefined])('global isolation %s selects the workspace i
       assert.equal(cfgTaskMaxConcurrency.get(nested), 19);
       await settings.reloadForCwd(next);
       assert.equal(cfgTaskMaxConcurrency.get(settings), 19);
+      assert.equal(cfgTaskMaxRecursionDepth.get(settings), 2);
       assert.equal(cfgTaskMaxConcurrency.get(child), 19);
       assert.equal(settings.getProvenance(cfgTaskMaxIdleAgents), 'default');
       assert.equal(cfgTaskIsolationEnabled.get(child), false);

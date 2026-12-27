@@ -1,6 +1,6 @@
 import guidance from '../../prompts/guidance.json';
 import { lstatSync } from 'node:fs';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { editInspect } from '@oh-my-pi/pi-natives';
 import { splitPathAndSel } from '@oh-my-pi/pi-utils';
 import { unwrapHashlineHeaderPath } from '@oh-my-pi/pi-coding-agent/tools/hashline-header-path';
@@ -8,15 +8,13 @@ import { expandDelimitedPathEntries, parseSearchPath, splitDelimitedPathEntry } 
 import { toPathList } from '@oh-my-pi/pi-coding-agent/utils/render-utils';
 import type { EditMode } from '@oh-my-pi/pi-coding-agent/tools/details/edit';
 import { checkPath, isControl } from '../baseline/baseline-git.ts';
-import { coversPath } from '../collaboration/contribution-replay.ts';
-import type { Ticket } from '../planning/model.ts';
 
-export type ToolIntent = { kind: 'read' | 'write'; paths: string[] | null } | { kind: 'message'; member: string };
+export type ToolIntent = { kind: 'read' | 'write'; paths: string[] | null } |
+  { kind: 'message'; member: string } | { kind: 'host' };
 const lspRead = { diagnostics: true, definition: true, references: true, hover: true, symbols: true,
-  type_definition: true, implementation: true, status: true, capabilities: true };
+  type_definition: true, implementation: true, status: true, capabilities: true, reload: true };
 const search = { glob: true, grep: true, find: true, ast_grep: true };
-export const workspaceTools = ['read', ...Object.keys(search), 'lsp', 'write', 'edit', 'ast_edit', 'bash'];
-export const workspaceWriteTools = { edit: true, ast_edit: true, bash: true };
+const queries = { web_search: true, recall: true, think: true };
 
 function rootRelative(root: string, raw: string) {
   if (!raw || raw.trim() !== raw || /^[~@!'"`]|[\u0000-\u001f]|:\/\/|^[\\/]{2}|^[A-Za-z]:(?![\\/])/.test(raw) ||
@@ -50,11 +48,10 @@ function list(raw: unknown): string[] {
   throw new Error('The native call does not identify workspace paths.');
 }
 
-function scoped(root: string, raw: string[], ticket: Ticket) {
-  const checked = [...new Set(raw.map(path => rootRelative(root, path)))];
-  if (!checked.length || checked.includes('.') || checked.some(path => !ticket.resources.some(parent => coversPath(parent, path))))
-    throw new Error(`The final native write path is outside duty ${ticket.id}.`);
-  return checked;
+function writablePaths(root: string, raw: Iterable<string>) {
+  const paths = [...new Set(Array.from(raw, path => rootRelative(root, path)))];
+  if (!paths.length || paths.includes('.')) throw new Error('The native write must identify a file in the mounted view.');
+  return paths;
 }
 
 export function messageTarget(raw: unknown) {
@@ -64,14 +61,19 @@ export function messageTarget(raw: unknown) {
   return match[1]!;
 }
 
-export async function nativeIntent(name: string, input: Record<string, unknown>, root: string, ticket: Ticket, mode?: EditMode): Promise<ToolIntent> {
+export async function nativeIntent(name: string, input: Record<string, unknown>, root: string, mode?: EditMode,
+  opaque = false): Promise<ToolIntent> {
+  // An extension overriding a built-in does not inherit its known read or write set.
+  if (opaque) return { kind: 'write', paths: null };
+  if (name === 'wait' || name === 'yield') return { kind: 'host' };
+  if (Object.hasOwn(queries, name)) return { kind: 'read', paths: null };
   if (name === 'write') {
     const member = messageTarget(input.path);
     if (member) return { kind: 'message', member };
     if (typeof input.path !== 'string' || unwrapHashlineHeaderPath(input.path) !== input.path) {
       throw new Error('Workspace writes require one literal path, not a pasted bracketed path alias.');
     }
-    return { kind: 'write', paths: scoped(root, [input.path], ticket) };
+    return { kind: 'write', paths: writablePaths(root, [input.path]) };
   }
   if (name === 'edit') {
     if (!mode || !['apply_patch', 'hashline', 'patch', 'replace', 'sloppy'].includes(mode)) throw new Error('Unverified native edit engine.');
@@ -84,12 +86,12 @@ export async function nativeIntent(name: string, input: Record<string, unknown>,
         paths.add(op.to);
       }
     }
-    return { kind: 'write', paths: scoped(root, [...paths], ticket) };
+    return { kind: 'write', paths: writablePaths(root, paths) };
   }
   if (name === 'ast_edit') {
     const paths = list(input.paths);
     if (paths.some(path => /[;!*?{}\[\]]/.test(path))) throw new Error('AST writes require explicit workspace paths.');
-    const targets = scoped(root, paths, ticket);
+    const targets = writablePaths(root, paths);
     return { kind: 'write', paths: targets };
   }
   if (name === 'bash') {
@@ -113,11 +115,24 @@ export async function nativeIntent(name: string, input: Record<string, unknown>,
     return { kind: 'read', paths: null };
   }
   if (name === 'lsp') {
-    if (!Object.hasOwn(lspRead, String(input.action)) || input.apply === true || input.payload !== undefined) {
+    const action = String(input.action);
+    if (typeof input.file === 'string' && input.file !== '*') {
+      const source = rootRelative(root, action === 'diagnostics' ? parseSearchPath(input.file).basePath : input.file);
+      if (action === 'rename_file' && typeof input.new_name === 'string') {
+        const destination = /[\\/]/.test(input.new_name) ? input.new_name : join(dirname(source), input.new_name);
+        writablePaths(root, [source, destination]);
+      }
+    }
+    // Server-supplied workspace edits and raw requests can address files
+    // outside the mount. Permit queries and previews, not unguarded applies.
+    const preview = (action === 'rename' || action === 'rename_file') && input.apply === false ||
+      action === 'code_actions' && input.apply !== true;
+    if ((!Object.hasOwn(lspRead, action) && !preview) || input.payload !== undefined) {
       throw new Error('This language-service action has no verified native write set.');
     }
-    if (input.file !== undefined && input.file !== '*') rootRelative(root, parseSearchPath(list(input.file)[0]!).basePath);
     return { kind: 'read', paths: null };
   }
-  throw new Error('This tool is not managed by the shared workspace.');
+  // Tool availability comes from OMP. Any unmodelled action may write;
+  // record its entire mounted before/after window instead of assuming reads.
+  return { kind: 'write', paths: null };
 }

@@ -1,149 +1,102 @@
 import guidance from '../../prompts/guidance.json';
 import type { Database } from 'bun:sqlite';
 import { isDeepStrictEqual } from 'node:util';
-import { groupsProjection, inputStage } from '../planning/agreements.ts';
-import { privatePath } from '../baseline/baseline-files.ts';
-import { isControl } from '../baseline/baseline-git.ts';
-import { ContributionError, fragmentHistory, readLedger, unfinished, type OperationRecord } from '../workspace/checkpoints.ts';
-import { collaborationPage, collaborationUnread, type ChangeNotice, type Dispute } from '../collaboration/collaboration.ts';
-import { clean, statusLabel } from './text.ts';
-import { feedbackStatus, planProgress } from '../planning/control.ts';
+import { checkPath, isWorktreeInternal } from '../baseline/baseline-git.ts';
+import { collaborationPage, type ChangeNotice, type FileConflict } from '../collaboration/collaboration.ts';
 import type { FileDelta, Fragment, Span } from '../collaboration/contribution-replay.ts';
-import { freezeStatus } from '../delivery/freeze.ts';
-import type { Assignment, Board, Ticket } from '../planning/model.ts';
-import { teamMemberName, type LogicalGroup, type MilestoneRef, type PlanBlocker } from '../planning/plan.ts';
+import { publicRequiredChecks } from '../collaboration/submission-check.ts';
+import { attemptSuperseded, feedbackStatus } from '../planning/control.ts';
+import type { Assignment, Board } from '../planning/model.ts';
+import { executionStatus, executions, teamMemberName } from '../planning/plan.ts';
+import { publicPlans, type PublicTeamPlan } from '../planning/team-todo.ts';
+import { publicationProgress, readPublicationPlan, sealedSourceIds, type Publication, type PublicationPlan } from '../publication/publication-state.ts';
+import { latestGitReport, type OmpTaskActivity, type ProgressReport } from '../supervision/reports.ts';
+import { ContributionError, fragmentHistory, readLedger, unfinished, type LedgerTransaction } from '../workspace/checkpoints.ts';
+import { clean } from './text.ts';
 import type { PanelLink, PanelPage, PanelRow, Tone } from './types.ts';
-import { publicationProgress, readPublicationPlan, type Publication, type PublicationPlan } from '../publication/publication-state.ts';
 
-export const sharedPanelTabs = ['Overview', 'Groups', 'Members', 'Tickets', 'Outputs', 'Changes', 'Evidence', 'Delivery', 'Decisions'] as const;
-const views = { overview: 0, group: 1, member: 2, ticket: 3, output: 4, change: 5, evidence: 6, delivery: 7, decision: 8 } as const;
+export const sharedPanelTabs = ['Overview', 'Groups', 'Members', 'Tickets', 'Executions', 'Changes', 'Evidence', 'Delivery', 'Reports'] as const;
+const views = { overview: 0, group: 1, member: 2, ticket: 3, execution: 4, change: 5, evidence: 6, delivery: 7, report: 8 } as const;
 const unknown = 'Not established';
 const list = (values: readonly string[] | undefined, empty = 'None recorded') => values?.length ? values.join(', ') : empty;
 const id = (...parts: (string | number)[]) => JSON.stringify(parts);
 const unique = <T>(values: Iterable<T>) => [...new Set(values)];
-const pathVisible = (path: string) => !isControl(path) && !path.split('/').some(privatePath);
-const paths = (values?: readonly string[]) => list(values?.filter(pathVisible), values?.length ? 'Redacted' : 'None recorded');
-const filePaths = (files: readonly FileDelta[]) => paths(unique(files.flatMap(file => [file.path, file.before?.path, file.after?.path].filter(p => p !== undefined))));
-const input = (item: MilestoneRef) => `${item.ticketId}${item.output ? `/${item.output}` : ''}${item.generation === undefined ? '' : `@${item.generation}`}`;
-const links = (items: readonly PanelLink[]) => [...new Map(items.map(item => [id(item.tab, item.key), item])).values()];
-const groupLink = (groupId: string): PanelLink => ({ tab: views.group, key: groupId, label: `Group ${groupId}` });
-const ticketLink = (ticketId: string): PanelLink => ({ tab: views.ticket, key: ticketId, label: `Ticket ${ticketId}` });
-const memberLink = (attemptId: string, member: string): PanelLink => ({ tab: views.member, key: attemptId, label: `Member ${teamMemberName(member)}` });
-const changeLink = (key: string, label: string): PanelLink => ({ tab: views.change, key, label });
-const evidenceLink = (key: string, label: string): PanelLink => ({ tab: views.evidence, key, label });
-const outputLink = (ticketId: string, name: string, generation?: number): PanelLink => ({ tab: views.output,
-  key: id(ticketId, name, generation ?? 'planned'), label: `Output ${ticketId}/${name}${generation === undefined ? '' : `@${generation}`}` });
+const link = (tab: number, key: string, label: string): PanelLink => ({ tab, key, label });
+const groupLink = (key: string) => link(views.group, key, `Group ${key}`);
+const ticketLink = (key: string) => link(views.ticket, key, `Ticket ${key}`);
+const executionLink = (key: string) => link(views.execution, key, `Execution ${key}`);
+const batchLink = (key: string) => link(views.change, id('batch', key), `Batch ${key}`);
+const reportLink = (key: number) => link(views.report, id('report', key), `Report #${key}`);
+const gitLink = link(views.delivery, 'git', 'Git delivery report');
 
 function row(key: string, title: string, subtitle: string | undefined, detail: () => string[], related?: () => PanelLink[], tone?: Tone): PanelRow {
   return { key, title: clean(title), subtitle: subtitle && clean(subtitle), detail, links: related, tone };
 }
 
-function blocks(blockers: readonly PlanBlocker[]) {
-  return blockers.flatMap(block => [`Waiting on ${block.blockedBy} · ${block.reason}`, `Owner: ${block.owner} · Next: ${block.nextAction}`, `Wake: ${block.wakeOn}`]);
+function pathVisible(path: string) {
+  if (isWorktreeInternal(path)) return false;
+  try { checkPath(path); return true; } catch { return false; }
+}
+const paths = (values?: readonly string[]) => list(values?.filter(pathVisible), values?.length ? 'Redacted' : 'None recorded');
+const filePaths = (files: readonly FileDelta[]) => paths(unique(files.flatMap(file => [file.path, file.before?.path, file.after?.path].filter(p => p !== undefined))));
+
+function planDetails(plans: readonly PublicTeamPlan[]) {
+  if (!plans.length) return ['Plan: Not recorded'];
+  return plans.flatMap(plan => [
+    `Plan: ${plan.historical ? 'historical' : 'current'} r${plan.revision} · Epoch ${plan.runEpoch || unknown}${plan.legacy ? ' · Pre-upgrade record' : ''}`,
+    ...(plan.list.some(phase => phase.items.length) ? plan.list.flatMap(phase => phase.items.length ?
+      [`Phase: ${phase.phase}`, ...phase.items.map(item => `${item.status}: ${item.task}${item.reason ? ` · ${item.reason}` : ''}`)] : []) : ['Plan has no steps']),
+  ]);
 }
 
-function todos(board: Board, matches: (plan: NonNullable<Board['todos']>[number]) => boolean) {
-  return (board.todos ?? []).filter(matches).flatMap(plan => plan.list.flatMap(phase => phase.items.map(item =>
-    `TODO (${plan.member}, ${phase.phase}) ${item.status}: ${item.task}${item.reason ? ` · ${item.reason}` : ''}`)));
+function admission(attempt: Assignment) {
+  if (attempt.sid) return 'Expert admission confirmed';
+  return attempt.nativeJob ? 'Native task accepted · Admission not confirmed' : 'Admission not confirmed';
+}
+
+function goalPin(revision?: number) {
+  return revision === undefined ? unknown : revision === 0 ? 'Startup (unversioned)' : `r${revision}`;
+}
+
+function attemptDetails(attempt: Assignment, stale: boolean) {
+  const source = attempt.roleSource;
+  const origin = source?.kind === 'agent' ? `OMP Agent · ${source.name}` :
+    source?.kind === 'task' ? 'Temporary task' : unknown;
+  return [
+    `Expert source: ${origin}${source?.source ? ` · ${source.source}` : ''}`,
+    ...(source?.digest ? [`Role definition: ${source.digest}`] : []),
+    `Attempt goal: ${goalPin(attempt.goalRevision)}`,
+    ...conditionPins(attempt.conditionRevisions),
+    ...(stale ? ['Superseded: not evidence for the current requirements.'] : []),
+  ];
+}
+
+function conditionPins(pins?: Record<string, number>) {
+  if (!pins) return [];
+  return [`Condition revisions: ${list(Object.entries(pins).map(([key, rev]) => `${key} r${rev}`), 'None applicable')}`];
+}
+
+function ompState(task: Pick<OmpTaskActivity, 'status' | 'currentTool' | 'toolCount'>) {
+  return `${task.status}${task.currentTool ? ` · ${task.currentTool}` : ''}` +
+    `${task.toolCount === undefined ? '' : ` · ${task.toolCount} tool ${task.toolCount === 1 ? 'call' : 'calls'}`}`;
 }
 
 function span({ start, end, outputStart, outputEnd }: Span) { return `[${start}, ${end}) → [${outputStart}, ${outputEnd})`; }
-function disputeDetails(dispute: Dispute) {
-  const ref = (ref: Dispute['baseRef']) => ref === undefined ? unknown : ref === null ? 'Absent' :
-    !pathVisible(ref.path) ? 'Redacted' : `${ref.path} · ${ref.revision ?? ref.object ?? 'metadata only'}`;
-  return [`Conflict ${dispute.operation}/${dispute.kind} · ${dispute.scope} · ${dispute.status}`, `Paths: ${paths(dispute.paths)}`,
-    `Base (${dispute.baseRev}): ${ref(dispute.baseRef)}`, `Local work r${dispute.workRev}: ${ref(dispute.oursRef)}`,
-    `Target (${dispute.targetRev}): ${ref(dispute.theirsRef)}`,
-    ...(dispute.coordinates?.flatMap(item => [...(item.ours ? [`Local bytes: ${span(item.ours)}`] : []),
+function conflictDetails(conflict: FileConflict) {
+  const ref = (file: FileConflict['baseRef']) => file === undefined ? unknown : file === null ? 'Absent' :
+    pathVisible(file.path) ? `${file.path} · ${file.revision ?? 'metadata only'}` : 'Redacted';
+  return [`Conflict ${conflict.operation}/${conflict.kind}: ${conflict.reason}`, `Paths: ${paths(conflict.paths)}`,
+    `Base (${conflict.baseRev}): ${ref(conflict.baseRef)}`, `Local work r${conflict.workRev}: ${ref(conflict.oursRef)}`,
+    `Target (${conflict.targetRev}): ${ref(conflict.theirsRef)}`,
+    ...(conflict.coordinates?.flatMap(item => [...(item.ours ? [`Local bytes: ${span(item.ours)}`] : []),
       ...(item.theirs ? [`Target bytes: ${span(item.theirs)}`] : [])]) ?? []),
-    ...dispute.contributors.map(c => `${c.side ?? c.origin}: ${c.member} · ${c.groupId}/${c.ticketId} · ${c.revision}${c.contact ? ` · contact ${c.contact}` : ''}`),
-    `Owner: ${dispute.owner ?? unknown}`, `Next: ${dispute.nextAction}`];
+    ...conflict.contributors.map(c => `${c.side ?? c.origin}: ${c.member} · ${c.executionId} · ${c.revision}`),
+    'Advisory technical evidence; inspect the current files and revisions before retrying.'];
 }
 
 function attribution(fragment: Fragment) {
-  return `${fragment.member ?? 'Unattributed'} · ${fragment.ticketId ?? unknown} · ${fragment.id} · r${fragment.revision}`;
-}
-
-interface GroupLedger {
-  drafts: Fragment[];
-  jobs: OperationRecord[];
-  checkpoint?: string;
-  checkpointSeq?: number;
-  restoringCheckpoint?: string;
-  auditIssue?: string;
-  fenced: boolean;
-  unavailable: boolean;
-}
-function readGroupLedger(board: Board, db: Database, group: LogicalGroup): GroupLedger {
-  const empty = { drafts: [], jobs: [], fenced: false, unavailable: false };
-  try {
-    const tx = readLedger(board, db, group.groupId);
-    if (!tx) return { ...empty, unavailable: group.workRev !== 0 || Boolean(group.checkpointId) };
-    return { drafts: fragmentHistory(tx), jobs: unfinished(tx), checkpoint: tx.state.checkpoint?.id,
-      checkpointSeq: tx.state.checkpoint?.seq, restoringCheckpoint: tx.state.restoreCheckpointId,
-      auditIssue: tx.state.issue?.id, fenced: !!tx.state.fence, unavailable: false };
-  } catch (error) {
-    if (!(error instanceof ContributionError) || error.code !== 'AUDIT_UNKNOWN') throw error;
-    return { ...empty, unavailable: true };
-  }
-}
-
-function jobDetails(call: OperationRecord) {
-  return [`Operation ${call.callId}: ${call.phase}`, `Paths: ${call.paths === null ? 'Unscoped until audited' : paths(call.paths)}`,
-    `Native job IDs: ${list(call.job?.ids, unknown)}`, `Owner: ${call.job?.owner ?? call.attempt.member}`,
-    `Operation checkpoint: ${call.start.id} (sequence ${call.start.seq})`,
-    ...(call.job?.terminal?.map(job => `${job.id}: ${job.status}`) ?? [])];
-}
-
-function hasVerifiedBatch(batch: Publication, journal: PublicationPlan | undefined) {
-  return !!journal && journal.state === 'published' && journal.verified === true && journal.inFlight === undefined &&
-    journal.expectedMain === batch.previousRev && journal.treeRef === batch.publishedRev && batch.treeRef === batch.publishedRev &&
-    batch.previousRev !== batch.publishedRev && journal.sourceGroup === batch.sourceGroup && !!batch.files?.length &&
-    batch.files.length === journal.items.length && journal.items.length === journal.receipts.length &&
-    isDeepStrictEqual(journal.attemptIds, batch.attemptIds) && isDeepStrictEqual(journal.receipts, batch.diskReceipts);
-}
-
-/** Historical verification and delivery receipts, not a fresh read of Git. */
-export function sharedDelivery(board: Board, startingCommit?: string) {
-  const freeze = freezeStatus(board);
-  const status = 'id' in freeze ? freeze : undefined;
-  const ws = board.workspace;
-  const pending = board.publicationPending;
-  const binding = status?.binding;
-  const start = status?.startingCommit ?? startingCommit;
-  const verified = !pending && status?.state === 'verified' && !!start && (!startingCommit || startingCommit === start) &&
-    !!status.paths && !!binding?.tree && !!binding.parent && !!binding.targetRef;
-  const git = board.delivery;
-  const state = git?.state === 'pending' ? 'Git delivery requires recovery'
-    : git && verified && board.closed && git.commit === status.commitId && binding.tree === git.tree && binding.parent === git.parent
-      ? git.state === 'committed' ? 'Local Git commit verified; not pushed' : 'No team changes; existing Git commit verified'
-    : pending?.state === 'recovery_required' ? 'Recovery required'
-    : pending ? 'Publication not settled'
-    : verified ? status.paths!.length ? 'Candidate verified; not delivered' : 'No team changes to commit; verified'
-    : status?.state === 'verified' || (status?.state === 'stale' && !binding) ? 'Verification proof unavailable or no longer current'
-    : status?.state === 'stale' ? 'Verification stale; rerun finish'
-    : status?.state === 'blocked' ? 'Verification blocked'
-    : status ? 'Verification pending' : 'Not verified';
-  const layer = (values?: readonly string[]) => values === undefined ? unknown : `${verified ? 'Verified at check' : 'Observed at check'} · ${paths(values)}`;
-  return { state, detail: [
-    `Status: ${state}`, `Real Git branch: ${ws?.targetRef ?? binding?.targetRef ?? unknown}`, `Starting Git commit: ${start ?? unknown}`,
-    `Actual Git parent at check: ${binding?.parent ?? unknown}`, `Candidate Git tree: ${binding?.tree ?? unknown}`,
-    ...(git?.state === 'pending' ? [`Git stage: ${git.journal?.stage ?? 'pending'}`, `Candidate commit: ${git.journal?.commit ?? unknown}`,
-      git.reason ?? guidance.reconcileWorktree] :
-      [`Final Git commit: ${status?.commitId ?? 'Not verified'}`]),
-    `Current virtual mainline: ${ws?.head ?? unknown}`,
-    `Virtual mainline at verification: ${binding?.mainRev ?? unknown}`, `Team candidate paths: ${status?.paths ? paths(status.paths) : unknown}`,
-    `User staged: ${layer(status?.stagedPaths)}`, `User unstaged: ${layer(status?.unstagedPaths)}`,
-    `User untracked: ${layer(status?.untrackedPaths)}`, `Unverified user paths: ${status?.unverifiedUserPaths ? paths(status.unverifiedUserPaths) : unknown}`,
-    ...(status?.message ? [`Proposed Git message: ${status.message}`] : []),
-    ...(pending ? [`Unsettled batch: ${pending.batchId} · ${pending.state}`] : []),
-    ...(status?.failure ? [`${status.failure.code}: ${status.failure.reason}`,
-      ...(status.failure.path && pathVisible(status.failure.path) ? [`Blocking path: ${status.failure.path}`] : []),
-      ...(status.failure.nextAction ? [`Next: ${status.failure.nextAction}`] : []),
-      ...(status.failure.approval ? [`Overlap digest: ${status.failure.approval}`, `Ranges: ${JSON.stringify(status.failure.ranges)}`] : []),
-      ...blocks(status.failure.blockers ?? [])] : []),
-    ...(status?.review ? [`Review duty: ${status.review.ticketId} · ${status.review.result?.outcome ?? 'pending'}`] : []),
-  ] };
+  // Retained ledger wire IDs identify executions, not business records.
+  return `Author: ${fragment.member ? teamMemberName(fragment.member) : 'Unattributed'} · Execution ${fragment.ticketId ?? unknown} · ${fragment.id} · r${fragment.revision}`;
 }
 
 function allEvents(board: Board, db: Database) {
@@ -156,347 +109,343 @@ function allEvents(board: Board, db: Database) {
   }
 }
 
-export function createSharedPanelData(board: Board, db?: Database, startingCommit?: string) {
+function hasVerifiedBatch(batch: Publication, journal?: PublicationPlan) {
+  return !!journal && journal.state === 'published' && journal.verified === true && journal.inFlight === undefined &&
+    (journal.settlementRev ?? journal.treeRef) === batch.publishedRev && batch.treeRef === batch.publishedRev &&
+    batch.previousRev !== batch.publishedRev && journal.sourceGroup === batch.sourceGroup && !!batch.files?.length &&
+    batch.files.length === journal.items.length && isDeepStrictEqual(journal.attemptIds, batch.attemptIds) &&
+    journal.items.length === journal.receipts.length && isDeepStrictEqual(journal.receipts, batch.diskReceipts);
+}
+
+/** A coordinator's report or an archived receipt, not a fresh read of Git. */
+export function sharedDelivery(board: Board, startingCommit?: string) {
+  const report = latestGitReport(board);
+  const archive = board.closed ? board.delivery : undefined;
+  const state = report ? `Coordinator reports: ${report.git.state}` : archive && archive.state !== 'pending' ?
+    `Archived Git delivery: ${archive.state}` : 'Git delivery not reported';
+  return { state, detail: [
+    `Status: ${state}`, `Startup branch: ${board.workspace?.targetRef ?? unknown}`, `Starting Git commit: ${startingCommit ?? unknown}`,
+    ...(report ? [`Report #${report.id} · ${report.coordinator}${report.goalRevision === undefined ? '' : ` · Goal r${report.goalRevision}`}`,
+      ...(report.goalRevision !== undefined && report.goalRevision !== board.goalPlan?.revision ? ['This report is for an earlier goal version.'] : []),
+      ...(report.git.state === 'committed' ? [`Reported Git commit: ${report.git.commit}`] : []),
+      report.summary, ...report.evidence, `Next: ${report.next}`] : []),
+    ...(archive?.state === 'committed' || archive?.state === 'no_change' ?
+      [`Archived Git commit: ${archive.commit}`, `Archived Git parent: ${archive.parent}`, `Archived Git tree: ${archive.tree}`] : []),
+    'Conductor does not independently verify this Git report. Goal completion and worktree receipts are separate.',
+  ] };
+}
+
+export function createSharedPanelData(board: Board, db?: Database, startingCommit?: string, ompTasks?: readonly OmpTaskActivity[]) {
   const pages: PanelPage[] = sharedPanelTabs.map(() => ({ rows: [], empty: 'No evidence recorded for this view.' }));
-  if (!board.workspace || !db) {
-    pages[0].rows.push(row('uninitialized', 'No shared workspace goal', undefined, () => [guidance.startGoal]));
+  const add = (tab: number, item: PanelRow) => pages[tab]!.rows.push(item);
+  const ws = board.workspace;
+  if (!ws || !db) {
+    add(views.overview, row('uninitialized', 'No shared workspace goal', undefined, () => [guidance.startGoal]));
     return (tab: number) => pages[tab];
   }
-  const ws = board.workspace;
-  const progress = planProgress(board);
-  const agreements = groupsProjection(board);
+  const records = board.tickets;
+  const actual = executions(board);
+  const groups = board.groups ?? [];
+  const groupIds = new Set(groups.map(group => group.groupId));
+  const actualIds = new Set(actual.map(execution => execution.id));
+  const executionsByGroup = Map.groupBy(actual, execution => execution.groupId);
+  const recordIds = new Set(records.map(record => record.id));
+  const plans = publicPlans(board);
+  const plansByAttempt = Map.groupBy(plans, plan => id(plan.executionId ?? plan.ticket ?? '', plan.runEpoch, plan.attemptId ?? ''));
+  const observed = Map.groupBy(ompTasks ?? [], task => id(task.executionId, task.attemptId));
+  const shownPlans = new Set<string>();
+  const planLinks: PanelLink[] = [];
+  const batches = board.sealedBatches ?? [];
+  const batchIds = new Set([...batches.map(batch => batch.batchId), ...(board.publications ?? []).map(batch => batch.batchId)]);
+  const groupLinks = new Map<string, PanelLink[]>();
+  const forGroup = (group: string, target: PanelLink) => {
+    const links = groupLinks.get(group);
+    if (links) links.push(target);
+    else groupLinks.set(group, [target]);
+  };
+  const toGroup = (group?: string) => group && groupIds.has(group) ? [groupLink(group)] : [];
+  const toExecution = (key?: string | null) => key && actualIds.has(key) ? [executionLink(key)] : [];
+  const memberLinks = new Map<string, PanelLink>();
+  const staleAttempts = new Set<string>();
   const delivery = sharedDelivery(board, startingCommit);
-  const events = allEvents(board, db).reverse();
-  const unread = collaborationUnread(board, db);
-  const byTicket = new Map(board.tickets.map(ticket => [ticket.id, ticket]));
-  const registered = new Map((board.groups ?? []).map(group => [group.groupId, group]));
-  const batches = new Map((board.publications ?? []).map(batch => [batch.batchId,
-    { batch, verified: hasVerifiedBatch(batch, readPublicationPlan(db, ws.goalId, batch.batchId)) }]));
-  const currentEvents = new Map<string, ChangeNotice[]>();
-  for (const event of events) {
-    if (event.kind !== 'pending' && event.dispute?.status !== 'open') continue;
-    const entries = currentEvents.get(event.groupId) ?? [];
-    entries.push(event);
-    currentEvents.set(event.groupId, entries);
-  }
-  const ledgers = new Map((board.groups ?? []).map(group => [group.groupId, readGroupLedger(board, db, group)]));
-  const waits = new Map(progress.groups.flatMap(group => group.tickets.map(ticket => [ticket.id, ticket.blockers] as const)));
-  const forGroup = new Map<string, PanelLink[]>();
-  const forTicket = new Map<string, PanelLink[]>();
-  const associate = (link: PanelLink, groupId?: string, ticketId?: string) => {
-    if (groupId) { const entries = forGroup.get(groupId) ?? []; entries.push(link); forGroup.set(groupId, entries); }
-    if (ticketId) { const entries = forTicket.get(ticketId) ?? []; entries.push(link); forTicket.set(ticketId, entries); }
-  };
-  const add = (tab: number, item: PanelRow) => pages[tab].rows.push(item);
-  const relatedTo = (ticket: Ticket) => {
-    const references = [...(ticket.inputs ?? []), ...(ticket.active?.inputVersions ?? []),
-      ...(ticket.edges?.filter(edge => edge.kind !== 'exclusive') ?? [])];
-    return links([...(ticket.groupId ? [groupLink(ticket.groupId)] : []), ...(forTicket.get(ticket.id) ?? []),
-      ...references.flatMap(ref => {
-        if (!ref.output) return byTicket.has(ref.ticketId) ? [ticketLink(ref.ticketId)] : [];
-        const stage = agreements.stages.findLast(stage => stage.ticketId === ref.ticketId && stage.output === ref.output &&
-          (ref.generation === undefined || stage.generation === ref.generation));
-        return [outputLink(ref.ticketId, ref.output, stage?.generation)];
-      }),
-      ...ticket.depends.filter(dep => byTicket.has(dep)).map(ticketLink), ...(waits.get(ticket.id) ?? []).flatMap(block => {
-        const provider = block.blockedBy.split('/')[0];
-        return [...(byTicket.has(provider) ? [ticketLink(provider)] : []), ...(block.reasonGroup && registered.has(block.reasonGroup) ? [groupLink(block.reasonGroup)] : [])];
-      })]);
-  };
+  const gitReport = latestGitReport(board);
+  const goal = board.goalPlan;
+  const completion = board.goalCompletions?.find(item => item.revision === goal?.revision);
+  const goalState = !goal ? 'Goal not yet recorded' : completion ? 'Complete' : 'Not marked complete';
+  const goalKey = id('overview', 'goal');
+  const goalVersions = board.goalHistory ?? [];
+  const source = goalVersions.at(-1)?.source;
+  add(views.overview, row(goalKey, 'Current goal', goal ? `r${goal.revision} · ${goalState}` : goalState, () => [
+    goal?.text ?? board.goal, `Goal status: ${goalState}`, ...(completion ? [`Completed at: ${new Date(completion.completedAt).toISOString()}`] : []),
+    ...(source ? [`Goal source: ${source.kind}${source.feedbackId === undefined ? '' : ` #${source.feedbackId}`}`,
+      ...(source.text !== goal?.text ? [`Source text: ${source.text}`] : [])] : []),
+    `Constraints: ${list(goal?.constraints)}`, `Exclusions: ${list(goal?.exclusions)}`,
+    ...(goal?.conditions?.map(condition => `Condition ${condition.id} r${condition.revision} · ${list(condition.memberNames, 'All members')}: ${condition.text}`) ?? []),
+    `Ticket records: ${records.length} · Actual executions: ${actual.length}`, `Git: ${delivery.state}`,
+    ...(goal && goal.text !== board.goal ? [`Historical startup goal: ${board.goal}`] : []),
+    ...goalVersions.toReversed().filter(version => version.goalPlan.revision !== goal?.revision).map(({ goalPlan, source }) =>
+      `Historical goal source r${goalPlan.revision} · ${source.kind}${source.feedbackId === undefined ? '' : ` #${source.feedbackId}`}: ${source.text}`),
+  ], () => [gitLink]));
 
-  for (const ticket of board.tickets) {
-    const attempts: Assignment[] = [...(ticket.active ? [ticket.active] : []), ...ticket.history.toReversed()];
-    const keys = new Set<string>();
-    for (const attempt of attempts) {
-      const key = attempt.attemptId ?? id(ticket.id, attempt.member, attempt.version, attempt.phase);
-      if (keys.has(key)) continue;
-      keys.add(key);
-      const live = attempt === ticket.active && !board.closed && attempt.runEpoch === ws.runEpoch && !!ws.coordinator;
-      const counts = unread.get(key);
-      const history = ticket.history.find(entry => entry === attempt);
-      const groupId = attempt.group ?? ticket.groupId;
-      const duty = groupId && registered.get(groupId)?.members.find(member => member.attemptId === attempt.attemptId);
-      add(views.member, row(key, teamMemberName(attempt.member), `${ticket.id} · ${live ? attempt.state ?? 'registered' : 'historical'}`, () => [
-        `Assignment: ${ticket.id} · v${attempt.version} · ${attempt.member}`, `Group: ${groupId ?? unknown}`,
-        `Attempt: ${attempt.attemptId ?? unknown} · ${live ? attempt.state ?? 'registered' : 'historical (not live)'}`,
-        ...(duty ? [`Joined at ${duty.joinedSeq}${duty.leftSeq === undefined ? '' : ` · Left at ${duty.leftSeq}`}`,
-          ...(duty.successors?.map(item => `Successor: ${item.member} · ${item.ticketId}`) ?? [])] : []),
-        `Inbox unread: ${counts?.unread ?? unknown} · Read cursor: ${counts?.readCursor ?? unknown}`,
-        `Actual pinned inputs: ${list(attempt.inputVersions?.map(input))}`, ...todos(board, plan => live && plan.member === attempt.member && plan.ticket === ticket.id),
-        ...(history?.report ? [`Recorded outcome: ${history.report.outcome}`, `Evidence: ${list(history.report.evidence)}`] : []),
-      ], () => relatedTo(ticket).filter(link => link.tab !== views.member).concat(ticketLink(ticket.id))));
-      associate(memberLink(key, attempt.member), groupId, ticket.id);
-      const report = history?.report;
-      if (report) {
-        const proofKey = id('handoff', key);
-        add(views.evidence, row(proofKey, `Handoff ${ticket.id} · ${teamMemberName(attempt.member)}`, report.outcome, () => [
-          `Recorded report: ${report.outcome} · ${ticket.id} v${attempt.version}`, `Attempt: ${attempt.attemptId ?? unknown}`,
-          `Pinned inputs: ${list(attempt.inputVersions?.map(input))}`, `Evidence: ${list(report.evidence, unknown)}`,
-        ], () => [ticketLink(ticket.id), memberLink(key, attempt.member)]));
-        associate(evidenceLink(proofKey, `Handoff ${ticket.id} · ${teamMemberName(attempt.member)}`), groupId, ticket.id);
+  for (const execution of actual) {
+    const target = executionLink(execution.id);
+    const active = !board.closed && ws.coordinator && execution.active?.runEpoch === ws.runEpoch ? execution.active : undefined;
+    const state = executionStatus(execution, board);
+    const latest = execution.active ?? execution.history.at(-1);
+    const attemptLinks: PanelLink[] = [];
+    for (const attempt of [...(execution.active ? [execution.active] : []), ...execution.history.toReversed()]) {
+      const key = attempt.attemptId ?? id(execution.id, attempt.member, attempt.version);
+      if (memberLinks.has(key)) continue;
+      const current = active === attempt;
+      const stale = attemptSuperseded(board, execution, attempt);
+      if (stale && attempt.attemptId) staleAttempts.add(attempt.attemptId);
+      const summary = execution.history.find(item => item === attempt);
+      const owned = plansByAttempt.get(id(execution.id, attempt.runEpoch ?? 0, key)) ?? [];
+      const activity = current || attempt.runEpoch === ws.runEpoch ? observed.get(id(execution.id, key)) : undefined;
+      const member = link(views.member, key, `Member ${teamMemberName(attempt.member)}`);
+      memberLinks.set(key, member);
+      attemptLinks.push(member);
+      if (owned.length) {
+        for (const plan of owned) shownPlans.add(plan.ownerKey);
+        planLinks.push(member);
+      }
+      add(views.member, row(key, teamMemberName(attempt.member), `${execution.id} · ${current ? attempt.state : 'historical'}`, () => [
+        `Member: ${attempt.member}`, `Execution: ${execution.id} · Attempt: ${key}`,
+        `Group: ${execution.groupId} · ${current ? admission(attempt) : 'Historical attempt; not live'}`,
+        ...attemptDetails(attempt, stale),
+        ...(activity?.map(task => `OMP activity: ${ompState(task)}`) ?? []),
+        ...(summary?.report ? [`Outcome: ${summary.report.outcome}`, summary.report.summary, ...summary.report.evidence] : []),
+        ...planDetails(owned),
+      ], () => [target, ...toGroup(execution.groupId), ...(summary?.batchId && batchIds.has(summary.batchId) ? [batchLink(summary.batchId)] : [])]));
+      if (summary?.report) {
+        add(views.evidence, row(id('handoff', key), `Handoff · ${teamMemberName(attempt.member)}`, summary.report.outcome, () => [
+          `Execution: ${execution.id} · Attempt: ${key}`, summary.report!.summary, ...summary.report!.evidence,
+          ...(summary.batchId ? [`Batch: ${summary.batchId}`] : []),
+        ], () => [target, member, ...(summary.batchId && batchIds.has(summary.batchId) ? [batchLink(summary.batchId)] : [])]));
       }
     }
-    add(views.ticket, row(ticket.id, `${ticket.id} ${ticket.title}`, `${statusLabel[ticket.status]} · ${ticket.name}`, () => [
-      `Status: ${ticket.status} · Version: ${ticket.version}${ticket.reason ? ` · ${ticket.reason}` : ''}`,
-      ...(ticket.pendingCancellation ? [`Cancellation pending: ${ticket.pendingCancellation}`] : []),
-      `Group: ${ticket.groupId ?? unknown} · Expert: ${ticket.name} · ${ticket.access}`, `Current step: ${ticket.active?.state ?? 'No active attempt'}`,
-      `Conditions: ${list(ticket.covers)}`, `Criteria: ${list(ticket.criteria)}`, `Declared inputs: ${list(ticket.inputs?.map(input))}`,
-      `Actual pinned inputs: ${list(ticket.active?.inputVersions?.map(input))}`, ...blocks(waits.get(ticket.id) ?? []),
-      ...ticket.history.toReversed().flatMap(entry => [`${entry.member} v${entry.version} · ${entry.report?.outcome ?? entry.state ?? unknown}`,
-        ...(entry.report?.evidence.length ? [`Evidence: ${list(entry.report.evidence)}`] : [])]),
-    ], () => relatedTo(ticket)));
-    associate(ticketLink(ticket.id), ticket.groupId);
+    add(views.execution, row(execution.id, `${execution.name} · ${state}`, execution.id, () => [
+      `Execution status: ${state}`, `Group: ${execution.groupId}`, ...(active ? [admission(active)] : ['No live attempt']),
+      ...(latest ? [...(!active ? ['Latest recorded attempt:'] : []), ...attemptDetails(latest, state === 'stale')] : []),
+      ...(execution.reason ? [execution.reason] : []),
+      ...execution.history.map(attempt => `${attempt.member} · ${attempt.report?.outcome ?? attempt.state ?? unknown}`),
+    ], () => [...toGroup(execution.groupId), ...attemptLinks]));
+    forGroup(execution.groupId, target);
+  }
+  for (const record of records) {
+    const directExecutions = (record.executionIds ?? []).filter(key => actualIds.has(key));
+    const linkedAttempts = (record.attemptIds ?? []).flatMap(key => memberLinks.get(key) ?? []);
+    add(views.ticket, row(record.id, `${record.id} ${record.title}`, record.recordStatus ?? 'Status not recorded', () => [
+      `Record status: ${record.recordStatus ?? unknown} · r${record.recordRev ?? 0}`, record.brief,
+      `Assignee: ${record.assignee ?? unknown} · Group: ${record.groupId ?? unknown}`,
+      ...(record.progress ? [`Recorded progress: ${record.progress}`] : []), ...(record.reason ? [record.reason] : []),
+      `Dependencies (records only): ${list(record.depends)}`, `Execution references: ${list(record.executionIds)}`,
+      `Attempt references: ${list(record.attemptIds)}`, `Handoff references: ${list(record.handoffIds)}`,
+      'This record does not establish native activity, access, or delivery.',
+    ], () => [...toGroup(record.groupId), ...record.depends.filter(key => recordIds.has(key)).map(ticketLink),
+      ...directExecutions.map(executionLink), ...linkedAttempts, ...(record.handoffIds ?? []).filter(key => batchIds.has(key)).map(batchLink)]));
+    if (record.groupId) forGroup(record.groupId, ticketLink(record.id));
   }
   if (ws.coordinatorMember) {
-    const key = id('coord', ws.coordinatorMember);
-    const member = ws.coordinatorMember;
-    add(views.member, row(key, member, 'Coordinator', () => [`Authority: ${ws.coordinator ? 'Registered' : unknown}`, ...todos(board, plan => plan.member === member && !plan.ticket)]));
+    const current = plans.filter(plan => plan.phase === 'coordinator' && !plan.historical);
+    const key = id('coordinator', ws.runEpoch);
+    for (const plan of current) shownPlans.add(plan.ownerKey);
+    if (current.length) planLinks.push(link(views.member, key, `Coordinator plan · ${teamMemberName(ws.coordinatorMember)}`));
+    add(views.member, row(key, teamMemberName(ws.coordinatorMember), 'Coordinator', () => [
+      `Authority: ${!board.closed && ws.coordinator ? 'Registered' : unknown}`, ...planDetails(current),
+    ]));
+  }
+  for (const plan of plans) {
+    if (shownPlans.has(plan.ownerKey)) continue;
+    const key = id('plan', plan.ownerKey);
+    const title = `${plan.historical ? 'Historical plan' : 'Plan'} · ${plan.member}`;
+    add(views.member, row(key, title, plan.executionId ?? plan.ticket, () => [`Owner: ${plan.member} · ${plan.phase}`, ...planDetails([plan])]));
+    planLinks.push(link(views.member, key, title));
+  }
+  if (plans.length) add(views.overview, row(id('overview', 'plans'), 'Team plans', `${plans.length} recorded`,
+    () => ['Plans are separate from OMP activity, ticket records and delivery evidence. Open Members for the steps.'], () => planLinks));
+  if (ompTasks) add(views.overview, row(id('overview', 'omp'), 'OMP task activity', `${ompTasks.length} observed`,
+    () => ompTasks.length ? ompTasks.map(task => `${teamMemberName(task.member)} · ${task.executionId} · ${ompState(task)}`) : ['No expert tasks observed by OMP.'],
+    () => ompTasks.flatMap(task => memberLinks.get(task.attemptId) ?? [])));
+
+  const events = allEvents(board, db).reverse();
+  const pendingByGroup = Map.groupBy(events.filter(event => event.kind === 'pending'), event => event.groupId);
+  for (const group of groups) {
+    const related = () => groupLinks.get(group.groupId) ?? [];
+    const active = !board.closed && ws.coordinator ? (executionsByGroup.get(group.groupId) ?? [])
+      .filter(execution => execution.active?.runEpoch === ws.runEpoch) : [];
+    let ledger: LedgerTransaction | undefined;
+    try { ledger = readLedger(board, db, group.groupId); }
+    catch (error) { if (!(error instanceof ContributionError) || error.code !== 'AUDIT_UNKNOWN') throw error; }
+    const retained = sealedSourceIds(board, group.groupId);
+    const drafts = ledger ? fragmentHistory(ledger).filter(fragment => !retained.has(fragment.id)) : [];
+    const operations = ledger ? unfinished(ledger) : [];
+    const behind = !!ws.head && (group.syncedRev !== ws.head || group.head !== ws.head);
+    const pending = pendingByGroup.get(group.groupId)?.find(event => event.targetRev === ws.head && event.baseRev === group.syncedRev && event.workRev === group.workRev);
+    const sync = !ws.head ? 'Synchronization target not established' : behind ? 'Pending synchronization' : 'Synchronization applied';
+    add(views.group, row(group.groupId, `${group.name} · ${group.state}`, sync, () => [
+      group.purpose ?? 'No purpose recorded', `Configured members: ${list(group.memberNames)}`,
+      `Current attempts: ${list(active.map(execution => `${execution.name} (${executionStatus(execution)})`))}`,
+      `State: ${group.state}${group.reason ? ` · ${group.reason}` : ''}`,
+      `Applied view: ${group.head} · Synchronized through: ${group.syncedRev} · Target: ${ws.head ?? unknown}`,
+      `Confirmed real input: ${ws.realRev ?? unknown} · Work revision: ${group.workRev}`,
+      ...(behind && pending ? [pending.summary] : []),
+      ...(ledger?.state.issue ? [`Audit issue: ${ledger.state.issue.id} · Next: ${guidance.recoverCheckpoint}`] : []),
+      ...(ledger?.state.fence ? ['Technical blocker: A provider operation still holds the branch fence.'] : []),
+      `Checkpoint: ${ledger?.state.checkpoint?.id ?? unknown}`,
+      `Unsealed drafts: ${ledger ? drafts.length : unknown} · Unsettled operations: ${ledger ? operations.length : unknown}`,
+    ], related));
+    for (const fragment of drafts) {
+      const key = id('draft', group.groupId, fragment.id);
+      add(views.change, row(key, `Private draft · ${fragment.member ?? 'Unattributed'}`, group.groupId, () => [
+        attribution(fragment), `Paths: ${filePaths(fragment.files)}`, `Operation: ${fragment.callId}`, `Prerequisites: ${list(fragment.prerequisites)}`,
+      ], () => [groupLink(group.groupId), ...toExecution(fragment.ticketId)]));
+      forGroup(group.groupId, link(views.change, key, `Draft ${fragment.id}`));
+    }
+    for (const operation of operations) {
+      const key = id('operation', group.groupId, operation.callId);
+      add(views.evidence, row(key, `Operation · ${operation.attempt.member}`, operation.phase, () => [
+        `Operation ${operation.callId}: ${operation.phase}`, `Paths: ${operation.paths === null ? 'Unscoped until audited' : paths(operation.paths)}`,
+        `Native job IDs: ${list(operation.job?.ids, unknown)}`, `Operation checkpoint: ${operation.start.id} (sequence ${operation.start.seq})`,
+        ...(operation.job?.terminal?.map(job => `${job.id}: ${job.status}`) ?? []),
+      ], () => [groupLink(group.groupId), ...toExecution(operation.attempt.id)]));
+      forGroup(group.groupId, link(views.evidence, key, `Operation ${operation.callId}`));
+    }
+    add(views.overview, row(id('group', group.groupId), group.name, sync, () => [`Group state: ${group.state}`], () => [groupLink(group.groupId)]));
   }
 
-  const stageHistory = Map.groupBy(agreements.stages, stage => stage.ticketId);
-  for (const ticket of board.tickets) {
-    const history = Map.groupBy(stageHistory.get(ticket.id) ?? [], stage => stage.output);
-    const declared = new Map(ticket.outputs?.map(output => [output.name, output.allowedGroups]));
-    for (const name of unique([...declared.keys(), ...history.keys()])) {
-      const consumption = agreements.consumption.filter(item => item.providerTicketId === ticket.id && item.output === name);
-      const consumers = unique([...(declared.get(name) ?? []), ...consumption.map(item => item.groupId), ...board.tickets.flatMap(other =>
-        other.groupId && (other.inputs?.some(ref => ref.ticketId === ticket.id && ref.output === name) ||
-          other.edges?.some(edge => edge.kind !== 'exclusive' && edge.ticketId === ticket.id && edge.output === name)) ? [other.groupId] : []),
-        ...agreements.groups.flatMap(group => group.commitments.flatMap(promise => promise.providerTicketId === ticket.id && promise.output === name ? promise.consumerGroupIds : [])),
-      ]).filter(group => group !== ticket.groupId && registered.has(group));
-      const stages = history.get(name)?.reverse() ?? [undefined];
-      for (const stage of stages) {
-        const target = outputLink(ticket.id, name, stage?.generation);
-        const artifact = ticket.planArtifacts?.[name];
-        const publication = stage && batches.get(stage.batchId);
-        const batch = publication && publication.batch;
-        const journal = stage && !batch && readPublicationPlan(db, ws.goalId, stage.batchId);
-        const proved = stage && (publication ? publication.verified && publication.batch.publishedRev === stage.mainRev && publication.batch.attemptIds.includes(stage.attemptId)
-          : journal && journal.state === 'published' && journal.verified && journal.expectedMain === stage.mainRev &&
-            journal.items.length === 0 && journal.attemptIds.includes(stage.attemptId));
-        const state = !stage ? 'Not published' : stage.superseded ? 'Outdated' : !proved ? 'Publication proof unavailable' :
-          artifact?.generation !== stage.generation || artifact.state !== 'available' ? 'Historical / not available' :
-          batch ? 'Published output' : 'Verified output without team file changes';
-        const source = stage?.groupId ?? ticket.groupId;
-        add(views.output, row(target.key, `${name}${stage ? `@${stage.generation}` : ''}`, `${state} · ${source ?? unknown}`, () => [
-          `Producer: ${source ?? unknown}/${ticket.id} · Contact: ${ticket.active?.member ?? ticket.id}`,
-          `Consumer groups: ${list(consumers)}`, `Published version: ${stage?.mainRev ?? unknown}`, `Current mainline: ${ws.head ?? unknown}`,
-          ...(stage?.superseded && 'reason' in stage.superseded ? [`Outdated: ${stage.superseded.reason}`] : []),
-          ...(stage ? [`Tree: ${stage.tree}`, `Batch: ${stage.batchId}`, `Producer attempt: ${stage.attemptId}`, `Evidence: ${list(stage.evidence)}`] : []),
-          ...consumers.map(groupId => {
-            const consumed = stage && consumption.findLast(item => item.groupId === groupId && item.generation === stage.generation);
-            const available = stage && proved && !board.publicationPending && inputStage(board, groupId, { ticketId: ticket.id, output: name, generation: stage.generation });
-            return `${groupId}: ${consumed ? `Consumed @${consumed.generation} on ${consumed.syncedRev}${available ? '' : ' (historical)'}` : available ? 'Synchronized; consumption not recorded' : 'Waiting for a usable synchronized version'}`;
-          }),
-        ], () => links([...(source ? [groupLink(source)] : []), ...consumers.map(groupLink), ticketLink(ticket.id),
-          ...(stage && pages[views.member].rows.some(member => member.key === stage.attemptId) ? [memberLink(stage.attemptId, ticket.history.find(entry => entry.attemptId === stage.attemptId)?.member ?? stage.attemptId)] : []),
-          ...(batch ? [changeLink(id('batch', batch.batchId), `Batch ${batch.batchId}`)] : []),
-        ])));
-        associate(target, source, ticket.id);
-        for (const consumer of consumers) associate(target, consumer);
-      }
-    }
+  for (const [index, check] of publicRequiredChecks(board).entries()) {
+    const status = { missing_definition: 'Missing bound definition', missing_evidence: 'No recorded evidence',
+      historical_evidence_only: 'Only historical evidence recorded', evidence_recorded: 'Snapshot evidence recorded' }[check.status];
+    const scope = check.scope === 'candidate' ? 'Final delivery input' : 'Development input';
+    add(views.evidence, row(id('required-check', check.name, index), `Required check · ${check.name}`, status, () => [
+      `Scope: ${scope}`, `Status: ${status}`,
+      check.definitionDigest ? `Bound definition: ${check.definitionDigest}` : 'Supply the trusted definition with --checks-file at startup.',
+      ...check.evidence.map(proof => `${proof.historical ? 'Historical batch' : 'Batch'} ${proof.batchId} · Checked tree ${proof.candidateTree}`),
+      'Snapshot evidence does not establish that the check passed on the current final input.',
+    ], () => check.evidence.filter(proof => batchIds.has(proof.batchId)).map(proof => batchLink(proof.batchId)),
+    check.status === 'evidence_recorded' ? undefined : 'warning'));
   }
 
-  for (const [groupId, ledger] of ledgers) {
-    for (const fragment of ledger.drafts) {
-      const key = id('draft', groupId, fragment.id);
-      add(views.change, row(key, `Draft · ${fragment.member ?? 'Unattributed'}`, `${groupId} · ${fragment.status}`, () => [
-        `Unpublished · ${attribution(fragment)}`, `Paths: ${filePaths(fragment.files)}`, `Operation: ${fragment.callId}`,
-        `Prerequisite changes: ${list(fragment.prerequisites)}`, `Checkpoint: ${ledger.checkpoint ?? unknown}`,
-      ], () => [groupLink(groupId), ...(fragment.ticketId && byTicket.has(fragment.ticketId) ? [ticketLink(fragment.ticketId)] : [])]));
-      associate(changeLink(key, `Draft ${fragment.member ?? fragment.id}`), groupId, fragment.ticketId ?? undefined);
-    }
-    for (const job of ledger.jobs) {
-      const key = id('job', groupId, job.callId);
-      add(views.evidence, row(key, `Job · ${job.attempt.member}`, job.phase, () => jobDetails(job), () => [groupLink(groupId), ticketLink(job.attempt.id)]));
-      associate(evidenceLink(key, `Job ${job.callId}`), groupId, job.attempt.id);
-    }
+  const publications = new Map((board.publications ?? []).map(batch => [batch.batchId, batch]));
+  for (const batch of batches.toReversed()) {
+    const target = batchLink(batch.batchId);
+    const publication = publications.get(batch.batchId);
+    publications.delete(batch.batchId);
+    const journal = readPublicationPlan(db, ws.goalId, batch.batchId);
+    const verified = publication && hasVerifiedBatch(publication, journal);
+    const historicalShare = !verified && (batch.historical || journal?.kind === 'seal' || !batch.realRev) &&
+      journal?.kind !== 'handoff' && batch.sharedRev;
+    const noWrite = journal?.kind === 'handoff' && journal.verified && !journal.items.length && !batch.paths.length;
+    const state = verified ? (journal?.kind === 'handoff' ? 'Verified worktree handoff' : 'Historical worktree batch') :
+      noWrite ? (batch.referencedBatchId ? 'Handoff references an earlier batch' : 'Handoff did not change worktree files') :
+        historicalShare ? 'Historical virtual share' :
+          publication || journal?.kind === 'handoff' ? 'Worktree evidence incomplete' : 'Retained historical batch';
+    add(views.change, row(target.key, state, `${batch.sourceGroup} · ${batch.outcome}`, () => [
+      `Batch: ${batch.batchId} · Execution: ${batch.ticketId}`, `Paths: ${paths(batch.paths)}`,
+      ...(batch.goalRevision === undefined ? [] : [`Attempt goal: ${goalPin(batch.goalRevision)}`]),
+      ...conditionPins(batch.conditionRevisions),
+      ...(batch.issuerSuperseded || staleAttempts.has(batch.producerAttemptId) ? ['Superseded: not evidence for the current requirements.'] : []),
+      ...(batch.referencedBatchId ? [`Referenced batch: ${batch.referencedBatchId}`,
+        ...(noWrite ? ['This final receipt did not write worktree files.'] : [])] : []),
+      ...(verified ? [`Worktree revision: ${publication.publishedRev}`, `Verified disk receipts: ${publication.diskReceipts.length}`] :
+        historicalShare ? [`Virtual revision: ${historicalShare}`, `Paths shared: ${paths(batch.sharedPaths ?? batch.paths)}`,
+          'The sharing receipt does not establish a worktree write.'] : []),
+      ...batch.fragments.map(attribution), `Checks recorded for this batch: ${batch.checks.length}`, 'A worktree handoff is not a Git commit.',
+    ], () => [...toGroup(batch.sourceGroup), ...toExecution(batch.ticketId),
+      ...(batch.referencedBatchId && batchIds.has(batch.referencedBatchId) ? [batchLink(batch.referencedBatchId)] : [])], verified ? 'success' : undefined));
+    forGroup(batch.sourceGroup, target);
+    if (batch.checks.length) add(views.evidence, row(id('check', batch.batchId), `Handoff checks · ${batch.batchId}`, batch.sourceGroup,
+      () => batch.checks.map(check => `${check.name}: ${check.outcome} · Checked tree ${check.candidateTree}`), () => [target]));
   }
-  for (const { batch, verified } of [...batches.values()].reverse()) {
-    const key = id('batch', batch.batchId);
-    const actors = unique((batch.fragments ?? []).flatMap(fragment => fragment.ticketId && byTicket.has(fragment.ticketId) ? [fragment.ticketId] : []));
-    add(views.change, row(key, verified ? `Published batch ${batch.batchId}` : `Unverified batch ${batch.batchId}`, batch.sourceGroup, () => [
-      `Publication: ${verified ? 'Recorded physical receipts (historical)' : 'Evidence missing'}`,
-      `Previous mainline: ${batch.previousRev ?? unknown}`, `Published version: ${batch.publishedRev ?? unknown}`, `Current mainline: ${ws.head ?? unknown}`,
-      `Paths: ${paths(batch.paths)}`, `Disk operation receipts: ${batch.diskReceipts?.length ?? unknown}`,
-      ...(batch.fragments ?? []).map(attribution), 'A worktree publication is not a Git commit.',
-    ], () => [groupLink(batch.sourceGroup), ...actors.map(ticketLink)], verified ? 'success' : 'warning'));
-    associate(changeLink(key, `Batch ${batch.batchId}`), batch.sourceGroup);
-    for (const actor of actors) associate(changeLink(key, `Batch ${batch.batchId}`), undefined, actor);
+  for (const batch of publications.values()) {
+    if (!batch.diskReceipts?.length) continue;
+    const verified = hasVerifiedBatch(batch, readPublicationPlan(db, ws.goalId, batch.batchId));
+    const target = batchLink(batch.batchId);
+    add(views.change, row(target.key, `Historical publication ${batch.batchId}`, verified ? 'Verified disk receipts' : 'Worktree evidence incomplete', () => [
+      `Recorded revision: ${batch.publishedRev}`, `Paths: ${paths(batch.paths)}`, ...batch.fragments.map(attribution),
+      'Historical worktree receipts are not a Git commit.',
+    ], () => toGroup(batch.sourceGroup)));
+    forGroup(batch.sourceGroup, target);
+  }
+  for (const write of (board.worktreeWritebacks ?? []).toReversed()) {
+    add(views.change, row(id('archived-write', write.id), `Historical worktree write ${write.id}`, write.state, () => [
+      `Real worktree: ${write.previousRealRev} → ${write.realRev}`, `Paths: ${filePaths(write.files)}`, `Disk receipts: ${write.receipts.length}`,
+    ]));
+  }
+  const inputs = board.realInputs ?? [];
+  for (const input of inputs.toReversed()) {
+    if (input.writebackId !== undefined) continue;
+    add(views.change, row(id('external', input.revision), 'External worktree change', 'User input', () => [
+      `Paths: ${filePaths(input.files)}`, `Real worktree: ${input.previousRev} → ${input.revision}`,
+    ]));
   }
   for (const event of events) {
+    if (event.kind === 'external' && inputs.length) continue;
     const key = id('event', event.eventId);
-    const source = event.sourceGroup;
-    const sourceLabel = event.kind === 'external' ? 'External worktree edit' : source ?? unknown;
-    const authors = unique(event.contributors?.map(item => item.ticketId).filter(t => byTicket.has(t)) ?? []);
-    add(views.change, row(key, `${event.kind} #${event.seq}`, `${event.groupId} · ${event.summary}`, () => [
-      event.summary, `Source: ${sourceLabel} · Group: ${event.groupId}`, `Paths: ${paths(event.paths)}`,
-      `From: ${event.baseRev ?? unknown} · Target: ${event.targetRev ?? unknown} · Work: ${event.workRev ?? unknown}`,
-      ...(event.callId ? [`Operation: ${event.callId}`] : []), ...(event.wakeOn !== undefined ? [`Wake: ${event.wakeOn}`] : []),
-      ...(event.ranges?.filter(item => pathVisible(item.path)).flatMap(item => [`${item.path}: ${item.spans?.map(span).join(', ') || 'byte alignment not proven'}`]) ?? []),
-      ...(event.dispute ? disputeDetails(event.dispute) : (event.contributors ?? []).map(c => `${c.member} · ${c.ticketId} · ${c.revision}`)),
-    ], () => links([groupLink(event.groupId),
-      ...(source && source !== event.groupId && registered.has(source) ? [groupLink(source)] : []), ...authors.map(ticketLink)])));
-    associate(changeLink(key, `${event.kind} #${event.seq}`), event.groupId);
-    for (const author of authors) associate(changeLink(key, `${event.kind} #${event.seq}`), undefined, author);
+    add(views.change, row(key, `${event.kind} #${event.seq}`, event.groupId || undefined, () => [
+      event.summary, `Paths: ${paths(event.paths)}`, `From: ${event.baseRev ?? unknown} · Target: ${event.targetRev ?? unknown} · Work: ${event.workRev ?? unknown}`,
+      ...(event.conflict ? conflictDetails(event.conflict) : (event.contributors ?? []).map(item => `${item.member} · ${item.executionId} · ${item.revision}`)),
+    ], () => [...toGroup(event.groupId), ...(event.sourceGroup !== event.groupId ? toGroup(event.sourceGroup) : [])]));
+    if (event.groupId) forGroup(event.groupId, link(views.change, key, `${event.kind} #${event.seq}`));
   }
 
-  const combination = new Map<string, { status: string; blockers: PlanBlocker[] }>();
-  for (const entry of agreements.groups) {
-    const group = registered.get(entry.groupId)!;
-    const ledger = ledgers.get(group.groupId)!;
-    const behind = !ws.head || group.syncedRev !== ws.head;
-    const sync = behind ? 'Pending synchronization' : ledger.unavailable ? 'Synchronization proof unavailable' :
-      board.publicationPending ? 'At last verified mainline; worktree unsettled' : 'Synchronized';
-    const branchEvents = currentEvents.get(group.groupId) ?? [];
-    const openDisputes = branchEvents.filter(event => event.dispute?.status === 'open');
-    const pendingSync = branchEvents.find(event => event.kind === 'pending' && event.targetRev === ws.head &&
-      event.baseRev === group.syncedRev && event.workRev === group.workRev);
-    const status = ledger.unavailable ? 'Checkpoint proof unavailable' : ledger.auditIssue || openDisputes.length ? 'Blocked' :
-      entry.phase === 'done' && board.publicationPending ? 'Worktree publication unsettled' :
-      entry.phase === 'done' && (ledger.jobs.length || ledger.fenced || ledger.drafts.some(item => item.status !== 'generated')) ? 'Unsettled work' : entry.phase;
-    const groupBlockers = entry.blockers.filter((block): block is PlanBlocker => 'blockedBy' in block);
-    combination.set(group.groupId, { status, blockers: groupBlockers });
-    const tickets = progress.groups.find(p => p.groupId === group.groupId)?.tickets ?? [];
-    const owed = entry.commitments.filter(promise => !promise.artifact || promise.outstanding.length);
-    const detail = () => [
-      `Goal: ${group.purpose ?? unknown}`, `State: ${status}${group.reason ? ` · ${group.reason}` : ''} · Owner: ${group.integrationOwner ?? group.groupId}`,
-      `Mainline: ${ws.head ?? unknown}`, `Branch head: ${group.head}`, `${sync}: ${group.syncedRev} → ${ws.head ?? unknown}`, `Shared work revision: ${group.workRev}`,
-      ...(behind && pendingSync ? [`Wait: ${pendingSync.summary}`, `Wake: ${pendingSync.wakeOn ?? unknown}`] : []),
-      `Checkpoint: ${ledger.checkpoint ?? unknown}${ledger.checkpointSeq === undefined ? '' : ` · sequence ${ledger.checkpointSeq}`}`,
-      ...(ledger.restoringCheckpoint ? [`Restoration checkpoint: ${ledger.restoringCheckpoint}`] : []),
-      ...(ledger.auditIssue ? [`Audit issue: ${ledger.auditIssue} · Next: ${guidance.recoverCheckpoint}`] : []),
-      `Unpublished drafts: ${ledger.unavailable ? unknown : ledger.drafts.length} · Unsettled operations: ${ledger.unavailable ? unknown : ledger.jobs.length}`,
-      `Open conflicts: ${openDisputes.length}`, `Conditions: ${list(group.covers)}`, `Milestones: ${list(group.milestones)}`,
-      `Pending questions: ${list([...(group.openIssues ?? []), ...agreements.issues.filter(issue => issue.groupIds.includes(group.groupId) && !issue.decision).map(issue => issue.issueId)])}`,
-      ...tickets.map(ticket => `${ticket.id}: ${ticket.status}${ticket.duty ? ` · ${ticket.member} (${ticket.duty})` : ''}`),
-      ...(owed.length ? owed.map(promise => `Owes ${promise.output} → ${list(promise.outstanding.length ? promise.outstanding : promise.consumerGroupIds)} · Contact: ${promise.contact} · Needed: ${promise.neededAt}`) : ['No outstanding output commitment recorded']),
-      ...blocks(groupBlockers), ...tickets.flatMap(ticket => blocks(ticket.blockers)),
-    ];
-    const groupLinks = () => links(forGroup.get(group.groupId) ?? []);
-    const current = tickets.filter(ticket => ticket.duty).map(ticket => `${ticket.member}/${ticket.id}`);
-    add(views.group, row(group.groupId, `${group.name} · ${status}`, `${list(current, 'No active duty')} · Owes ${owed.length}`, detail, groupLinks));
-    add(views.overview, row(group.groupId, `${group.name} · ${status}`, `${list(current, 'No active duty')} · Owes ${owed.length}`, detail, () => [groupLink(group.groupId)]));
-    for (const review of entry.reviews) {
-      const key = id('review', review.snapshotId);
-      add(views.evidence, row(key, `Review ${review.ticketId}`, `${review.verdict ?? 'pending'} · ${review.current ? 'current input' : 'outdated input'}`, () => [
-        `Immutable snapshot: ${review.snapshotId}`, `Mainline: ${review.mainRev}`, `Tree: ${review.tree}`, `Criteria: ${list(review.criteria)}`,
-        `Evaluator: ${review.evaluator ?? unknown}`, `Proof: ${list(review.evidence, unknown)}`,
-      ], () => [groupLink(group.groupId), ticketLink(review.ticketId)]));
-      associate(evidenceLink(key, `Review ${review.ticketId}`), group.groupId, review.ticketId);
-    }
-  }
-  const outcomes = progress.coverage.map(condition => {
-    const responsible = condition.tickets.filter(ticket => ticket.responsible);
-    const blocked = condition.state === 'disputed' || responsible.some(ticket => ['blocked', 'escalated'].includes(ticket.status));
-    const groupIds = new Set(condition.groups.filter(groupId => registered.get(groupId)?.required !== false));
-    for (const ticket of responsible) if (ticket.groupId) groupIds.add(ticket.groupId);
-    const unverifiedGroups: string[] = [];
-    for (const groupId of groupIds) if (combination.get(groupId)?.status !== 'done') unverifiedGroups.push(groupId);
-    const covered = condition.state === 'complete';
-    const status = covered ? groupIds.size && !unverifiedGroups.length ? 'Verified' : 'Coverage complete; pending group verification'
-      : blocked ? 'Blocked' : condition.state === 'uncovered' ? 'Uncovered' : 'Pending review';
-    return row(id('condition', condition.id), `${condition.id} · ${status}`, condition.text, () => [
-      `${condition.id} r${condition.revision} · ${status}`, condition.text, `Groups: ${list(condition.groups)}`,
-      `Responsible duties: ${list(responsible.map(ticket => ticket.id))}`, ...responsible.flatMap(ticket => blocks(waits.get(ticket.id) ?? [])),
-      ...(covered ? unverifiedGroups.flatMap(groupId => {
-        const group = combination.get(groupId);
-        return [`Group ${groupId}: ${group?.status ?? unknown}`, ...blocks(group?.blockers ?? [])];
-      }) : []),
-    ], () => [...condition.groups.map(groupLink), ...responsible.map(ticket => ticketLink(ticket.id))]);
-  });
-  pages[views.overview].rows.unshift(row('coverage', outcomes.length ? 'Goal outcomes' : 'Goal coverage not recorded', undefined,
-    () => outcomes.length ? outcomes.map(item => `${item.title} · ${item.subtitle}`) : ['No verified user outcome can be inferred.'],
-    () => outcomes.map(item => ({ tab: views.overview, key: item.key, label: item.title }))));
-  pages[views.overview].rows.push(...outcomes);
-
-  const final = freezeStatus(board);
-  const review = 'id' in final ? final.review : undefined;
-  if ('id' in final) {
-    const reviewer = review && byTicket.get(review.ticketId);
-    add(views.evidence, row('git', 'Git candidate evidence', final.state, () => [
-      `Candidate tree: ${final.binding?.tree ?? unknown}`, `Mainline at check: ${final.binding?.mainRev ?? unknown}`,
-      ...(final.checks?.map(check => `${check.name}: ${check.outcome} · tree ${check.candidateTree}`) ?? []),
-      ...(review ? [`Duty: ${review.ticketId} · ${review.result?.outcome ?? 'pending'}`, `Evaluator: ${review.result?.evaluator ?? unknown}`,
-        `Snapshot: ${review.snapshotId}`, `Criteria: ${list(review.criteria)}`, `Evidence: ${list(review.result?.evidence, unknown)}`] : []),
-      ...(final.failure ? [`${final.failure.code}: ${final.failure.reason}`] : []),
-    ], () => [{ tab: views.delivery, key: 'git', label: 'Git delivery' }, ...(reviewer ? [ticketLink(reviewer.id)] : [])]));
-    associate(evidenceLink('git', 'Git candidate evidence'), reviewer?.groupId, reviewer?.id);
-  }
+  add(views.delivery, row('git', 'Git delivery report', delivery.state, () => delivery.detail, () => gitReport ? [reportLink(gitReport.id)] : [],
+    gitReport?.git.state === 'blocked' ? 'warning' : undefined));
+  add(views.delivery, row('worktree', 'Worktree delivery', ws.realRev ?? unknown, () => [
+    `Real worktree: ${ws.root}`, `Confirmed worktree revision: ${ws.realRev ?? unknown}`,
+    'Inspect Changes for disk evidence on each handoff and Evidence for recorded checks.',
+  ], () => batches.map(batch => batchLink(batch.batchId))));
   const pending = board.publicationPending;
-  const pendingKey = id('publication', pending?.batchId ?? 'none');
-  add(views.delivery, row('git', 'Git delivery', delivery.state, () => delivery.detail, () => [
-    ...(pending ? [{ tab: views.delivery, key: pendingKey, label: `Unsettled publication ${pending.batchId}` }] : []),
-    ...('id' in final ? [evidenceLink('git', 'Git candidate evidence')] : []),
-    ...(review && byTicket.has(review.ticketId) ? [ticketLink(review.ticketId)] : []),
-  ]));
   if (pending) {
     const journal = readPublicationPlan(db, ws.goalId, pending.batchId);
-    const matching = journal && journal.state === pending.state && journal.expectedMain === pending.mainRev && journal.sourceGroup === pending.sourceGroup;
-    const progress = matching ? publicationProgress(journal) : undefined;
-    add(views.delivery, row(pendingKey, `Unsettled batch ${pending.batchId}`, pending.state, () => [
-      `Source group: ${pending.sourceGroup}`, `Last established mainline: ${pending.mainRev}`, `Current mainline: ${ws.head ?? unknown}`,
-      ...(progress ? [progress.reason ?? 'Publication does not have a settled worktree receipt.',
+    const progress = journal && journal.state === pending.state && journal.expectedMain === pending.mainRev &&
+      journal.sourceGroup === pending.sourceGroup ? publicationProgress(journal) : undefined;
+    add(views.delivery, row(id('pending', pending.batchId), `Unsettled worktree operation ${pending.batchId}`, pending.state, () => [
+      `Source group: ${pending.sourceGroup}`, `Confirmed real input: ${ws.realRev ?? unknown}`,
+      ...(progress ? [progress.reason ?? 'The operation does not have a settled worktree receipt.',
         ...progress.items.flatMap(item => pathVisible(item.path) ? [`${item.path} · ${item.operation} · ${item.state}`] : [])]
         : ['Durable per-path journal is unavailable; disk outcome is unknown.']),
-      `Owner: ${registered.get(pending.sourceGroup)?.integrationOwner ?? 'Coordinator'}`,
-      ...(pending.state === 'recovery_required' ? ['Recovery baseline: Not established', guidance.recoverJournal]
-        : [guidance.waitWorktree]),
-    ], () => registered.has(pending.sourceGroup) ? [groupLink(pending.sourceGroup)] : [], 'warning'));
+      pending.state === 'recovery_required' ? guidance.recoverJournal : guidance.waitWorktree,
+    ], () => toGroup(pending.sourceGroup), 'warning'));
   }
+
   const supervision = board.supervision;
   const ended = supervision?.final;
-  if (ended) add(views.overview, row('final-report', `Run ended · ${ended.summary}`, ended.coordinator,
-    () => [new Date(ended.at).toISOString(), ended.commit ?? 'No delivery recorded for this run.']));
-  if (supervision?.current) {
-    const { current, history } = supervision;
-    for (const report of [current, ...history.toReversed()]) {
-      const key = id('report', report.id);
-      const title = `Report #${report.id} · ${report.status}`;
-      const subtitle = `${new Date(report.at).toLocaleTimeString()} · ${report.coordinator}`;
-      const feedback = report.feedback;
-      const detail = () => [
-        `${report.reason} · r${report.revision} · ${new Date(report.at).toISOString()}`,
-        ...(report.replyTo ? [`Response to #${report.replyTo}`] : []),
-        report.summary, ...report.evidence, `Next: ${report.next}`,
-        ...(feedback ? [`Main · ${feedback.decision} · inspected r${feedback.inspectedRevision}`, feedback.summary, ...feedback.evidence]
-          : [board.closed ? 'Unreviewed at closure' : 'Awaiting independent inspection by Main']),
-      ];
-      const tone = report.status === 'adjust' ? 'warning' : report.status === 'confirmed' ? 'success' : 'accent';
-      add(views.decision, row(key, title, subtitle, detail, undefined, tone));
-      if (report === current) pages[views.overview].rows.splice(1, 0, row(key, title, subtitle, detail,
-        () => [{ tab: views.decision, key, label: 'Report history' }], tone));
-    }
+  if (ended) add(views.overview, row(id('overview', 'ended'), 'Coordinator run ended', ended.coordinator,
+    () => [ended.summary, new Date(ended.at).toISOString(), 'Run termination does not verify delivery.']));
+  const current = supervision?.current;
+  const reports = supervision?.history.toReversed() ?? [];
+  if (current) reports.unshift(current);
+  for (const report of reports) {
+    const key = id('report', report.id);
+    const latest = report === current && !board.closed && !!ws.coordinator && report.epoch === ws.runEpoch;
+    const title = `Report #${report.id} · ${latest ? 'Latest' : 'Historical'}`;
+    const subtitle = `${new Date(report.at).toLocaleTimeString()} · ${report.coordinator}`;
+    // Pre-upgrade archives can retain a singleton response and review status.
+    const legacy = report as ProgressReport & { status?: string; replyTo?: number };
+    const feedback = Array.isArray(report.feedback) ? report.feedback : report.feedback ? [report.feedback] : [];
+    const detail = () => [
+      `${report.reason} · r${report.revision} · ${new Date(report.at).toISOString()}`, report.summary, ...report.evidence, `Next: ${report.next}`,
+      ...(report.git ? [`Reported Git: ${report.git.state}${report.git.state === 'committed' ? ` · ${report.git.commit}` : ''} (not independently verified by Conductor)`] : []),
+      ...(report.ompTasks?.map(task => `OMP at report: ${teamMemberName(task.member)} · ${ompState(task)}`) ?? []),
+      ...(report.ompTasksOmitted ? [`Additional OMP tasks not shown: ${report.ompTasksOmitted}`] : []),
+      ...feedback.flatMap(item => [
+        `${item.decision === 'adjust' ? 'Main advice (nonblocking)' : 'Main acknowledged receipt'} · ${new Date(item.at).toISOString()}`, item.summary, ...item.evidence,
+      ]),
+      ...(legacy.status ? [`Pre-upgrade report status: ${legacy.status}`] : []),
+      ...(legacy.replyTo ? [`Pre-upgrade response to report #${legacy.replyTo}`] : []),
+    ];
+    add(views.report, row(key, title, subtitle, detail));
+    if (latest) pages[views.overview]!.rows.splice(1, 0, row(key, title, subtitle, detail, () => [reportLink(report.id)]));
   }
   for (const item of feedbackStatus(board)) {
-    const decision = item.decisions.at(-1);
-    const targets = unique([...(decision?.tickets ?? []), ...(decision?.successors ?? [])]);
-    add(views.decision, row(id('feedback', item.feedbackId), `Feedback #${item.feedbackId}`, item.disposition ?? 'Decision pending', () => [
-      `Intent: ${item.intent} · Delivery to coordinator: ${item.delivered ? 'Recorded' : 'Not confirmed'}`, `Decision: ${item.disposition ?? unknown}`,
-      ...(decision ? [`Reason: ${decision.reason}`, `Affected or successor duties: ${list(targets)}`] : []),
-      `Execution verified: ${item.executed ? 'Yes' : 'No'}`, `Replies recorded: ${item.replies.length}`,
-      `Reply confirming verified execution: ${item.replied ? 'Yes' : 'No'}`,
-    ], () => targets.filter(target => byTicket.has(target)).map(ticketLink)));
-  }
-  for (const decision of board.control?.decisions ?? []) add(views.decision, row(id('decision', decision.id, decision.revision),
-    `Decision ${decision.id}`, `Goal r${decision.goalRevision} · Control r${decision.revision}`, () => [decision.reason]));
-  for (const choice of board.control?.alternatives ?? []) {
-    const key = id('variant', choice.id);
-    add(views.decision, row(key, `Alternatives ${choice.id}`, choice.choice ? `Selected ${choice.choice.groupId}` : 'Selection pending', () => [
-      `Compared groups: ${list(choice.groups)}`, `Mainline: ${choice.head}`, `Criteria: ${list(choice.criteria)}`,
-      ...(choice.choice ? [`Selected: ${choice.choice.groupId}`, `Reason: ${choice.choice.reason}`, `Evidence: ${list(choice.choice.evidence)}`,
-        ...(choice.choice.feedbackId ? [`Feedback #${choice.choice.feedbackId}`] : [])] : [guidance.recordChoice]),
-    ], () => choice.groups.filter(group => registered.has(group)).map(groupLink)));
-    for (const groupId of choice.groups) associate({ tab: views.decision, key, label: `Alternatives ${choice.id}` }, groupId);
-  }
-  for (const issue of agreements.issues) {
-    const key = id('issue', issue.issueId);
-    add(views.decision, row(key, `${issue.kind} ${issue.issueId}`, issue.decision?.verdict ?? 'Awaiting decision', () => [
-      `Groups: ${list(issue.groupIds)}`, `Opened by: ${issue.openedBy} · Contact: ${issue.contact ?? unknown}`, `Affected: ${list(issue.affectedRefs.map(input))}`,
-      ...issue.proposals.map(p => `${p.participant}: ${p.proposal}`),
-    ], () => issue.groupIds.filter(group => registered.has(group)).map(groupLink)));
-    for (const groupId of issue.groupIds) associate({ tab: views.decision, key, label: `${issue.kind} ${issue.issueId}` }, groupId);
+    const actor = item.intent === 'direction' ? 'User instruction' : 'User control';
+    const state = item.disposition === 'supersede' ? 'Superseded' : item.executed ? 'Effect recorded' : 'Effect not confirmed';
+    add(views.report, row(id('feedback', item.feedbackId), `${actor} #${item.feedbackId}`, state, () => [
+      item.text, `Intent: ${item.intent} · Delivery to coordinator: ${item.delivered ? 'Recorded' : 'Not confirmed'}`,
+      `State: ${state} · Replies recorded: ${item.replies.length}`, `Reply confirming observed effect: ${item.replied ? 'Yes' : 'No'}`,
+    ]));
   }
   return (tab: number) => pages[tab];
 }

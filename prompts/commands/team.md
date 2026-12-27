@@ -1,1 +1,1 @@
-Inspect the team, evidence and delivery in a read-only panel
+Inspect team records, native activity, file evidence and reported Git delivery

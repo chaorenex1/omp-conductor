@@ -3,6 +3,7 @@
 #include <winfsp/winfsp.h>
 #include <sddl.h>
 #include <bcrypt.h>
+#include <winternl.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -68,7 +69,6 @@ struct Api {
     FSP(FspFileSystemPreflight);
     FSP(FspFileSystemCreate);
     FSP(FspFileSystemDelete);
-    FSP(FspFileSystemSetMountPoint);
     FSP(FspFileSystemStartDispatcher);
     FSP(FspFileSystemStopDispatcher);
     FSP(FspFileSystemAddDirInfo);
@@ -87,12 +87,52 @@ void check(NTSTATUS status, const char* code, const char* action) {
 
 struct WinHandle {
     HANDLE handle;
-    ~WinHandle() { if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle); }
+    ~WinHandle() { close(); }
+    void close() noexcept {
+        if (handle == INVALID_HANDLE_VALUE) return;
+        CloseHandle(handle);
+        handle = INVALID_HANDLE_VALUE;
+    }
 };
 struct LocalMemory {
     void* address;
     ~LocalMemory() { if (address) LocalFree(address); }
 };
+
+void publishDrive(PWSTR volumeName, std::wstring& drive, WinHandle& link) {
+    using CreateLink = NTSTATUS (NTAPI*)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PUNICODE_STRING);
+#pragma warning(suppress: 4191)
+    const auto create = reinterpret_cast<CreateLink>(
+        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtCreateSymbolicLinkObject"));
+    if (!create) throw Failure("WINFSP_MOUNT", "Cannot publish a temporary DOS drive link.");
+    const auto drives = GetLogicalDrives();
+    if (!drives) throw Failure("WINFSP_MOUNT", "Cannot enumerate the logon session's drive letters.");
+    const auto targetBytes = static_cast<USHORT>(std::wcslen(volumeName) * sizeof(wchar_t));
+    UNICODE_STRING target{targetBytes, targetBytes, volumeName};
+    wchar_t name[] = L"\\??\\Z:";
+    UNICODE_STRING path{sizeof name - sizeof(wchar_t), sizeof name, name};
+    OBJECT_ATTRIBUTES attributes{};
+    attributes.Length = sizeof attributes;
+    attributes.ObjectName = &path;
+    attributes.Attributes = OBJ_CASE_INSENSITIVE;
+    drive = L"Z:";
+    for (wchar_t letter = L'Z'; letter >= L'D'; --letter) {
+        if (drives & (DWORD(1) << (letter - L'A'))) continue;
+        name[4] = drive[0] = letter;
+        HANDLE handle = INVALID_HANDLE_VALUE;
+        // No OBJ_OPENIF or OBJ_PERMANENT: never replace another link. Windows
+        // removes ours on the last close, without broadcasting a new drive to Explorer.
+        const auto result = create(&handle, 0, &attributes, &target);
+        if (result == STATUS_OBJECT_NAME_COLLISION) continue;
+        check(result, "WINFSP_MOUNT", "Cannot create a temporary logon-session drive link");
+        link.handle = handle;
+        wchar_t actual[MAX_PATH];
+        if (!QueryDosDeviceW(drive.c_str(), actual, MAX_PATH) || std::wcscmp(actual, volumeName) != 0)
+            throw Failure("WINFSP_MOUNT", "The temporary drive link does not resolve to the provider volume.");
+        return;
+    }
+    throw Failure("WINFSP_MOUNT", "No unused drive letter is available in this logon session.");
+}
 
 LocalMemory securityDescriptor() {
     HANDLE raw;
@@ -240,6 +280,7 @@ struct Mount::State {
     bool started = false;
     std::atomic_bool stopped{false};
     std::atomic_size_t handles{0};
+    WinHandle driveLink{INVALID_HANDLE_VALUE};
     bool closing = false;
     std::shared_mutex lock;
     std::map<std::wstring, std::shared_ptr<BranchRoot>> branches;
@@ -260,6 +301,7 @@ struct Mount::State {
     ~State() { unmount(); }
     void unmount() noexcept {
         if (!fs) return;
+        driveLink.close();
         if (started) api().FspFileSystemStopDispatcher(fs);
         api().FspFileSystemDelete(fs);
         fs = nullptr;
@@ -645,10 +687,9 @@ Mount::Mount(std::string instance) : state_(std::make_unique<State>(std::move(in
     wcscpy_s(params.FileSystemName, L"Conductor");
     check(api().FspFileSystemCreate(device, &params, &State::callbacks(), &state.fs), "WINFSP_MOUNT", "Cannot create WinFsp volume");
     state.fs->UserContext = &state;
-    check(api().FspFileSystemSetMountPoint(state.fs, nullptr), "WINFSP_MOUNT", "Cannot assign a free drive letter");
     check(api().FspFileSystemStartDispatcher(state.fs, 0), "WINFSP_MOUNT", "Cannot start WinFsp dispatcher");
     state.started = true;
-    state.drive = FspFileSystemMountPoint(state.fs);
+    publishDrive(state.fs->VolumeName, state.drive, state.driveLink);
     const auto root = state.drive + L"\\";
     state.mounted = {narrow(root), state.identity(root, volumeRootId), nullptr};
 }
@@ -698,7 +739,8 @@ void Mount::close() {
     state.operational();
     {
         std::unique_lock lock(state.lock);
-        if (state.handles) throw Failure("VIEWS_BUSY", "Workspace still has open handles or active mappings; leave it mounted and retry after release.");
+        if (const auto open = state.handles.load()) throw Failure("VIEWS_BUSY",
+            "Workspace still has " + std::to_string(open) + " open handles or active mappings; leave it mounted until they release.");
         for (const auto& [_, branch] : state.branches)
             check(State::flushBranch(*branch, *branch->current(), 0), "WORKSPACE_IO_FAULT", "Cannot flush workspace before unmount");
         state.closing = true;

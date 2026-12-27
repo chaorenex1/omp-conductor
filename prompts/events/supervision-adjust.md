@@ -1,1 +1,0 @@
-Main requested a correction on report #{{id}}. Read board.supervision.current.feedback. Act within the user's scope, then use supervise with action resolve, reportId {{id}}, summary, new evidence and next. Main must recheck the response before delivery. This is not user approval.

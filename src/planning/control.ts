@@ -1,22 +1,12 @@
 import guidance from '../../prompts/guidance.json';
-import { interpolate } from '../resources/prompts.ts';
-import actions from '../../prompts/actions.json';
-import type { Database } from 'bun:sqlite';
-import { reconcileGroupInputs } from './agreements.ts';
-import { fragmentHistory, ledgerTransaction } from '../workspace/checkpoints.ts';
-import { recordCollaborationInput } from '../collaboration/collaboration.ts';
-import { freezeVerificationCurrent } from '../delivery/freeze-binding.ts';
-import type { Assignment, Board, Ticket } from './model.ts';
-import {
-  closeAttempt, logicalGroup, planCoverage, planTicket, planWaits, readyPlan, recordPlanArtifact, refreshPlan, teamMemberName,
-  PlanError, type MilestoneRef, type PlanBlocker,
-} from './plan.ts';
+import type { Assignment, Board, Execution } from './model.ts';
+import { executions, PlanError } from './plan.ts';
 
-export interface FeedbackScope {
+interface FeedbackScope {
   conditionIds?: readonly string[];
   ticketIds?: readonly string[];
   groupIds?: readonly string[];
-  outputs?: readonly (MilestoneRef & { output: string })[];
+  outputs?: readonly { ticketId: string; output: string; generation?: number }[];
 }
 type FeedbackIntent = 'direction' | 'pause' | 'stop' | 'resume';
 type Disposition = 'accept' | 'decline' | 'defer' | 'supersede';
@@ -49,167 +39,64 @@ interface Alternative {
   criteria: readonly string[];
   choice?: { groupId: string; reason: string; evidence: readonly string[]; feedbackId?: number };
 }
-export interface QualityFailureInput {
-  ticketId: string;
-  receiptId: string;
-  attemptId: string;
-  criterion: string;
-  evidence: readonly string[];
-}
-export interface QualityFailure extends QualityFailureInput {
-  count: number;
-  ticketVersion: number;
-  pendingDrafts?: string[];
-  retirement?: { opKey: string; reason: string; retiredChanges: string[] };
-}
-interface Diagnosis {
-  failure: string;
-  diagnosticTicketId: string;
-  diagnosticVersion: number;
-  resolution?: { plan: string; changes: string; verification: string; attemptId: string };
-}
-interface Escalation {
-  failure: string;
-  strategy: 'split' | 'reroute' | 'user-decision';
-  reason: string;
-  successorIds: readonly string[];
-  feedbackId?: number;
-}
 export interface TeamControl {
   revision: number;
   mode: 'running' | 'paused' | 'stopping' | 'stopped';
   feedback: FeedbackRecord[];
+  // These old records remain readable, but cannot control live execution.
   decisions: { id: string; reason: string; goalRevision: number; revision: number }[];
   alternatives: Alternative[];
-  failures: QualityFailure[];
-  diagnoses: Diagnosis[];
-  escalations: Escalation[];
   supersededAttempts: { ticketId: string; revision: number; reason: string }[];
 }
 
-const goalRevision = (board: Board) => board.goalPlan?.revision ?? 0;
-const currentDecision = (feedback: FeedbackRecord) => feedback.decisions.at(-1);
-const isRequired = (ticket: Ticket) => ticket.required !== false && ticket.status !== 'cancelled';
+type Progress = { feedbackIds: readonly number[]; text: string };
+type FeedbackEffect = { decisionRevision: number; executed: boolean; disposition?: Disposition };
 
 function openControl(board: Board): TeamControl {
   if (!board.workspace || board.closed) throw new PlanError('This operation requires an open workspace.');
-  return board.control ??= { revision: 0, mode: 'running', feedback: [], decisions: [], alternatives: [], failures: [],
-    diagnoses: [], escalations: [], supersededAttempts: [] };
+  return board.control ??= { revision: 0, mode: board.paused ? 'paused' : 'running', feedback: [], decisions: [], alternatives: [], supersededAttempts: [] };
 }
-function nonblank(value: string, description: string): string {
-  const result = value.trim();
-  if (!result) throw new PlanError(`${description} is required.`);
-  return result;
-}
-function evidence(items: readonly string[]) {
-  if (!items.length || items.some(item => !item.trim())) throw new PlanError(guidance.provideEvidence);
-  return items;
-}
-function feedbackById(control: TeamControl, id: number) {
-  const item = control.feedback[id - 1];
+
+function feedbackById(rows: readonly FeedbackRecord[], id: number) {
+  const item = rows[id - 1];
   if (!item || item.feedbackId !== id) throw new PlanError(`Unknown feedback #${id}.`);
   return item;
 }
-function feedbackRows(control: TeamControl, ids: readonly number[]) {
-  if (!ids.length || new Set(ids).size !== ids.length) throw new PlanError(guidance.feedbackIds);
-  return ids.map(id => feedbackById(control, id));
-}
-function checkScope(board: Board, scope?: FeedbackScope): FeedbackScope | undefined {
-  if (!scope) return;
-  for (const id of scope.conditionIds ?? []) if (!board.goalPlan?.conditions.some(c => c.id === id)) {
-    throw new PlanError(`Unknown goal condition ${id}.`);
-  }
-  for (const id of scope.ticketIds ?? []) planTicket(board, id);
-  for (const id of scope.groupIds ?? []) logicalGroup(board, id);
-  for (const ref of scope.outputs ?? []) {
-    const provider = planTicket(board, ref.ticketId);
-    if (!provider.outputs?.some(output => output.name === ref.output) || (ref.generation !== undefined &&
-        provider.planArtifacts?.[ref.output]?.generation !== ref.generation)) throw new PlanError(`Unknown or stale output ${ref.ticketId}/${ref.output}.`);
-  }
-  return scope;
-}
-
-function needsTicket(ticket: Ticket, includes: (id: string) => boolean) {
-  return ticket.depends.some(includes) || ticket.inputs?.some(ref => includes(ref.ticketId)) ||
-    ticket.edges?.some(edge => (edge.kind === 'start' || edge.kind === 'accept') && includes(edge.ticketId)) ||
-    ticket.outputs?.some(output => output.prerequisites?.some(ref => includes(ref.ticketId)));
-}
-function matchesScopeTicket(ticket: Ticket, scope: FeedbackScope) {
-  return scope.ticketIds?.includes(ticket.id) || (ticket.groupId && scope.groupIds?.includes(ticket.groupId)) ||
-    ticket.covers?.some(condition => scope.conditionIds?.includes(condition));
-}
-function scopeOutputs(board: Board, scope: FeedbackScope) {
-  const outputs = [...scope.outputs ?? []];
-  for (const ticket of board.tickets) {
-    if (!matchesScopeTicket(ticket, scope) || scope.outputs?.some(ref => ref.ticketId === ticket.id)) continue;
-    for (const [output, artifact] of Object.entries(ticket.planArtifacts ?? {})) if (artifact.state === 'available') {
-      outputs.push({ ticketId: ticket.id, output, generation: artifact.generation });
-    }
-  }
-  return outputs;
-}
-function scopeTickets(board: Board, scope: FeedbackScope): Set<string> {
-  const affected = new Set<string>();
-  const scopedOutputs = new Map<string, Set<string>>();
-  for (const output of scope.outputs ?? []) {
-    let names = scopedOutputs.get(output.ticketId);
-    if (!names) scopedOutputs.set(output.ticketId, names = new Set());
-    names.add(output.output);
-  }
-  const hasScopedOutput = (ref: MilestoneRef) => ref.output !== undefined && scopedOutputs.get(ref.ticketId)?.has(ref.output);
-  for (const ticket of board.tickets) if (ticket.status !== 'cancelled' && (
-    (matchesScopeTicket(ticket, scope) && !scopedOutputs.has(ticket.id)) || ticket.inputs?.some(hasScopedOutput) ||
-    (ticket.active ?? ticket.history.at(-1))?.inputVersions?.some(hasScopedOutput) ||
-    ticket.edges?.some(edge => (edge.kind === 'start' || edge.kind === 'accept') && hasScopedOutput(edge)) ||
-    ticket.outputs?.some(output => output.prerequisites?.some(hasScopedOutput)))) affected.add(ticket.id);
-  for (;;) {
-    const size = affected.size;
-    for (const ticket of board.tickets) if (ticket.status !== 'cancelled' && !affected.has(ticket.id) &&
-      needsTicket(ticket, id => affected.has(id))) affected.add(ticket.id);
-    if (affected.size === size) break;
-  }
-  for (const id of scopedOutputs.keys()) affected.add(id);
-  return affected;
-}
-function scoped(scope?: FeedbackScope): scope is FeedbackScope {
-  return Boolean(scope?.conditionIds?.length || scope?.ticketIds?.length || scope?.groupIds?.length || scope?.outputs?.length);
-}
 
 /** Invoke at the authenticated Main boundary, not from coordinator-authored messages. */
-export function receiveFeedback(board: Board, request: { text: string; scope?: FeedbackScope; intent?: FeedbackIntent; supersedes?: number }) {
+export function receiveFeedback(board: Board, request: { text: string; intent?: FeedbackIntent; supersedes?: number }) {
   const control = openControl(board);
-  const text = nonblank(request.text, 'Original user feedback');
-  const scope = checkScope(board, request.scope);
+  if (!request.text.trim()) throw new PlanError('Original user feedback is required.');
   const intent = request.intent ?? 'direction';
-  const previous = request.supersedes === undefined ? undefined : feedbackById(control, request.supersedes);
-  if (previous && currentDecision(previous)?.disposition === 'supersede') throw new PlanError(`Feedback #${request.supersedes} was already superseded.`);
+  if (request.supersedes !== undefined) {
+    feedbackById(control.feedback, request.supersedes);
+    if (control.feedback.some(row => row.supersedes === request.supersedes)) {
+      throw new PlanError(`Feedback #${request.supersedes} was already superseded.`);
+    }
+  }
   if (intent === 'resume' && control.mode === 'stopping') throw new PlanError(guidance.verifyStop);
-  const feedbackId = control.feedback.length + 1;
-  const receivedRevision = ++control.revision;
-  const row: FeedbackRecord = { feedbackId, text, scope, intent, receivedRevision, supersedes: previous?.feedbackId, decisions: [], replies: [] };
+  const row: FeedbackRecord = { feedbackId: control.feedback.length + 1, text: request.text, intent,
+    receivedRevision: ++control.revision, supersedes: request.supersedes, decisions: [], replies: [] };
   control.feedback.push(row);
-  if (previous) previous.decisions.push({ disposition: 'supersede', reason: `Replaced by user feedback #${feedbackId}.`, goalRevision: goalRevision(board),
-    revision: receivedRevision, tickets: [], successors: [], replacementId: feedbackId });
-  if (intent === 'pause' && control.mode !== 'stopping' && control.mode !== 'stopped') control.mode = 'paused';
+  if (intent === 'pause' && control.mode === 'running') control.mode = 'paused';
   if (intent === 'stop' && control.mode !== 'stopped') control.mode = 'stopping';
   if (intent === 'resume') control.mode = 'running';
-  if ((intent === 'pause' && control.mode === 'paused') || (intent === 'stop' && control.mode === 'stopped') || intent === 'resume') {
-    row.appliedRevision = receivedRevision;
+  if (intent === 'pause' || (intent === 'stop' && control.mode === 'stopped') || intent === 'resume') {
+    row.appliedRevision = row.receivedRevision;
   }
   board.paused = control.mode !== 'running';
-  refreshPlan(board);
   return row;
 }
 
 export function markFeedbackDelivered(board: Board, feedbackId: number) {
-  feedbackById(openControl(board), feedbackId).delivered = true;
+  feedbackById(openControl(board).feedback, feedbackId).delivered = true;
 }
 
-/** The host calls only after confirming actual children, native jobs, and mounted writers have drained. */
+/** The host calls only after confirming native children, jobs and mounted writers have drained. */
 export function confirmControlStopped(board: Board) {
   const control = openControl(board);
   if (control.mode === 'stopped') return;
-  if (control.mode !== 'stopping' || board.tickets.some(ticket => ticket.active || ticket.pendingCancellation) || board.publicationPending) {
+  if (control.mode !== 'stopping' || executions(board).some(execution => execution.active) || board.publicationPending) {
     throw new PlanError('The team still owns a live or unresolved attempt or publication.');
   }
   control.mode = 'stopped';
@@ -217,503 +104,117 @@ export function confirmControlStopped(board: Board) {
   for (const row of control.feedback) if (row.intent === 'stop' && row.appliedRevision === undefined) row.appliedRevision = revision;
 }
 
-function revisionApplies(board: Board, ticket: Ticket, revision: number) {
-  const changes = board.control?.supersededAttempts;
-  if (!changes) return false;
-  return changes.some(change => change.ticketId === ticket.id && revision < change.revision);
-}
-
-export function reopenProducer(board: Board, ticketId: string, reason: string) {
-  const control = openControl(board);
-  const ticket = planTicket(board, ticketId);
-  if (ticket.access !== 'produce' || ticket.status === 'cancelled') throw new PlanError(`No production duty to reopen for ${ticketId}.`);
-  invalidateTicket(control, ticket, nonblank(reason, 'Rework reason'), ++control.revision);
-  refreshPlan(board);
-  return ticket;
-}
-function invalidateTicket(control: TeamControl, ticket: Ticket, reason: string, revision: number) {
-  control.supersededAttempts.push({ ticketId: ticket.id, revision, reason });
-  if (ticket.active || ticket.status === 'cancelled' || ticket.status === 'escalated' || ticket.status === 'blocked') return;
-  ticket.status = 'rework';
-  ticket.reason = reason;
-  delete ticket.readySeq;
-}
-
-export function decideFeedback(board: Board, request: {
-  feedbackIds: readonly number[]; disposition: Disposition; reason: string; expectedGoalRev: number;
-  scope?: FeedbackScope; successorIds?: readonly string[]; replacementId?: number;
-}, db?: Database) {
-  const control = openControl(board);
-  if (request.expectedGoalRev !== goalRevision(board)) throw new PlanError(`Stale goal plan; expected revision ${goalRevision(board)}.`);
-  const reason = nonblank(request.reason, 'Decision reason');
-  const suppliedScope = checkScope(board, request.scope);
-  const rows = feedbackRows(control, request.feedbackIds);
-  const successors = [...new Set(request.successorIds ?? [])];
-  for (const id of successors) if (planTicket(board, id).status === 'cancelled') throw new PlanError(`Successor ${id} was cancelled.`);
-  const replacement = request.replacementId === undefined ? undefined : feedbackById(control, request.replacementId);
-  if (request.disposition === 'supersede' && (!replacement || rows.some(row => row.feedbackId >= replacement.feedbackId))) {
-    throw new PlanError('Supersession requires a newer feedback ID.');
+export function applyGoalDirection(board: Board, feedbackId: number) {
+  const control = board.control;
+  const rows = control?.feedback ?? [];
+  const record = feedbackById(rows, feedbackId);
+  if (record.intent !== 'direction') throw new PlanError(`Feedback #${feedbackId} is a control instruction, not a goal update.`);
+  const superseded = new Set<number>();
+  for (const row of rows) if (row.supersedes !== undefined && row.supersedes <= feedbackId) superseded.add(row.supersedes);
+  if (superseded.has(feedbackId)) throw new PlanError(`Feedback #${feedbackId} was superseded.`);
+  if (feedbackEffect(record, undefined).executed) throw new PlanError(`Feedback #${feedbackId} was already resolved.`);
+  for (let i = 0; i < feedbackId - 1; ++i) {
+    const earlier = rows[i]!;
+    if (earlier.intent === 'direction' && !superseded.has(earlier.feedbackId) && !feedbackEffect(earlier, undefined).executed) {
+      throw new PlanError(`Apply earlier user direction #${earlier.feedbackId} before #${feedbackId}, unless the user explicitly supersedes it.`);
+    }
   }
-  const plans = rows.map(row => {
-    const previous = currentDecision(row);
-    if (previous && previous.disposition !== 'defer') throw new PlanError(`Feedback #${row.feedbackId} already has a final decision; reference its replacement instead.`);
-    const originalScope = suppliedScope ?? row.scope;
-    const scope = originalScope && row.intent === 'direction' && request.disposition === 'accept'
-      ? { ...originalScope, outputs: scopeOutputs(board, originalScope) } : originalScope;
-    if (row.intent !== 'direction' && request.disposition === 'decline') throw new PlanError('A direct user control instruction cannot be declined; record a replacement instruction.');
-    if (row.intent === 'direction' && request.disposition === 'accept' && !scoped(scope) && !successors.length) {
-      throw new PlanError('An accepted direction requires affected work, output, or successor duties.');
-    }
-    const tickets = scoped(originalScope) ? [...scopeTickets(board, originalScope)] : [];
-    if (row.intent === 'direction' && request.disposition === 'accept' && !tickets.length && !successors.length) {
-      throw new PlanError(guidance.assignDirection);
-    }
-    return { row, scope, tickets };
-  });
-  const revision = ++control.revision;
-  const changed = new Set<string>();
-  for (const { row, scope, tickets } of plans) {
-    if (row.intent === 'direction' && request.disposition === 'accept') {
-      for (const id of tickets) if (!changed.has(id)) {
-        changed.add(id);
-        invalidateTicket(control, planTicket(board, id), reason, revision);
-      }
-      for (const ref of scope?.outputs ?? []) {
-        const artifact = planTicket(board, ref.ticketId).planArtifacts?.[ref.output];
-        if (artifact?.state === 'available') recordPlanArtifact(board, ref, { ...artifact, state: 'withdrawn', availableTo: [] });
-      }
-      if (db) {
-        const groups = new Set(tickets.map(id => planTicket(board, id).groupId!));
-        for (const groupId of groups) recordCollaborationInput(board, db, { kind: 'outdated', groupId,
-          key: `feedback:${row.feedbackId}:${revision}`, targetRev: board.workspace?.head,
-          summary: `A decision on user feedback #${row.feedbackId} supersedes these duties; verify current requirements before continuing.` });
-      }
-    }
-    row.decisions.push({ disposition: request.disposition, reason, scope, tickets, successors,
-      goalRevision: request.expectedGoalRev, revision, replacementId: replacement?.feedbackId });
+  // Older persisted goals could have applied a later row out of order. An earlier
+  // unresolved row can still be applied against the current goal revision.
+  record.appliedRevision = ++control!.revision;
+  return record;
+}
+
+function feedbackEffect(row: FeedbackRecord, replacement: FeedbackRecord | undefined): FeedbackEffect {
+  if (replacement) return { executed: true, decisionRevision: replacement.receivedRevision, disposition: 'supersede' };
+  if (row.appliedRevision !== undefined) return { executed: true, decisionRevision: row.appliedRevision, disposition: 'accept' };
+  const decision = row.decisions.at(-1);
+  // Historical decisions are not new obligations. Preserve execution only when an old receipt already demonstrated it.
+  const executed = decision !== undefined && (decision.disposition === 'decline' || decision.disposition === 'supersede' ||
+    row.replies.some(reply => reply.decisionRevision === decision.revision && reply.executed));
+  return { executed, decisionRevision: decision?.revision ?? row.receivedRevision, disposition: decision?.disposition };
+}
+
+export function feedbackProgressSnapshot(board: Board, request: Progress): ReadonlyMap<number, FeedbackEffect> {
+  if (!request.text.trim()) throw new PlanError('Feedback progress reply is required.');
+  const rows = board.control?.feedback ?? [];
+  const snapshot = new Map<number, FeedbackEffect>();
+  if (!request.feedbackIds.length) throw new PlanError(guidance.feedbackIds);
+  for (const id of request.feedbackIds) {
+    if (snapshot.has(id)) throw new PlanError(guidance.feedbackIds);
+    snapshot.set(id, feedbackEffect(feedbackById(rows, id), rows.find(row => row.supersedes === id)));
   }
-  if (db && request.disposition === 'accept' && rows.some(row => row.intent === 'direction')) reconcileGroupInputs(board, db);
-  else refreshPlan(board);
-  return rows;
+  return snapshot;
 }
 
-function feedbackExecuted(board: Board, row: FeedbackRecord, decision: FeedbackDecision): boolean {
-  if (decision.disposition === 'defer') return false;
-  if (decision.disposition === 'decline' || decision.disposition === 'supersede') return true;
-  if (row.intent !== 'direction') return row.appliedRevision !== undefined;
-  const replacementIds = new Set(decision.successors.flatMap(id => {
-    const previous = planTicket(board, id).successorOf;
-    return previous ? [previous] : [];
-  }));
-  return [...decision.successors, ...decision.tickets.filter(id => !replacementIds.has(id))].every(id => {
-    const ticket = planTicket(board, id);
-    return ticket.status === 'done' && ticket.history.some(attempt => attempt.state === 'sealed' && attempt.report?.outcome === 'submit' &&
-      attempt.controlRevision !== undefined && attempt.controlRevision >= decision.revision);
-  });
-}
-
-/** Count a reply only at the successfully delivered Main progress boundary. */
-export function reportFeedback(board: Board, request: { feedbackIds: readonly number[]; text: string },
-  sent?: ReadonlyMap<number, { decisionRevision: number; executed: boolean }>) {
-  const control = openControl(board);
-  const text = nonblank(request.text, 'Feedback progress reply');
-  const rows = feedbackRows(control, request.feedbackIds).map(row => {
-    const decision = currentDecision(row);
-    if (!decision) throw new PlanError(interpolate(guidance.decideFeedback, { feedbackId: String(row.feedbackId) }));
-    const atSend = sent?.get(row.feedbackId);
-    if (sent && atSend?.decisionRevision !== decision.revision) throw new PlanError(`The decision for feedback #${row.feedbackId} changed in flight.`);
-    return { row, decision, executedAtSend: atSend?.executed ?? true };
-  });
-  for (const { row, decision, executedAtSend } of rows) {
-    const reply = { text, decisionRevision: decision.revision, executed: executedAtSend && feedbackExecuted(board, row, decision) };
-    if (!row.replies.some(prior => prior.text === text && prior.decisionRevision === reply.decisionRevision && prior.executed === reply.executed)) {
+/** Record replies only after observing native delivery, and never credit progress before an effect occurred. */
+export function reportFeedback(board: Board, request: Progress, sent: ReadonlyMap<number, FeedbackEffect>) {
+  const now = feedbackProgressSnapshot(board, request);
+  const rows = board.control!.feedback;
+  for (const [id, current] of now) {
+    const atSend = sent.get(id);
+    if (!atSend) continue;
+    const reply = { text: request.text, decisionRevision: atSend.decisionRevision,
+      executed: atSend.decisionRevision === current.decisionRevision && atSend.executed && current.executed };
+    const row = feedbackById(rows, id);
+    if (!row.replies.some(prior => prior.text === reply.text && prior.decisionRevision === reply.decisionRevision && prior.executed === reply.executed)) {
       row.replies.push(reply);
     }
   }
-  return feedbackStatus(board).filter(item => request.feedbackIds.includes(item.feedbackId));
-}
-
-export function recordTeamDecision(board: Board, request: { id: string; reason: string; expectedGoalRev: number }) {
-  const control = openControl(board);
-  if (request.expectedGoalRev !== goalRevision(board)) throw new PlanError(`Stale goal plan; expected revision ${goalRevision(board)}.`);
-  const id = nonblank(request.id, 'Decision ID');
-  const reason = nonblank(request.reason, 'Decision and basis');
-  const prior = control.decisions.findLast(item => item.id === id);
-  if (prior?.goalRevision === request.expectedGoalRev) {
-    if (prior.reason !== reason) throw new PlanError(`Decision ${id} is already recorded for this goal revision.`);
-    return prior;
-  }
-  const decision = { id, reason, goalRevision: request.expectedGoalRev, revision: ++control.revision };
-  control.decisions.push(decision);
-  if (prior && prior.reason !== reason) for (const ticket of board.tickets) {
-    if (ticket.decisionRefs?.includes(id) || ticket.blockedByDecisions?.includes(id)) {
-      invalidateTicket(control, ticket, `Decision ${id} changed.`, decision.revision);
-    }
-  }
-  refreshPlan(board);
-  return decision;
-}
-
-export function hasCurrentDecision(board: Board, id: string) {
-  if (!board.workspace) return board.decisions.includes(id);
-  return !!board.control?.decisions.some(item => item.id === id);
 }
 
 export function feedbackStatus(board: Board) {
-  return (board.control?.feedback ?? []).map(row => {
-    const decision = currentDecision(row);
-    const executed = decision !== undefined && feedbackExecuted(board, row, decision);
-    const replied = executed && row.replies.some(reply => reply.decisionRevision === decision.revision && reply.executed);
-    return { ...row, disposition: decision?.disposition, executed, replied };
+  const rows = board.control?.feedback ?? [];
+  const replacements = new Map<number, FeedbackRecord>();
+  for (const row of rows) if (row.supersedes !== undefined) replacements.set(row.supersedes, row);
+  return rows.map(row => {
+    const effect = feedbackEffect(row, replacements.get(row.feedbackId));
+    const replied = effect.executed && row.replies.some(reply => reply.decisionRevision === effect.decisionRevision && reply.executed);
+    return { ...row, disposition: effect.disposition, executed: effect.executed, replied };
   });
 }
 
-export function controlEntryBlockers(board: Board, ticket?: Ticket, attempt?: Assignment): PlanBlocker[] {
-  if (!board.workspace) return [];
-  const freeze = board.freeze;
-  const review = freeze?.review;
-  const frozenReview = freeze?.state === 'verifying' && review && ticket?.access === 'inspect' && ticket.id === review.ticketId &&
-    ticket.review?.snapshotId === review.snapshotId;
-  if (freeze && !frozenReview && (freeze.state === 'freezing' || freeze.state === 'verifying' ||
-      (freeze.state === 'verified' && freezeVerificationCurrent(board)))) {
-    return [{ reason: `Final Git verification is ${freeze.state}.`, blockedBy: 'final-verification', owner: 'coordinator',
-      nextAction: actions.awaitSettlement, wakeOn: 'freeze released' }];
-  }
-  const stopped = board.control?.mode;
-  if (stopped && stopped !== 'running') return [{ reason: `Team control is ${stopped}.`, blockedBy: 'team-control', owner: 'Main',
-    nextAction: actions.applyDirection, wakeOn: 'team resumed' }];
-  if (!ticket) return [];
-  if (ticket.pendingCancellation) return [{ reason: 'Draft retirement is waiting for the mounted checkpoint to settle.',
-    blockedBy: ticket.pendingCancellation, owner: 'coordinator', nextAction: actions.verifyRetirement,
-    wakeOn: 'draft retirement settled' }];
-  const pending = unresolvedFailureDrafts(board, ticket.id);
-  if (pending) return [{ reason: 'The failed attempt has preserved drafts that need explicit disposition.', blockedBy: pending.attemptId,
-    owner: 'coordinator', nextAction: actions.retireDrafts,
-    wakeOn: 'failed drafts retired' }];
-  const diagnosis = board.control?.diagnoses.find(item => item.diagnosticTicketId === ticket.id && !item.resolution);
-  if (diagnosis && (ticket.access !== 'inspect' || ticket.version !== diagnosis.diagnosticVersion)) {
-    return [{ reason: 'The assigned diagnostic revision is no longer current and read-only.', blockedBy: diagnosis.failure,
-      owner: 'coordinator', nextAction: actions.reassignDiagnosis, wakeOn: 'diagnosis assigned' }];
-  }
-  if (excludedAlternative(board, ticket.groupId)) return [{ reason: 'Another alternative was selected.', blockedBy: ticket.groupId!, owner: 'coordinator',
-    nextAction: actions.excludeBranch, wakeOn: 'alternative selected' }];
-  if (attempt && revisionApplies(board, ticket, attempt.controlRevision ?? 0)) return [{ reason: 'This attempt predates a change to its authority.',
-    blockedBy: ticket.id, owner: 'coordinator', nextAction: actions.replaceAttempt, wakeOn: 'new attempt' }];
-  const quality = qualityBlocker(board, ticket);
-  return quality ? [quality] : [];
+export function attemptSuperseded(board: Board, execution: Pick<Execution, 'id'> & Partial<Pick<Execution, 'name' | 'active'>>, attempt: Assignment) {
+  if (board.control?.supersededAttempts.some(change => change.ticketId === execution.id && (attempt.controlRevision ?? 0) < change.revision)) return true;
+  if (attempt.revokedByGoalRevision !== undefined || goalInputsChanged(board, execution, attempt)) return true;
+  // Native peers retain the admission claim, not mutations made to the stored attempt after admission.
+  const admissionClaim = attempt.state === 'active' || attempt.state === 'starting' || attempt.state === 'unknown';
+  const active = execution.active ?? (admissionClaim && attempt.attemptId && attempt.goalRevision !== undefined &&
+    (board.goalPlan?.revision ?? 0) > attempt.goalRevision ? executions(board).find(row => row.id === execution.id)?.active : undefined);
+  return active?.revokedByGoalRevision !== undefined && active.attemptId === attempt.attemptId;
 }
 
-export function attemptSuperseded(board: Board, ticket: Ticket, attempt: Assignment) {
-  return revisionApplies(board, ticket, attempt.controlRevision ?? 0);
-}
-
-export function assertWorkspaceControlWrite(board: Board, ticketId: string) {
-  if (!board.workspace) return;
-  const ticket = planTicket(board, ticketId);
-  const blockers = ticket.access === 'produce' ? controlEntryBlockers(board, ticket, ticket.active) : controlEntryBlockers(board);
-  if (blockers.length) throw new PlanError(blockers[0]!.reason, blockers);
-}
-
-export function assertPublicationAllowed(board: Board, ticketId: string) {
-  if (!board.workspace) return;
-  assertWorkspaceControlWrite(board, ticketId);
-  const ticket = planTicket(board, ticketId);
-  if (ticket.access !== 'produce') throw new PlanError('Read-only duties cannot publish production changes.');
-  if (board.paused || logicalGroup(board, ticket.groupId!).state === 'paused') throw new PlanError('Publication is paused.');
-  const alternative = board.control?.alternatives.find(item => ticket.groupId && item.groups.includes(ticket.groupId));
-  if (alternative && alternative.choice?.groupId !== ticket.groupId) throw new PlanError(`Alternative ${alternative.id} has no publication authority for ${ticket.groupId}.`);
-  for (const row of board.control?.feedback ?? []) {
-    const decision = currentDecision(row);
-    if (row.intent !== 'direction' || (decision && decision.disposition !== 'defer')) continue;
-    const scope = decision?.scope ?? row.scope;
-    if (!scoped(scope) || scopeTickets(board, scope).has(ticketId)) {
-      throw new PlanError(`User feedback #${row.feedbackId} may affect this publication; record the decision first.`);
+function goalInputsChanged(board: Board, execution: { id: string; name?: string }, attempt: Assignment) {
+  const goal = board.goalPlan;
+  // Old receipts without goal pins remain history, not evidence of a goal revision.
+  if (attempt.goalRevision === undefined) return false;
+  if ((goal?.intentRevision ?? 0) > attempt.goalRevision) return true;
+  let name = execution.name;
+  const pinned = attempt.conditionRevisions;
+  let matched = 0;
+  for (const condition of goal?.conditions ?? []) {
+    if (condition.memberNames) {
+      name ??= executions(board).find(item => item.id === execution.id)?.name;
+      if (!name || !condition.memberNames.includes(name)) continue;
     }
+    if (!pinned || !Object.hasOwn(pinned, condition.id) || pinned[condition.id] !== condition.revision) return true;
+    matched++;
   }
-}
-
-export function assertControlFinishable(board: Board) {
-  if (!board.workspace) return;
-  if (board.paused || (board.control && board.control.mode !== 'running')) throw new PlanError('Cannot finish while the team is paused or stopping.');
-  const open = feedbackStatus(board).find(row => !row.executed || !row.replied);
-  if (open) throw new PlanError(`User feedback #${open.feedbackId} is not resolved, executed and answered.`);
-  const alternative = board.control?.alternatives.find(item => !item.choice);
-  if (alternative) throw new PlanError(interpolate(guidance.chooseAlternative, { id: String(alternative.id) }));
-  if (board.publicationPending) throw new PlanError('A pending publication must be reconciled before finishing.');
-  const pending = board.tickets.find(ticket => ticket.pendingCancellation || unresolvedFailureDrafts(board, ticket.id));
-  if (pending) throw new PlanError(`Draft disposition for ${pending.id} must settle before finishing.`);
-}
-
-export function declareAlternatives(board: Board, request: { id: string; groups: readonly string[]; criteria: readonly string[] }) {
-  const control = openControl(board);
-  const id = nonblank(request.id, 'Alternative set ID');
-  const groups = request.groups.map(group => logicalGroup(board, group));
-  const head = groups[0]?.source.head;
-  const valid = groups.length >= 2 && new Set(request.groups).size === groups.length &&
-    groups.every(group => group.state !== 'discarded' && group.source.head === head && group.head === head &&
-      !board.tickets.some(ticket => ticket.groupId === group.groupId && (ticket.active || Object.values(ticket.planArtifacts ?? {}).some(artifact => artifact.state === 'available'))) &&
-      !board.publications?.some(entry => entry.sourceGroup === group.groupId));
-  if (!valid || !head || control.alternatives.some(set => set.id === id || set.groups.some(group => request.groups.includes(group)))) {
-    throw new PlanError('Alternatives must be distinct, uncommitted groups with the same verified source revision and no active work.');
+  if (pinned) for (const id in pinned) {
+    if (Object.hasOwn(pinned, id) && matched-- === 0) return true;
   }
-  if (!request.criteria.length) throw new PlanError('Alternatives require shared comparison criteria.');
-  const alternative = { id, groups: request.groups, head, criteria: request.criteria.map(c => nonblank(c, 'Comparison criterion')) };
-  control.alternatives.push(alternative);
-  control.revision++;
-  return alternative;
+  return false;
 }
 
-export function excludedAlternative(board: Board, groupId?: string) {
-  return !!groupId && !!board.control?.alternatives.some(item => item.choice && item.choice.groupId !== groupId && item.groups.includes(groupId));
-}
-
-export function chooseAlternative(board: Board, request: { id: string; groupId: string; reason: string; evidence: readonly string[]; feedbackId?: number },
-  db?: Database) {
-  const control = openControl(board);
-  const alternative = control.alternatives.find(item => item.id === request.id);
-  if (!alternative || alternative.choice || !alternative.groups.includes(request.groupId) || logicalGroup(board, request.groupId).state === 'discarded') {
-    throw new PlanError(guidance.liveAlternative);
+/** Keep an observed revocation irreversible even if a later update restores the previous scope. */
+export function revokeChangedGoalInputs(board: Board, revision: number) {
+  for (const execution of executions(board)) {
+    const revoke = (attempt: Assignment) => {
+      if (attempt.revokedByGoalRevision === undefined && goalInputsChanged(board, execution, attempt)) {
+        attempt.revokedByGoalRevision = revision;
+      }
+    };
+    if (execution.active) revoke(execution.active);
+    for (const attempt of execution.history) revoke(attempt);
   }
-  if (request.feedbackId !== undefined) feedbackById(control, request.feedbackId);
-  const excluded = new Set(alternative.groups.filter(id => id !== request.groupId));
-  const tickets = new Set(board.tickets.filter(t => t.groupId && excluded.has(t.groupId)).map(t => t.id));
-  const stranded = board.tickets.find(t => t.status !== 'cancelled' && !tickets.has(t.id) && (needsTicket(t, id => tickets.has(id)) ||
-    (t.integrator && tickets.has(t.integrator))));
-  const promise = board.groups?.find(group => !excluded.has(group.groupId) && group.state !== 'discarded' &&
-    group.promises?.some(p => p.consumerGroupIds.some(consumer => excluded.has(consumer))));
-  if (stranded || promise) throw new PlanError(interpolate(guidance.replanAlternative, { dependency: String(stranded?.id ?? promise?.groupId) }));
-  alternative.choice = { groupId: request.groupId, reason: nonblank(request.reason, 'Selection reason'),
-    evidence: evidence(request.evidence), feedbackId: request.feedbackId };
-  control.revision++;
-  if (db) reconcileGroupInputs(board, db);
-  else refreshPlan(board);
-  return alternative;
-}
-
-function latestFailure(board: Board, id: string) {
-  return board.control?.failures.findLast(failure => failure.ticketId === id);
-}
-function qualityBlocker(board: Board, ticket: Ticket): PlanBlocker | undefined {
-  const failure = latestFailure(board, ticket.id);
-  if (!failure || failure.count < 2) return;
-  if (failure.count >= 3) {
-    const escalation = board.control?.escalations.find(item => item.failure === failure.receiptId);
-    if (escalation && escalation.strategy !== 'split') return;
-    return { reason: 'Repeated verified quality failures require escalation.', blockedBy: failure.receiptId,
-      owner: 'coordinator', nextAction: escalation ? actions.verifySuccessors : actions.chooseEscalation,
-      wakeOn: 'quality escalation resolved' };
-  }
-  const diagnosis = board.control?.diagnoses.find(item => item.failure === failure.receiptId);
-  if (diagnosis?.resolution) return;
-  return { reason: 'The second verified quality failure requires an independent diagnosis.', blockedBy: diagnosis?.diagnosticTicketId ?? failure.receiptId,
-    owner: 'coordinator', nextAction: actions.diagnoseRepair, wakeOn: 'diagnosis resolved' };
-}
-
-function unresolvedFailureDrafts(board: Board, ticketId: string) {
-  return board.control?.failures.find(row => row.ticketId === ticketId && row.pendingDrafts?.length && !row.retirement);
-}
-
-export function assertFailedDraftRetirement(board: Board, ticketId: string, version: number, attemptId: string) {
-  const control = openControl(board);
-  const ticket = planTicket(board, ticketId);
-  const failure = control.failures.find(row => row.ticketId === ticketId && row.attemptId === attemptId);
-  const freeze = controlEntryBlockers(board).find(item => item.blockedBy === 'final-verification');
-  if (freeze) throw new PlanError(freeze.reason, [freeze]);
-  if (!failure || ticket.version !== version || ticket.active || ticket.pendingCancellation || ticket.status === 'cancelled' ||
-      !ticket.history.some(row => row.attemptId === attemptId)) {
-    throw new PlanError('Retire only the drafts of a verified failed attempt on its current inactive ticket.');
-  }
-  return { ticket, failure };
-}
-
-export function recordFailedDraftRetirement(board: Board, request: {
-  ticketId: string; version: number; attemptId: string; opKey: string; reason: string; retiredChanges: string[];
-}) {
-  const { failure } = assertFailedDraftRetirement(board, request.ticketId, request.version, request.attemptId);
-  failure.retirement ??= { opKey: request.opKey, reason: request.reason, retiredChanges: request.retiredChanges };
-  refreshPlan(board);
-}
-
-/** Called by the trusted verifier in the failed receipt transaction, never directly from tool arguments. */
-export function recordQualityFailure(board: Board, request: QualityFailureInput, db?: Database): QualityFailure {
-  const control = openControl(board);
-  const prior = control.failures.find(item => item.receiptId === request.receiptId);
-  if (prior) {
-    if (prior.ticketId !== request.ticketId || prior.attemptId !== request.attemptId || prior.criterion !== request.criterion ||
-        prior.evidence.length !== request.evidence.length || prior.evidence.some((item, index) => item !== request.evidence[index])) {
-      throw new PlanError('The quality receipt was already used for a different result.');
-    }
-    return prior;
-  }
-  const ticket = planTicket(board, request.ticketId);
-  const attempt = ticket.active ?? ticket.history.at(-1);
-  if (ticket.access !== 'produce' || ticket.status === 'cancelled' || !attempt || attempt.attemptId !== request.attemptId ||
-    (attempt.state !== 'active' && attempt.state !== 'sealed') || attemptSuperseded(board, ticket, attempt) || attempt.version !== ticket.version) {
-    throw new PlanError('The verified failure no longer identifies the affected production attempt.');
-  }
-  // A late verifier may not apply another reject to the same attempt after rework has already been ordered.
-  if (control.failures.some(item => item.ticketId === request.ticketId && item.attemptId === request.attemptId)) {
-    throw new PlanError('This production attempt already has a verified quality failure.');
-  }
-  nonblank(request.receiptId, 'Quality receipt ID');
-  const criterion = nonblank(request.criterion, 'Failed criterion');
-  evidence(request.evidence);
-  const pendingDrafts = db && fragmentHistory(ledgerTransaction(board, db, ticket.groupId!))
-    .filter(fragment => fragment.ticketId === ticket.id && fragment.attemptId === request.attemptId).map(fragment => fragment.id);
-  if (ticket.active) closeAttempt(board, attempt, 'blocked', `Quality check failed: ${criterion}`, [...request.evidence]);
-  const result: QualityFailure = { ...request, count: ticket.failures + 1, ticketVersion: ticket.version,
-    ...(pendingDrafts?.length ? { pendingDrafts } : {}) };
-  control.failures.push(result);
-  control.revision++;
-  ticket.failures = result.count;
-  ticket.status = result.count >= 3 ? 'escalated' : result.count === 2 ? 'blocked' : 'rework';
-  ticket.reason = `Quality check failed: ${criterion}`;
-  refreshPlan(board);
-  return result;
-}
-
-function editableFailure(board: Board, id: string, version: number, count: number) {
-  const ticket = planTicket(board, id);
-  const failure = latestFailure(board, id);
-  if (ticket.version !== version || ticket.active || !failure || (count === 2 ? failure.count !== 2 : failure.count < 3) || !qualityBlocker(board, ticket)) {
-    throw new PlanError(`No current ${count === 2 ? 'diagnostic' : 'escalation'} obligation for ${id} at version ${version}.`);
-  }
-  return { ticket, failure };
-}
-
-export function assertDiagnosticRevisionEditable(board: Board, ticketId: string) {
-  if (board.control?.diagnoses.some(row => row.diagnosticTicketId === ticketId && !row.resolution)) {
-    throw new PlanError('An assigned diagnostic revision cannot change; cancel it and assign a new read-only duty.');
-  }
-}
-
-export function assignDiagnosis(board: Board, request: { ticketId: string; diagnosticTicketId: string; version: number }) {
-  const control = openControl(board);
-  const { failure } = editableFailure(board, request.ticketId, request.version, 2);
-  const diagnostic = planTicket(board, request.diagnosticTicketId);
-  const waiting = new Set([request.ticketId]);
-  for (;;) {
-    const size = waiting.size;
-    for (const ticket of board.tickets) if (!waiting.has(ticket.id) && needsTicket(ticket, id => waiting.has(id))) waiting.add(ticket.id);
-    if (waiting.size === size) break;
-  }
-  const existing = control.diagnoses.find(item => item.failure === failure.receiptId);
-  if (existing?.diagnosticTicketId === diagnostic.id && existing.diagnosticVersion === diagnostic.version && diagnostic.access === 'inspect') return existing;
-  if (diagnostic.access !== 'inspect' || diagnostic.active || diagnostic.history.length || diagnostic.status === 'cancelled' || waiting.has(diagnostic.id) ||
-    (existing && planTicket(board, existing.diagnosticTicketId).status !== 'cancelled') ||
-    control.diagnoses.some(item => item.diagnosticTicketId === diagnostic.id)) {
-    throw new PlanError(guidance.newDiagnosis);
-  }
-  const assignment: Diagnosis = { failure: failure.receiptId, diagnosticTicketId: diagnostic.id, diagnosticVersion: diagnostic.version };
-  if (existing) Object.assign(existing, assignment);
-  else control.diagnoses.push(assignment);
-  control.revision++;
-  return existing ?? assignment;
-}
-
-export function resolveDiagnosis(board: Board, request: { ticketId: string; version: number; plan: string; changes: string; verification: string }) {
-  const control = openControl(board);
-  const { ticket, failure } = editableFailure(board, request.ticketId, request.version, 2);
-  const diagnosis = control.diagnoses.find(item => item.failure === failure.receiptId);
-  if (!diagnosis) throw new PlanError(guidance.assignDiagnosis);
-  const diagnostic = planTicket(board, diagnosis.diagnosticTicketId);
-  const report = diagnostic.history.at(-1);
-  const producer = ticket.history.find(entry => entry.attemptId === failure.attemptId);
-  if (diagnostic.access !== 'inspect' || diagnostic.version !== diagnosis.diagnosticVersion || report?.version !== diagnosis.diagnosticVersion ||
-    diagnostic.status !== 'done' || report.state !== 'sealed' || report.report?.outcome !== 'submit' || !report.attemptId ||
-    !report.sid || !producer?.sid || report.member === producer.member || report.sid === producer.sid) {
-    throw new PlanError('The diagnosis is missing an independent sealed report.');
-  }
-  diagnosis.resolution = { attemptId: report.attemptId, plan: nonblank(request.plan, 'Revised plan'),
-    changes: nonblank(request.changes, 'Changes from the failed approach'), verification: nonblank(request.verification, 'Verification method') };
-  ticket.version++;
-  ticket.status = 'rework';
-  control.revision++;
-  refreshPlan(board);
-  return diagnosis;
-}
-
-export function resolveEscalation(board: Board, request: { ticketId: string; version: number; strategy: Escalation['strategy'];
-  reason: string; successorIds?: readonly string[]; feedbackId?: number }) {
-  const control = openControl(board);
-  const { ticket, failure } = editableFailure(board, request.ticketId, request.version, 3);
-  if (control.escalations.some(item => item.failure === failure.receiptId)) throw new PlanError('The escalation already has a route.');
-  const successorIds = [...new Set(request.successorIds ?? [])];
-  const successors = successorIds.map(id => planTicket(board, id));
-  if (request.strategy === 'split' && (!successors.length || successors.some(item => item.successorOf !== ticket.id || !isRequired(item)) ||
-    ticket.covers?.some(condition => !successors.some(item => item.covers?.includes(condition))))) {
-    throw new PlanError('Split escalation requires successor duties covering the original conditions.');
-  }
-  if (request.strategy !== 'split' && successorIds.length) throw new PlanError('Successor IDs are only valid for a split escalation.');
-  if (request.strategy === 'user-decision') {
-    const decision = request.feedbackId === undefined ? undefined : currentDecision(feedbackById(control, request.feedbackId));
-    if (decision?.disposition !== 'accept' || !decision.tickets.includes(ticket.id)) {
-      throw new PlanError(guidance.recordUserDecision);
-    }
-  }
-  const result = { failure: failure.receiptId, strategy: request.strategy, reason: nonblank(request.reason, 'Escalation decision'),
-    successorIds, feedbackId: request.feedbackId };
-  control.escalations.push(result);
-  if (request.strategy !== 'split') {
-    ticket.version++;
-    ticket.status = 'rework';
-  }
-  control.revision++;
-  refreshPlan(board);
-  return result;
-}
-
-export function hasVerifiedQualitySuccessors(board: Board, ticket: Ticket) {
-  const failure = latestFailure(board, ticket.id);
-  const split = failure && board.control?.escalations.find(item => item.failure === failure.receiptId && item.strategy === 'split');
-  return split && split.successorIds.every(id => planTicket(board, id).status === 'done');
-}
-
-export function occupiedDispatchSlots(board: Board, now = Date.now()) {
-  let occupied = 0;
-  for (const { active } of board.tickets) if (active && (active.state !== 'reserved' || (active.reservedUntil ?? Infinity) > now)) occupied++;
-  return occupied;
-}
-
-export function dispatchPlan(board: Board, capacity: number, eligible?: (ticket: Ticket) => boolean) {
-  if (!Number.isSafeInteger(capacity) || capacity < 0) throw new PlanError(guidance.dispatchCapacity);
-  const occupied = occupiedDispatchSlots(board);
-  const available = Math.max(0, capacity - occupied);
-  const ready = available ? readyPlan(board, available, eligible) : [];
-  return { available, occupied, ids: ready.map(ticket => ticket.id),
-    state: ready.length ? 'dispatch' as const : occupied ? 'wait' as const : 'blocked' as const,
-    blockers: ready.length ? [] : planWaits(board) };
-}
-
-export function planProgress(board: Board) {
-  const waits = new Map(planWaits(board).map(item => [item.id, item.blockers]));
-  return { coverage: planCoverage(board), mode: board.control?.mode ?? (board.paused ? 'paused' : 'running'),
-    groups: (board.groups ?? []).map(group => ({ groupId: group.groupId, head: group.head, workRev: group.workRev,
-      state: group.state, excluded: excludedAlternative(board, group.groupId), tickets: board.tickets.filter(ticket => ticket.groupId === group.groupId)
-        .map(ticket => {
-          const member = ticket.active?.member ?? ticket.history.at(-1)?.member;
-          return { id: ticket.id, name: ticket.name, status: ticket.status, member: member && teamMemberName(member),
-            duty: ticket.active?.state, reason: ticket.reason, blockers: waits.get(ticket.id) ?? [], failures: ticket.failures };
-        }) })) };
-}
-
-export function attemptContext(board: Board, ticketId: string) {
-  const ticket = planTicket(board, ticketId);
-  const group = logicalGroup(board, ticket.groupId!);
-  const diagnosis = board.control?.diagnoses.find(item => item.diagnosticTicketId === ticketId);
-  const failure = diagnosis ? board.control?.failures.find(item => item.receiptId === diagnosis.failure) : latestFailure(board, ticketId);
-  const last = ticket.history.at(-1);
-  return { conditions: board.goalPlan?.conditions.filter(item => ticket.covers?.includes(item.id)) ?? [],
-    decisions: (board.control?.feedback ?? []).flatMap(item => {
-      const decision = currentDecision(item);
-      if (!decision || decision.disposition !== 'accept' || (!decision.tickets.includes(ticketId) && !decision.successors.includes(ticketId))) return [];
-      return [{ feedbackId: item.feedbackId, reason: decision.reason, goalRevision: decision.goalRevision }];
-    }),
-    namedDecisions: [...new Set([...(ticket.decisionRefs ?? []), ...(ticket.blockedByDecisions ?? [])])]
-      .flatMap(id => board.control?.decisions.findLast(item => item.id === id) ?? []),
-    inputVersions: ticket.active?.inputVersions ?? [], head: group.head, checkpointId: group.checkpointId,
-    previous: last ? { member: teamMemberName(last.member), outcome: last.report?.outcome ?? last.state, reason: last.reason,
-      evidence: last.report?.evidence } : undefined,
-    failure, diagnosis: failure ? board.control?.diagnoses.find(item => item.failure === failure.receiptId)?.resolution : undefined,
-    nextAction: qualityBlocker(board, ticket)?.nextAction ?? actions.reportEvidence };
 }

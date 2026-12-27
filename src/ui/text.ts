@@ -1,10 +1,3 @@
-import type { Status } from '../planning/model.ts';
-
-export const statusLabel: Record<Status, string> = {
-  pending: '等待依赖', ready: '可派发', running: '执行中', blocked: '阻塞', submitted: '待审',
-  reviewing: '审阅中', approved: '待集成', verifying: '集成验证中', rework: '返工', escalated: '已升级', done: '已完成', cancelled: '已取消',
-};
-
 export function safeText(value: string): string {
   return value
     // Terminal control strings (including an unfinished string), then CSI and escape codes.

@@ -9,9 +9,10 @@ import { fragmentHistory, ledger, readLedger, recordCheckpoint, recoverGroup, un
 import { saveCollaboration } from '../src/collaboration/collaboration.ts';
 import { contributionObjects, overlayTree, treeHash, type Fragment } from '../src/collaboration/contribution-replay.ts';
 import { acquireBranchFence, assertSelectionSnapshot, assertSelectionTransaction, awaitOperationAttribution, beginOperation, endOperation,
-  refreshSelection, selectContribution, SelectionRetryBudget, VerifiedSubmissionCheckFailure } from '../src/collaboration/contributions.ts';
+  refreshSelection, selectContribution, SelectionRetryBudget } from '../src/collaboration/contributions.ts';
 import { branchWakeVersion } from '../src/workspace/operation-queue.ts';
-import { bindAttempt, createPlanGroup, createPlanTicket, reservePlan, startAttempt, type SharedAssignment } from '../src/planning/plan.ts';
+import { bindAttempt, createPlanGroup, planExecution, startAttempt, type SharedAssignment } from '../src/planning/plan.ts';
+import { beginExecution } from './execution-fixture.ts';
 import { publishContribution } from '../src/publication/publication.ts';
 import { mountWorkspace, type Workspace } from '../src/workspace/workspace.ts';
 import { openWorkspaceStore, type WorkspaceLease, type WorkspaceState, type WorkspaceStore } from '../src/storage/workspace-store.ts';
@@ -46,14 +47,14 @@ interface MountedFixture {
   save(attempt: SharedAssignment, key: string, path: string, bytes: string): Promise<Fragment>;
 }
 
-interface FixtureOptions { mode?: WorkspaceState['mode']; submissionCheck?: string; source?: string; }
+interface FixtureOptions { mode?: WorkspaceState['mode']; source?: string; }
 
 async function nativeFixture(run: (input: MountedFixture) => Promise<void>, options: FixtureOptions = {}) {
   const input = await mountedFixture(options);
   try { return await run(input); }
   finally {
-    await input.workspace.close();
-    input.store.close();
+    try { await input.workspace.close(); }
+    finally { input.store.close(); }
     rmSync(input.root, { recursive: true, force: true });
   }
 }
@@ -66,7 +67,7 @@ function interceptSnapshot(workspace: Workspace, snapshot: Workspace['snapshot']
   } });
 }
 
-async function mountedFixture({ submissionCheck, mode = 'isolated', source }: FixtureOptions): Promise<MountedFixture> {
+async function mountedFixture({ mode = 'isolated', source }: FixtureOptions): Promise<MountedFixture> {
   const { root, baseline } = repository(source);
   const store = openWorkspaceStore(root, mode);
   let workspace: Workspace | undefined;
@@ -74,18 +75,14 @@ async function mountedFixture({ submissionCheck, mode = 'isolated', source }: Fi
     store.start('P1 ledger evidence');
     const lease = store.claimCoordinator('ledger');
     store.setBaseline(baseline, lease);
-    const ids = store.mutate(board => {
-      createPlanGroup(board, 'workers');
-      return ['First', 'Second'].map(title => createPlanTicket(board, {
-        group: 'workers', title, name: `${title}Draft`, brief: 'Keep author attribution.',
-        access: 'produce', criteria: ['Own changes only.'], resources: files, depends: [],
-        submissionCheck: title === 'First' ? submissionCheck : undefined,
-      }).id);
-    }, lease);
+    const members = ['FirstDraft', 'SecondDraft'];
+    store.mutate(board => { createPlanGroup(board, 'workers', { memberNames: members }); }, lease);
     const provider = workspace = await mountWorkspace(baseline, lease.runEpoch);
     const { cwd, rootIdentity } = await recoverGroup(store, provider, 'workers');
-    const [a, b] = store.mutate((board, db) => reservePlan(board, db, ids, lease.session).map((attempt, i) =>
-      bindAttempt(board, startAttempt(board, attempt, cwd, rootIdentity), `ledger-expert-${i}`)), lease);
+    const [a, b] = store.mutate(board => members.map((name, i) => {
+      const attempt = beginExecution(board, { name, parentSid: lease.session });
+      return bindAttempt(board, startAttempt(board, attempt, cwd, rootIdentity), `ledger-expert-${i}`);
+    }), lease);
     async function save(attempt: SharedAssignment, key: string, path: string, bytes: string) {
       await beginOperation(store, provider, attempt, key, [path]);
       writeFileSync(join(cwd, path), bytes);
@@ -93,8 +90,8 @@ async function mountedFixture({ submissionCheck, mode = 'isolated', source }: Fi
     }
     return { root, baseline, store, workspace: provider, lease, cwd, a: a!, b: b!, save };
   } catch (error) {
-    await workspace?.close();
-    store.close();
+    try { await workspace?.close(); }
+    finally { store.close(); }
     rmSync(root, { recursive: true, force: true });
     throw error;
   }
@@ -219,8 +216,8 @@ liveTest('late branch installs published bytes, then restores the same checkpoin
       head: next, seq: point.seq + 1, generation: 3, epoch: lease.runEpoch, workRev: point.workRev + 1,
     });
   } finally {
-    await workspace?.close();
-    store.close();
+    try { await workspace?.close(); }
+    finally { store.close(); }
     rmSync(root, { recursive: true, force: true });
   }
 }, 10_000);
@@ -255,17 +252,18 @@ liveTest('publication transition consumes only settled fragments; selection uses
   expect(next.changes.map(entry => entry.path)).toEqual(['other.txt', 'source.txt']);
   expect(content(next.cwd, 'source.txt')).toBe('already landed');
   expect(content(next.cwd, 'other.txt')).toBe('still a draft');
-  expect(() => assertSelectionSnapshot(store, 'workers', next.id, first.changes)).toThrow('INVALID_SELECTION');
+  assertSelectionSnapshot(store, 'workers', b.attemptId, next.id, next.changes);
+  expect(() => assertSelectionSnapshot(store, 'workers', b.attemptId, next.id, first.changes)).toThrow('INVALID_SELECTION');
+  expect(() => assertSelectionSnapshot(store, 'workers', a.attemptId, next.id, next.changes)).toThrow('INVALID_SELECTION');
   store.mutate((board, db) => {
     const tree = revisionTree(db, baseline, revision);
     tree.set('carry.txt', { ...tree.get('carry.txt')!, object: contributionObjects(baseline.root).write(Buffer.from('new')), size: 3 });
     saveRevision(db, baseline, 'main-moved', tree);
     board.workspace!.head = 'main-moved';
   }, lease);
-  let staleChecks = 0;
-  expect(await selectContribution(store, workspace, b, ['other.txt'], { check() { staleChecks++; } }).catch(error => error))
-    .toMatchObject({ code: 'NEEDS_SYNC' });
-  expect(staleChecks).toBe(0);
+  const source = await selectContribution(store, workspace, b, ['other.txt']);
+  expect(source).toMatchObject({ head: revision, main: 'main-moved' });
+  expect(source.proof.changes.map(entry => entry.path)).toEqual(['other.txt']);
 }), 10_000);
 
 liveTest('a later author publishes independently after prepended text, then corrects the same file back to V0', async () => {
@@ -330,67 +328,30 @@ liveTest('P1 local mode records a physical draft and can replace it at the same 
   expect(content(input.root, 'source.txt')).toBe('source.txt: original\n');
 }, { mode: 'local' }), 10_000);
 
-liveTest('factual settlement after a pause still rejects changed joint author authorization', () => nativeFixture(async ({ a, b, save, store, workspace }) => {
-  const first = await save(a, 'joint-a', 'source.txt', 'first author');
-  const second = await save(b, 'joint-b', 'other.txt', 'second author');
-  const changeIds = [first.id, second.id];
-  expect(await selectContribution(store, workspace, a, undefined, { changeIds }).catch(error => error))
-    .toMatchObject({ code: 'NEEDS_CONFIRMATION' });
-  const selection = await selectContribution(store, workspace, b, undefined, { changeIds });
+liveTest('settlement after a pause ignores ticket edits but still requires the exact author and fence', () => nativeFixture(async ({ a, b, save, store, workspace }) => {
+  const first = await save(a, 'author-a', 'source.txt', 'first author');
+  const second = await save(b, 'author-b', 'other.txt', 'second author');
+  await expect(selectContribution(store, workspace, a, undefined, { changeIds: [first.id, second.id] }))
+    .rejects.toMatchObject({ code: 'INVALID_SELECTION' });
+  const selection = await selectContribution(store, workspace, b, undefined, { changeIds: [second.id] });
   const fence = await acquireBranchFence(store, workspace, 'workers');
   try {
     store.mutate((board, db) => {
+      board.tickets.push({ id: 'record', name: 'Record', title: 'Record', brief: 'Misassigned record',
+        depends: [], assignee: a.member, executionIds: [b.id], recordStatus: 'cancelled' });
+      assertSelectionTransaction(board, db, b, selection, fence.token);
       board.paused = true;
-      expect(() => assertSelectionTransaction(board, db, b, selection, fence.token)).toThrow('cannot execute');
+      expect(() => assertSelectionTransaction(board, db, b, selection, fence.token)).toThrow('not open');
       assertSelectionTransaction(board, db, b, selection, fence.token, true);
       expect(() => assertSelectionTransaction(board, db, b, selection, 'unowned', true)).toThrow('STALE_SELECTION');
-      const coauthor = board.tickets.find(ticket => ticket.id === a.id)!;
-      coauthor.version++;
-      expect(() => assertSelectionTransaction(board, db, b, selection, fence.token, true)).toThrow('spec version changed');
-      coauthor.version--;
-      coauthor.active!.authRev = a.authRev + 1;
-      expect(() => assertSelectionTransaction(board, db, b, selection, fence.token, true)).toThrow('STALE_SELECTION');
+      expect(() => assertSelectionTransaction(board, db, a, selection, fence.token, true)).toThrow('STALE_SELECTION');
+      const author = planExecution(board, b.id).active!;
+      author.authRev++;
+      expect(() => assertSelectionTransaction(board, db, b, selection, fence.token, true)).toThrow(/stale/);
+      author.authRev--;
     });
   } finally { fence.release(); }
 }), 10_000);
-
-liveTest('failed checks carry an atomic proof after unrelated saves but never authorize stale rework', async () => {
-  const original = process.env.OMP_CONDUCTOR_P0_CHECKS;
-  process.env.OMP_CONDUCTOR_P0_CHECKS = JSON.stringify({ 'fixture-failure': [process.execPath, '-e', 'process.exit(7)'] });
-  try {
-    await nativeFixture(async ({ a, b, save, store, workspace, baseline }) => {
-      await save(a, 'checked-draft', 'source.txt', 'selected for checking');
-      let snapshots = 0;
-      const duringCheck = interceptSnapshot(workspace, async (id, changes) => {
-        const cwd = await workspace.snapshot(id, changes);
-        if (++snapshots === 2) await save(b, 'concurrent-unrelated', 'other.txt', 'concurrent draft');
-        if (snapshots === 4) store.mutate((board, db) => {
-          const tree = revisionTree(db, baseline, baseline.tree);
-          tree.delete('carry.txt');
-          saveRevision(db, baseline, 'main-after-check', tree);
-          board.workspace!.head = 'main-after-check';
-        });
-        return cwd;
-      });
-      const blocked: unknown = await selectContribution(store, duringCheck, a, ['source.txt']).catch(error => error);
-      expect(blocked).toBeInstanceOf(VerifiedSubmissionCheckFailure);
-      if (!(blocked instanceof VerifiedSubmissionCheckFailure)) throw blocked;
-      expect(blocked.failure).toMatchObject({
-        exitCode: 7, candidateTree: blocked.selection.proof.candidateTree,
-        tickets: [{ ticketId: a.id, attemptId: a.attemptId, version: a.version }],
-      });
-      expect(blocked.selection.proof.remainder[0]?.author).toBe(b.attemptId);
-      store.mutate((board, db) => assertSelectionTransaction(board, db, a, blocked.selection));
-      await save(b, 'after-check-proof', 'other.txt', 'new draft');
-      expect(() => store.mutate((board, db) => assertSelectionTransaction(board, db, a, blocked.selection))).toThrow('STALE_SELECTION');
-      expect(await selectContribution(store, duringCheck, a, ['source.txt']).catch(error => error)).toMatchObject({ code: 'NEEDS_SYNC' });
-      expect(snapshots).toBe(4);
-    }, { submissionCheck: 'fixture-failure' });
-  } finally {
-    if (original === undefined) delete process.env.OMP_CONDUCTOR_P0_CHECKS;
-    else process.env.OMP_CONDUCTOR_P0_CHECKS = original;
-  }
-}, 10_000);
 
 liveTest('unrelated saves add authors to the remainder without another candidate check or leaking draft bytes', () => nativeFixture(async input => {
   const { a, b, save, store, workspace } = input;

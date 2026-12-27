@@ -22,7 +22,7 @@ if (!enabled && !help) {
   process.exit(2);
 }
 if (!help && backend !== 'winfsp')
-  console.error(`Conductor · ${target} · 自动落盘使用协作锁，不能阻止其他程序写入。交件期间请勿同时修改工作树。`);
+  console.error(`Conductor · ${target} · 文件交件使用协作锁落盘，不会提交 Git。交件期间请勿同时修改工作树。`);
 const extension = asset('src/host/extension.ts');
 const instructions = asset('prompts/main.md');
 accessSync(extension);

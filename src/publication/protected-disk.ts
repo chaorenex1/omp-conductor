@@ -1,7 +1,8 @@
-import { parse, resolve } from 'node:path';
+import { constants as buffer } from 'node:buffer';
+import { join, parse, resolve } from 'node:path';
 import type { Baseline } from '../baseline/baseline.ts';
-import { directoryMode, fileMode, findBaselineExclusion, objectWriter, possibleSecret, privatePath, type WriteObject } from '../baseline/baseline-files.ts';
-import { checkPath, fold, isControl } from '../baseline/baseline-git.ts';
+import { directoryMode, fileMode, objectWriter, type WriteObject } from '../baseline/baseline-files.ts';
+import { checkPath, fold, stat, worktreeBoundary } from '../baseline/baseline-git.ts';
 import type { FileDelta } from '../collaboration/contribution-replay.ts';
 import { NtfsHandles, type NtfsInheritedDirectory, type NtfsObject } from './protected-ntfs.ts';
 import type { posixProtection } from './posix-worktree.ts';
@@ -60,7 +61,6 @@ type WorktreeBinding = {
   getContent(entry: Entry): NtfsObject;
   verifyBindings(): void;
 };
-const maxFile = 64 * 1024 * 1024;
 const sha256 = /^[0-9a-f]{64}$/;
 export const diskFingerprint = (entry: Entry | null) => entry && `${entry.mode}:${entry.size}:${entry.object ?? ''}`;
 const parentOf = (path: string) => path.slice(0, Math.max(0, path.lastIndexOf('/')));
@@ -70,18 +70,28 @@ const errorMessage = (error: unknown) => error instanceof Error ? error.message 
 function validate(entry: Entry, path: string) {
   if (entry.path !== path || (entry.mode === directoryMode ? entry.object !== null || entry.size !== 0 :
     ![fileMode, 0o100755].includes(entry.mode) || !entry.object || !sha256.test(entry.object) ||
-    !Number.isSafeInteger(entry.size) || entry.size < 0 || entry.size > maxFile)) throw new Error(`Invalid original worktree entry: ${path}`);
+    !Number.isSafeInteger(entry.size) || entry.size < 0 || entry.size > buffer.MAX_LENGTH)) throw new Error(`Invalid original worktree entry: ${path}`);
 }
 
 function inputPlans(baseline: Baseline, files: readonly FileDelta[]) {
   const paths = new Map<string, Plan>();
+  const { gitDir, commonDir, indexPath } = baseline.repository;
+  const internal = worktreeBoundary(baseline.root, gitDir, commonDir, indexPath);
+  const checked = new Set<string>();
   for (const delta of files) {
     const { path, before, after } = delta;
+    if (internal(path)) throw new Error(`Excluded original worktree path: ${path}`);
     checkPath(path);
     if (path.split('/').some(component => (process.platform === 'linux' ? Buffer.byteLength(component) : component.length) > 255))
       throw new Error(`Worktree path component exceeds the volume limit: ${path}`);
-    if (isControl(path) || privatePath(path) || findBaselineExclusion(baseline.workingTree.exclusions, path)) {
-      throw new Error(`Excluded original worktree path: ${path}`);
+    let directoryPath = baseline.root;
+    for (const component of parentOf(path).split('/')) {
+      if (!component) break;
+      directoryPath = join(directoryPath, component);
+      if (checked.has(directoryPath)) continue;
+      if (!stat(directoryPath)?.isDirectory()) break;
+      if (stat(join(directoryPath, '.git'))) throw new Error(`Nested Git repository in the original worktree path: ${path}`);
+      checked.add(directoryPath);
     }
     if (paths.has(fold(path)) || (!before && !after)) throw new Error(`Duplicate or empty original worktree operation: ${path}`);
     if (before) validate(before, path);
@@ -281,13 +291,12 @@ export async function inspectDisk(baseline: Baseline, files: readonly FileDelta[
       let entry: Entry = delta.before;
       if (!directory) {
         const actualSize = nt.check(object, false);
-        if (actualSize < 0n || actualSize > BigInt(maxFile)) {
-          throw new DiskProtectionError('UNSUPPORTED', `Original file exceeds the inspection limit: ${path}`);
+        if (actualSize < 0n || actualSize > BigInt(buffer.MAX_LENGTH)) {
+          throw new DiskProtectionError('UNSUPPORTED', `Original file exceeds the runtime buffer limit: ${path}`);
         }
         const size = Number(actualSize);
         if (size !== entry.size || nt.hash(object, size) !== entry.object) {
           const bytes = nt.readBytes(object, size);
-          if (possibleSecret(bytes)) throw new DiskProtectionError('UNSUPPORTED', 'Selected original input may contain a credential; not captured');
           if (!write) {
             // Use the pinned directory's volume-GUID path so mutable drive
             // letter bindings cannot redirect the shared object writer.
@@ -359,8 +368,8 @@ export function inspectPublicationDisk(baseline: Baseline, files: readonly FileD
     let write: WriteObject | undefined;
     function read(object: NtfsObject, mode: number): Observation {
       const size = nt.check(object, false);
-      if (size < 0n || (!object.directory && size > BigInt(maxFile))) {
-        throw new DiskProtectionError('UNSUPPORTED', `Original file exceeds the recovery limit: ${object.path}`);
+      if (size < 0n || (!object.directory && size > BigInt(buffer.MAX_LENGTH))) {
+        throw new DiskProtectionError('UNSUPPORTED', `Original file exceeds the runtime buffer limit: ${object.path}`);
       }
       const stamp = nt.changeStamp(object);
       const fingerprint = `${mode}:${object.directory ? 0 : size}:${object.directory ? '' : nt.hash(object, Number(size))}`;
@@ -396,7 +405,6 @@ export function inspectPublicationDisk(baseline: Baseline, files: readonly FileD
             else {
               const size = Number(nt.check(source, false));
               const bytes = nt.readBytes(source, size);
-              if (possibleSecret(bytes)) throw new DiskProtectionError('UNSUPPORTED', `Original recovery input may contain a credential: ${item.path}`);
               if (!write) {
                 bindControl();
                 verifyBindings();

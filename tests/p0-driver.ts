@@ -100,11 +100,15 @@ export class Fixture {
   readonly env: Record<string, string> = {};
   readonly node: string;
   readonly workerThreads: number;
+  readonly persistent: boolean;
+  checks?: Record<string, unknown>;
+  initializationApproval?: string;
   constructor(readonly evidence: Evidence, config: {
-    isolated?: boolean; workerThreads?: number; approval?: boolean; history?: boolean; dirty?: boolean; lsp?: boolean;
+    isolated?: boolean; workerThreads?: number; approval?: boolean; history?: boolean; dirty?: boolean; lsp?: boolean; persistent?: boolean;
   } = {}) {
-    const { isolated = true, workerThreads = 0, approval = false, history = true, dirty = true, lsp = false } = config;
+    const { isolated = true, workerThreads = 0, approval = false, history = true, dirty = true, lsp = false, persistent = false } = config;
     this.workerThreads = workerThreads;
+    this.persistent = persistent;
     const temp = join(this.dir, 'tmp');
     for (const path of [join(this.cwd, 'src'), this.profile, temp]) mkdirSync(path, { recursive: true });
     for (const [key, value] of Object.entries(process.env)) {
@@ -228,7 +232,14 @@ if (process.argv[2] === 'hold') {
   args(plain = false) {
     const entry = plain ? [process.execPath, '--no-env-file', '--no-install', fileURLToPath(import.meta.resolve('@oh-my-pi/pi-coding-agent/cli.js'))]
       : [this.node, this.evidence.launcher];
-    return [...entry, '--cwd', this.cwd, '--no-title', '--no-session', '--no-context-files', '--model', 'p0/driver', '--thinking', 'off'];
+    if (!plain && this.checks) {
+      const file = join(this.profile, 'checks.json');
+      writeFileSync(file, JSON.stringify(this.checks));
+      entry.push(`--checks-file=${file}`);
+    }
+    if (!plain && this.initializationApproval) entry.push(`--approve-init=${this.initializationApproval}`);
+    return [...entry, '--cwd', this.cwd, '--no-title', ...(this.persistent ? [] : ['--no-session']),
+      '--no-context-files', '--model', 'p0/driver', '--thinking', 'off'];
   }
   clean() {
     execFileSync(this.node, ['-e', 'require("node:fs").rmSync(process.argv[1],{recursive:true,maxRetries:12,retryDelay:100})', this.dir],
@@ -243,9 +254,8 @@ type Chat = {
 };
 type Entry = { actor: string; index: number; step: Step };
 
-export function expertAssignment(payload: string): Json | undefined {
-  const line = payload.split(/\r?\n/).findLast(row => row.trimStart().startsWith('{"ticket":'));
-  return line ? json(line.trim()) : undefined;
+export function expertActor(payload: string): string | undefined {
+  return /\bP0Actor_([A-Za-z0-9_]+):/.exec(payload)?.[1];
 }
 
 function completion(id: string, step: Step | undefined, assistantText: string) {
@@ -269,6 +279,8 @@ export class Driver {
   readonly server: Bun.Server<undefined>;
   failure?: Error;
   hold?: (pid: number, request: Request) => Promise<Response> | Response;
+  allowUnlisted?: (step: Step, turn: Turn) => boolean;
+  finalText?: Readonly<Partial<Record<string, string>>>;
   readonly next: (turn: Turn) => Promise<Step | undefined> | Step | undefined;
   constructor(readonly fixture: Fixture, next: Driver['next']) {
     this.next = next;
@@ -337,19 +349,22 @@ export class Driver {
       this.fixture.evidence.note('task-label-request', { roles: messages.map(message => message.role) });
       return completion('task_label', undefined, '<title>Check the shared workspace fixture</title>');
     }
-    const payload = messages.filter(m => m.role === 'user').map(({ content }) => Array.isArray(content)
+    const users = messages.filter(m => m.role === 'user').map(({ content }) => Array.isArray(content)
       ? content.flatMap(part => part?.type === 'text' && typeof part.text === 'string' ? [part.text] : []).join('\n')
-      : text(content)).join('\n');
+      : text(content));
+    const first = users[0] ?? '';
+    const payload = users.join('\n');
     const callIds = messages.flatMap(message => [
       ...(message.tool_call_id ? [message.tool_call_id] : []),
       ...(message.tool_calls ?? []).flatMap(call => call.id ?? []),
     ]);
     const owner = callIds.map(id => this.calls.get(id)?.actor).findLast(value => value !== undefined);
-    const assignment = expertAssignment(payload);
-    let actor = tools.includes('project') ? 'Coordinator' :
-      (typeof assignment?.brief === 'string' ? /^P0Actor_(\w+):/.exec(assignment.brief)?.[1] : undefined);
-    if (!actor && payload.includes('P0-fixture-command')) actor = 'Main';
-    actor ??= owner;
+    // OMP can prefix the first user message with context. Team tools identify
+    // both management roles; ordinary OMP still uses the fixture's input markers.
+    const actor = tools.includes('handoff') ? owner ?? expertActor(payload) :
+      tools.includes('project') ? 'Coordinator' :
+      tools.includes('board') && tools.includes('supervise') ? 'Main' :
+      owner ?? (first.includes('P0-fixture-command') ? 'Main' : expertActor(first));
     if (!actor) {
       if (tools.length) {
         this.fixture.evidence.note('unattributed-provider-request', {
@@ -382,35 +397,51 @@ export class Driver {
     }
     const index = this.#counts.get(actor) ?? 0;
     this.#counts.set(actor, index + 1);
-    if (!index) { this.entered.add(actor); this.fixture.evidence.note('actor-entered', { actor }); }
+    if (!index) {
+      this.entered.add(actor);
+      this.fixture.evidence.note('actor-entered', { actor });
+      appendFileSync(join(this.fixture.evidence.dir, 'model.jsonl'), JSON.stringify({
+        actor, index, source: 'scripted', workerThreads: this.fixture.workerThreads, system: systems, user: payload, functions,
+      }) + '\n');
+    }
     assert(index < 48, `Too many model requests for ${actor}`);
     this.signal();
     const id = `${this.#session}_${actor}_${index}`;
-    if (this.completed.has(actor)) return completion(id, undefined, `P0 finished ${actor}`);
-    const step = await this.next({ actor, index, previous, text: payload, tools, wire: { instructions: systems, functions } });
+    const finalText = this.finalText?.[actor];
+    if (this.completed.has(actor)) return completion(id, undefined, finalText ?? `P0 finished ${actor}`);
+    const turn: Turn = { actor, index, previous, text: payload, tools, wire: { instructions: systems, functions } };
+    const step = await this.next(turn);
     if (step) {
-      assert(tools.includes(step.name), `${actor} at ${index} cannot call ${step.name}; active tools: ${tools.join(', ')}`);
+      assert(tools.includes(step.name) || this.allowUnlisted?.(step, turn),
+        `${actor} at ${index} cannot call ${step.name}; active tools: ${tools.join(', ')}`);
       assert(!this.calls.has(id), `duplicate scripted call ${id}`);
       this.calls.set(id, { actor, index, step });
       this.fixture.evidence.note('tool-issued', { actor, index, id, ...step });
       this.signal();
     } else {
       this.completed.add(actor);
-      this.fixture.evidence.note('actor-completion-sent', { actor });
+      this.fixture.evidence.note('actor-completion-sent', { actor, ...(finalText !== undefined && { text: finalText }) });
       this.signal();
     }
-    return completion(id, step, `P0 finished ${actor}`);
+    return completion(id, step, finalText ?? `P0 finished ${actor}`);
   }
   stop() { this.server.stop(true); }
 }
 
-export async function rpc(driver: Driver, prompt: string, options: { approval?: (f: Json) => string | undefined } = {}) {
+export async function rpc(driver: Driver, prompt: string, options: {
+  approval?: (f: Json) => string | undefined;
+  inputs?: readonly string[];
+  onInputAccepted?: (message: string, index: number, frame: Json) => void;
+} = {}) {
   const { fixture } = driver;
   const proc = Bun.spawn([...fixture.args(), '--mode', 'rpc'], { cwd: fixture.cwd,
     env: fixture.env, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' });
   const send = (frame: Json) => { proc.stdin.write(JSON.stringify(frame) + '\n'); proc.stdin.flush(); };
   const stderr = new Response(proc.stderr).text();
-  let ready = false, done = false;
+  const pendingInputs = options.inputs?.length
+    ? new Map(options.inputs.map((message, index) => [`p0-steer-${index}`, { message, index }]))
+    : undefined;
+  let ready = false, done = false, settled = false, ending = false;
   const timer = setTimeout(() => { driver.fail('Official RPC entry exceeded its deadline'); proc.kill(); }, 70000);
   try {
     let pending = '';
@@ -426,7 +457,28 @@ export async function rpc(driver: Driver, prompt: string, options: { approval?: 
         if (['ready', 'prompt_result', 'session_settled', 'tool_execution_start', 'tool_execution_end', 'extension_ui_request'].includes(text(frame.type))) {
           fixture.evidence.note('rpc-frame', { frame });
         }
-        if (frame.type === 'ready') { assert(!ready); ready = true; send({ id: 'p0-turn', type: 'prompt', message: prompt }); }
+        if (frame.type === 'ready') {
+          assert(!ready);
+          ready = true;
+          send({ id: 'p0-turn', type: 'prompt', message: prompt });
+          if (pendingInputs) {
+            for (const [id, { message }] of pendingInputs) {
+              fixture.evidence.note('rpc-user-steering', { id, message });
+              send({ id, type: 'steer', message });
+            }
+          }
+        }
+        if (frame.type === 'response' && typeof frame.id === 'string' && pendingInputs) {
+          const input = pendingInputs.get(frame.id);
+          if (input) {
+            fixture.evidence.note('rpc-frame', { frame });
+            assert.equal(frame.command, 'steer');
+            assert.equal(frame.success, true, `Host refused user steering: ${JSON.stringify(frame)}`);
+            pendingInputs.delete(frame.id);
+            options.onInputAccepted?.(input.message, input.index, frame);
+            driver.signal();
+          }
+        }
         if (frame.type === 'extension_ui_request') {
           const value = options.approval?.(frame);
           send({ type: 'extension_ui_response', id: frame.id, ...(value === undefined ? { cancelled: true } : { value }) });
@@ -434,13 +486,19 @@ export async function rpc(driver: Driver, prompt: string, options: { approval?: 
         if (frame.type === 'prompt_result' && frame.id === 'p0-turn') {
           if (frame.status !== 'completed' || frame.agentInvoked !== true) driver.fail(`RPC turn failed: ${JSON.stringify(frame)}`);
           done = true;
-          if (frame.sessionSettled || driver.failure) proc.stdin.end();
+          settled = frame.sessionSettled === true;
         }
-        if (frame.type === 'session_settled' && done) proc.stdin.end();
+        if (frame.type === 'session_settled' && done) settled = true;
+        if (!ending && done && (driver.failure || settled && !pendingInputs?.size)) {
+          ending = true;
+          proc.stdin.end();
+        }
       }
     }
-    assert.equal(await proc.exited, 0, 'official launcher exited unsuccessfully');
+    const code = await proc.exited;
     if (driver.failure) throw driver.failure;
+    if (code !== 0) assert.fail(`Official launcher exited with code ${code}: ${(await stderr).trim()}`);
+    assert(!pendingInputs?.size, 'Not all scripted user steering commands received host acknowledgments');
     assert(ready && done && driver.completed.has('Main'), 'official RPC entry never completed a real Main turn');
   } finally {
     clearTimeout(timer);

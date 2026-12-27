@@ -1,1 +1,1 @@
-Export the verified Git tree only: [--goal=ID] ABSOLUTE_EMPTY_DIRECTORY
+Export an eligible archived Git tree: [--goal=ID] ABSOLUTE_EMPTY_DIRECTORY

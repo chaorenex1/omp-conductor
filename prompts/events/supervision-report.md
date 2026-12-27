@@ -1,1 +1,0 @@
-Progress report #{{id}} needs your investigation. Call supervise with action inspect and reportId {{id}}. Check the fresh records against the user's goal; use board and board_query for missing detail. Then send feedback with your conclusion and evidence. An adjustment requires a new investigation after the coordinator answers.

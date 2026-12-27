@@ -1,7 +1,7 @@
 import { directoryMode } from '../baseline/baseline-files.ts';
 import { checkPath, isControl } from '../baseline/baseline-git.ts';
-import { baselineIdentities, composeSpans, describeDelta, fragmentPrerequisites, inheritBaselineIdentities, mergeContent, provenSpans, treeDeltas, treeHash,
-  width, inserted, type ContributionObjects, type FileDelta, type Fragment, type Span, type Tree,
+import { baselineIdentities, clipSpan, composeSpans, describeDelta, fragmentPrerequisites, inheritBaselineIdentities, inserted,
+  mergeContent, provenSpans, refineSpans, treeDeltas, treeHash, width, type ContributionObjects, type FileDelta, type Fragment, type Span, type Tree,
   type TreeEntry } from './contribution-replay.ts';
 
 export type MergeContributor = Pick<Fragment, 'id' | 'attemptId' | 'ticketId' | 'member' | 'specRev' | 'revision' | 'seq' | 'callId'> & {
@@ -18,9 +18,17 @@ export type MergeProvenance = {
   writes: { path: string; establishedParentId?: string; beforeParentId?: string; afterParentId?: string }[];
   contributors: MergeContributor[];
 };
+/** Relocating a draft must not cross a replacement of its destination directory. */
+export function keepsParentIdentity({ writes }: MergeProvenance): boolean {
+  return writes.every(({ establishedParentId, beforeParentId, afterParentId }) =>
+    (!establishedParentId || !beforeParentId || establishedParentId === beforeParentId) &&
+    (!beforeParentId || !afterParentId || beforeParentId === afterParentId));
+}
 export type MergeOptions = {
   ours?: readonly Fragment[]; theirs?: readonly Fragment[];
   oursSpans?: ReadonlyMap<string, readonly Span[]>;
+  // True is for independently verified real input, never for a mixed virtual tree.
+  preferTheirs?: true | ((fragment: Fragment) => boolean);
   authorize?: (fragment: Fragment, write: MergeProvenance) => boolean;
 };
 export type MergeResult = {
@@ -35,6 +43,7 @@ type Change = { fragment: Fragment; file: FileDelta; position: number };
 type Lineage = Map<string, Change[]>;
 type Interval = { start: number; end: number };
 type MergePlan = Omit<MergeResult, 'comparedVersions'>;
+type Displacement = { masks: Map<string, Span[]>; authors: Set<string>; attachedPaths: Set<string> };
 
 const idKey = (id: string) => `id:${id}`;
 const unique = (values: Iterable<string>) => [...new Set(values)];
@@ -62,7 +71,7 @@ function lineage(files: readonly Fragment[]): Lineage {
 // Start with coordinates in the side's final bytes and walk that file's operations backwards.
 // Replacing part of an earlier write carries its preimage (and its earlier author) along.
 function trace(index: Lineage, side: Side, node: Node | undefined,
-  paths: readonly string[], query?: Interval[]): MergeContributor[] {
+  paths: readonly string[], query?: Interval[], objects?: ContributionObjects): MergeContributor[] {
   const indexed = node?.id ? index.get(idKey(node.id)) : undefined;
   const changes = indexed ?? [...new Set(paths.flatMap(path => index.get(`path:${path}`) ?? []))].sort((a, b) => a.position - b.position);
   const chain = new Map<string, MergeContributor>();
@@ -75,8 +84,9 @@ function trace(index: Lineage, side: Side, node: Node | undefined,
       const spans = hits;
       const matches = new Set<Span>();
       const translated: Interval[] = [];
+      let before: Buffer | undefined, after: Buffer | undefined, refined: Span[] | undefined;
       for (const range of ranges) {
-        let shift = 0;
+        let shift = 0, last = -1;
         let start: number | undefined, end: number | undefined;
         for (const span of spans) {
           const lo = span.outputStart, hi = span.outputEnd;
@@ -86,12 +96,28 @@ function trace(index: Lineage, side: Side, node: Node | undefined,
             continue;
           }
           if (lo === range.end && hi !== lo && range.start !== range.end) break;
-          matches.add(span);
-          start ??= Math.min(span.start, range.start + shift);
-          end = span.end;
+          let hit = span;
+          if (!span.ambiguous && inserted(span) && (lo < range.start || hi > range.end) &&
+              objects && file.before?.object && file.after?.object) {
+            if (!before) {
+              before = objects.read(file.before);
+              after = objects.read(file.after);
+              refined = refineSpans(before, after, spans);
+            }
+            if (refined?.some(unit => unit.start === span.start && unit.end === span.end &&
+                unit.outputStart === lo && unit.outputEnd === hi && !unit.ambiguous)) {
+              const inverse = clipSpan(after!, before, { start: lo, end: hi, outputStart: span.start, outputEnd: span.end },
+                Math.max(lo, range.start), Math.min(hi, range.end));
+              if (inverse) hit = { start: inverse.outputStart, end: inverse.outputEnd, outputStart: inverse.start, outputEnd: inverse.end };
+            }
+          }
+          matches.add(hit);
+          start ??= range.start < lo ? range.start + shift : hit.start;
+          end = hit.end;
+          last = hi;
           shift = span.end - hi;
         }
-        translated.push({ start: start ?? range.start + shift, end: Math.max(end ?? 0, range.end + shift) });
+        translated.push({ start: start ?? range.start + shift, end: end !== undefined && range.end <= last ? end : range.end + shift });
       }
       hits = [...matches];
       ranges = translated;
@@ -119,11 +145,30 @@ function trace(index: Lineage, side: Side, node: Node | undefined,
   return [...chain.values()].reverse();
 }
 
+function matchesImage(a: TreeEntry, b: TreeEntry) {
+  return a.path === b.path && equalEntry(a, b) && (!a.fileId || !b.fileId || a.fileId === b.fileId);
+}
+
+function verifiedPath(index: Lineage, before: TreeEntry, after: TreeEntry, prefer?: (fragment: Fragment) => boolean): boolean {
+  if (!before.object || !after.object || before.path !== after.path) return false;
+  const edits = index.get(`path:${before.path}`);
+  if (!edits) return false;
+  const first = edits.findIndex(({ file }) => file.before && matchesImage(before, file.before));
+  if (first < 0) return false;
+  let image = before;
+  for (let i = first; i < edits.length; i++) {
+    const { file, fragment } = edits[i]!;
+    if (!file.before || !file.after?.object || !matchesImage(image, file.before) ||
+      (file.before.fileId && file.after.fileId && file.before.fileId !== file.after.fileId) ||
+      (prefer && !prefer(fragment))) return false;
+    image = file.after;
+  }
+  return matchesImage(image, after);
+}
+
 function recordedSpans(before: TreeEntry, after: TreeEntry, changes: readonly FileDelta[], objects: ContributionObjects): Span[] | undefined {
   if (!before.object || !after.object || before.path !== after.path || Math.max(before.size, after.size) > 2 * 1024 * 1024) return;
-  const matches = (a: TreeEntry, b: TreeEntry) => a.path === b.path && equalEntry(a, b) &&
-    (!a.fileId || !b.fileId || a.fileId === b.fileId);
-  const first = changes.findIndex(file => file.before && matches(before, file.before));
+  const first = changes.findIndex(file => file.before && matchesImage(before, file.before));
   if (first < 0 || changes.length - first > 256) return;
   const id = before.fileId ?? after.fileId ?? changes[first]!.before!.fileId;
   const start = objects.read(before);
@@ -132,7 +177,7 @@ function recordedSpans(before: TreeEntry, after: TreeEntry, changes: readonly Fi
   let budget = 16 * 1024 * 1024;
   for (let i = first; i < changes.length; i++) {
     const file = changes[i]!;
-    if (!file.before || !file.after?.object || !matches(previous, file.before) || file.after.path !== before.path ||
+    if (!file.before || !file.after?.object || !matchesImage(previous, file.before) || file.after.path !== before.path ||
         file.before.fileId !== id || file.after.fileId !== id || file.after.size > 2 * 1024 * 1024 || (budget -= file.after.size) < 0) return;
     if (!equalBytes(file.before, file.after)) {
       if (!file.spans?.length) return;
@@ -144,7 +189,7 @@ function recordedSpans(before: TreeEntry, after: TreeEntry, changes: readonly Fi
     }
     previous = file.after;
   }
-  if (!matches(previous, after)) return;
+  if (!matchesImage(previous, after)) return;
   return result.filter(span => !start.subarray(span.start, span.end).equals(bytes.subarray(span.outputStart, span.outputEnd)));
 }
 
@@ -153,7 +198,34 @@ function knownSpans(index: Lineage, node: TreeEntry, id: string | undefined, bef
   if (edits) return recordedSpans(before, node, edits.map(edit => edit.file), objects);
 }
 
+// Unlike the causal contributor trace, priority follows the bytes still in
+// the incoming image. An earlier team save entirely overwritten by a verified
+// user save cannot make those replaced bytes count as team input.
+function preferredBytes(changes: readonly Change[], base: TreeEntry, span: Span, prefer: (fragment: Fragment) => boolean): boolean {
+  let start = span.outputStart, end = span.outputEnd;
+  if (start === end) return false; // An empty output alone cannot identify which old bytes were removed.
+  for (let i = changes.length - 1; i >= 0; i--) {
+    const { fragment, file } = changes[i]!;
+    if (!file.spans) return false;
+    let shift = 0;
+    for (const edit of file.spans) {
+      if (edit.outputEnd <= start) shift = edit.end - edit.outputEnd;
+      else if (edit.outputStart >= end) break;
+      else return edit.outputStart <= start && edit.outputEnd >= end && prefer(fragment);
+    }
+    if (file.before && matchesImage(base, file.before)) break;
+    start += shift;
+    end += shift;
+  }
+  return false;
+}
+
 export function mergeTrees(base: Tree, ours: Tree, theirs: Tree, objects: ContributionObjects, options: MergeOptions = {}): MergeResult {
+  return compareScopes(base, ours, theirs, objects, options);
+}
+
+function compareScopes(base: Tree, ours: Tree, theirs: Tree, objects: ContributionObjects, options: MergeOptions,
+  displacement?: Displacement): MergeResult {
   const deltas = [...treeDeltas(base, ours), ...treeDeltas(base, theirs)];
   const inPlace = deltas.length > 0 && deltas.every(file => file.before?.fileId &&
     file.before.fileId === file.after?.fileId && file.before.object && file.after.object);
@@ -170,7 +242,7 @@ export function mergeTrees(base: Tree, ours: Tree, theirs: Tree, objects: Contri
       inheritBaselineIdentities(selected, tree);
       return selected;
     };
-    plan = compareTrees(scoped(base), scoped(ours), scoped(theirs), objects, options);
+    plan = compareTrees(scoped(base), scoped(ours), scoped(theirs), objects, options, displacement);
     if (plan.files.length) {
       // An in-place comparison proves only writes inside the selected scope.
       const tree = new Map(theirs);
@@ -178,16 +250,29 @@ export function mergeTrees(base: Tree, ours: Tree, theirs: Tree, objects: Contri
       for (const file of plan.files) if (file.after) tree.set(file.path, file.after); else tree.delete(file.path);
       plan.tree = tree;
     } else plan.tree = theirs;
-  } else plan = compareTrees(base, ours, theirs, objects, options);
+  } else plan = compareTrees(base, ours, theirs, objects, options, displacement);
   return { ...plan, comparedVersions: { base: treeHash(base), ours: treeHash(ours), theirs: treeHash(theirs) } };
 }
 
-function compareTrees(base: Tree, ours: Tree, theirs: Tree, objects: ContributionObjects, options: MergeOptions): MergePlan {
+function compareTrees(base: Tree, ours: Tree, theirs: Tree, objects: ContributionObjects, options: MergeOptions,
+  displacement?: Displacement, attachedPaths?: ReadonlySet<string>): MergePlan {
   const conflicts: MergeConflict[] = [];
   const failed = (): MergePlan => ({ tree: theirs, files: [], conflicts, provenance: [] });
   const history = { ours: lineage(options.ours ?? []), theirs: lineage(options.theirs ?? []) };
+  const predicate = typeof options.preferTheirs === 'function' ? options.preferTheirs : undefined;
+  const incomingById = predicate ? new Map(options.theirs?.map(fragment => [fragment.id, fragment])) : undefined;
   const authors = (side: Side, node: Node | undefined, paths: readonly string[], spans?: Span[]) =>
-    trace(history[side], side, node, paths, spans?.map(span => ({ start: span.outputStart, end: span.outputEnd })));
+    trace(history[side], side, node, paths, spans?.map(span => ({ start: span.outputStart, end: span.outputEnd })), objects);
+  function preferred(node: Node | undefined, paths: readonly string[], span?: Span) {
+    if (options.preferTheirs === true) return true;
+    if (!predicate) return false;
+    const traced = authors('theirs', node, paths, span && [span]);
+    return traced.length > 0 && traced.every(author => predicate(incomingById!.get(author.id)!));
+  }
+  function supersede(node: Node | undefined, paths: string[], spans?: Span[]) {
+    if (!displacement) return;
+    for (const author of authors('ours', node, paths, spans)) displacement.authors.add(author.id);
+  }
   const conflict = (kind: MergeConflict['kind'], reason: string, { base: b, ours: o, theirs: t }: Triple,
     extra: string[] = [], coordinates?: MergeConflict['coordinates']) => {
     const path = t?.entry.path ?? o?.entry.path ?? b?.entry.path ?? extra[0]!;
@@ -219,7 +304,9 @@ function compareTrees(base: Tree, ours: Tree, theirs: Tree, objects: Contributio
     for (const [path, entry] of tree) {
       const from = base.get(path);
       const bound = bindings.get(path);
-      const id = entry.fileId ?? (from && (tree === base || bound && entry.baseFileId === bound || equalEntry(entry, from)) ? bound : undefined);
+      const id = entry.fileId ?? (from && (tree === base || equalEntry(entry, from) || bound &&
+        (entry.baseFileId === bound || side === 'theirs' && options.preferTheirs && verifiedPath(history.theirs, from, entry, predicate)))
+        ? bound : undefined);
       const key = id ? idKey(id) : `path:${path}`;
       const node: Node = { entry, id, name: path.slice(path.lastIndexOf('/') + 1), parent: '' };
       if (nodes.has(key)) conflict('identity', 'File identity is bound to more than one path.', { [side]: node }, [nodes.get(key)!.entry.path]);
@@ -246,34 +333,51 @@ function compareTrees(base: Tree, ours: Tree, theirs: Tree, objects: Contributio
   for (const key of new Set([...A.keys(), ...B.keys(), ...C.keys()])) {
     const slots = triple(key);
     const { base: b, ours: o, theirs: t } = slots;
+    const favorTarget = () => {
+      const paths = unique([b?.entry.path, t?.entry.path].filter((p): p is string => !!p));
+      if (!preferred(t ?? b, paths)) return false;
+      supersede(o ?? b, unique([...paths, ...(o ? [o.entry.path] : [])]));
+      if (t) chosen.set(key, t);
+      return true;
+    };
     if (!b) {
-      if (o && t && (!o.id || !unchanged(o, t))) conflict('occupied', 'Independent or different creations claim the same identity or name.', slots);
-      else chosen.set(key, (t ?? o)!);
+      if (o && t && (!o.id || !unchanged(o, t))) {
+        if (!favorTarget()) conflict('occupied', 'Independent or different creations claim the same identity or name.', slots);
+      } else chosen.set(key, (t ?? o)!);
       continue;
     }
     if (!o || !t) {
       const retained = o ?? t;
-      if (retained && !unchanged(b, retained)) conflict('delete-modify', 'One side deleted or replaced a file the other side changed.', slots);
+      if (retained && !unchanged(b, retained) && !favorTarget()) {
+        conflict('delete-modify', 'One side deleted or replaced a file the other side changed.', slots);
+      }
       continue;
     }
     if ([o, t].some(node => (node.entry.mode === directoryMode) !== (b.entry.mode === directoryMode))) {
-      conflict('structure', 'A file and a directory cannot share the same identity.', slots);
+      if (!favorTarget()) conflict('structure', 'A file and a directory cannot share the same identity.', slots);
       continue;
     }
     if (unchanged(b, o)) { chosen.set(key, t); continue; }
     if (unchanged(b, t)) { chosen.set(key, o); continue; }
     if (!b.id) {
-      conflict('identity', 'Both sides changed a path without proof of common file identity.', slots);
-      continue;
+      // A real snapshot has no provider ID. Exact-path before/after chains
+      // may prove regular-file edits without inferring moves or recreation.
+      const path = b.entry.path;
+      if (!options.preferTheirs || t.entry.path !== path || !verifiedPath(history.ours, b.entry, o.entry) ||
+          !(attachedPaths?.has(path) || verifiedPath(history.theirs, b.entry, t.entry, predicate))) {
+        if (!favorTarget()) conflict('identity', 'Both sides changed a path without proof of common file identity.', slots);
+        continue;
+      }
+      displacement?.attachedPaths.add(path);
     }
     if (unchanged(o, t)) { chosen.set(key, t); continue; }
     const oursMoved = !equalLocation(b, o), theirsMoved = !equalLocation(b, t);
     if (oursMoved && theirsMoved && !equalLocation(o, t)) {
-      conflict('move', 'The same file was moved to different destinations.', slots);
+      if (!favorTarget()) conflict('move', 'The same file was moved to different destinations.', slots);
       continue;
     }
     if ([o, t].some(node => node.entry.path === b.entry.path && node.parent !== b.parent)) {
-      conflict('identity', 'The file remained at the same path but its directory identity changed.', slots);
+      if (!favorTarget()) conflict('identity', 'The file remained at the same path but its directory identity changed.', slots);
       continue;
     }
     const location = oursMoved && !theirsMoved ? o : t;
@@ -285,19 +389,44 @@ function compareTrees(base: Tree, ours: Tree, theirs: Tree, objects: Contributio
         conflict('budget', 'Text comparison exceeds its proof budget.', slots);
         continue;
       }
-      const result = mergeContent(objects.read(b.entry), objects.read(o.entry), objects.read(t.entry),
+      const edits = history.theirs.get(key) ?? history.theirs.get(`path:${t.entry.path}`);
+      const incoming = edits && recordedSpans(b.entry, t.entry, edits.map(({ file }) => file), objects);
+      const paths = unique([b.entry.path, t.entry.path]);
+      let preferTheirs: true | ((span: Span) => boolean) | undefined;
+      if (options.preferTheirs === true) preferTheirs = true;
+      else if (predicate && edits) {
+        if (incoming) {
+          preferTheirs = span => preferred(t, paths, span) || preferredBytes(edits, b.entry, span, predicate);
+        } else if (verifiedPath(history.theirs, b.entry, t.entry, predicate)) preferTheirs = true;
+      }
+      const preimage = objects.read(b.entry), local = objects.read(o.entry), remote = objects.read(t.entry);
+      const result = mergeContent(preimage, local, remote,
         { ours: options.oursSpans?.get(o.entry.path) ?? knownSpans(history.ours, o.entry, o.id, b.entry, objects),
-          theirs: knownSpans(history.theirs, t.entry, t.id, b.entry, objects) });
+          theirs: incoming, preferTheirs });
       if (result.conflicts) {
         const kind = result.conflicts[0]!.reason;
-        conflict(kind, kind === 'overlap' ? 'The changes overlap in the common preimage.' : `No proven text alignment (${kind}).`, slots, [],
-          kind === 'overlap' ? result.conflicts.map(({ ours, theirs }) => ({ ours, theirs })) : undefined);
+        const coordinates = result.conflicts.flatMap(({ reason, ours, theirs }) => {
+          if (!ours || !theirs) return [];
+          const start = Math.max(ours.start, theirs.start), end = Math.min(ours.end, theirs.end);
+          if (reason === 'overlap' && start < end) {
+            const left = clipSpan(preimage, local, ours, start, end), right = clipSpan(preimage, remote, theirs, start, end);
+            if (left && right) return [{ ours: left, theirs: right }];
+          }
+          return [{ ours, theirs }];
+        });
+        conflict(kind, kind === 'overlap' ? 'The changes overlap in the common preimage.' : `No proven text alignment (${kind}).`,
+          slots, [], coordinates.length ? coordinates : undefined);
         continue;
       }
       const object = result.spans.length ? objects.write(result.bytes) : t.entry.object;
       data = { ...t.entry, object, size: result.bytes.length };
       mergedSpans.set(key, result.spans);
       oursOnly.set(key, result.oursOnly);
+      if (result.superseded.length) supersede(o, [o.entry.path], result.superseded);
+      if (displacement && o.entry.path === t.entry.path && b.entry.path === o.entry.path &&
+          (result.superseded.length || result.equivalent.length)) {
+        displacement.masks.set(o.entry.path, [...result.equivalent, ...result.superseded].sort((a, b) => a.start - b.start));
+      }
     }
     chosen.set(key, { ...location, entry: { ...data, mode } });
   }
@@ -307,26 +436,67 @@ function compareTrees(base: Tree, ours: Tree, theirs: Tree, objects: Contributio
   const finalPaths = new Map<string, string>();
   const occupants = new Map<string, string>();
   const resolving = new Set<string>();
+  const discarded = new Set<string>();
+  const livePaths = options.preferTheirs ? new Map([...C].map(([key, node]) => [node.entry.path.toUpperCase(), key])) : undefined;
   function install(key: string): string | undefined {
     const settled = finalPaths.get(key);
     if (settled) return settled;
-    const node = chosen.get(key)!;
+    const node = chosen.get(key);
+    if (!node) return;
     if (resolving.has(key)) {
       conflict('move', 'Combined moves create a directory cycle.', triple(key));
       return;
     }
     resolving.add(key);
-    const parent = node.parent ? chosen.get(node.parent) : undefined;
+    let parent = node.parent ? chosen.get(node.parent) : undefined;
+    if (node.parent && !parent) {
+      const liveParent = C.get(node.parent);
+      const liveChild = C.get(key), baseChild = A.get(key);
+      if (liveParent && liveChild && (!baseChild || !unchanged(baseChild, liveChild)) && preferred(liveChild, [liveChild.entry.path])) {
+        parent = liveParent;
+        for (let key = node.parent; key && !chosen.has(key);) {
+          const ancestor = C.get(key)!;
+          chosen.set(key, ancestor);
+          supersede(A.get(key), [ancestor.entry.path]);
+          key = ancestor.parent;
+        }
+      }
+    }
     const parentPath = parent && parent.entry.mode === directoryMode ? install(node.parent) : undefined;
     resolving.delete(key);
     if (node.parent && !parentPath) {
-      conflict('structure', 'The chosen directory identity does not survive in the result.', triple(key));
+      const parentBase = A.get(node.parent);
+      if (discarded.has(node.parent) || parentBase && !C.has(node.parent) && preferred(parentBase, [parentBase.entry.path])) {
+        const o = B.get(key);
+        if (o) supersede(o, [o.entry.path]);
+        chosen.delete(key);
+        discarded.add(key);
+      } else conflict('structure', 'The chosen directory identity does not survive in the result.', triple(key));
       return;
     }
     const path = parentPath ? `${parentPath}/${node.name}` : node.name;
     checkPath(path);
     if (isControl(path)) throw new Error(`Control path in merge: ${path}`);
     const name = path.toUpperCase();
+    const claim = livePaths?.get(name);
+    if (claim && claim !== key && chosen.has(claim)) {
+      const t = C.get(claim)!, b = A.get(claim);
+      if ((!b || !unchanged(b, t)) && preferred(t, [t.entry.path])) {
+        const o = B.get(key), original = C.get(key);
+        if (o) supersede(o, [o.entry.path]);
+        if (original) {
+          if (original === node) {
+            conflict('occupied', 'The incoming object cannot be restored at an unoccupied location.', triple(key), [path]);
+            return;
+          }
+          chosen.set(key, original);
+          return install(key);
+        }
+        chosen.delete(key);
+        discarded.add(key);
+        return;
+      }
+    }
     const previous = occupants.get(name);
     if (previous !== undefined) {
       const claims = [triple(previous), triple(key)];
@@ -400,6 +570,7 @@ function compareTrees(base: Tree, ours: Tree, theirs: Tree, objects: Contributio
 export type DraftRebase = MergeResult & {
   fragments: Fragment[];
   equivalent: string[];
+  superseded: string[];
 };
 
 type Mask = Interval & { base: Buffer };
@@ -415,69 +586,75 @@ function projectedBytes(bytes: Buffer, masks: readonly Mask[]): Buffer {
   return Buffer.concat(parts);
 }
 
-function maskedCoordinate(point: number, masks: readonly Mask[]) {
+function maskedCoordinate(point: number, masks: readonly Mask[], after: boolean) {
   let offset = point;
   for (const mask of masks) {
-    if (mask.end > point) break;
+    if (mask.end > point || mask.start === point && !after) break;
     offset += mask.base.length - (mask.end - mask.start);
   }
   return offset;
 }
 
-// Mask only byte ranges that the target has independently implemented. Replaying
-// the original operations over the masks proves that no surviving author writes
-// through an absorbed range or inherits someone else's effect.
-function partialEquivalence(start: TreeEntry, work: TreeEntry, target: TreeEntry, files: readonly FileDelta[],
-  incoming: Lineage, objects: ContributionObjects): Map<FileDelta, FileDelta | null> | undefined {
-  if (!start.object || !work.object || !target.object || !start.fileId ||
-      start.fileId !== work.fileId || start.fileId !== target.fileId ||
-      Math.max(start.size, work.size, target.size) > 2 * 1024 * 1024) return;
-  if (files.some(file => !file.spans?.length || !file.before || !file.after ||
+// Restore absorbed regions to their common input in every original preimage
+// and postimage, not just the net result. This keeps later saves from acquiring
+// effects that belonged to an earlier author.
+function projectDrafts(start: TreeEntry, net: readonly Span[], files: readonly FileDelta[],
+  objects: ContributionObjects): Map<FileDelta, FileDelta | null> | undefined {
+  if (!start.object || files.some(file => !file.spans?.length || !file.before || !file.after ||
       file.before.fileId !== start.fileId || file.after.fileId !== start.fileId ||
       file.before.mode !== start.mode || file.after.mode !== start.mode)) return;
   const base = objects.read(start);
-  const comparison = mergeContent(base, objects.read(work), objects.read(target), {
-    ours: recordedSpans(start, work, files, objects),
-    theirs: knownSpans(incoming, target, target.fileId, start, objects),
-  });
-  if (comparison.conflicts || !comparison.equivalent.length) return;
-  let masks: Mask[] = comparison.equivalent.map(span => ({ start: span.start, end: span.end, base: base.subarray(span.start, span.end) }));
+  let masks: Mask[] = net.map(span => ({ start: span.start, end: span.end, base: base.subarray(span.start, span.end) }));
   const filtered = new Map<FileDelta, FileDelta | null>();
   for (const file of files) {
     const before = objects.read(file.before!), after = objects.read(file.after!);
-    if (!provenSpans(before, after, file.spans!)) return;
+    const refined = refineSpans(before, after, file.spans!);
+    if (!refined) return;
     const next = masks.map(mask => ({ ...mask }));
     const kept: Span[] = [];
-    for (const span of file.spans!) {
-      let absorbed = false;
-      const delta = inserted(span) - width(span);
-      for (const [i, mask] of masks.entries()) {
-        const shifted = next[i]!;
-        const point = span.start === span.end, empty = mask.start === mask.end;
-        if (span.end < mask.start || (span.end === mask.start && !point && !empty)) {
-          shifted.start += delta;
-          shifted.end += delta;
-        } else if (span.start > mask.end || (span.start === mask.end && !point && !empty)) {
-          continue;
-        } else if (mask.start <= span.start && span.end <= mask.end) {
-          if (absorbed || point && !empty && (span.start === mask.start || span.start === mask.end)) return;
-          absorbed = true;
-          shifted.end += delta;
-        } else return;
+    for (const span of refined) {
+      const cuts = [span.start];
+      for (const mask of masks) {
+        if (mask.end <= span.start) continue;
+        if (mask.start >= span.end) break;
+        if (mask.start > cuts.at(-1)!) cuts.push(mask.start);
+        if (mask.end < span.end && mask.end > cuts.at(-1)!) cuts.push(mask.end);
       }
-      if (!absorbed) kept.push(span);
+      cuts.push(span.end);
+      for (let j = 0; j + 1 < cuts.length; j++) {
+        const piece = clipSpan(before, after, span, cuts[j]!, cuts[j + 1]!);
+        if (!piece) return;
+        let absorbed = false;
+        const delta = inserted(piece) - width(piece), point = !width(piece);
+        for (const [i, mask] of masks.entries()) {
+          const shifted = next[i]!;
+          if (piece.end < mask.start || piece.end === mask.start && !point) {
+            shifted.start += delta;
+            shifted.end += delta;
+          } else if (piece.start > mask.end || piece.start === mask.end && !point) {
+            continue;
+          } else if (mask.start <= piece.start && piece.end <= mask.end) {
+            if (absorbed || point && mask.start !== mask.end && (piece.start === mask.start || piece.start === mask.end)) return;
+            absorbed = true;
+            shifted.end += delta;
+          } else return;
+        }
+        if (!absorbed) kept.push(piece);
+      }
     }
     if (!kept.length) filtered.set(file, null);
     else {
       const preimage = projectedBytes(before, masks), postimage = projectedBytes(after, next);
-      const spans = kept.map(span => ({ ...span, start: maskedCoordinate(span.start, masks), end: maskedCoordinate(span.end, masks),
-        outputStart: maskedCoordinate(span.outputStart, next), outputEnd: maskedCoordinate(span.outputEnd, next) }));
+      const spans = kept.map(span => ({ ...span,
+        start: maskedCoordinate(span.start, masks, true), end: maskedCoordinate(span.end, masks, !width(span)),
+        outputStart: maskedCoordinate(span.outputStart, next, true), outputEnd: maskedCoordinate(span.outputEnd, next, !inserted(span)) }));
       if (!provenSpans(preimage, postimage, spans)) return;
       filtered.set(file, { path: file.path, before: { ...file.before!, object: objects.write(preimage), size: preimage.length },
         after: { ...file.after!, object: objects.write(postimage), size: postimage.length }, spans });
     }
     masks = next;
   }
+  if (masks.some((mask, i) => mask.start !== net[i]!.outputStart || mask.end !== net[i]!.outputEnd)) return;
   return filtered;
 }
 
@@ -495,9 +672,10 @@ function proofFailure(fragment: Fragment | undefined, file: FileDelta | undefine
 
 export function rebaseDrafts(base: Tree, work: Tree, target: Tree, fragments: readonly Fragment[],
   objects: ContributionObjects, options: MergeOptions = {}): DraftRebase {
-  const overall = mergeTrees(base, work, target, objects, { ...options, ours: fragments, authorize: undefined });
+  const displacement: Displacement = { masks: new Map(), authors: new Set(), attachedPaths: new Set() };
+  const overall = compareScopes(base, work, target, objects, { ...options, ours: fragments, authorize: undefined }, displacement);
   const failed = (conflicts: MergeConflict[]): DraftRebase => ({
-    tree: work, fragments: [...fragments], equivalent: [], conflicts, files: [], provenance: [], comparedVersions: overall.comparedVersions,
+    tree: work, fragments: [...fragments], equivalent: [], superseded: [], conflicts, files: [], provenance: [], comparedVersions: overall.comparedVersions,
   });
   if (overall.conflicts.length) return failed(overall.conflicts);
 
@@ -565,16 +743,15 @@ export function rebaseDrafts(base: Tree, work: Tree, target: Tree, fragments: re
     if (written.has(p)) blockedWhole.add(root(path));
   }
   const filtered = new Map<FileDelta, FileDelta | null>();
-  const incomingHistory = lineage(options.theirs ?? []);
   for (const [path, files] of byPath) {
     if (!pending.has(root(path)) && !blockedWhole.has(root(path))) {
       for (const file of files) filtered.set(file, null);
       continue;
     }
-    const start = base.get(path), end = work.get(path), live = target.get(path);
-    if (!start || !end || !live) continue;
+    const start = base.get(path), masks = displacement.masks.get(path);
+    if (!start || !masks) continue;
     // V0 has no native IDs until the first verified preimage binds the path.
-    const partial = partialEquivalence(start.fileId ? start : { ...start, fileId: files[0]?.before?.fileId }, end, live, files, incomingHistory, objects);
+    const partial = projectDrafts(start.fileId ? start : { ...start, fileId: files[0]?.before?.fileId }, masks, files, objects);
     if (partial) for (const [file, delta] of partial) filtered.set(file, delta);
   }
 
@@ -614,7 +791,7 @@ export function rebaseDrafts(base: Tree, work: Tree, target: Tree, fragments: re
       else projected.delete(file.path);
     }
     const change = { ...fragment, files };
-    const step = compareTrees(before, after, incoming, objects, { ...options, ours: [change] });
+    const step = compareTrees(before, after, incoming, objects, { ...options, ours: [change] }, undefined, displacement.attachedPaths);
     if (step.conflicts.length) return failed(step.conflicts);
     if (!step.files.length) { equivalent.push(fragment.id); retired.add(fragment.id); continue; }
     if (inPlace) {
@@ -633,5 +810,5 @@ export function rebaseDrafts(base: Tree, work: Tree, target: Tree, fragments: re
   }
   const difference = treeDeltas(rebased, overall.tree)[0];
   if (difference) return failed([proofFailure(undefined, difference, 'Relocated authors do not reconstruct the complete three-way result.')]);
-  return { ...overall, tree: rebased, fragments: next, equivalent };
+  return { ...overall, tree: rebased, fragments: next, equivalent, superseded: [...displacement.authors] };
 }

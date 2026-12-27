@@ -9,9 +9,11 @@ import type { ReadToolDetails } from '@oh-my-pi/pi-coding-agent/tools/details/re
 import type { GrepToolDetails } from '@oh-my-pi/pi-coding-agent/tools/details/grep';
 import { directoryMode, objectWriter } from '../baseline/baseline-files.ts';
 import { checkPath, isControl } from '../baseline/baseline-git.ts';
-import { ContributionError, fragmentHistory, getCall, ledger, unfinished, type LedgerTransaction } from './checkpoints.ts';
-import { recordCollaborationReads } from '../collaboration/collaboration.ts';
-import { contributionObjects, describeDelta, pathKey as key, type FileDelta, type Fragment, type Span, type Tree } from '../collaboration/contribution-replay.ts';
+import { ContributionError, fragmentHistory, getCall, ledger, readLedger, unfinished, type LedgerTransaction } from './checkpoints.ts';
+import { contributionObjects, describeDelta, pathKey as key, relatedPaths, treeDeltas,
+  type FileDelta, type Fragment, type Span, type Tree } from '../collaboration/contribution-replay.ts';
+import { currentSyncConflicts } from '../collaboration/sync.ts';
+import { revisionTree } from './branch-state.ts';
 import { mainlineSteps } from '../publication/external-input.ts';
 import { externalLineage } from '../publication/external-lineage.ts';
 import { mergeTrees, type MergeConflict, type MergeContributor } from '../collaboration/merge.ts';
@@ -25,13 +27,15 @@ const inspectBatch = 256;
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 type File = WorkspaceFileObservation;
 type ObservationWorkspace = Pick<Workspace, 'status' | 'inspect'>;
-type Scope = { goal: string; attempt: string; group: string; epoch: number; generation: number; root: string; cwd: string };
+type ExecutionWindow = { callId: string; sid: string };
+type Scope = { goal: string; attempt: string; group: string; epoch: number; generation: number; root: string; cwd: string;
+  observer: string; window?: ExecutionWindow };
 type ScopeValues = [goal: string, group: string, epoch: number, generation: number, root: string, attempt: string];
 type Binding = Pick<File, 'fileId' | 'basename'>;
 type ViewStamp = { instance: string; seq: number; writers: number };
 type Range = [startLine: number, endLine: number]; // inclusive, as returned by OMP
 
-type Evidence = { path: string; parents: Binding[]; call: string; head?: string } & (
+type Evidence = { path: string; parents: Binding[]; call: string; head?: string; mainline?: string; realThrough?: string; target?: string } & (
   { file: File; strength: 'full' | 'range' | 'search'; ranges: Range[]; object?: string } |
   { file: null; strength: 'missing' }
 );
@@ -43,6 +47,9 @@ export type ReadObservation = {
   before: ViewStamp;
   opaqueWriter: boolean;
   head?: string;
+  mainline?: string;
+  realThrough?: string;
+  target?: string;
   paths: string[];
   files: Map<string, File | null>;
   selected: boolean;
@@ -58,7 +65,7 @@ class ObservationError extends Error {
 const parent = (path: string) => path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : undefined;
 const boundTo = (a: Binding, b: Binding) => a.fileId === b.fileId && a.basename === b.basename;
 const fileVersion = (a: File, b: File) => boundTo(a, b) && a.revision === b.revision && a.size === b.size && a.mode === b.mode;
-const values = (scope: Scope): ScopeValues => [scope.goal, scope.group, scope.epoch, scope.generation, scope.root, scope.attempt];
+const values = (scope: Scope): ScopeValues => [scope.goal, scope.group, scope.epoch, scope.generation, scope.root, scope.observer];
 
 function ancestors(files: Map<string, File | null>, path: string) {
   const result: Binding[] = [];
@@ -74,7 +81,7 @@ function sameAncestors(a: Binding[], b: Binding[]) {
   return a.length === b.length && a.every((entry, i) => boundTo(entry, b[i]!));
 }
 
-function scoped(store: WorkspaceStore, attempt: Assignment) {
+function scoped(store: WorkspaceStore, attempt: Assignment, window?: ExecutionWindow) {
   const board = store.view();
   if (board.workspace?.recovery || board.delivery?.state === 'pending') {
     throw new ObservationError('STALE_WORKSPACE', 'This run cannot record new observations during recovery or delivery.');
@@ -83,8 +90,10 @@ function scoped(store: WorkspaceStore, attempt: Assignment) {
   if (!board.workspace || !bound.cwd || !bound.rootIdentity || bound.generation === undefined) {
     throw new ObservationError('STALE_WORKSPACE', 'Read evidence requires a bound workspace attempt.');
   }
+  // A different model session cannot reuse the expert's reads or another child's.
+  const observer = window && window.sid !== bound.sid ? `${bound.attemptId}/${window.sid}` : bound.attemptId;
   return { goal: board.workspace.goalId, attempt: bound.attemptId, group: bound.group, epoch: bound.runEpoch,
-    generation: bound.generation, root: bound.rootIdentity, cwd: bound.cwd } satisfies Scope;
+    generation: bound.generation, root: bound.rootIdentity, cwd: bound.cwd, observer, window } satisfies Scope;
 }
 
 function schema(db: Database) {
@@ -139,8 +148,9 @@ async function stamp(workspace: ObservationWorkspace, scope: Scope): Promise<Vie
   return { instance: status.instance, seq: live.seq, writers: live.writableHandles };
 }
 
-function opaqueWriter(tx: LedgerTransaction) {
-  return unfinished(tx).some(call => !call.paths && (call.phase !== 'terminal' || call.terminalSeq === undefined));
+function opaqueWriter(tx: LedgerTransaction, scope: Scope) {
+  return unfinished(tx).some(call => !call.paths && (call.phase !== 'terminal' || call.terminalSeq === undefined) &&
+    !(call.attempt.attemptId === scope.attempt && call.callId === scope.window?.callId));
 }
 
 function requireReadWindow(observation: ReadObservation, active: boolean) {
@@ -150,16 +160,17 @@ function requireReadWindow(observation: ReadObservation, active: boolean) {
 }
 
 export async function beginReadObservation(store: WorkspaceStore, workspace: ObservationWorkspace, attempt: Assignment,
-  call: string, name: string, input: Record<string, unknown>, paths: string[] | null): Promise<ReadObservation> {
-  const scope = scoped(store, attempt);
-  const { active, head } = ledger(store, scope.group, tx => ({
-    active: opaqueWriter(tx), head: tx.group.head,
+  call: string, name: string, input: Record<string, unknown>, paths: string[] | null, window?: ExecutionWindow): Promise<ReadObservation> {
+  const scope = scoped(store, attempt, window);
+  const { active, head, mainline, realThrough, target } = ledger(store, scope.group, tx => ({
+    active: opaqueWriter(tx, scope), head: tx.group.head, mainline: tx.group.syncedRev, realThrough: tx.state.realThrough,
+    target: tx.board.workspace!.head,
   }));
   const before = await stamp(workspace, scope);
   const requested = metadataPaths(paths ?? []);
   const files = active || before.writers ? new Map<string, File | null>() : await metadata(workspace, scope, requested);
   const selected = paths?.length === 1 && typeof input.path === 'string' && ![undefined, 'raw'].includes(splitPathAndSel(input.path).sel);
-  return { scope, before, opaqueWriter: active, head, call, name, paths: paths ?? [], files, selected };
+  return { scope, before, opaqueWriter: active, head, mainline, realThrough, target, call, name, paths: paths ?? [], files, selected };
 }
 
 function stable(before: ViewStamp, after: ViewStamp) {
@@ -322,11 +333,11 @@ function searchPaths(name: string, details: GrepToolDetails | undefined, cwd: st
 
 export async function recordReadObservation(store: WorkspaceStore, workspace: ObservationWorkspace, attempt: Assignment,
   observation: ReadObservation, result?: AgentToolResult): Promise<void> {
-  const scope = scoped(store, attempt);
+  const scope = scoped(store, attempt, observation.scope.window);
   if (JSON.stringify(values(observation.scope)) !== JSON.stringify(values(scope)) || observation.scope.cwd !== scope.cwd) {
     throw new ObservationError('STALE_WORKSPACE', 'The read attempt no longer owns its observed view.');
   }
-  requireReadWindow(observation, ledger(store, scope.group, opaqueWriter));
+  requireReadWindow(observation, ledger(store, scope.group, tx => opaqueWriter(tx, scope)));
   const missing = !result || result.isError;
   let paths = observation.paths;
   if (missing && (observation.name !== 'read' || paths.length !== 1 || observation.files.get(paths[0]!) !== null)) return;
@@ -358,7 +369,7 @@ export async function recordReadObservation(store: WorkspaceStore, workspace: Ob
   if (!rows.length) return;
   ledger(store, scope.group, tx => {
     requireActiveAttempt(tx.board, attempt, attempt.sid ?? '');
-    requireReadWindow(observation, opaqueWriter(tx));
+    requireReadWindow(observation, opaqueWriter(tx, scope));
     if (observation.head !== undefined && tx.group.head !== observation.head) {
       throw new ObservationError('UNSTABLE_READ', 'The branch base changed during the read.');
     }
@@ -371,11 +382,14 @@ export async function recordReadObservation(store: WorkspaceStore, workspace: Ob
       else if (previous.strength === 'range' && row.strength === 'range') previous.ranges.push(...row.ranges);
     }
     for (const [path, row] of byPath) {
-      if (row.strength === 'full' && observation.head !== undefined) row.head = observation.head;
+      if (row.strength === 'full' || row.strength === 'missing') {
+        row.head = observation.head;
+        row.mainline = observation.mainline;
+        row.realThrough = observation.realThrough;
+        row.target = observation.target;
+      }
       insert.run(...values(scope), observation.call, path, observation.before.seq, JSON.stringify(row));
     }
-    recordCollaborationReads(tx.board, tx.db, attempt,
-      [...byPath.values()].map(row => ({ path: row.path, fileId: row.file?.fileId })));
   });
 }
 
@@ -414,11 +428,12 @@ function latest(store: WorkspaceStore, scope: Scope, attempt: Assignment, paths:
   });
 }
 
-function fail(code: string, path: string, current: File | null, observed?: Evidence, conflicts?: MergeConflict[]): never {
+function fail(code: string, path: string, current: File | null, observed?: Evidence, conflicts?: MergeConflict[], verifiedExternal = false): never {
   const seen = observed?.file ? `${observed.file.fileId}@${observed.file.revision} (${observed.strength}, read ${observed.call})`
     : observed ? `missing (read ${observed.call})` : 'none';
   const live = current ? `${current.fileId}@${current.revision}` : 'missing';
-  const detail = conflicts?.length ? ` ${conflicts[0]!.reason}` : '';
+  const detail = verifiedExternal ? ' A verified external change made the observation stale.' :
+    conflicts?.length ? ` ${conflicts[0]!.reason}` : '';
   throw new ObservationError(code, `Write blocked for ${path}: observed ${seen}; current ${live}.${detail} Read the current file and retry.`,
     { observed, current, ...(conflicts?.length ? { conflicts } : {}) });
 }
@@ -476,6 +491,19 @@ function staleHistory(tx: LedgerTransaction, seen: PresentEvidence, current: Fil
   const fragments: Fragment[] = [];
   const authoredAfterRead = new Set<string>();
   const add = (fragment: Fragment, local: boolean) => {
+    if (!local && !fragment.attemptId) {
+      // The stale check already verified this path's provider binding and parents.
+      // External lineage is bound by project path and verified images, not IDs
+      // allocated by this mount. Give only same-path updates its current ID.
+      const files = fragment.files.flatMap(file => {
+        if (!file.before || !file.after || key(file.path) !== key(seen.path) ||
+            key(file.before.path) !== key(file.path) || key(file.after.path) !== key(file.path) ||
+            file.before.mode !== current.mode || file.after.mode !== current.mode) return [];
+        return [{ ...file, before: { ...file.before, fileId: current.fileId }, after: { ...file.after, fileId: current.fileId } }];
+      });
+      if (!files.length) return;
+      fragment = { ...fragment, files };
+    }
     if (!fragment.files.some(sameFile)) return;
     // An already observed or undated local operation may still translate the
     // offsets of another origin in the current bytes. Filter only its credit.
@@ -485,10 +513,14 @@ function staleHistory(tx: LedgerTransaction, seen: PresentEvidence, current: Fil
   // Foreign provider revisions do not compare to this mount's sequence.
   if (seen.head && seen.head !== tx.group.head) {
     try {
-      for (const step of mainlineSteps(tx.board, seen.head, tx.group.head)) {
+      const mainline = seen.mainline ?? seen.head;
+      const appliedReal = seen.realThrough ? new Set(mainlineSteps(tx.board, mainline, seen.realThrough)) : undefined;
+      for (const step of mainlineSteps(tx.board, mainline, tx.state.realThrough ?? tx.group.head)) {
         if ('batchId' in step) {
-          for (const fragment of step.fragments) add(fragment, step.sourceGroup === tx.key.groupId);
-        } else for (const fragment of externalLineage(step)) add(fragment, !!fragment.attemptId && step.observedByGroup === tx.key.groupId);
+          if (!tx.state.realThrough) for (const fragment of step.fragments) add(fragment, step.sourceGroup === tx.key.groupId);
+        } else if (!appliedReal?.has(step) && (!tx.state.realThrough || step.realRevision && !step.writeback)) {
+          for (const fragment of externalLineage(step)) add(fragment, !!fragment.attemptId && step.observedByGroup === tx.key.groupId);
+        }
       }
     } catch (error) {
       if (!(error instanceof ContributionError && error.code === 'SYNC_GAP')) throw error;
@@ -605,7 +637,7 @@ async function provesEdit(store: WorkspaceStore, scope: Scope, root: string, pat
   } finally { session.close(); edits.close(); }
 }
 
-function newFile(name: string, cwd: string, path: string, input: Record<string, unknown>, mode?: EditMode) {
+function newFile(name: string | undefined, cwd: string, path: string, input: Record<string, unknown>, mode?: EditMode) {
   if (name === 'write') return true;
   if (name !== 'edit' || !mode) return false;
   const targets = editInspect(mode, JSON.stringify(input)).fileOps;
@@ -644,15 +676,48 @@ function confirmedDeletions(store: WorkspaceStore, scope: Scope, paths: string[]
   });
 }
 
+function assertCurrentBranchInput(store: WorkspaceStore, groupId: string, paths: readonly string[],
+  observed: Map<string, Evidence>, live: Map<string, File | null>) {
+  const boardView = store.view();
+  if (boardView.groups?.find(group => group.groupId === groupId)?.head === boardView.workspace?.head) return;
+  const baseline = store.baseline();
+  store.read((board, db) => {
+    const tx = readLedger(board, db, groupId);
+    const target = board.workspace!.head!;
+    if (!tx || tx.group.head === target) return;
+    const { head } = tx.group;
+    const changes = treeDeltas(revisionTree(db, baseline, head), revisionTree(db, baseline, target));
+    const conflicts = currentSyncConflicts(tx);
+    for (const path of paths) {
+      if (!changes.some(change => relatedPaths(path, change.path))) continue;
+      const pathKey = key(path);
+      const seen = observed.get(pathKey);
+      const file = live.get(path) ?? null;
+      // A conflict can be verified without installing any of the incoming tree.
+      if (seen?.head !== head || seen.target !== target ||
+        (file ? seen.strength !== 'full' || !fileVersion(seen.file, file) : seen.strength !== 'missing') ||
+        !conflicts.some(conflict => {
+          if (!conflict.paths.some(affected => key(affected) === pathKey)) return false;
+          const ours = conflict.oursRef;
+          if (!file) return ours === null;
+          return ours && key(ours.path) === pathKey && ours.mode === file.mode && ours.size === file.size &&
+            (!ours.fileId || ours.fileId === file.fileId) &&
+            (seen.strength !== 'full' || !seen.object || ours.object === seen.object);
+        })) fail('STALE_WRITE', path, file, seen);
+    }
+  });
+}
+
 export async function assertWriteObservation(store: WorkspaceStore, workspace: ObservationWorkspace, attempt: Assignment,
-  name: string, input: Record<string, unknown>, paths: string[] | null, mode?: EditMode): Promise<void> {
-  const scope = scoped(store, attempt);
+  name: string | undefined, input: Record<string, unknown>, paths: string[] | null, mode?: EditMode, window?: ExecutionWindow): Promise<void> {
+  const scope = scoped(store, attempt, window);
   const observed = latest(store, scope, attempt, paths);
   const targets = paths ?? [...observed.values()].map(row => row.path);
   if (!targets.length) return;
   const before = await stamp(workspace, scope);
   const wanted = metadataPaths(targets);
   const live = await metadata(workspace, scope, wanted);
+  assertCurrentBranchInput(store, scope.group, targets, observed, live);
   const deleted = targets.filter(path => !live.get(path) && observed.get(key(path))?.file);
   const confirmed = deleted.length ? confirmedDeletions(store, scope, deleted) : undefined;
   const { root } = store.view().workspace!;
@@ -691,6 +756,7 @@ export async function assertWriteObservation(store: WorkspaceStore, workspace: O
   }
   const final = await metadata(workspace, scope, wanted);
   const after = await stamp(workspace, scope);
+  assertCurrentBranchInput(store, scope.group, targets, observed, final);
   if (before.instance !== after.instance || (!paths && (before.writers || after.writers || before.seq !== after.seq))) {
     throw new ObservationError('STALE_WORKSPACE', 'Workspace changed during the write precondition check.');
   }
@@ -702,5 +768,10 @@ export async function assertWriteObservation(store: WorkspaceStore, workspace: O
       fail('STALE_WRITE', path, current, observed.get(key(path)));
     }
   }
-  if (blocked) fail('STALE_WRITE', blocked.path, blocked.current, blocked.seen, blocked.conflicts);
+  if (blocked) {
+    const { path, current, seen, conflicts } = blocked;
+    const verifiedExternal = store.view().externalInputs?.some(input => !input.cutover && conflicts.some(conflict =>
+      conflict.contributors.some(source => source.side === 'theirs' && !source.attemptId && source.changeId === input.revision)));
+    fail('STALE_WRITE', path, current, seen, conflicts, verifiedExternal);
+  }
 }

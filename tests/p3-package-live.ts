@@ -13,10 +13,10 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Evidence } from './p0-driver.ts';
-import { runP0Live } from './p0-live.ts';
+import { installedWorkspaceScenarios, runP0Live } from './p0-live.ts';
 import { OfflineLspUnavailable } from './p0-typescript.ts';
 import { p2Scenarios, runP2Live } from './p2-live.ts';
-import { compatibility, refused, sha256 } from './p3-package-cases.ts';
+import { compatibility, nativeColdRevival, nativeGoalRollover, refused, sha256 } from './p3-package-cases.ts';
 
 const repo = realpathSync.native(resolve(import.meta.dir, '..'));
 const platform = process.platform;
@@ -29,7 +29,7 @@ const dist = `${native}/dist/${target}`;
 const filename = windows ? 'omp-workspace.exe' : 'omp-workspace';
 const launcherPath = 'bin/omp-conductor.mjs';
 const packageName = '@chaorenex1/omp-conductor';
-const workspaceScenarios = ['shared', 'workers', 'lsp'];
+const nativeRouting = { 'native-cold-revival': nativeColdRevival, 'native-goal-rollover': nativeGoalRollover };
 
 type Install = { launcher: string; executable: string; manifest: string };
 type PackReport = {
@@ -73,12 +73,15 @@ function install(staging: string, evidence: string): Install {
   copyFileSync(tarball, join(evidence, packed.filename));
   const members = new Set(packed.files.map(file => file.path));
   for (const file of [launcherPath, 'bin/bootstrap.ts', 'bin/shared-hooks.ts', 'src/host/extension.ts', 'src/resources/prompts.ts',
-    'prompts/main.md', 'prompts/collaboration/names.md', 'prompts/expert.md', 'prompts/expert/inspection.md',
-    'prompts/expert/production.md', 'prompts/expert/pinned-check.md', 'prompts/actions.json', 'prompts/guidance.json',
-    'prompts/tools/handoff.md', `${dist}/manifest.json`, `${dist}/${filename}`]) {
+    'prompts/main.md', 'prompts/coordinator.md', 'prompts/expert.md', 'prompts/coordinator/workspace.md',
+    ...['assignments', 'communication', 'conflicts', 'coordination', 'delivery', 'handoff', 'planning', 'principles', 'supervision', 'workspace']
+      .map(name => `prompts/collaboration/${name}.md`),
+    'prompts/actions.json', 'prompts/guidance.json',
+    'prompts/tools/handoff.md', 'prompts/tools/project.md', `${dist}/manifest.json`, `${dist}/${filename}`]) {
     assert(members.has(file), `Missing ${file} in the npm tarball; run bun run build:workspace first`);
   }
-  for (const file of ['src/index.ts', 'src/prompt-assets.mjs', 'prompts/main/legacy.md']) {
+  for (const file of ['src/index.ts', 'src/prompt-assets.mjs', 'prompts/main/legacy.md', 'prompts/expert/pinned-check.md',
+    'prompts/expert/inspection.md', 'prompts/expert/production.md', 'prompts/tools/task.md', 'prompts/tools/task-label.md']) {
     assert(!members.has(file), `Obsolete launcher asset ${file} was packed`);
   }
   assert(!packed.files.some(({ path }) => path.startsWith('prompts/templates/')), 'The tarball contains obsolete expert templates');
@@ -169,7 +172,7 @@ if (import.meta.main) {
   const execution = process.argv[3] ?? 'both';
   assert(execution === 'both' || execution === 'local' || execution === 'isolated', `Unknown execution mode: ${execution}`);
   const modes: Evidence['mode'][] = execution === 'both' ? ['local', 'isolated'] : [execution];
-  const available = [...p2Scenarios, ...workspaceScenarios];
+  const available = [...new Set([...p2Scenarios, ...installedWorkspaceScenarios, ...Object.keys(nativeRouting)])];
   const selection = process.argv[4] ?? 'all';
   assert(['all', 'checks', ...available].includes(selection),
     `Unknown package scenario for ${target}: ${selection}. Available: ${available.join(', ')}.`);
@@ -195,8 +198,12 @@ if (import.meta.main) {
           ['compatibility', () => compatibility(root, mode, staged.launcher)]);
       }
       for (const scenario of scenarios) {
-        const runLive = workspaceScenarios.includes(scenario) ? runP0Live : runP2Live;
-        runs.push([scenario, () => runLive(scenario, root, mode, staged.launcher)]);
+        const route = nativeRouting[scenario as keyof typeof nativeRouting];
+        if (route) runs.push([scenario, () => route(root, mode, staged.launcher)]);
+        else {
+          const runLive = installedWorkspaceScenarios.includes(scenario) ? runP0Live : runP2Live;
+          runs.push([scenario, () => runLive(scenario, root, mode, staged.launcher)]);
+        }
       }
       for (const [scenario, run] of runs) {
         try { await run(); outcomes.push({ mode, scenario, result: 'observed' }); }

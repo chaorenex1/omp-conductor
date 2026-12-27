@@ -1,9 +1,9 @@
 import { expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, truncateSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { findBaselineExclusion, type Baseline, type ProjectAnalysis } from '../src/baseline/baseline.ts';
+import type { Baseline, ProjectAnalysis } from '../src/baseline/baseline.ts';
 
 const moduleUrl = new URL('../src/baseline/baseline.ts', import.meta.url).href;
 
@@ -31,7 +31,7 @@ function isolated(scratch: string) {
     writeFileSync(name, content);
   }
   function tool<T>(cwd: string, code: string) {
-    const out = spawnSync(process.execPath, ['-e', `import { analyzeProject, prepareBaseline } from ${JSON.stringify(moduleUrl)};` +
+    const out = spawnSync(process.execPath, ['-e', `import { analyzeProject, captureExistingBaseline, captureSealedInitialization, prepareBaseline } from ${JSON.stringify(moduleUrl)};` +
       `try { console.log(JSON.stringify(${code})); } catch (error) { console.error(error.message); process.exitCode = 1; }`],
     { cwd, env, encoding: 'utf8', windowsHide: true });
     if (out.status !== 0) throw new Error(out.stderr.trim() || String(out.error));
@@ -45,15 +45,17 @@ function isolated(scratch: string) {
   }
   return { root, scratch, env, git, put, configure,
     analyze: (path = root) => tool<ProjectAnalysis>(path, 'analyzeProject(process.cwd())'),
+    captureExisting: (path = root) => tool<Baseline>(path, 'captureExistingBaseline(analyzeProject(process.cwd()))'),
+    captureSealed: (approval: string) => tool<Baseline>(root, `captureSealedInitialization(process.cwd(), ${JSON.stringify(approval)})`),
     capture: (approval?: string, path = root) => tool<Baseline>(path, `prepareBaseline(process.cwd(), ${JSON.stringify(approval)})`),
     object: (oid: string) => readFileSync(join(root, '.omp', 'conductor', 'objects', oid), 'utf8'),
   };
 }
 
-test('approved initialization tracks the exact safe manifest and preserves existing ignore rules', () => fixture(f => {
+test('approved initialization selects by Git ignore alone and keeps ignored files visible', () => fixture(f => {
   const { root, git, put } = f;
   f.configure();
-  const original = '# original rule\r\n*.log\r\n!important.log\r\n*.bin\r\n!build/keep.bin\r\n!node_modules/future.bin\r\n';
+  const original = '# original rule\r\n*.log\r\n!important.log\r\n*.bin\r\n!build/keep.bin\r\n!node_modules/future.bin\r\n.env\r\n';
   put('.gitignore', original);
   put('important.log', 'required\n');
   put('scratch.log', 'skip\n');
@@ -77,20 +79,21 @@ test('approved initialization tracks the exact safe manifest and preserves exist
   const base = f.capture(before.initialization!.digest);
   expect(git(root, 'rev-list', '--parents', 'HEAD')).toBe(base.head);
   expect(git(root, '-c', 'core.quotePath=false', 'ls-tree', '-r', '--name-only', 'HEAD').split('\n')).toEqual([
-    '.env.example', '.gitignore', 'build/keep.bin', 'bun.lock', 'important.log', 'src/文.ts',
+    '.env.example', '.gitignore', 'build/keep.bin', 'build/output.js', 'bun.lock', 'important.log', 'node_modules/vendor/build.js', 'src/文.ts',
   ]);
-  expect(readFileSync(join(root, '.gitignore'), 'utf8')).toBe(`${original}/.env\r\n/.omp/conductor/\r\n`);
-  expect(base.entries.some(entry => entry.path === 'build/output.js')).toBeFalse();
+  expect(readFileSync(join(root, '.gitignore'), 'utf8')).toBe(`${original}/.omp/conductor/\r\n`);
+  expect(base.entries.some(entry => entry.path === 'scratch.log')).toBeTrue();
   put('node_modules/future.bin', 'user exception created after initialization\n');
   expect(f.capture().entries.some(entry => entry.path === 'node_modules/future.bin')).toBeTrue();
   expect(base.entries.find(entry => entry.path === 'empty')?.object).toBeNull();
-  expect(base.entries.some(entry => entry.path === '.env' || entry.path.startsWith('.omp/conductor'))).toBeFalse();
+  expect(base.entries.some(entry => entry.path === '.env')).toBeTrue();
+  expect(base.entries.some(entry => entry.path.startsWith('.omp/conductor'))).toBeFalse();
   expect(git(root, 'diff', '--cached', '--name-only')).toBe('');
   expect(base.initialization?.head).toBe(base.head);
   expect(f.capture().head).toBe(base.head);
 }), 15_000);
 
-test('initialization blocks retained staging, absent identity, risks, and stale content', () => fixture(f => {
+test('initialization blocks retained staging, absent identity, and stale content', () => fixture(f => {
   f.put('src.js', 'safe\n');
   const missingIdentity = f.analyze().initialization!;
   expect(missingIdentity.blockers.join()).toContain('identity');
@@ -98,12 +101,8 @@ test('initialization blocks retained staging, absent identity, risks, and stale 
   expect(existsSync(join(f.root, '.git'))).toBeFalse();
   f.configure();
   f.put('some-config.txt', '-----BEGIN PRIVATE KEY-----\nfixture only\n-----END PRIVATE KEY-----\n');
-  const ambiguous = f.analyze().initialization!;
-  expect(ambiguous.blockers.join()).toContain('sensitive');
-  expect(JSON.stringify(ambiguous)).not.toContain('PRIVATE KEY');
-  expect(() => f.capture(ambiguous.digest)).toThrow(/sensitive/);
-  rmSync(join(f.root, 'some-config.txt'));
   const approved = f.analyze().initialization!;
+  expect(approved.include.some(entry => entry.path === 'some-config.txt')).toBeTrue();
   f.put('src.js', 'different\n');
   expect(() => f.capture(approved.digest)).toThrow(/stale/);
   expect(existsSync(join(f.root, '.git'))).toBeFalse();
@@ -133,7 +132,7 @@ test('captures independently durable HEAD, index, and disk bytes without changin
   put('nested/work.js', 'private work\n');
   put('scratch.txt', 'untracked\n');
   const bytes = readFileSync(join(root, '.git', 'index'));
-  const base = f.capture();
+  const base = f.captureExisting();
   expect(base.head).toBe(head);
   expect(base.targetRef).toBe('refs/heads/work/topic');
   expect(base.initialization).toBeUndefined();
@@ -178,18 +177,24 @@ test('reuses an unborn Git directory and repairs a missing receipt without repea
   put('main.txt', 'source\n');
   const plan = f.analyze();
   expect(plan.kind).toBe('unborn');
-  const first = f.capture(plan.initialization!.digest);
+  const approval = plan.initialization!.digest;
+  const first = f.capture(approval);
+  expect(f.captureSealed(approval).initialization).toEqual(first.initialization);
   const path = join(root, '.omp', 'conductor', 'initialization.json');
   const interrupted = JSON.parse(readFileSync(path, 'utf8'));
   delete interrupted.receipt;
   writeFileSync(path, JSON.stringify(interrupted));
   expect(f.analyze().recovering).toBeTrue();
-  const next = f.capture(plan.initialization!.digest);
+  expect(() => f.captureExisting()).toThrow(/settled history/);
+  expect(() => f.captureSealed(approval)).toThrow(/matching sealed/);
+  expect(git(root, 'rev-list', '--parents', 'HEAD')).toBe(first.head);
+  const next = f.capture(approval);
   expect(next.initialization).toEqual(first.initialization);
   expect(git(root, 'rev-list', '--parents', 'HEAD')).toBe(first.head);
   expect(readFileSync(join(root, '.git', 'custom-marker'), 'utf8')).toBe('original Git metadata');
   renameSync(join(root, '.git'), join(f.scratch, 'original-git'));
   git(root, 'init', '--initial-branch=preserved');
+  expect(() => f.captureExisting()).toThrow(/different repository/);
   expect(() => f.capture(plan.initialization!.digest)).toThrow(/different repository/);
 }), 15_000);
 
@@ -273,7 +278,7 @@ test('retains a user index written immediately before the initialization lock', 
   expect(existsSync(join(f.root, '.git', 'index.lock'))).toBeFalse();
 }), 15_000);
 
-test('matches redacted ancestors and omits confidential paths from Git, index, and origin metadata', () => fixture(f => {
+test('captures credential-like names, historical bytes, and files beyond the former size threshold', () => fixture(f => {
   f.configure();
   const { git, root, put } = f;
   git(root, 'init');
@@ -284,18 +289,16 @@ test('matches redacted ancestors and omits confidential paths from Git, index, a
   put('public.txt', 'project\n');
   git(root, 'add', '--', privateDir, reviewedFile, 'public.txt');
   git(root, 'commit', '-m', 'base');
-  put(reviewedFile, 'a safe working replacement does not admit an excluded historical path\n');
+  put(reviewedFile, 'working replacement\n');
+  put('large.bin', '');
+  truncateSync(join(root, 'large.bin'), 64 * 1024 * 1024 + 1);
   const base = f.capture();
-  const persisted = JSON.stringify(base);
-  expect(persisted).not.toContain(privateDir);
-  expect(persisted).not.toContain(reviewedFile);
-  expect(persisted).not.toContain('PRIVATE KEY');
-  const exclusions = base.workingTree.exclusions;
-  expect(findBaselineExclusion(exclusions, reviewedFile)?.review).toBeTrue();
-  const query = process.platform === 'win32' ? privateDir.toUpperCase() : privateDir;
-  expect(findBaselineExclusion(exclusions, `${query}/another/subpath`)?.path).toMatch(/^private-path:[0-9a-f]{64}$/);
-  expect(findBaselineExclusion(exclusions, `${privateDir}.example/readme.txt`)).toBeUndefined();
-}));
+  expect(base.entries.find(entry => entry.path === 'large.bin')?.size).toBe(64 * 1024 * 1024 + 1);
+  expect(f.object(base.headTree.entries.find(entry => entry.path === reviewedFile)!.object!)).toContain('fixture only');
+  expect(f.object(base.index.entries.find(entry => entry.path === `${privateDir}/original.txt`)!.object!)).toBe('private name and content\n');
+  expect(f.object(base.entries.find(entry => entry.path === reviewedFile)!.object!)).toBe('working replacement\n');
+  expect(base.workingTree.exclusions).toEqual([]);
+}), 15_000);
 
 test('does not treat a damaged Git directory as approval to create history', () => fixture(f => {
   f.configure();

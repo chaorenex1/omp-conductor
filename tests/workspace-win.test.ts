@@ -198,6 +198,32 @@ live('mounts one real WinFsp volume with independent shared roots and stable dir
   });
 }, 20_000);
 
+live('opens the temporary drive from Node and refuses to unmount a held directory', async () => {
+  await withWorkspace(async workspace => {
+    const view = await workspace.openView('group-a', 1);
+    const child = Bun.spawn(['node', '-e', `
+      const fs = require('node:fs');
+      fs.writeFileSync('child.txt', fs.readFileSync('shared.txt', 'utf8') + ' from Node');
+      process.stdout.write(process.cwd());
+    `], { cwd: view.cwd, stdout: 'pipe', stderr: 'pipe', windowsHide: true });
+    const [exit, cwd, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+    expect(exit, stderr).toBe(0);
+    expect(cwd).toBe(view.cwd);
+    expect(readFileSync(join(view.cwd, 'child.txt'), 'utf8')).toBe('original from Node');
+
+    const kernel = dlopen('kernel32.dll', {
+      CreateFileW: { args: ['ptr', 'u32', 'u32', 'ptr', 'u32', 'u32', 'ptr'], returns: 'u64' },
+      CloseHandle: { args: ['u64'], returns: 'bool' },
+    });
+    try {
+      const handle = kernel.symbols.CreateFileW(ptr(Buffer.from(`${view.cwd}\0`, 'utf16le')), 1, 7, null, 3, 0x02000000, null);
+      expect(BigInt(handle)).not.toBe(0xffffffffffffffffn);
+      try { await expectRefusal(workspace.close(), 'VIEWS_BUSY'); }
+      finally { expect(kernel.symbols.CloseHandle(handle)).toBe(true); }
+    } finally { kernel.close(); }
+  });
+});
+
 live('honors native exclusive shares and refuses checkpoint or unmount while retained mappings can write', async () => {
   await withWorkspace(async workspace => {
     const a = await workspace.openView('group-a', 1);
@@ -337,10 +363,27 @@ live('does not reuse cached control success after the owning WinFsp provider die
     const workspace = await mountWorkspace(baseline, 1);
     const view = await workspace.openView('group-a', 1);
     const status = await workspace.status();
-    expect(await childRead(view.cwd, 'shared.txt')).toBe('original');
-    process.kill(status.pid);
-    await expectRefusal(workspace.status(), 'PROVIDER_LOST');
-    await expectRefusal(workspace.openView('group-a', 1), 'PROVIDER_LOST');
-    expect(existsSync(status.mountRoot)).toBe(false);
+    const kernel = dlopen('kernel32.dll', {
+      QueryDosDeviceW: { args: ['ptr', 'ptr', 'u32'], returns: 'u32' },
+      OpenProcess: { args: ['u32', 'bool', 'u32'], returns: 'u64' },
+      WaitForSingleObject: { args: ['u64', 'u32'], returns: 'u32' },
+      CloseHandle: { args: ['u64'], returns: 'bool' },
+    });
+    try {
+      const drive = Buffer.from(`${status.mountRoot.slice(0, 2)}\0`, 'utf16le');
+      const target = Buffer.alloc(1024);
+      expect(kernel.symbols.QueryDosDeviceW(ptr(drive), ptr(target), target.length / 2)).toBeGreaterThan(0);
+      expect(await childRead(view.cwd, 'shared.txt')).toBe('original');
+      const provider = kernel.symbols.OpenProcess(0x00100000, false, status.pid);
+      expect(BigInt(provider)).not.toBe(0n);
+      try {
+        process.kill(status.pid);
+        expect(kernel.symbols.WaitForSingleObject(provider, 5_000)).toBe(0);
+      } finally { kernel.symbols.CloseHandle(provider); }
+      await expectRefusal(workspace.status(), 'PROVIDER_LOST');
+      await expectRefusal(workspace.openView('group-a', 1), 'PROVIDER_LOST');
+      expect(kernel.symbols.QueryDosDeviceW(ptr(drive), ptr(target), target.length / 2)).toBe(0);
+      expect(existsSync(status.mountRoot)).toBe(false);
+    } finally { kernel.close(); }
   } finally { rmSync(baseline.root, { recursive: true, force: true }); }
 });

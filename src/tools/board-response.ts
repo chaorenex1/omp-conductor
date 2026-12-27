@@ -39,7 +39,22 @@ function outlineRows(rows: unknown, fields: readonly string[]) {
   return Array.isArray(rows) ? rows.slice(0, previewRows).map(row => outlineRow(row, fields)) : undefined;
 }
 
-export function boardResponse(projection: Record<string, unknown>, query: BoardDetailQuery) {
+function outlineAttempt(attempt: unknown) {
+  const outline = outlineRow(attempt, ['attemptId', 'goalRevision', 'stale']);
+  if (!outline || !attempt || typeof attempt !== 'object') return undefined;
+  const source = outlineRow(Reflect.get(attempt, 'roleSource'), ['kind', 'name', 'source', 'digest']);
+  if (source?.kind && source.name) outline.roleSource = source;
+  const pins: unknown = Reflect.get(attempt, 'conditionRevisions');
+  if (pins && typeof pins === 'object' && !Array.isArray(pins)) {
+    const entries = Object.entries(pins);
+    // Never show a subset as if it were the entire set of condition pins.
+    if (entries.length <= 3 && entries.every(([id]) => id.length <= 120)) outline.conditionRevisions = pins;
+  }
+  return outline;
+}
+
+export function boardResponse(projection: Record<string, unknown>, query: BoardDetailQuery,
+  selectors?: Record<string, string | number | boolean | undefined>) {
   const text = JSON.stringify(projection);
   const { detailPath, detailOffset = 0, detailVersion } = query;
   if (detailPath === undefined && (query.detailOffset !== undefined || detailVersion)) throw new Error(prompt('events/board-detail-path-required'));
@@ -60,34 +75,65 @@ export function boardResponse(projection: Record<string, unknown>, query: BoardD
     const chunk = contents.slice(detailOffset, detailOffset + Math.floor((textBudget - 1024) / 6));
     const offset = detailOffset + chunk.length;
     const result = { version, format: 'json', offset: detailOffset, chunk,
-      next: offset < contents.length ? { detailOffset: offset, detailVersion: version } : null };
+      next: offset < contents.length ? { ...selectors, detailPath, detailOffset: offset, detailVersion: version } : null };
     return wire(result, JSON.stringify(result));
   }
 
   const summary: Record<string, unknown> = { continuation: {
     reason: prompt('events/board-detail-instructions'),
     fields: Object.keys(projection).filter(key => projection[key] !== undefined),
-    next: { detailPath: [], detailOffset: 0, detailVersion: version },
+    next: { ...selectors, detailPath: [], detailOffset: 0, detailVersion: version },
   } };
   let remaining = textBudget - Buffer.byteLength(JSON.stringify(summary));
   const add = (key: string, value: unknown) => {
-    if (value === undefined) return;
+    if (value === undefined) return false;
     const bytes = Buffer.byteLength(JSON.stringify(key)) + Buffer.byteLength(JSON.stringify(value)) + 2;
-    if (bytes > remaining) return;
+    if (bytes > remaining) return false;
     remaining -= bytes;
     summary[key] = value;
+    return true;
   };
-  for (const key of ['workspace', 'paused', 'closed', 'controlMode', 'nextCursor', 'readCursor', 'unread']) add(key, projection[key]);
+  for (const key of ['workspace', 'paused', 'closed', 'goalRevision', 'controlMode', 'archiveId', 'format', 'total', 'nextCursor']) add(key, projection[key]);
   if (projection.supervision && typeof projection.supervision === 'object') {
-    const current = outlineRow(Reflect.get(projection.supervision, 'current'), ['id', 'status']);
+    const current = outlineRow(Reflect.get(projection.supervision, 'current'), ['id', 'reason']);
     if (current) add('supervision', { current });
   }
+  add('reportedGit', outlineRow(projection.reportedGit, ['state', 'commit', 'reportId', 'at', 'coordinator', 'goalRevision']));
+  add('requiredChecks', outlineRows(projection.requiredChecks, ['name', 'scope', 'status', 'definitionDigest']));
   add('goal', projection.goal);
-  add('freeze', outlineRow(projection.freeze, ['id', 'state', 'disposition', 'delivered', 'startingCommit', 'targetRef']));
-  add('delivery', outlineRow(projection.delivery, ['state', 'stage', 'targetRef', 'parent', 'tree', 'commit', 'candidateCommit', 'closed']));
+  add('goalPlan', outlineRow(projection.goalPlan, ['revision', 'text']));
+  // A role preview must not turn a declared tool set into apparent OMP defaults.
+  if (Array.isArray(projection.roles)) add('roles', projection.roles.slice(0, previewRows));
+  add('completion', outlineRow(projection.completion, ['revision', 'completedAt']));
+  add('feedback', outlineRows(projection.feedback, ['feedbackId', 'intent', 'disposition', 'executed', 'replied']));
   add('groups', outlineRows(projection.groups, ['groupId', 'name', 'state', 'head', 'syncedRev', 'workRev', 'planRev']));
-  add('tickets', outlineRows(projection.tickets, ['id', 'name', 'groupId', 'title', 'status', 'version', 'awaitSnapshot']));
+  if (projection.members && typeof projection.members === 'object') {
+    add('members', {
+      coordinator: outlineRow(Reflect.get(projection.members, 'coordinator'), ['member', 'address']),
+      experts: outlineRows(Reflect.get(projection.members, 'experts'), ['member', 'address', 'executionId', 'attemptId', 'groupId']),
+    });
+  }
+  add('tickets', outlineRows(projection.tickets, ['id', 'name', 'groupId', 'title', 'assignee', 'recordStatus', 'recordRev', 'recordBy', 'migrationWarning']));
+  const executions = outlineRows(projection.executions, ['executionId', 'name', 'groupId', 'status']);
+  if (executions?.length && Array.isArray(projection.executions)) {
+    const rows = projection.executions;
+    const preview = executions.map((row, index) => {
+      if (!row || index >= 3) return row;
+      const execution = rows[index] as { active?: unknown; history?: unknown[] };
+      const active = outlineAttempt(execution.active);
+      if (active) return { ...row, active };
+      const last = outlineAttempt(execution.history?.at(-1));
+      return last ? { ...row, history: [last] } : row;
+    });
+    if (!add('executions', preview)) add('executions', executions);
+  } else add('executions', executions);
+  const planFields = ['member', 'group', 'executionId', 'ticket', 'revision', 'runEpoch', 'attemptId', 'historical'];
+  add('plan', outlineRow(projection.plan, planFields));
+  add('plans', outlineRows(projection.plans, planFields));
+  add('ompTasks', outlineRows(projection.ompTasks, ['executionId', 'attemptId', 'member', 'status', 'stale', 'currentTool', 'toolCount']));
+  add('handoffs', outlineRows(projection.handoffs, ['batchId', 'executionId', 'attemptId', 'groupId', 'outcome', 'goalRevision',
+    'issuerSuperseded', 'sharedRev', 'realRev']));
   add('items', outlineRows(projection.items, ['seq', 'eventId', 'kind', 'batchId', 'targetRev']));
-  if (Array.isArray(projection.ready)) add('ready', projection.ready.slice(0, previewRows));
+  add('commitments', outlineRows(projection.commitments, ['groupId', 'promiseId', 'output']));
   return wire(summary, JSON.stringify(summary));
 }

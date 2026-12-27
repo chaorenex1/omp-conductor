@@ -18,27 +18,22 @@ export function interpolate(text: string, vars: Record<string, string>): string 
   });
 }
 
-export function sharedCoordinatorPrompt(main: string): string {
-  return [
-    prompt('coordinator/workspace', { main, initialization: prompt('collaboration/initialization') }),
-    prompt('coordinator/assignments'),
-    prompt('collaboration/names'),
-    prompt('collaboration/checkpoints'),
-    prompt('collaboration/evidence'),
-    prompt('coordinator/publication', { main }),
-    prompt('collaboration/publication'),
-    prompt('collaboration/delivery'),
-  ].join('\n\n');
+const commonModules = ['collaboration/principles', 'collaboration/communication', 'collaboration/planning'];
+const workModules = [
+  'collaboration/coordination', 'collaboration/conflicts', 'collaboration/workspace', 'collaboration/handoff',
+];
+
+function assemble(paths: string[]) {
+  return Array.from(new Set(paths), path => prompt(path)).join('\n\n');
 }
 
-export function sharedExpertPrompt(access: 'inspect' | 'produce', review: boolean): string {
-  const sections = [prompt('expert'), prompt(review ? 'expert/pinned-check' :
-    access === 'produce' ? 'expert/production' : 'expert/inspection')];
-  if (!review) {
-    if (access === 'produce') sections.push(prompt('collaboration/publication'));
-    sections.push(prompt('collaboration/agreements'));
-  }
-  sections.push(prompt('collaboration/messages'), prompt('collaboration/checkpoints'),
-    prompt('collaboration/evidence'), prompt('collaboration/handoff'), prompt('collaboration/workspace-handoff'));
-  return sections.join('\n\n');
+export function sharedCoordinatorPrompt(): string {
+  return assemble([
+    'coordinator', ...commonModules, 'collaboration/assignments', ...workModules, 'coordinator/workspace',
+    'collaboration/supervision', 'collaboration/delivery',
+  ]);
+}
+
+export function sharedExpertPrompt(): string {
+  return assemble(['expert', ...commonModules, ...workModules]);
 }

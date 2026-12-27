@@ -182,10 +182,9 @@ export function createPanelRenderer(
     if (height >= 7) {
       const { state } = snapshot;
       const goal = clean(snapshot.goal);
-      const labels = drillDown || width >= 109 ? tabs : ['概览', '任务组', 'TODO', '工单', '版本', '验收', '消息', '决策', '汇报'];
       if (width >= 75) {
-        header.push(labels.map((label, index) => style(index === tab ? 'strong accent underline' : 'muted',
-          truncate(`${index + 1} ${label}`, Math.floor((width - (labels.length - 1) * 2) / labels.length)))).join('  '));
+        header.push(tabs.map((label, index) => style(index === tab ? 'strong accent underline' : 'muted',
+          truncate(`${index + 1} ${label}`, Math.floor((width - (tabs.length - 1) * 2) / tabs.length)))).join('  '));
       } else {
         header.push(style('muted', truncate(`← → 切页  /  ${tab + 1} / ${tabs.length}  /  数字键直达`, width)));
       }

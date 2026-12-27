@@ -17,6 +17,7 @@ export interface ReplayProof {
   selected?: FragmentReplay[];
 }
 type FragmentReplay = { id: string; author: string | null; revision: number; files: FileDelta[] };
+// `ticketId` and `specRev` are persisted names for the author's execution ID and version, not a ticket record.
 export type Fragment = {
   id: string; revision: number; callId: string; attemptId: string | null; ticketId: string | null;
   member: string | null; specRev: number | null; seq: number; files: FileDelta[];
@@ -169,37 +170,88 @@ function ends(lines: readonly string[]) {
 
 const continuation = (byte: number | undefined) => byte !== undefined && (byte & 0xc0) === 0x80;
 
-function narrowed(before: Buffer, after: Buffer, start: number, end: number, outputStart: number, outputEnd: number): Span | undefined {
-  let prefix = 0, suffix = 0;
-  const size = Math.min(end - start, outputEnd - outputStart);
-  while (prefix < size && before[start + prefix] === after[outputStart + prefix]) prefix++;
-  if (prefix === end - start && prefix === outputEnd - outputStart) return;
-  while (prefix && (continuation(before[start + prefix]) || continuation(after[outputStart + prefix]))) prefix--;
-  while (prefix + suffix < size && before[end - 1 - suffix] === after[outputEnd - 1 - suffix]) suffix++;
-  while (suffix && (continuation(before[end - suffix]) || continuation(after[outputEnd - suffix]))) suffix--;
-  return { start: start + prefix, end: end - suffix, outputStart: outputStart + prefix, outputEnd: outputEnd - suffix };
-}
-
-function indelEnvelope(span: Span, before: Buffer, after: Buffer): Span {
-  const { start, end, outputStart, outputEnd } = span;
-  if (start !== end && outputStart !== outputEnd) return span;
-  const insertion = start === end;
-  const bytes = insertion ? after : before;
-  const from = insertion ? outputStart : start;
-  const to = insertion ? outputEnd : end;
-  let left = 0, right = 0;
-  const maxLeft = Math.min(start, outputStart);
-  const maxRight = Math.min(before.length - end, after.length - outputEnd);
-  // A repeated byte permits the same insertion/deletion to slide. Protect every possible coordinate.
-  while (left < maxLeft && bytes[from - left - 1] === bytes[to - left - 1]) left++;
-  while (right < maxRight && bytes[from + right] === bytes[to + right]) right++;
-  while (left < maxLeft && (continuation(before[start - left]) || continuation(after[outputStart - left]))) left++;
-  while (right < maxRight && (continuation(before[end + right]) || continuation(after[outputEnd + right]))) right++;
-  return left || right ? { start: start - left, end: end + right, outputStart: outputStart - left, outputEnd: outputEnd + right,
-    ambiguous: true } : span;
-}
-
+const alignmentBudget = 240_000;
 type DiffFailure = 'binary' | 'budget' | 'ambiguous';
+
+// An edit path is allowed to skip a character only if doing so is optimal.
+// A character is an unchanged anchor only when every optimal path matches
+// it at the same position. Between anchors, keep ambiguity local.
+function characterSpans(a: Buffer, b: Buffer, from: Span, result: Span[], budget: { left: number }): 'budget' | undefined {
+  const { start, end, outputStart, outputEnd } = from;
+  if (from.ambiguous) { result.push(from); return; }
+  const old = a.subarray(start, end), next = b.subarray(outputStart, outputEnd);
+  if (old.equals(next)) return;
+  if (!old.length || !next.length) { result.push(from); return; }
+  if (old.length / 4 >= budget.left) return 'budget';
+  const A = Array.from(utf8.decode(old)), B = Array.from(utf8.decode(next));
+  const rows = A.length + 1;
+  const banded = rows * (B.length + 1) > budget.left;
+  const radius = banded ? Math.floor((Math.floor(budget.left / rows) - 1) / 2) : 0;
+  const lengthDifference = Math.abs(A.length - B.length);
+  if (banded && radius < lengthDifference) return 'budget';
+  const stride = banded ? 2 * radius + 1 : B.length + 1;
+  const cells = rows * stride;
+  budget.left -= cells;
+  const down = banded ? stride - 1 : stride, across = down + 1;
+  const distance = new Uint32Array(cells);
+  for (let i = A.length; i >= 0; i--) {
+    const lo = banded ? Math.max(0, i - radius) : 0, hi = banded ? Math.min(B.length, i + radius) : B.length;
+    for (let j = hi; j >= lo; j--) {
+      const column = banded ? j - i + radius : j, at = i * stride + column;
+      if (i === A.length && j === B.length) continue;
+      let cost = Infinity;
+      if (i < A.length && (!banded || column > 0)) cost = distance[at + down]! + 1;
+      if (j < B.length && column + 1 < stride) cost = Math.min(cost, distance[at + 1]! + 1);
+      if (i < A.length && j < B.length) cost = Math.min(cost, distance[at + across]! + Number(A[i] !== B[j]));
+      distance[at] = Number.isFinite(cost) ? cost : A.length + B.length + 1;
+    }
+  }
+  // Leaving the band and returning to the final diagonal would require
+  // at least this many indels. A cheaper path proves all optimal paths
+  // stay inside, including a single substitution on a very wide line.
+  if (banded && distance[radius]! >= 2 * (radius + 1) - lengthDifference) return 'budget';
+  const x = ends(A), y = ends(B);
+  const reachable = new Uint8Array(cells);
+  reachable[radius] = 1;
+  let firstA = 0, firstB = 0;
+  let ambiguous: true | undefined;
+  const append = (i: number, j: number) => {
+    if (i === firstA && j === firstB) return;
+    result.push({ start: start + x[firstA]!, end: start + x[i]!,
+      outputStart: outputStart + y[firstB]!, outputEnd: outputStart + y[j]!,
+      ...(ambiguous ? { ambiguous } : {}) });
+    ambiguous = undefined;
+  };
+  for (let i = 0; i < A.length; i++) {
+    let edges = 0, match = -1;
+    const lo = banded ? Math.max(0, i - radius) : 0, hi = banded ? Math.min(B.length, i + radius) : B.length;
+    for (let j = lo; j <= hi; j++) {
+      const column = banded ? j - i + radius : j, at = i * stride + column;
+      if (!reachable[at]) continue;
+      const cost = distance[at]!;
+      if ((!banded || column > 0) && distance[at + down]! + 1 === cost) {
+        reachable[at + down] = 1;
+        edges++;
+      }
+      if (j === B.length) continue;
+      if (column + 1 < stride && distance[at + 1]! + 1 === cost) reachable[at + 1] = 1;
+      const equal = A[i] === B[j];
+      if (distance[at + across]! + Number(!equal) === cost) {
+        reachable[at + across] = 1;
+        edges++;
+        if (equal) match = j;
+      }
+    }
+    if (edges > 1) ambiguous = true;
+    if (edges === 1 && match >= 0) {
+      append(i, match);
+      firstA = i + 1;
+      firstB = match + 1;
+    }
+  }
+  append(A.length, B.length);
+  return undefined;
+}
 
 export function diffSpans(a: Buffer, b: Buffer): Span[] | DiffFailure {
   if (a.equals(b)) return [];
@@ -208,7 +260,7 @@ export function diffSpans(a: Buffer, b: Buffer): Span[] | DiffFailure {
   if (old === undefined || next === undefined) return 'binary';
   const A = lines(old), B = lines(next);
   let start = 0, endA = A.length, endB = B.length;
-  if ((endA + 1) * (endB + 1) > 240_000) {
+  if ((endA + 1) * (endB + 1) > alignmentBudget) {
     const occurrences = new Map<string, number>();
     for (const side of [A, B]) for (const line of side) occurrences.set(line, (occurrences.get(line) ?? 0) + 1);
     // A unique line in an identical prefix/suffix must occur in every optimal alignment.
@@ -220,42 +272,53 @@ export function diffSpans(a: Buffer, b: Buffer): Span[] | DiffFailure {
       if (occurrences.get(A[a]!) === 2) { endA = a; endB = b; }
     }
   }
-  const width = endB - start + 1;
-  const cells = (endA - start + 1) * width;
-  if (cells > 240_000) return 'budget';
+  const stride = endB - start + 1;
+  const cells = (endA - start + 1) * stride;
+  if (cells > alignmentBudget) return 'budget';
   const lcs = new Uint16Array(cells);
-  // Encode the first matched pair; different optimal pairs are ambiguous even if the text is identical.
-  const first = new Int32Array(cells);
   for (let i = endA - 1; i >= start; i--) for (let j = endB - 1; j >= start; j--) {
-    const at = (i - start) * width + j - start, down = at + width, right = at + 1, diagonal = down + 1;
-    if (A[i] === B[j]) {
-      const length = lcs[diagonal]! + 1;
-      lcs[at] = length;
-      first[at] = first[diagonal]! < 0 || lcs[down] === length || lcs[right] === length ? -1 : at + 1;
-    } else {
-      const below = lcs[down]!, side = lcs[right]!;
-      lcs[at] = Math.max(below, side);
-      first[at] = below > side ? first[down]! : side > below ? first[right]! :
-        first[down] === first[right] ? first[down]! : -1;
+    const at = (i - start) * stride + j - start;
+    lcs[at] = A[i] === B[j] ? lcs[at + stride + 1]! + 1 : Math.max(lcs[at + stride]!, lcs[at + 1]!);
+  }
+  // Count possible matching pairs at each LCS rank, rather than choosing one
+  // alignment of repeated lines and masking otherwise independent hunks.
+  const length = lcs[0]!;
+  const pairs = new Int32Array(length);
+  const prefix = new Uint16Array(stride);
+  for (let i = start; i < endA; i++) {
+    let diagonal = 0;
+    for (let j = start; j < endB; j++) {
+      const k = j - start;
+      const above = prefix[k + 1]!;
+      if (A[i] === B[j]) {
+        const at = (i - start) * stride + k + 1;
+        if (diagonal + 1 + lcs[at + stride]! === length) pairs[diagonal] = pairs[diagonal] ? -1 : at;
+        prefix[k + 1] = diagonal + 1;
+      } else prefix[k + 1] = Math.max(above, prefix[k]!);
+      diagonal = above;
     }
   }
-  if (first[0]! < 0) return 'ambiguous';
   const x = ends(A), y = ends(B);
   const spans: Span[] = [];
-  const append = (a0: number, a1: number, b0: number, b1: number) => {
-    const edit = narrowed(a, b, x[a0]!, x[a1]!, y[b0]!, y[b1]!);
-    if (edit) spans.push(indelEnvelope(edit, a, b));
-  };
+  const budget = { left: alignmentBudget };
   let startA = start, startB = start;
-  for (let pair = first[0]!; pair > 0; pair = first[(startA - start) * width + startB - start]!) {
-    const i = start + Math.floor((pair - 1) / width), j = start + (pair - 1) % width;
-    append(startA, i, startB, j);
+  let ambiguous: true | undefined;
+  const append = (i: number, j: number) => {
+    const span = { start: x[startA]!, end: x[i]!, outputStart: y[startB]!, outputEnd: y[j]! };
+    if (a.subarray(span.start, span.end).equals(b.subarray(span.outputStart, span.outputEnd))) return;
+    const failure = characterSpans(a, b, ambiguous ? { ...span, ambiguous } : span, spans, budget);
+    ambiguous = undefined;
+    return failure;
+  };
+  for (const pair of pairs) {
+    if (pair < 0) { ambiguous = true; continue; }
+    const i = start + Math.floor((pair - 1) / stride), j = start + (pair - 1) % stride;
+    if (append(i, j)) return 'budget';
     startA = i + 1;
     startB = j + 1;
   }
-  append(startA, endA, startB, endB);
-  if (spans.some((span, i) => i > 0 && (spans[i - 1]!.end > span.start || spans[i - 1]!.outputEnd > span.outputStart))) return 'ambiguous';
-  return spans;
+  if (append(endA, endB)) return 'budget';
+  return provenSpans(a, b, spans) ? spans : 'ambiguous';
 }
 
 export function describeDelta(file: FileDelta, objects: ContributionObjects): FileDelta {
@@ -281,6 +344,14 @@ export function provenSpans(before: Buffer, after: Buffer, spans: readonly Span[
     to = span.outputEnd;
   }
   return before.subarray(from).equals(after.subarray(to));
+}
+
+export function refineSpans(before: Buffer, after: Buffer, spans: readonly Span[]): Span[] | undefined {
+  if (!provenSpans(before, after, spans) || text(before) === undefined || text(after) === undefined) return;
+  const refined: Span[] = [];
+  const budget = { left: alignmentBudget };
+  for (const span of spans) if (characterSpans(before, after, span, refined, budget)) return;
+  return refined;
 }
 
 // Translate an unchanged boundary through ordered spans, choosing its side
@@ -351,16 +422,40 @@ export function composeSpans(first: readonly Span[], second: readonly Span[]): S
   return result;
 }
 
-// Both inputs use half-open coordinates on the same preimage. A widened
-// insertion envelope still permits insertion at either endpoint.
+// An ambiguous envelope includes every possible insertion anchor; a proven
+// half-open range otherwise leaves independently anchored boundary inserts alone.
 function intersects(a: Span, b: Span): boolean {
-  if (width(a) && width(b)) return a.start < b.end && b.start < a.end ||
-    (a.end === b.start || b.end === a.start) &&
-      !!(a.ambiguous && (!inserted(b) || b.ambiguous) || b.ambiguous && !inserted(a));
+  if (width(a) && width(b)) return a.start < b.end && b.start < a.end;
   if (!width(a) && !width(b)) return a.start === b.start;
   const [point, range] = width(a) ? [b, a] : [a, b];
   return point.start > range.start && point.start < range.end ||
-    (!inserted(range) || range.ambiguous === true) && point.start >= range.start && point.start <= range.end;
+    range.ambiguous === true && point.start >= range.start && point.start <= range.end;
+}
+
+function nextScalar(bytes: Buffer, point: number): number {
+  do { point++; } while (continuation(bytes[point]));
+  return point;
+}
+
+// A deletion has no output boundaries to guess. For a replacement, a cut
+// is justified only by the one-to-one scalar alignment of a proven span.
+export function clipSpan(before: Buffer, after: Buffer, span: Span, start: number, end: number): Span | undefined {
+  if (start === span.start && end === span.end) return span;
+  if (span.ambiguous || start < span.start || end > span.end || start > end ||
+    continuation(before[start]) || continuation(before[end])) return;
+  if (!inserted(span)) return { start, end, outputStart: span.outputStart, outputEnd: span.outputEnd };
+  let outputStart: number | undefined, outputEnd: number | undefined;
+  let a = span.start, b = span.outputStart;
+  while (true) {
+    if (a === start) outputStart = b;
+    if (a === end) outputEnd = b;
+    if (a === span.end || b === span.outputEnd) break;
+    a = nextScalar(before, a);
+    b = nextScalar(after, b);
+  }
+  if (a === span.end && b === span.outputEnd && outputStart !== undefined && outputEnd !== undefined) {
+    return { start, end, outputStart, outputEnd };
+  }
 }
 
 class ByteComposition {
@@ -386,47 +481,70 @@ class ByteComposition {
 
 type ByteEdit = { span: Span; output: Buffer; side: 'ours' | 'theirs' };
 type ByteConflict = { reason: DiffFailure | 'overlap'; ours?: Span; theirs?: Span };
-type ByteMerge = { bytes: Buffer; spans: Span[]; oursOnly: Span[]; equivalent: Span[]; conflicts?: never } |
+type ByteMerge = { bytes: Buffer; spans: Span[]; oursOnly: Span[]; equivalent: Span[]; superseded: Span[]; conflicts?: never } |
   { conflicts: ByteConflict[] };
 
 export function mergeContent(base: Buffer, ours: Buffer, theirs: Buffer,
-  known?: { ours?: readonly Span[]; theirs?: readonly Span[] }): ByteMerge {
-  if (ours.equals(theirs)) return { bytes: theirs, spans: [], oursOnly: [], equivalent: [] };
-  if (ours.equals(base)) return { bytes: theirs, spans: [], oursOnly: [], equivalent: [] };
-  if (theirs.equals(base) && !known?.ours) {
-    const spans = diffSpans(base, ours);
-    return { bytes: ours, spans: Array.isArray(spans) ? spans : [], oursOnly: Array.isArray(spans) ? spans : [], equivalent: [] };
-  }
-  const knownText = (known?.ours || known?.theirs) && text(base) !== undefined;
-  const read = (side: Buffer, spans?: readonly Span[]) =>
-    knownText && spans && text(side) !== undefined && provenSpans(base, side, spans) ? spans : diffSpans(base, side);
-  const a = read(ours, known?.ours), b = read(theirs, known?.theirs);
+  known?: { ours?: readonly Span[]; theirs?: readonly Span[]; preferTheirs?: true | ((span: Span) => boolean) }): ByteMerge {
+  const oursOnly: Span[] = [], equivalent: Span[] = [], superseded: Span[] = [];
+  const empty = { spans: [], oursOnly, equivalent, superseded };
+  if (ours.equals(theirs) || ours.equals(base)) return { bytes: theirs, ...empty };
+  const a = (known?.ours && refineSpans(base, ours, known.ours)) ?? diffSpans(base, ours);
+  if (theirs.equals(base)) return { bytes: ours, ...empty,
+    ...(Array.isArray(a) ? { spans: a, oursOnly: a } : {}) };
+  const b = (known?.theirs && refineSpans(base, theirs, known.theirs)) ?? diffSpans(base, theirs);
   if (typeof a === 'string' || typeof b === 'string') {
+    if (known?.preferTheirs === true && (a === 'binary' || b === 'binary')) {
+      superseded.push({ start: 0, end: base.length, outputStart: 0, outputEnd: ours.length });
+      return { bytes: theirs, ...empty };
+    }
     return { conflicts: [{ reason: typeof a === 'string' ? a : b as DiffFailure }] };
   }
   const edits: ByteEdit[] = [];
   const conflicts: ByteConflict[] = [];
-  const oursOnly: Span[] = [], equivalent: Span[] = [];
   let cursor = 0;
   for (const left of a) {
-    let identical = false;
-    const output = ours.subarray(left.outputStart, left.outputEnd);
+    const save = (span: Span) => {
+      oursOnly.push(span);
+      edits.push({ span, output: ours.subarray(span.outputStart, span.outputEnd), side: 'ours' });
+    };
+    let from = left.start;
+    let consumed = false;
+    const kept: Span[] = [], same: Span[] = [], removed: Span[] = [];
+    const clip = (start: number, end: number) => clipSpan(base, ours, left, start, end);
+    let inseparable = false;
     while (cursor < b.length && b[cursor]!.end < left.start) cursor++;
     for (let i = cursor; i < b.length && b[i]!.start <= left.end; i++) {
       const right = b[i]!;
       if (!intersects(left, right)) continue;
-      if (left.start === right.start && left.end === right.end &&
-          output.equals(theirs.subarray(right.outputStart, right.outputEnd))) identical = true;
-      else conflicts.push({ reason: 'overlap', ours: left, theirs: right });
+      const start = Math.max(left.start, right.start), end = Math.min(left.end, right.end);
+      const local = clip(start, end);
+      const incoming = clipSpan(base, theirs, right, start, end);
+      const identical = local && incoming && (width(left) === 0) === (width(right) === 0) &&
+        ours.subarray(local.outputStart, local.outputEnd).equals(theirs.subarray(incoming.outputStart, incoming.outputEnd));
+      if (!identical && known?.preferTheirs !== true && !known?.preferTheirs?.(incoming ?? right)) {
+        const uncertain = left.ambiguous || right.ambiguous;
+        conflicts.push({ reason: uncertain ? 'ambiguous' : 'overlap', ours: left, theirs: right });
+        continue;
+      }
+      if (!local) { inseparable = true; continue; }
+      if (from < start) kept.push(clip(from, start)!);
+      if (identical) same.push(local);
+      else if (width(local) || !width(left)) removed.push(local);
+      from = end;
+      consumed = true;
     }
-    if (identical) equivalent.push(left);
+    if (inseparable) { superseded.push(left); continue; }
+    if (!consumed) save(left);
     else {
-      oursOnly.push(left);
-      edits.push({ span: left, output, side: 'ours' });
+      for (const span of kept) save(span);
+      if (from < left.end) save(clip(from, left.end)!);
+      equivalent.push(...same);
+      superseded.push(...removed);
     }
   }
   if (conflicts.length) return { conflicts };
-  if (!edits.length) return { bytes: theirs, spans: [], oursOnly, equivalent };
+  if (!edits.length) return { bytes: theirs, spans: [], oursOnly, equivalent, superseded };
   for (const span of b) edits.push({ span, output: theirs.subarray(span.outputStart, span.outputEnd), side: 'theirs' });
   edits.sort((x, y) => x.span.start - y.span.start || x.span.end - y.span.end);
   const composition = new ByteComposition(base);
@@ -438,7 +556,9 @@ export function mergeContent(base: Buffer, ours: Buffer, theirs: Buffer,
       outputStart, outputEnd: outputStart + output.length });
     else targetShift += output.length - width(span);
   }
-  return { bytes: composition.finish(), spans, oursOnly, equivalent };
+  const bytes = composition.finish();
+  if (!provenSpans(theirs, bytes, spans)) return { conflicts: [{ reason: 'ambiguous' }] };
+  return { bytes, spans, oursOnly, equivalent, superseded };
 }
 
 export function fragmentFiles(files: FileDelta[]): FileDelta[][] {

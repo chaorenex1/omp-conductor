@@ -1,77 +1,37 @@
 // Set OMP_CONDUCTOR_LIVE=1 to exercise real workspace publication, recovery and Git delivery.
 // bun tests/p0-live.ts [shared|fault|pty|init|workers|lsp|check] [evidence-root] [isolated|local]
-// shared/workers/lsp also support a built Linux FUSE3 or Darwin macFUSE provider; the other scenarios require Windows x64.
+// The provider fault and stock-vs-Conductor PTY comparisons require Windows x64.
 import { strict as assert } from 'node:assert';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { isAbsolute, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { both, call, compileEntry, Driver, edit, Evidence, Fixture, frontendEntry, frontendVariant, json, onlyA, original, outside,
   read, rootIdentity, rpc, shell, terminal, variant, write, x, y, type Json, type Step, type ToolResult } from './p0-driver.ts';
 import { OfflineLspUnavailable, prepareTypeScriptLsp } from './p0-typescript.ts';
-import { assertFiles, content, finished, native, publication, rejected, result, run, scripted, snapshot, unchangedGit } from './p1-live-driver.ts';
-import type { Script } from './p1-live-driver.ts';
-import { assertCommitted } from './p2-live-git.ts';
-import { openWorkspaceStore } from '../src/storage/workspace-store.ts';
-import { reconcileWorkspace } from '../src/tools/recovery.ts';
+import { arrived as waitResult, assertFiles, board, branches as branch, content, dispatch, execution, finished, group,
+  handoff, launch, marked, native, object, ok as output, project,
+  publication, receipt, rejected, reportOnly, result, rows, run, savedBoard, scripted, snapshot, string, unchangedGit, wait,
+  workspaceProvider, type NativeFixtureTask, type Script } from './p1-live-driver.ts';
+import { assertCommitted, commitWorktree } from './p2-live-git.ts';
+import { initializationIntentKey } from '../src/storage/epoch-recovery.ts';
 
 const backendName: Partial<Record<NodeJS.Platform, string>> = { win32: 'winfsp', linux: 'fuse3', darwin: 'macfuse' };
 const prompt = 'P0-fixture-command: run the disposable workspace evidence script.';
 const goal = 'Verify shared and independent roots against a real temporary Git project.';
+const noCommitPrompt = `${prompt} Do not commit the fixture changes.`;
 const parallel = 'src/parallel.tmp';
 const backendLiteral = 'contract-p0';
 const frontendLiteral = 'frontend-p0';
 const tsc = fileURLToPath(import.meta.resolve('typescript/bin/tsc')).replaceAll('\\', '/').replaceAll("'", "'\\''");
 const compile = (label: string, entry = compileEntry) => marked(shell(`node probe.cjs compile '${tsc}' '${entry}'`), label);
 const hover = (label: string, entry = compileEntry) => call('lsp', { action: 'hover', file: entry, line: 2, symbol: 'branchLiteral' }, label);
-const p0 = (actor: string) => `P0Actor_${actor}`;
-const marked = (step: Step, label: string): Step => ({ ...step, label });
-const board = (label: string) => call('board', {}, label);
-const project = (action: string, rest: Json = {}, label = action) => call('project', { action, ...rest }, label);
-const group = (name: string, fields: Json = {}) => call('group', { action: 'create', name, purpose: 'Disposable workspace fixture', ...fields }, `group-${name}`);
-const ticket = (actor: string, name: string, groupId: string, access: 'produce' | 'inspect', resources: string[], fields: Json = {}) => call('ticket', {
-  action: 'create', spec: { name, groupId, access, resources, title: `Fixture ${actor}`,
-    brief: `${p0(actor)}: Follow the scripted fixture only.`,
-    criteria: ['Verify only the prescribed fixture operations and paths.'], depends: [], ...fields },
-}, `ticket-${actor}`);
-const submit = (label: string, outcome: 'ready' | 'submit', paths?: string[]) => call('handoff', {
-  outcome, summary: `Fixture ${label}`, evidence: ['Independent observer compares the mounted and original files.'],
-  paths, opKey: label,
-}, label);
-const blocked = (label: string) => call('handoff', { outcome: 'blocked', summary: `Fixture ${label}`,
-  evidence: ['Independent observer will compare the on-disk branch and recovered checkpoint.'], opKey: label }, label);
-
-function object(input: unknown): Json {
-  assert(input && typeof input === 'object' && !Array.isArray(input), `Expected object: ${JSON.stringify(input)}`);
-  return input as Json;
-}
-function string(input: unknown): string {
-  assert(typeof input === 'string' && input.length, `Expected nonempty string: ${JSON.stringify(input)}`);
-  return input;
-}
+const submit = (label: string, outcome: 'ready' | 'submit', paths?: string[]) =>
+  handoff(label, outcome, paths ? { paths } : {});
+const blocked = (label: string) => handoff(label, 'blocked');
 function number(input: unknown): number {
   assert(typeof input === 'number' && Number.isSafeInteger(input) && input >= 0, `Expected nonnegative integer: ${JSON.stringify(input)}`);
   return input;
-}
-function rows(input: unknown) {
-  assert(Array.isArray(input), `Expected array: ${JSON.stringify(input)}`);
-  return input.map(object);
-}
-function output(result: ToolResult) {
-  assert.notEqual(result.error, true, `${result.label ?? result.id}: ${result.text}`);
-  return result.text;
-}
-function ids(driver: Driver, ...actors: string[]) { return actors.map(actor => string(result(driver, `ticket-${actor}`).id)); }
-function dispatch(driver: Driver, ...actors: string[]) { return call('task', { ids: ids(driver, ...actors) }, `dispatch-${actors[0]}`); }
-function branch(state: Json, groupId: string) {
-  const found = rows(state.groups).find(group => group.groupId === groupId);
-  assert(found, `Public board is missing group ${groupId}`);
-  return found;
-}
-function state(driver: Driver, label: string) {
-  const board = result(driver, label);
-  driver.fixture.evidence.snapshot('board', { label, board });
-  return board;
 }
 function rootFrom(result: ToolResult) {
   const match = /^P0_ROOT (\{.*\})$/m.exec(output(result));
@@ -82,24 +42,11 @@ function matches(driver: Driver, label: string, ...values: string[]) {
   const found = output(driver.need(label));
   for (const value of values) assert(found.includes(value), `${label} did not read ${JSON.stringify(value)}: ${found}`);
 }
-const waitResult = (driver: Driver, label: string) => driver.until(label, () => driver.get(label));
 const waitCompleted = (driver: Driver, ...actors: string[]) => driver.until(`completion of ${actors.join(',')}`,
   () => actors.every(actor => driver.completed.has(actor)) ? true : undefined, 60_000);
 const waitEntered = (driver: Driver, ...actors: string[]) => driver.until(`live participants ${actors.join(',')}`,
   () => actors.every(actor => driver.entered.has(actor)) ? true : undefined);
 
-function provider(driver: Driver, label: string) {
-  const status = result(driver, label);
-  const mount = object(status.provider);
-  assert.equal(mount.backend, backendName[process.platform]);
-  assert.equal(object(status.workspace).mode, driver.fixture.evidence.mode);
-  assert(isAbsolute(string(mount.mountRoot)), 'provider did not report an absolute mount root');
-  number(mount.pid);
-  number(mount.epoch);
-  const instance = string(mount.instance);
-  assert(string(mount.rootIdentity).startsWith(`${instance}:`));
-  return mount;
-}
 
 function cutProvider(fixture: Fixture, mount: Json) {
   const pid = number(mount.pid);
@@ -128,8 +75,20 @@ async function shared(fixture: Fixture, mode: 'shared' | 'fault' | 'workers' | '
   const fault = mode === 'fault', lsp = mode === 'lsp';
   const sampleNames = ['RequestSample', 'ResponseSample', 'CursorSample', 'OffsetSample', 'LimitSample', 'TokenSample', 'SchemaSample',
     'ErrorSample', 'RetrySample', 'CacheSample', 'TimeoutSample', 'HeaderSample', 'QuerySample'];
-  const workers = mode === 'workers' ? sampleNames.map((_, i) => `Worker${i + 1}`) : [];
-  const actors = ['A', 'B', 'C', ...workers];
+  const workerTasks = mode === 'workers' ? sampleNames.map((name, i) => ({
+    actor: `Worker${i + 1}`, name, task: `Create and hand off src/Worker${i + 1}.txt.`,
+  })) : [];
+  const workers = workerTasks.map(({ actor }) => actor);
+  const backend: NativeFixtureTask[] = [
+    { actor: 'A', name: 'UpdateRequestContract', task: 'Update the request contract and compile literal.' },
+    { actor: 'B', name: 'UpdateResponseDraft', task: 'Verify the request and keep a separate response draft.' },
+  ];
+  const frontend: NativeFixtureTask[] = [
+    { actor: 'C', name: 'CheckFrontendIsolation', task: 'Compare group isolation and publish the frontend compile literal.' },
+    ...workerTasks,
+  ];
+  const tasks = [...backend, ...frontend];
+  const actors = tasks.map(({ actor }) => actor);
   const frontendX = 'request=old\nresponse=frontend-p0\n';
   const variantBytes = (literal: string) => `export const branchValue = "${literal}";\n`;
   const publishedPaths = { [x]: onlyA, [y]: 'other\n', [variant]: variantBytes(backendLiteral),
@@ -142,7 +101,7 @@ async function shared(fixture: Fixture, mode: 'shared' | 'fault' | 'workers' | '
   const held = new Map<string, number>();
   let shellAtFault: number | undefined;
   const firstKey = 'A-publish-own-draft';
-  const recoverReceipt = (attemptId: string, label: string) => call('board_query', { action: 'receipt', attemptId, key: firstKey }, label);
+  const recoverReceipt = (attemptId: string, label: string) => receipt(attemptId, firstKey, label);
   const verifyReceipt = (data: Json, first: Json) => {
     const receipt = object(data.receipt);
     assert.equal(receipt.state, 'succeeded');
@@ -151,17 +110,17 @@ async function shared(fixture: Fixture, mode: 'shared' | 'fault' | 'workers' | '
       assert.deepEqual(recorded[key], first[key]);
     }
   };
-  const restoreActors = lsp ? ['Restore', 'RestoreFront'] : ['Restore'];
-  const groupDetail = (groupId: string, label: string) => call('board_query', { groupId, detailPath: ['groups', 0] }, label);
-  const prep = [project('analyze'), project('prepare'), group('backend'), group('frontend'),
-    ticket('A', 'UpdateRequestContract', 'backend', 'produce', [x, variant, parallel]),
-    ticket('B', 'UpdateResponseDraft', 'backend', 'produce', [x, y]),
-    ticket('C', 'CheckFrontendIsolation', 'frontend', 'produce', [x, frontendVariant, parallel]),
-    ...workers.map((actor, i) => ticket(actor, sampleNames[i]!, 'frontend', 'produce', [`src/${actor}.txt`]))];
+  const restoreBackend = { actor: 'Restore', name: 'ReadRestoredBackend', task: 'Verify the restored backend files.' };
+  const restoreFrontend = { actor: 'RestoreFront', name: 'CompileRestoredFrontend', task: 'Verify the restored frontend files.' };
+  const restoreTasks = lsp ? [restoreBackend, restoreFrontend] : [restoreBackend];
+  const restoreActors = restoreTasks.map(({ actor }) => actor);
+  const groupDetail = (groupId: string, label: string) => board(label, { groupId, detailPath: ['groups', 0] });
+  let firstMount: Json;
+  let freshMount: Json;
   fixture.usage('before-mount', { real: fixture.cwd });
   const d: Driver = scripted(fixture, {
     async *Main() {
-      yield* native(call('task', { name: 'WorkspaceComparison', goal }, 'launch'));
+      yield* native(launch('WorkspaceComparison', goal));
       await finished(d, 'Coordinator');
       if (!fault) {
         yield* native(call('wait', {}, 'coordinator-drained'));
@@ -175,30 +134,37 @@ async function shared(fixture: Fixture, mode: 'shared' | 'fault' | 'workers' | '
       }
     },
     async *Coordinator() {
-      for (const step of prep) yield* run(step);
+      assert.equal((yield* run(project('baseline'))).head, initial.head);
+      yield* run(group('backend', { memberNames: [...backend, restoreBackend].map(({ name }) => name) }));
+      yield* run(group('frontend', { memberNames: [...frontend, restoreFrontend].map(({ name }) => name) }));
       const before = yield* snapshot(fixture, board('inventory-before-dispatch'));
       const a = branch(before, 'backend'), b = branch(before, 'frontend');
       assert.equal(a.head, b.head);
       assert(!a.cwd && !b.cwd, 'Creating a logical group eagerly mounted a root');
-      yield* native(dispatch(d, ...actors));
-      yield* snapshot(fixture, project('status', {}, 'provider-live'));
-      provider(d, 'provider-live');
-      if (fault) {
-        await d.until('active shell at the provider fault', () => shellAtFault);
-        yield* snapshot(fixture, project('status', {}, 'provider-at-fault'));
+      assert.deepEqual(before.tickets, []);
+      yield* native(dispatch('dispatch-concurrent-views', tasks, goal));
+      if (workers.length) {
+        await waitEntered(d, ...actors);
+        const roster = yield* snapshot(fixture, board('concurrent-native-members', { detailPath: ['members', 'experts'] }));
+        const members = rows(roster.value);
+        const names = members.map(member => string(member.address).split('.').at(-1)).sort();
+        assert.deepEqual(names, tasks.map(task => task.name).sort());
+        assert.equal(new Set(members.map(member => member.attemptId)).size, tasks.length);
+        assert.equal(new Set(members.map(member => string(object(member.nativeJob).id))).size, tasks.length);
       }
       await waitCompleted(d, ...actors);
       // A model completing its script does not close its native job. Each wait
       // may acknowledge just one of the members, including LSP owners.
       for (let i = 0; i < actors.length; i++) {
-        const settled = yield call('wait', {}, `expert-jobs-terminal-${i}`);
+        const settled = yield wait(`expert-jobs-terminal-${i}`);
         if (fault || !output(settled).includes('## Still Running')) break;
       }
-      yield* snapshot(fixture, board('coordinator-final'));
+      const final = yield* snapshot(fixture, board('coordinator-final'));
+      assert.deepEqual(final.tickets, [], 'Native dispatch and handoff must not create ticket records');
     },
     async *A() {
       await waitEntered(d, ...actors);
-      const assigned = yield* snapshot(fixture, board('A-board'));
+      const assigned = yield* snapshot(fixture, board('A-board', { groupId: 'backend' }));
       yield* native(marked(shell('node probe.cjs'), 'A-root'));
       yield* native(marked(shell(`node probe.cjs hold ${d.server.url}hold A`), 'parallel-A'));
       assert.match(yield* native(marked(read(x), 'A-initial')), /request=old\nresponse=old/);
@@ -208,10 +174,10 @@ async function shared(fixture: Fixture, mode: 'shared' | 'fault' | 'workers' | '
       yield* native(marked(read(x), 'A-after'));
       await waitResult(d, lsp ? 'B-hover' : 'B-after');
       await waitResult(d, 'C-after');
-      await waitResult(d, 'provider-live');
-      rejected(yield marked(write(outside, 'authorization failure must prevent this'), 'outside-rejected'),
-        /outside|scope|resource|authoriz|范围|授权/i);
-      const backend = branch(assigned, 'backend');
+      const ownGroup = branch(assigned, 'backend');
+      await waitResult(d, 'B-root');
+      await waitResult(d, 'C-root');
+      firstMount = workspaceProvider(fixture, 'both-views-active');
       const a = rootFrom(d.need('A-root')), b = rootFrom(d.need('B-root')), c = rootFrom(d.need('C-root'));
       liveRoots = { A: string(a.cwd), B: string(b.cwd), C: string(c.cwd) };
       const { A, B, C } = liveRoots;
@@ -219,11 +185,19 @@ async function shared(fixture: Fixture, mode: 'shared' | 'fault' | 'workers' | '
       assert.equal(a.dev, b.dev);
       assert.equal(a.ino, b.ino);
       assert.equal(new Set([A, C, fixture.cwd]).size, 3);
-      assert.equal(A, backend.cwd);
+      assert.equal(A, ownGroup.cwd);
       assert.deepEqual(rows(assigned.groups).map(group => group.groupId), ['backend']);
-      const peer = yield* snapshot(fixture, call('board', { groupId: 'frontend' }, 'A-peer-board'));
+      const peer = yield* snapshot(fixture, board('A-peer-board', { groupId: 'frontend' }));
       assert.equal(branch(peer, 'frontend').cwd, undefined, 'The expert saw a peer branch root');
-      assert.equal(C, object(object(provider(d, 'provider-live').views).frontend).cwd);
+      assert.equal(C, object(object(firstMount.views).frontend).cwd);
+      // A native task has no ticket path whitelist. Ordinary mounted writes
+      // still cannot change the original worktree before handoff.
+      yield* native(marked(read(outside), 'A-unlisted-read'));
+      yield* native(marked(write(outside, 'temporary mounted edit\n'), 'A-unlisted-write'));
+      assertFiles(fixture, 'native-write-stays-in-view', A, { [outside]: 'temporary mounted edit\n' });
+      assertFiles(fixture, 'native-write-does-not-touch-real', fixture.cwd, { [outside]: 'outside-unchanged\n' });
+      yield* native(marked(read(outside), 'A-unlisted-reread'));
+      yield* native(marked(write(outside, 'outside-unchanged\n'), 'A-unlisted-revert'));
       assert.deepEqual(rootIdentity(A), rootIdentity(B));
       assertFiles(fixture, 'coauthors-see-drafts-in-one-mount', A, { [x]: both, [y]: 'other B\n', [variant]: variantBytes(backendLiteral) });
       assertFiles(fixture, 'independent-branch-before-publication', C,
@@ -234,10 +208,10 @@ async function shared(fixture: Fixture, mode: 'shared' | 'fault' | 'workers' | '
       compared.resolve();
       // Remove the isolation probe from C before landing A; the remaining front-end draft is disjoint.
       await waitResult(d, 'C-revert-isolation-probe');
+      const live = yield* snapshot(fixture, board('backend-authors-before-ready', { groupId: 'backend' }));
+      const attemptA = object(execution(live, backend[0]!.name).active);
+      const attemptB = object(execution(live, backend[1]!.name).active);
       const batch = publication(yield* snapshot(fixture, submit(firstKey, 'ready', [x, variant])), [x, variant]);
-      const active = rows(backend.active);
-      const attemptA = object(active.find(row => row.id === ids(d, 'A')[0]));
-      const attemptB = object(active.find(row => row.id === ids(d, 'B')[0]));
       assert.notEqual(attemptA.attemptId, attemptB.attemptId);
       assert.deepEqual(batch.attemptIds, [attemptA.attemptId]);
       assert(Array.isArray(batch.selectedIds) && batch.selectedIds.length > 0);
@@ -245,32 +219,29 @@ async function shared(fixture: Fixture, mode: 'shared' | 'fault' | 'workers' | '
         { [x]: onlyA, [y]: 'other\n', [variant]: variantBytes(backendLiteral), [frontendVariant]: variantBytes('baseline-p0') });
       assertFiles(fixture, 'B-draft-retained-after-A-publication', B, { [x]: both, [y]: 'other B\n' });
       unchangedGit(fixture, 'A-publication-is-not-a-Git-commit', initial);
-      const activeAfter = yield* snapshot(fixture, board('A-after-publication'));
-      assert(rows(branch(activeAfter, 'backend').active).some(member => member.attemptId === attemptA.attemptId && member.state === 'active'),
-        'A must retain production authority after ready');
+      const activeAfter = yield* snapshot(fixture, board('A-after-publication', { groupId: 'backend' }));
+      const stillActive = object(execution(activeAfter, backend[0]!.name).active);
+      assert.equal(stillActive.attemptId, attemptA.attemptId);
+      assert.equal(stillActive.state, 'active', 'A must retain production authority after ready');
       const changes = yield* snapshot(fixture, call('board_query', { view: 'changes', groupId: 'backend', cursor: 0 }, 'A-publication-ledger'));
       const event = object(rows(changes.items).find(item => item.kind === 'published' && item.batchId === batch.batchId));
       const authors = rows(event.contributors);
       assert(authors.length > 0 && authors.every(author => author.attemptId === attemptA.attemptId));
-      fixture.usage('after-authorized-worktree-publication', { A, B, C, real: fixture.cwd }, provider(d, 'provider-live'));
+      fixture.usage('after-authorized-worktree-publication', { A, B, C, real: fixture.cwd }, firstMount);
       if (fault) {
         published.resolve();
         const pid = await d.until('active shell at the provider fault', () => shellAtFault);
-        await waitResult(d, 'provider-at-fault');
-        const mounted = provider(d, 'provider-at-fault');
-        const view = object(object(mounted.views).backend);
+        const oldMount = workspaceProvider(fixture, 'provider-at-fault');
+        const view = object(object(oldMount.views).backend);
         assert.equal(view.cwd, B);
         assert.equal(view.generation, branch(activeAfter, 'backend').mountGeneration);
         e.note('provider-fault-cut', { batchId: batch.batchId, publishedRev: batch.publishedRev,
           checkpoint: string(branch(activeAfter, 'backend').checkpointId), shellPid: pid, view });
-        cutProvider(fixture, mounted);
+        cutProvider(fixture, oldMount);
         releaseFault.resolve();
         return;
       }
-      const sealed = yield* run(submit('A-seal', 'submit'));
-      assert.equal(sealed.state, 'succeeded');
-      assert.equal(sealed.disposition, 'no_change');
-      assert.equal(sealed.sealed, true);
+      reportOnly(yield* run(submit('A-final-report', 'submit', [])));
       published.resolve();
     },
     async *B() {
@@ -318,8 +289,8 @@ async function shared(fixture: Fixture, mode: 'shared' | 'fault' | 'workers' | '
       yield* native(marked(edit(x, 'response=frontend-p0', 'response=old'), 'C-revert-isolation-probe'));
       await published.promise;
       if (!fault) {
-        await finished(d, 'A');
-        publication(yield* snapshot(fixture, submit('C-publish', 'submit')), [frontendVariant], true);
+        assert.match(yield* native(marked(read(x), 'C-sees-landed-A')), /request=contract-p0\nresponse=old/);
+        publication(yield* snapshot(fixture, submit('C-publish', 'submit', [frontendVariant])), [frontendVariant], true);
       }
     },
     ...Object.fromEntries(workers.map((actor, i) => [actor, async function* (): Script {
@@ -328,8 +299,7 @@ async function shared(fixture: Fixture, mode: 'shared' | 'fault' | 'workers' | '
       await waitCompleted(d, workers[i - 1] ?? 'C');
       const resource = `src/${actor}.txt`;
       yield* native(marked(write(resource, `${actor} is in a Worker placement run\n`), `${actor}-write`));
-      publication(yield* snapshot(fixture, submit(`${actor}-publish`, 'ready', [resource])), [resource]);
-      assert.equal((yield* snapshot(fixture, blocked(`${actor}-thread`))).state, 'succeeded');
+      publication(yield* snapshot(fixture, submit(`${actor}-publish`, 'submit', [resource])), [resource], true);
     }] as const)),
   });
   d.hold = async (pid, request) => {
@@ -358,7 +328,7 @@ async function shared(fixture: Fixture, mode: 'shared' | 'fault' | 'workers' | '
     await release.promise;
     return new Response('');
   };
-  try { await rpc(d, prompt); }
+  try { await rpc(d, noCommitPrompt); }
   finally { compared.resolve(); published.resolve(); release.resolve(); releaseFault.resolve(); d.stop(); }
   assert.equal(held.size, 2);
   assert(liveRoots, 'Live same-group and isolated mounts were never compared');
@@ -371,28 +341,36 @@ async function shared(fixture: Fixture, mode: 'shared' | 'fault' | 'workers' | '
     { ...initial, untracked: [...(initial.untracked ?? []), ...Object.keys(workersOnDisk)].sort() });
   if (!fault) {
     assert(!existsSync(oldRoots.A) && !existsSync(oldRoots.C), 'The completed launcher left its mounts accessible');
-    const threads = ['B-ends-with-draft', ...workers.map(actor => `${actor}-thread`)].map(label => number(result(d, label).threadId));
-    if (workers.length) assert(threads.includes(0) && threads.some(thread => thread > 0), `Actual main and Worker placement required: ${threads}`);
-    else assert.deepEqual(threads, [0]);
-    e.note('worker-placement-verified', { threads });
+    e.note('native-expert-batch-observed', { workerThreads: fixture.workerThreads, actors });
+    if (workers.length) {
+      // Native host logs show worker startup, not per-expert thread ownership.
+      const logs = join(fixture.dir, '.omp', 'logs');
+      const boots = readdirSync(logs).filter(file => /^omp\..+\.log$/.test(file)).flatMap(file =>
+        readFileSync(join(logs, file), 'utf8').split(/\r?\n/).filter(line => line.includes('"message":"Subagent worker booted"')).map(json));
+      assert(boots.some(row => number(row.threadId) > 0), 'The native worker-enabled run did not start an OMP subagent worker');
+      e.note('native-worker-boots', { boots });
+    }
   }
-  if (lsp) {
-    // A stopped host can leave an LSP-owning epoch to /reconcile. Require
-    // recovery without discarding any tail before starting the next host.
-    const store = openWorkspaceStore(fixture.cwd, e.mode);
+  if (lsp && object(savedBoard(fixture).workspace).coordinator) {
+    const recovery = new Driver(fixture, ({ actor }) => {
+      assert.equal(actor, 'Main');
+      return undefined;
+    });
     try {
-      if (store.view().workspace?.coordinator) {
-        const recovery = object(await reconcileWorkspace(store));
-        e.note('stopped-lsp-epoch', recovery);
-        assert.equal(recovery.state, 'rotated');
-      }
-    } finally { store.close(); }
+      await terminal(recovery, noCommitPrompt, false, async (send, painted) => {
+        await painted('Main ready to reconcile the stopped LSP epoch', 'P0 finished Main');
+        send('/reconcile status\r');
+        await painted('stopped LSP epoch reported by the launcher', 'Workspace recovery status', true);
+        send('/reconcile\r');
+        await painted('LSP epoch rotated without discard', '恢复：rotated', true);
+      });
+    } finally { recovery.stop(); }
   }
   const resume: Driver = scripted(fixture, {
     async *Main() {
-      const launched = yield call('task', { name: 'RecoverWorkspace', resume: true }, 'resume');
+      const launched = yield launch('RecoverWorkspace', 'Resume the unfinished workspace comparison.', 'resume');
       if (fault) {
-        const explanation = launched.error === true ? launched.text : (yield call('wait', {}, 'resume-native-terminal')).text;
+        const explanation = launched.error === true ? launched.text : `${launched.text}\n${(yield wait('resume-native-terminal')).text}`;
         assert.match(explanation, /provider|recover|reconcile|pending|unknown|lease|owner|active attempt|not.*stop|失联|接管|恢复|核实/i);
         assert(!resume.entered.has('Coordinator') && !resume.entered.has('Restore'), 'Uncertain old generation reached a production session');
         const after = yield* snapshot(fixture, board('refused-resume-board'));
@@ -412,11 +390,7 @@ async function shared(fixture: Fixture, mode: 'shared' | 'fault' | 'workers' | '
         assert.equal(string(after.checkpointId), before.checkpointId);
       }
       verifyReceipt(yield* snapshot(fixture, recoverReceipt(attemptId, 'durable-receipt-after-reopen')), first);
-      // Ready tickets are automatically scheduled. Create restore duties only on the new run.
-      yield* run(ticket('Restore', 'ReadRestoredBackend', 'backend', lsp ? 'produce' : 'inspect', lsp ? [variant] : []));
-      if (lsp) yield* run(ticket('RestoreFront', 'CompileRestoredFrontend', 'frontend', 'produce', [frontendVariant]));
-      yield* native(call('task', { ids: ids(resume, ...restoreActors) }, 'restore-dispatch'));
-      yield* snapshot(fixture, project('status', {}, 'restore-status'));
+      yield* native(dispatch('restore-dispatch', restoreTasks, 'Verify the actual recovered group checkpoints.'));
       await waitCompleted(resume, ...restoreActors);
       for (let i = 0; i < restoreActors.length; i++) {
         if (!(yield* native(call('wait', {}, `restore-job-terminal-${i}`))).includes('## Still Running')) break;
@@ -427,7 +401,8 @@ async function shared(fixture: Fixture, mode: 'shared' | 'fault' | 'workers' | '
   });
   function restore(actor: string, groupId: string, file: string, entry: string, literal: string, expectedX: string, expectedY: string) {
     return async function* (): Script {
-      const current = yield* snapshot(fixture, board(`${actor}-live`));
+      const current = yield* snapshot(fixture, board(`${actor}-live`, { groupId }));
+      if (actor === 'Restore') freshMount = workspaceProvider(fixture, 'restored-provider');
       assert.equal(content(yield marked(read(x), `${actor}-x`)).trim(), expectedX.trim());
       assert.equal(content(yield marked(read(y), `${actor}-y`)).trim(), expectedY.trim());
       if (lsp) {
@@ -441,22 +416,22 @@ async function shared(fixture: Fixture, mode: 'shared' | 'fault' | 'workers' | '
       const root = string(recovered.cwd);
       assert.notEqual(root, groupId === 'backend' ? oldRoots.A : oldRoots.C);
       assertFiles(fixture, `${actor}-recovered-checkpoint`, root, { [x]: expectedX, [y]: expectedY, [file]: variantBytes(literal) });
-      const report = lsp ? blocked(`${actor}-report`) : submit(`${actor}-report`, 'submit');
-      assert.equal((yield* run(report)).state, 'succeeded');
+      // In the restored backend, B's unpublished draft is still present but
+      // must remain absent from the real checkout.
+      reportOnly(yield* run(submit(`${actor}-report`, 'submit', [])));
     };
   }
-  try { await rpc(resume, prompt); }
+  try { await rpc(resume, noCommitPrompt); }
   finally { resume.stop(); }
   if (!fault) {
-    const remount = provider(resume, 'restore-status'), before = provider(d, 'provider-live');
-    assert.notEqual(remount.instance, before.instance);
-    assert(number(remount.epoch) > number(before.epoch));
+    assert.notEqual(freshMount!.instance, firstMount!.instance);
+    assert(number(freshMount!.epoch) > number(firstMount!.epoch));
   }
   assert.deepEqual(fixture.gitState('after-second-launch'), afterPublication);
   assertFiles(fixture, 'recovery-does-not-republish', fixture.cwd, { ...publishedPaths, ...workersOnDisk });
 }
 
-async function checkedSelection(fixture: Fixture) {
+async function checkedDelivery(fixture: Fixture) {
   const e = fixture.evidence;
   const use = 'src/check-use.ts', helper = 'src/check-helper.ts';
   const draft = 'export const helper = () => "B draft";\n';
@@ -464,23 +439,17 @@ async function checkedSelection(fixture: Fixture) {
   const replacement = 'const helper = () => "A independent";';
   const dependent = `${imports}\nexport const use = helper();\n`;
   const corrected = `${replacement}\nexport const use = helper();\n`;
-  const paths = [use, helper];
+  const originalRequest = `${prompt} Typecheck the actual final worktree before committing.`;
   const initial = fixture.gitState('check-before-launch');
-  const real = e.observe('check-real-before', fixture.cwd, [...paths, 'user.txt', 'untracked.txt']);
-  assert.equal(real[use], null);
-  assert.equal(real[helper], null);
-  const assertRealUntouched = (label: string) => {
-    assert.deepEqual(e.observe(label, fixture.cwd, [...paths, 'user.txt', 'untracked.txt']), real);
-    assert.deepEqual(fixture.gitState(label), initial);
-  };
-  const checkPublished = (label: string) => assertFiles(fixture, label, fixture.cwd,
-    { [use]: corrected, [helper]: null, 'user.txt': 'user-unstaged\n', 'untracked.txt': 'user-untracked\n' });
+  const message = 'Deliver the independently typechecked fixture';
+  const paths = [use, helper, 'user.txt', 'untracked.txt'];
+  const before = e.observe('check-real-before', fixture.cwd, paths);
+  assert.equal(before[use], null);
+  assert.equal(before[helper], null);
 
-  // Launcher-owned executable and audit path are outside the project and all
-  // views. The same compiler and argv are used in the shared and checked roots.
+  // Record the real compiler's cwd, exact inputs and exit outside all views.
   const wrapper = join(fixture.dir, 'check.cjs');
   const audit = join(fixture.dir, 'check.jsonl');
-  writeFileSync(audit, '');
   writeFileSync(wrapper, `
 const fs = require('node:fs');
 const [audit, tsc, entry, helperPath] = process.argv.slice(2);
@@ -488,26 +457,16 @@ const source = fs.readFileSync(entry, 'utf8');
 let helper = null;
 try { helper = fs.readFileSync(helperPath, 'utf8'); }
 catch (error) { if (error.code !== 'ENOENT') throw error; }
-let writeDenied = null;
-try { fs.closeSync(fs.openSync(entry, 'r+')); }
-catch (error) { writeDenied = error.code; }
-const cwd = fs.realpathSync('.');
-let diagnostics = '';
-for (const stream of [process.stdout, process.stderr]) {
-  const write = stream.write.bind(stream);
-  stream.write = (chunk, ...args) => {
-    diagnostics += chunk.toString();
-    return write(chunk, ...args);
-  };
-}
 process.once('exit', status => {
-  fs.appendFileSync(audit, JSON.stringify({ cwd, source, helper, writeDenied, status, diagnostics }) + '\\n');
+  fs.appendFileSync(audit, JSON.stringify({ cwd: fs.realpathSync('.'), source, helper, status }) + '\\n');
 });
 process.argv = [process.execPath, tsc, '--noEmit', '--strict', '--skipLibCheck', '--pretty', 'false', entry];
 require(tsc);
 `);
   const argv = [fixture.node, wrapper, audit, fileURLToPath(import.meta.resolve('typescript/bin/tsc')), use, helper];
-  fixture.env.OMP_CONDUCTOR_P0_CHECKS = JSON.stringify({ typecheck: argv });
+  fixture.checks = { typecheck: argv };
+  const command = argv.map(arg => `'${arg.replaceAll('\\', '/').replaceAll("'", "'\\''")}'`).join(' ');
+  const check = (label: string) => marked(shell(command), label);
   const observedCompile = (label: string, count: number, source: string, expectedHelper: string | null, passed: boolean) => {
     const attempts = readFileSync(audit, 'utf8').split('\n').filter(Boolean).map(json);
     assert.equal(attempts.length, count, `${label} must execute exactly ${count} total compiles`);
@@ -515,190 +474,155 @@ require(tsc);
     e.note('typecheck-process-observed', { label, ...run });
     assert.equal(run.source, source);
     assert.equal(run.helper, expectedHelper);
-    const exit = number(run.status);
-    assert.equal(exit === 0, passed, `${label}: ${run.diagnostics}`);
-    return run;
+    assert.equal(number(run.status) === 0, passed, label);
+    return string(run.cwd);
   };
-  const failed = submit('check-failed', 'submit', [use]);
-  const correctedKey = 'check-corrected';
-  const message = 'Deliver the independently typechecked fixture';
-  const checkedDisk = Promise.withResolvers<void>();
-  let sharedRoot: string;
+  const checkedFailure = Promise.withResolvers<void>();
+  const checkedSuccess = Promise.withResolvers<void>();
+  const names = ['FixCheckedConsumer', 'DraftTypeHelper'];
   const d: Driver = scripted(fixture, {
     async *Main() {
-      yield* native(call('task', { name: 'TypecheckDelivery', goal }, 'check-launch'));
+      yield* native(launch('TypecheckDelivery', 'Check the actual final worktree and verify native Git delivery.', 'check-launch'));
       await finished(d, 'Coordinator');
+      yield* native(wait('check-coordinator-stopped'));
       const final = yield* snapshot(fixture, board('check-final-main'));
-      assert.equal(final.closed, true);
-      assert.equal(object(final.freeze).state, 'verified');
+      assert.equal(object(final.completion).revision, 1);
+      assert.equal(object(final.reportedGit).commit, fixture.git('rev-parse', 'HEAD').trim());
     },
     async *Coordinator() {
-      yield* run(project('analyze'));
-      yield* run(project('prepare'));
-      yield* run(project('revise', { revision: 0, goal: { text: message, conditions: [{ id: 'Typed', text: 'The result typechecks without a peer draft' }] } }));
-      yield* run(group('backend', { covers: ['Typed'] }));
-      yield* run(ticket('A', 'FixCheckedConsumer', 'backend', 'produce', [use],
-        { submissionCheck: 'typecheck', criteria: ['typecheck'], covers: ['Typed'] }));
-      yield* run(ticket('B', 'DraftTypeHelper', 'backend', 'produce', [helper], { required: false }));
-      yield* native(dispatch(d, 'A', 'B'));
-      yield* snapshot(fixture, project('status', {}, 'check-provider'));
-      await waitCompleted(d, 'A', 'B');
-      yield* native(call('wait', {}, 'check-jobs-terminal'));
-      const retired = yield* snapshot(fixture, call('ticket', { action: 'cancel', id: ids(d, 'B')[0],
-        version: object(result(d, 'ticket-B').ticket).version, reason: 'Retire the optional draft after proving selection isolation.' }, 'retire-peer-draft'));
-      assert.equal(retired.state, 'cancelled');
-      assert.equal((retired.retiredChanges as string[]).length, 1);
-      const plan = yield* snapshot(fixture, board('check-before-group-close'));
-      const done = yield* snapshot(fixture, call('group', { action: 'submit', groupId: 'backend', planRev: branch(plan, 'backend').planRev },
-        'check-group-close'));
-      assert.equal(done.state, 'done', JSON.stringify(done));
-      const batch = result(d, correctedKey);
-      const persisted = object((yield* snapshot(fixture, call('board_query', { action: 'receipt', attemptId: batch.attemptId, key: correctedKey },
+      assert.equal((yield* run(project('baseline'))).head, initial.head);
+      yield* run(project('create', { text: originalRequest, source: 'startup' }));
+      yield* run(group('backend', { memberNames: names }));
+      yield* native(dispatch('check-dispatch', [
+        { actor: 'A', name: names[0]!, task: 'Typecheck with the peer draft, then fix the isolated consumer after the real-input check.' },
+        { actor: 'B', name: names[1]!, task: 'Write but do not hand off the type helper.' },
+      ]));
+      await waitResult(d, 'check-dependent-ready');
+      assertFiles(fixture, 'check-dependent-real-input', fixture.cwd, { [use]: dependent, [helper]: null });
+      const first = yield check('check-real-failure');
+      assert.match(first.text, /TS2307: Cannot find module ['"]\.\/check-helper['"]/);
+      assert.equal(observedCompile('real-without-peer-draft', 2, dependent, null, false), fixture.cwd);
+      unchangedGit(fixture, 'failing-real-check-does-not-commit', { ...initial, untracked: [...(initial.untracked ?? []), use].sort() });
+      checkedFailure.resolve();
+
+      await waitResult(d, 'check-corrected-submit');
+      const batch = result(d, 'check-corrected-submit');
+      const persisted = object((yield* snapshot(fixture, receipt(string(batch.attemptId), 'check-corrected-submit',
         'check-succeeded-receipt'))).receipt);
       assert.equal(persisted.state, 'succeeded');
       assert.equal(object(persisted.result).batchId, batch.batchId);
-      assert.deepEqual(object(persisted.result).checks, batch.checks);
-      const before = unchangedGit(fixture, 'before-checked-delivery', { ...initial, untracked: [...(initial.untracked ?? []), use].sort() });
-      const delivery = yield* snapshot(fixture, project('finish', { message }, 'deliver-typechecked-work'));
-      const freeze = object(delivery.freeze);
-      const tree = string(object(freeze.binding).tree);
-      const checked = observedCompile('final-Git-candidate', 4, corrected, null, true);
-      const checkedRoot = string(checked.cwd);
-      assert.notEqual(checkedRoot, sharedRoot);
-      assert.notEqual(checkedRoot, fixture.cwd);
-      assert.match(string(checked.writeDenied), /^E(ACCES|PERM|ROFS)$/);
-      assert.deepEqual(freeze.checks, [{ name: 'typecheck', candidateTree: tree, outcome: 'passed' }]);
-      const actual = assertCommitted(fixture, delivery, { ...before, untracked: initial.untracked }, tree, message, { [use]: corrected });
-      assert.equal(actual.staged, initial.staged);
-      assert.equal(actual.unstaged, initial.unstaged);
+      assertFiles(fixture, 'corrected-file-landed-before-git', fixture.cwd, { [use]: corrected, [helper]: null });
+      yield* native(check('check-corrected-real-input'));
+      assert.equal(observedCompile('final-real-input', 3, corrected, null, true), fixture.cwd);
+      checkedSuccess.resolve();
+      await waitCompleted(d, 'A', 'B');
+      for (let i = 0; i < names.length; i++) {
+        if (!(yield* native(wait(`check-expert-stopped-${i}`))).includes('## Still Running')) break;
+      }
+
+      const before = unchangedGit(fixture, 'before-verified-native-delivery',
+        { ...initial, untracked: [...(initial.untracked ?? []), use].sort() });
+      const delivery = yield* commitWorktree(message, 'check-native-delivery');
+      const actual = assertCommitted(fixture, delivery, before, delivery.tree, message,
+        { [use]: corrected, 'user.txt': 'user-unstaged\n', 'untracked.txt': 'user-untracked\n' }, []);
+      assert.equal(actual.staged, '');
+      assert.equal(actual.unstaged, '');
+      yield* run(call('supervise', { action: 'report', summary: 'Typechecked the submitted file and verified the local commit.',
+        evidence: [`Verified parent ${delivery.parent} and tree ${delivery.tree}.`], next: 'No remaining fixture work.',
+        git: { state: 'committed', commit: delivery.commit } }, 'checked-git-report'));
+      assert.equal((yield* run(project('complete', { revision: 1 }))).state, 'completed');
     },
     async *B() {
       yield* native(marked(write(helper, draft), 'check-B-write'));
       assert.match(yield* native(marked(read(helper), 'check-B-draft')), /"B draft"/);
-      await checkedDisk.promise;
-      assert.equal((yield* run(blocked('check-B-retires-probe'))).state, 'succeeded');
+      await checkedSuccess.promise;
+      assert.equal((yield* run(blocked('check-B-leaves-private-draft'))).state, 'succeeded');
     },
     async *A() {
       await waitResult(d, 'check-B-draft');
       yield* native(marked(write(use, dependent), 'check-A-write'));
-      const command = argv.map(arg => `'${arg.replaceAll('\\', '/').replaceAll("'", "'\\''")}'`).join(' ');
-      yield* native(marked(shell(command), 'check-shared-compile'));
-      const shared = observedCompile('shared', 1, dependent, draft, true);
-      assert.equal(shared.writeDenied, null);
-      sharedRoot = string(shared.cwd);
-      await waitResult(d, 'check-provider');
-      const mount = provider(d, 'check-provider');
-      assert.deepEqual(rootIdentity(sharedRoot), rootIdentity(string(object(object(mount.views).backend).cwd)));
-      const aborted = yield* snapshot(fixture, failed);
-      assert.equal(aborted.state, 'aborted');
-      assert.equal(aborted.code, 'CHECK_FAILED');
-      const failedCheck = object(aborted.failedCheck);
-      assert.equal(failedCheck.name, 'typecheck');
-      const rejectedRun = observedCompile('selected-failed', 2, dependent, null, false);
-      assert.equal(failedCheck.exitCode, rejectedRun.status);
-      assert.match(string(rejectedRun.diagnostics), /TS2307: Cannot find module ['"]\.\/check-helper['"]/);
-      assert.match(string(rejectedRun.writeDenied), /^E(ACCES|PERM|ROFS)$/);
-      const rejectedRoot = string(rejectedRun.cwd);
-      assert.notEqual(rejectedRoot, sharedRoot);
-      assert.notEqual(rejectedRoot, fixture.cwd);
-      const current = yield* snapshot(fixture, board('check-after-failure'));
-      const [a, b] = ids(d, 'A', 'B').map(id => object(rows(current.tickets).find(row => row.id === id)?.active));
-      assert.equal(a!.state, 'active');
-      assert.equal(b!.state, 'active');
-      const attemptA = string(a!.attemptId);
-      assert.notEqual(attemptA, b!.attemptId);
-      assert.deepEqual(rows(failedCheck.possiblePrerequisites).map(row => row.ticketId), [ids(d, 'B')[0]]);
-      assertFiles(fixture, 'check-drafts-after-failure', sharedRoot, { [use]: dependent, [helper]: draft });
-      assertRealUntouched('check-real-after-failure');
-      const history = object((yield* snapshot(fixture, call('board_query', { action: 'receipt', attemptId: attemptA, key: failed.args.opKey },
-        'check-aborted-receipt'))).receipt);
-      assert.equal(history.state, 'aborted');
-      assert.equal(history.kind, 'contribution');
-      assert.deepEqual(object(history.result).failedCheck, failedCheck);
-      const abortAudit = readFileSync(audit, 'utf8');
-      const replay = yield* run(marked(failed, 'check-failed-replay'));
-      assert.equal(replay.state, 'aborted');
-      assert.equal(replay.code, 'CHECK_FAILED');
-      assert.equal(readFileSync(audit, 'utf8'), abortAudit, 'Replaying a rejected key reran the compiler');
+      yield* native(check('check-shared-compile'));
+      const groupRoot = observedCompile('shared-with-peer-draft', 1, dependent, draft, true);
+      assert.notEqual(groupRoot, fixture.cwd);
+      assert.equal(groupRoot, object(workspaceProvider(fixture, 'check-mounted-root').views.backend).cwd);
+      assert.deepEqual(e.observe('check-real-before-first-handoff', fixture.cwd, paths), before);
+      publication(yield* snapshot(fixture, submit('check-dependent-ready', 'ready', [use])), [use]);
+      await checkedFailure.promise;
       assert.match(yield* native(marked(read(use), 'check-A-read-before-fix')), /import \{ helper \}/);
       yield* native(marked(edit(use, imports, replacement), 'check-A-fix'));
-      const correct = publication(yield* snapshot(fixture, submit(correctedKey, 'submit', [use])), [use], true);
-      assert.equal(correct.attemptId, attemptA);
-      assert.equal(correct.opKey, correctedKey);
-      const check = object(rows(correct.checks)[0]);
-      const candidateTree = string(check.candidateTree);
-      assert.match(candidateTree, /^[a-f0-9]{64}$/);
-      assert.deepEqual(correct.checks, [{ name: 'typecheck', candidateTree, outcome: 'passed' }]);
-      const correctedRun = observedCompile('selected-corrected', 3, corrected, null, true);
-      const correctedRoot = string(correctedRun.cwd);
-      assert.match(string(correctedRun.writeDenied), /^E(ACCES|PERM|ROFS)$/);
-      assert.equal(new Set([correctedRoot, rejectedRoot, sharedRoot, fixture.cwd]).size, 4);
-      assertFiles(fixture, 'check-drafts-after-publication', sharedRoot, { [use]: corrected, [helper]: draft });
-      checkPublished('only-checked-files-land');
-      checkedDisk.resolve();
+      publication(yield* snapshot(fixture, submit('check-corrected-submit', 'submit', [use])), [use], true);
+      assertFiles(fixture, 'check-private-helper-preserved', groupRoot, { [use]: corrected, [helper]: draft });
     },
   });
-  try { await rpc(d, prompt); }
-  finally { checkedDisk.resolve(); d.stop(); }
-  checkPublished('after-checked-delivery');
+  try { await rpc(d, originalRequest); }
+  finally { checkedFailure.resolve(); checkedSuccess.resolve(); d.stop(); }
+  assertFiles(fixture, 'after-checked-delivery', fixture.cwd,
+    { [use]: corrected, [helper]: null, 'user.txt': 'user-unstaged\n', 'untracked.txt': 'user-untracked\n' });
 }
 
 async function initialize(fixture: Fixture) {
   assert.equal(fixture.gitState('uninitialized').head, null);
-  const e = fixture.evidence;
-  const d = new Driver(fixture, ({ actor, index }) => {
-    if (actor === 'Main') {
-      if (index === 0) return call('task', { name: 'ProposeInitialBaseline', goal }, 'start-uninitialized');
-      output(d.need('start-uninitialized'));
-      return;
-    }
-    assert.equal(actor, 'Coordinator');
-    if (index === 0) return project('analyze');
-    if (index === 1) {
-      const analysis = result(d, 'analyze');
-      e.snapshot('board', { label: 'proposed-initialization', analysis });
-      return project('prepare', {}, 'missing-approval');
-    }
-    if (index === 2) {
-      rejected(d.need('missing-approval'), /approv|digest|authoriz|confirm|批准|授权|确认/i);
-      return call('task', { ids: ['T1'] }, 'dispatch-before-baseline');
-    }
-    rejected(d.need('dispatch-before-baseline'), /baseline|prepare|基线|准备/i);
-    assert.equal(fixture.gitState('unapproved').head, null);
-    return;
+  const request = `${prompt} Inspect the initial baseline without creating Git history unless I explicitly approve it.`;
+  const d: Driver = scripted(fixture, {
+    async *Main() {
+      yield* native(launch('ProposeInitialBaseline', 'Inspect the proposed baseline and do not bypass initialization approval.', 'start-uninitialized'));
+      await finished(d, 'Coordinator');
+      yield* native(wait('unapproved-coordinator-stopped'));
+    },
+    async *Coordinator() {
+      yield* snapshot(fixture, board('unapproved-workspace'));
+      const proposal = yield* snapshot(fixture, project('baseline', {}, 'proposed-initialization'));
+      assert.equal(proposal.state, 'initialization_required');
+      assert.match(string(proposal.message), /approv/i);
+      const admission = yield dispatch('dispatch-before-baseline', [
+        { actor: 'Premature', name: 'ReadBeforeBaseline', task: 'Read the mounted baseline.' },
+      ]);
+      const explanation = admission.error === true ? admission.text :
+        `${admission.text}\n${(yield wait('premature-native-job')).text}`;
+      assert.match(explanation, /baseline|initializ|approv|基线|授权/i);
+      assert(!d.entered.has('Premature'));
+      assert.equal(fixture.gitState('unapproved').head, null);
+    },
   });
-  try { await rpc(d, prompt); }
+  try { await rpc(d, request); }
   finally { d.stop(); }
   assert.equal(fixture.gitState('after-unapproved-launch').head, null);
-  const analysis = result(d, 'analyze');
-  const approval = string(object(analysis.initialization).digest);
+  const first = object(result(d, 'unapproved-workspace').workspace);
+  const approval = string(object(result(d, 'proposed-initialization').initialization).digest);
   assert.match(approval, /^[a-f0-9]{64}$/);
-  fixture.env.OMP_CONDUCTOR_P0_INIT_APPROVAL = approval;
-  const approved: Driver = new Driver(fixture, ({ actor, index }): Step | undefined => {
-    if (actor === 'Main') {
-      if (index === 0) return call('task', { name: 'ApplyApprovedBaseline', resume: true }, 'resume-initialization');
-      output(approved.need('resume-initialization'));
-      return;
-    }
-    assert.equal(actor, 'Coordinator');
-    if (index === 0) return project('prepare', { approval }, 'approved-prepare');
-    if (index === 1) {
-      assert.equal(result(approved, 'approved-prepare').state, 'prepared');
-      return call('board_query', { action: 'receipt', attemptId: 'coordinator', key: `initialize:${approval}` }, 'initialization-receipt');
-    }
-    if (index === 2) {
-      const receipt = object(result(approved, 'initialization-receipt').receipt);
-      assert.equal(receipt.state, 'succeeded');
-      assert.deepEqual(receipt.result, result(approved, 'approved-prepare').initialization);
-      return project('prepare', {}, 'retry-prepare');
-    }
-    assert.equal(result(approved, 'retry-prepare').head, result(approved, 'approved-prepare').head);
-    return;
+  fixture.initializationApproval = approval;
+  const approved: Driver = scripted(fixture, {
+    async *Main() {
+      yield* native(launch('ApplyApprovedBaseline', 'Resume the goal and verify the approved startup baseline.', 'resume-initialization'));
+      await finished(approved, 'Coordinator');
+      yield* native(wait('approved-coordinator-stopped'));
+    },
+    async *Coordinator() {
+      const current = object((yield* snapshot(fixture, board('approved-workspace'))).workspace);
+      const epoch = number(current.runEpoch);
+      assert.equal(current.goalId, first.goalId);
+      assert(epoch > number(first.runEpoch));
+      const baseline = yield* snapshot(fixture, project('baseline', {}, 'approved-baseline'));
+      assert.equal(baseline.state, 'prepared');
+      const initialization = yield* snapshot(fixture, receipt('coordinator', initializationIntentKey(approval, epoch), 'initialization-receipt'));
+      const initialized = object(initialization.receipt);
+      assert.equal(initialized.state, 'succeeded');
+      assert.deepEqual(initialized.result, baseline.initialization);
+      assert.deepEqual(yield* run(project('baseline', {}, 'repeat-baseline')), baseline);
+      yield* native(dispatch('dispatch-after-baseline', [{ actor: 'Verify', name: 'ReadApprovedBaseline', task: 'Verify the initialized mounted file.' }]));
+      await finished(approved, 'Verify');
+      yield* native(wait('verified-expert-stopped'));
+    },
+    async *Verify() {
+      assert.match(yield* native(marked(read(x), 'initialized-mounted-file')), /request=old\nresponse=old/);
+      reportOnly(yield* run(submit('initialized-mounted-report', 'submit', [])));
+    },
   });
-  try { await rpc(approved, prompt); }
+  try { await rpc(approved, request); }
   finally { approved.stop(); }
   const after = fixture.gitState('initialized-once');
   assert(after.head);
+  assert.equal(after.head, result(approved, 'approved-baseline').head);
   assert.deepEqual(after.ancestry, [after.head], 'first commit must be parentless and unique');
   assert.equal(fixture.git('show', `HEAD:${x}`), original);
   assert(!after.index?.some(row => row.includes('.omp')));
@@ -724,9 +648,8 @@ async function ptyComparison(root: string, mode: Evidence['mode']) {
         if (index < steps.length) return steps[index];
         if (index > steps.length) {
           publication(result(d, 'terminal-publish'), [x], true);
-          assertFiles(f, 'terminal-published-to-real-worktree', f.cwd,
+          assertFiles(f, 'terminal-handoff-updates-real-worktree', f.cwd,
             { [x]: 'request=terminal-p0\nresponse=old\n', 'src/denied.txt': null });
-          observed = true;
           return;
         }
         matches(d, 'terminal-readback', 'request=terminal-p0');
@@ -747,7 +670,7 @@ async function ptyComparison(root: string, mode: Evidence['mode']) {
         return;
       }
       if (actor === 'Main') {
-        if (index === 0) return call('task', { name: 'TerminalScopeLead', goal });
+        if (index === 0) return launch('TerminalScopeLead', 'Use native approval controls for workspace writes.');
         if (index === 1) {
           await finished('Coordinator');
           return call('wait', {}, 'terminal-coordinator-stopped');
@@ -755,20 +678,21 @@ async function ptyComparison(root: string, mode: Evidence['mode']) {
         return;
       }
       assert.equal(actor, 'Coordinator');
-      if (index === 0) return project('prepare');
-      if (index === 1) return group('backend');
-      if (index === 2) return ticket('A', 'EditTerminalRequest', 'backend', 'produce', [x, 'src/denied.txt']);
-      if (index === 3) return dispatch(d, 'A');
-      if (index === 4) {
+      if (index === 0) return project('baseline');
+      if (index === 1) return group('backend', { memberNames: ['EditTerminalRequest'] });
+      if (index === 2) return dispatch('terminal-expert', [{ actor: 'A', name: 'EditTerminalRequest' }]);
+      if (index === 3) {
         await finished('A');
         return call('wait', {}, 'terminal-expert-stopped');
       }
-      return;
+      assertFiles(f, 'terminal-verified-real-worktree', f.cwd,
+        { [x]: 'request=terminal-p0\nresponse=old\n', 'src/denied.txt': null });
+      observed = true;
     });
     const finished = (actor: string) =>
       d.until(`terminal completion from ${actor}`, () => d.completed.has(actor) ? true : undefined, coordinationMs);
     try {
-      await terminal(d, prompt, plain, async (send, painted) => {
+      await terminal(d, noCommitPrompt, plain, async (send, painted) => {
         const [id, request] = await d.until('approval-bearing write issuance', () => {
           for (const issued of d.calls) if (issued[1].step.label === 'terminal-denied') return issued;
         }, coordinationMs);
@@ -794,14 +718,18 @@ async function ptyComparison(root: string, mode: Evidence['mode']) {
   }
 }
 
+export const installedWorkspaceScenarios = [
+  'shared', 'workers', 'lsp', 'init', 'check', ...(process.platform === 'win32' ? ['fault'] : []),
+];
+
 export async function runP0Live(scenario: string, root: string, mode: Evidence['mode'], installedLauncher?: string) {
   assert(['shared', 'fault', 'pty', 'init', 'workers', 'lsp', 'check'].includes(scenario), `Unknown P0 evidence scenario: ${scenario}`);
   assert(mode === 'isolated' || mode === 'local', `Unknown P0 execution mode: ${mode}`);
   const windows = process.platform === 'win32';
   const supported = windows ? process.arch === 'x64' : !!backendName[process.platform] &&
-    (process.arch === 'x64' || process.arch === 'arm64') && ['shared', 'workers', 'lsp'].includes(scenario);
+    (process.arch === 'x64' || process.arch === 'arm64') && installedWorkspaceScenarios.includes(scenario);
   if (scenario === 'pty' && supported) {
-    assert(!installedLauncher, 'The stock-vs-Conductor PTY comparison is a source-build diagnostic.');
+    assert(!installedLauncher, 'The package matrix uses its own installed PTY scenario.');
     await ptyComparison(root, mode);
     return;
   }
@@ -816,11 +744,11 @@ export async function runP0Live(scenario: string, root: string, mode: Evidence['
   }
   try {
     const fixture = new Fixture(evidence, { isolated: mode === 'isolated', history: scenario !== 'init',
-      workerThreads: scenario === 'workers' ? 2 : 0, lsp: scenario === 'lsp' });
+      workerThreads: scenario === 'workers' || scenario === 'check' && mode === 'isolated' ? 2 : 0, lsp: scenario === 'lsp' });
     try {
       if (scenario === 'lsp') await prepareTypeScriptLsp(fixture);
       if (scenario === 'init') await initialize(fixture);
-      else if (scenario === 'check') await checkedSelection(fixture);
+      else if (scenario === 'check') await checkedDelivery(fixture);
       else if (scenario === 'shared' || scenario === 'fault' || scenario === 'workers' || scenario === 'lsp') await shared(fixture, scenario);
     } finally { fixture.clean(); }
     evidence.saveStatus('observed');

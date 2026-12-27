@@ -1,1 +1,1 @@
-Inspect projected team duties
+Manage personal team plans

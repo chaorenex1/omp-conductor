@@ -42,13 +42,15 @@ export function gitEnv(index?: string) {
   return { ...env, ...(index ? { GIT_INDEX_FILE: index } : {}), GIT_NO_LAZY_FETCH: '1', GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' };
 }
 
-export function git(cwd: string, args: string[], options: { dir?: string; index?: string; input?: string | Buffer; literal?: boolean } = {}) {
+export const gitBufferLimit = 96 * 1024 * 1024;
+
+export function git(cwd: string, args: string[], options: { dir?: string; index?: string; input?: string | Buffer; literal?: boolean; maxBuffer?: number } = {}) {
   const result = spawnSync('git', [
     '--no-optional-locks', '--no-replace-objects', ...(options.literal ? ['--literal-pathspecs'] : []), '-c', 'user.useConfigOnly=true',
     ...(options.dir ? [`--git-dir=${options.dir}`, `--work-tree=${cwd}`] : []), ...args,
   ], {
     cwd, env: gitEnv(options.index), input: options.input,
-    windowsHide: true, maxBuffer: 96 * 1024 * 1024,
+    windowsHide: true, maxBuffer: options.maxBuffer ?? gitBufferLimit,
   });
   if (result.error) throw new Error(`Cannot run Git (${args[0]}): ${result.error.message}`);
   const out = result.stdout;
@@ -106,6 +108,7 @@ export function inspectRepository(path: string): RepositoryState {
   const worktree = realpathSync(git(root, ['rev-parse', '--show-toplevel']).text());
   const scope = relativePosix(worktree, root);
   if (scope === '..' || scope.startsWith('../') || isAbsolute(scope)) throw new Error('The project is outside the Git working tree');
+  if (scope && isWorktreeInternal(scope)) throw new Error('The project root is inside Git metadata or Conductor control data');
   for (let dir = root; fold(dir) !== fold(worktree); dir = dirname(dir)) {
     if (stat(join(dir, '.git'))) throw new Error(`Invalid nested Git metadata at ${dir}`);
   }
@@ -153,7 +156,54 @@ export function checkPath(path: string) {
   }
 }
 
-export const isControl = (path: string) => /^\.omp\/conductor(?:\/|$)/i.test(path);
+export const isControl = (path: string) => /(?:^|\/)\.omp\/conductor(?:\/|$)/i.test(path);
+export const isWorktreeInternal = (path: string) => isControl(path) || /(?:^|\/)\.git(?:\/|$)/i.test(path);
+
+export function worktreeBoundary(root: string, ...locations: (string | undefined)[]): (path: string) => boolean {
+  const hidden = locations.flatMap(location => {
+    if (!location) return [];
+    const path = relativePosix(root, location);
+    return path && path !== '..' && !path.startsWith('../') && !isAbsolute(path) ? [fold(path)] : [];
+  });
+  return path => {
+    if (isWorktreeInternal(path)) return true;
+    const key = fold(path);
+    return hidden.some(dir => key === dir || key.startsWith(`${dir}/`));
+  };
+}
+
+/** Git supplies the effective rule, including negations and rules outside the project scope. */
+export function gitIgnorePatterns(worktree: string, paths: string[], dir?: string): Map<string, string> {
+  const patterns = new Map<string, string>();
+  if (!paths.length) return patterns;
+  const result = git(worktree, ['check-ignore', '--no-index', '--non-matching', '-v', '-z', '--stdin'], { dir, input: nul(paths) });
+  if (result.code !== 0 && result.code !== 1) result.check();
+  const fields = records(result.out);
+  if (fields.length !== paths.length * 4) throw new Error('Git returned an incomplete ignore evaluation');
+  for (let i = 0; i < fields.length; i += 4) {
+    if (fields[i + 3] !== paths[i / 4]) throw new Error('Git returned an unexpected path in its ignore evaluation');
+    if (fields[i + 2]) patterns.set(fields[i + 3], fields[i + 2]);
+  }
+  return patterns;
+}
+
+/** Inputs are project-relative. Deletions and both ends of renames are evaluated independently. */
+export function selectGitPaths(worktree: string, scope: string, paths: Iterable<string>, tracked: Iterable<GitEntry>, dir?: string): Set<string> {
+  const known = new Set(Array.from(tracked, entry => fold(entry.path)));
+  const prefix = scope ? `${scope}/` : '';
+  const selected = new Set<string>(), unknown = new Set<string>();
+  for (const path of paths) {
+    if (isWorktreeInternal(path)) continue;
+    if (known.has(fold(path))) selected.add(path);
+    else unknown.add(path);
+  }
+  const patterns = gitIgnorePatterns(worktree, Array.from(unknown, path => `${prefix}${path}`), dir);
+  for (const path of unknown) {
+    const pattern = patterns.get(`${prefix}${path}`);
+    if (!pattern || pattern.startsWith('!')) selected.add(path);
+  }
+  return selected;
+}
 
 export type GitEntry = { path: string; oid: string; mode: number; flag?: string; stage?: number };
 
@@ -163,7 +213,7 @@ export function indexEntries(cwd: string, scope: string, index?: string): GitEnt
     const tab = line.indexOf('\t');
     const [flag, mode, oid, stage] = line.slice(0, tab).split(' ');
     const path = projectPath(scope, line.slice(tab + 1));
-    return path === undefined || isControl(path) ? [] : [{ path, oid, mode: parseInt(mode, 8), flag, stage: Number(stage) }];
+    return path === undefined || isWorktreeInternal(path) ? [] : [{ path, oid, mode: parseInt(mode, 8), flag, stage: Number(stage) }];
   }).sort(order);
 }
 
@@ -172,6 +222,6 @@ export function headEntries(repository: GitRepository, tree: string): GitEntry[]
     const tab = line.indexOf('\t');
     const [mode, , oid] = line.slice(0, tab).split(' ');
     const path = projectPath(repository.scope, line.slice(tab + 1));
-    return path === undefined || isControl(path) ? [] : [{ path, oid, mode: parseInt(mode, 8) }];
+    return path === undefined || isWorktreeInternal(path) ? [] : [{ path, oid, mode: parseInt(mode, 8) }];
   }).sort(order);
 }

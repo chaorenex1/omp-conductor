@@ -6,8 +6,8 @@ import { closeSync, fsyncSync, fstatSync, linkSync, mkdirSync, mkdtempSync, open
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { directoryIdentity, digest, git, identity, inspectRepository, isControl, nul, optionalFile, order,
-  records, stat, indexEntries, type RepositoryState } from './baseline-git.ts';
+import { directoryIdentity, digest, git, gitIgnorePatterns, identity, inspectRepository, nul, optionalFile, order,
+  records, selectGitPaths, stat, indexEntries, type RepositoryState } from './baseline-git.ts';
 import { checkedIgnoreText, ignoreAfter, readStable, safeControl, scanWorkingTree,
   writeAtomic, type BaseEntry, type Exclusion } from './baseline-files.ts';
 
@@ -43,8 +43,12 @@ type Journal = {
   receipt?: InitializationReceipt;
 };
 
-function contents(root: string, scratch?: string, initial = false) {
-  return scanWorkingTree(root, [], { gitDir: scratch, initial });
+function contents(root: string, dir?: string) {
+  const scan = scanWorkingTree(root, []);
+  const files = scan.entries.filter(entry => entry.object !== null);
+  const included = selectGitPaths(root, '', files.map(entry => entry.path), [], dir);
+  return { entries: files.filter(entry => included.has(entry.path)), exclusions: scan.exclusions.concat(
+    files.filter(entry => !included.has(entry.path)).map(entry => ({ path: entry.path, reason: 'Git ignore rule' }))).sort(order) };
 }
 
 function configuredIdentity(root: string, role: 'AUTHOR' | 'COMMITTER', dir?: string) {
@@ -55,20 +59,23 @@ function configuredIdentity(root: string, role: 'AUTHOR' | 'COMMITTER', dir?: st
 
 function makePlan(state: RepositoryState & { kind: InitializationPlan['kind'] }, dir?: string): InitializationPlan {
   const { root, kind, targetRef, rootIdentity, repository } = state;
-  const scan = contents(root, dir, true);
+  const scan = contents(root, dir);
   const ignorePath = join(root, '.gitignore');
   const ignoreInfo = stat(ignorePath);
   if (ignoreInfo && !ignoreInfo.isFile()) throw new Error('Initial .gitignore must be a regular file');
-  const exclude = scan.exclusions.filter(entry => !isControl(entry.path) && entry.path !== '.omp');
-  const include = scan.entries.filter(entry => entry.object !== null);
+  const exclude = scan.exclusions;
+  const include = scan.entries;
   const before = checkedIgnoreText(ignoreInfo && include.some(entry => entry.path === '.gitignore') ? readStable(ignorePath, ignoreInfo) : undefined);
-  const after = before || !ignoreInfo ? ignoreAfter(before, scan.ignore) : undefined;
+  const rules = gitIgnorePatterns(root, ['.omp/conductor/', '.gitignore'], dir);
+  const ignoreRule = rules.get('.gitignore');
+  const canSupplement = before !== undefined || (!ignoreInfo && (!ignoreRule || ignoreRule.startsWith('!')));
+  const after = canSupplement ? ignoreAfter(before, rules.has('.omp/conductor/') ? [] : ['.omp/conductor/']) : undefined;
   const blockers: string[] = [];
   if (ignoreInfo && before && after && !after.equals(before) && ignoreInfo.nlink !== 1n) {
     blockers.push('Cannot supplement a multiply linked .gitignore; replace it with a project-local file');
   }
   if (!include.some(entry => entry.path !== '.gitignore')) blockers.push('No project files eligible for an initial commit');
-  if (exclude.some(entry => entry.review)) blockers.push(guidance.clearInitialization);
+  for (const entry of exclude) if (entry.review) blockers.push(`${entry.reason}: ${entry.path}`);
   const author = configuredIdentity(root, 'AUTHOR', dir);
   const committer = configuredIdentity(root, 'COMMITTER', dir);
   if (!author || !committer) blockers.push(guidance.configureGit);
@@ -149,7 +156,8 @@ function ensureGit(state: RepositoryState, journal: Journal, save: () => void): 
 
 function checkCheckout(plan: InitializationPlan, beforeIgnore = false, dir?: string) {
   const scan = contents(plan.root, dir);
-  if (scan.exclusions.some(entry => entry.review)) throw new Error('The working input now contains an unresolved risk');
+  const obstruction = scan.exclusions.find(entry => entry.review);
+  if (obstruction) throw new Error(`${obstruction.reason}: ${obstruction.path}`);
   const expected = new Map(plan.include.map(entry => [entry.path, entry]));
   for (const entry of scan.entries) {
     if (entry.object === null) continue;
@@ -225,7 +233,7 @@ function buildCandidate(state: RepositoryState, plan: InitializationPlan, index:
   rmSync(index, { force: true });
   rmSync(`${index}.lock`, { force: true });
   refuseFilters(root, paths);
-  git(root, ['add', '-f', '--pathspec-from-file=-', '--pathspec-file-nul'], { index, literal: true, input: nul(paths) }).check();
+  git(root, ['add', '--pathspec-from-file=-', '--pathspec-file-nul'], { index, literal: true, input: nul(paths) }).check();
   if (configuredIdentity(root, 'AUTHOR') !== plan.author || configuredIdentity(root, 'COMMITTER') !== plan.committer) {
     throw new Error('The configured Git identity changed from the approved plan');
   }

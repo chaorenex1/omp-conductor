@@ -1,9 +1,10 @@
 import type { Database } from 'bun:sqlite';
 import { addAbortListener } from 'node:events';
 import type { Assignment, Board } from '../planning/model.ts';
-import { logicalGroup, planTicket, PlanError, requireActiveAttempt } from '../planning/plan.ts';
-import { relativeResource } from '../storage/control-db.ts';
+import { executions, logicalGroup, PlanError, requireActiveAttempt } from '../planning/plan.ts';
+import { currentGoalFormat, firstWorkspaceFormat, relativeResource } from '../storage/control-db.ts';
 import type { WorkspaceLease, WorkspaceStore } from '../storage/workspace-store.ts';
+import { pathKey } from '../collaboration/contribution-replay.ts';
 
 const claimMs = 1_500;
 const pollMs = 25;
@@ -12,7 +13,7 @@ const safePointMs = 300;
 type QueueState = 'waiting' | 'offered' | 'held' | 'released' | 'cancelled' | 'expired';
 interface QueueRow {
   seq: number;
-  ticket_id: string;
+  ticket_id: string; // Persisted column name; contains the native execution ID.
   group_id: string;
   owner: string;
   scope: string;
@@ -23,7 +24,6 @@ interface QueueRow {
 interface Scope {
   group: string;
   paths: string[] | null;
-  resources: string[];
 }
 
 function initialize(db: Database) {
@@ -41,7 +41,9 @@ function initialize(db: Database) {
     goal_id TEXT NOT NULL, group_id TEXT NOT NULL, version INTEGER NOT NULL, PRIMARY KEY(goal_id,group_id)
   );
   CREATE TRIGGER IF NOT EXISTS workspace_operation_queue_pause AFTER UPDATE OF snapshot ON goals
-  WHEN NEW.format = 2 BEGIN
+  WHEN NEW.format BETWEEN ${firstWorkspaceFormat} AND ${currentGoalFormat}
+    AND (json_extract(NEW.snapshot, '$.board.paused') IS NOT json_extract(OLD.snapshot, '$.board.paused')
+      OR json_extract(NEW.snapshot, '$.board.groups') IS NOT json_extract(OLD.snapshot, '$.board.groups')) BEGIN
     UPDATE workspace_operation_queue SET state = 'cancelled'
     WHERE goal_id = json_extract(NEW.snapshot, '$.board.workspace.goalId')
       AND epoch = json_extract(NEW.snapshot, '$.board.workspace.runEpoch')
@@ -58,20 +60,7 @@ function owner(attempt: Assignment): string {
     attempt.authRev, attempt.generation, attempt.sid, attempt.parentSid, attempt.rootIdentity, attempt.cwd, attempt.version]);
 }
 
-function requireWriter(board: Board, attempt: Assignment) {
-  const active = requireActiveAttempt(board, attempt, attempt.sid ?? '', true);
-  const ticket = planTicket(board, active.id);
-  const view = logicalGroup(board, active.group).view;
-  if (ticket.status !== 'running' || !board.workspace?.coordinator || board.closed || !view ||
-    view.epoch !== active.runEpoch || view.generation !== active.generation ||
-    view.rootIdentity !== active.rootIdentity || view.cwd !== active.cwd) {
-    throw new PlanError('The operation requires a current production attempt and workspace root.');
-  }
-  return ticket;
-}
-
 function overlaps(a: Scope, b: Scope): boolean {
-  if (a.resources.some(resource => b.resources.includes(resource))) return true;
   if (a.group !== b.group) return false;
   const { paths: rightPaths } = b;
   return a.paths === null || rightPaths === null || a.paths.some(left => rightPaths.some(right =>
@@ -100,13 +89,13 @@ function advance(board: Board, db: Database, now: number) {
       continue;
     }
     if (row.ticket_id) {
-      const attempt = board.tickets.find(ticket => ticket.id === row.ticket_id)?.active;
+      const attempt = executions(board).find(execution => execution.id === row.ticket_id)?.active;
       if (!attempt || owner(attempt) !== row.owner) {
         setState.run('cancelled', row.seq);
         continue;
       }
       try {
-        requireWriter(board, attempt);
+        requireActiveAttempt(board, attempt, attempt.sid ?? '', true);
       } catch (error) {
         if (!(error instanceof PlanError)) throw error;
         setState.run('cancelled', row.seq);
@@ -145,9 +134,16 @@ function advance(board: Board, db: Database, now: number) {
   }
 }
 
-function claim(board: Board, db: Database, seq: number, aborted = false): QueueState {
+function claim(board: Board, db: Database, seq: number, aborted = false, scope?: string): QueueState {
+  const now = Date.now();
   if (aborted) db.run("UPDATE workspace_operation_queue SET state = 'cancelled' WHERE seq = ? AND state IN ('waiting', 'offered')", [seq]);
-  advance(board, db, Date.now());
+  else if (scope !== undefined) {
+    // An offered scope may be obsolete after a prior writer's checkpoint.
+    // Re-enter the same queue position before claiming a different scope.
+    db.run(`UPDATE workspace_operation_queue SET scope=?, state='waiting', claim_until=NULL
+      WHERE seq=? AND (state='waiting' OR (state='offered' AND claim_until>?)) AND scope<>?`, [scope, seq, now, scope]);
+  }
+  advance(board, db, now);
   const state = db.query<{ state: QueueState }, [number]>('SELECT state FROM workspace_operation_queue WHERE seq = ?').get(seq)!.state;
   if (state !== 'offered') return state;
   db.run("UPDATE workspace_operation_queue SET state = 'held' WHERE seq = ?", [seq]);
@@ -163,23 +159,28 @@ async function runWaitHook(onWait: () => Promise<void>, signal?: AbortSignal): P
 }
 
 export async function acquireOperation(store: WorkspaceStore, attempt: Assignment, callId: string,
-  paths: string[] | null, signal?: AbortSignal, onWait?: () => Promise<void>): Promise<void> {
+  paths: string[] | null, signal?: AbortSignal, onWait?: () => Promise<void>,
+  missingParents?: (board: Board, db: Database) => readonly string[]): Promise<void> {
   signal?.throwIfAborted();
   if (!callId.trim()) throw new Error('An operation key is required.');
-  const normalized = paths === null ? null : [...new Set(paths.map(path => {
-    const relative = relativeResource(path);
-    return process.platform === 'win32' ? relative.toLowerCase() : relative;
-  }))];
+  const normalized = paths === null ? null : [...new Set(paths.map(path => pathKey(relativeResource(path))))];
+  // CompareStringOrdinal may alias non-ASCII names that JS cannot fold.
+  const scope = process.platform === 'win32' && normalized?.some(path => /[^\x00-\x7f]/.test(path)) ? null : normalized;
+  const fixed = JSON.stringify({ paths: scope });
+  const scoped = scope && missingParents ? (board: Board, db: Database) => {
+    const parents = missingParents(board, db);
+    return parents.length ? JSON.stringify({ paths: [...scope, ...parents] }) : fixed;
+  } : undefined;
   const request = store.mutate((board, db) => {
     signal?.throwIfAborted();
-    const ticket = requireWriter(board, attempt);
+    requireActiveAttempt(board, attempt, attempt.sid ?? '', true);
     initialize(db);
-    const scope = JSON.stringify({ paths: normalized, resources: ticket.sharedResources ?? [] });
+    const payload = scoped?.(board, db) ?? fixed;
     const { goalId, runEpoch } = board.workspace!;
     const row = db.query<{ seq: number }, [string, number, string, string, string, string, string, string]>(`
       INSERT INTO workspace_operation_queue(goal_id, epoch, attempt_id, call_id, ticket_id, group_id, owner, scope, state)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'waiting') ON CONFLICT(goal_id, attempt_id, call_id) DO NOTHING RETURNING seq`
-    ).get(goalId, runEpoch, attempt.attemptId!, callId, attempt.id, attempt.group!, owner(attempt), scope);
+    ).get(goalId, runEpoch, attempt.attemptId!, callId, attempt.id, attempt.group!, owner(attempt), payload);
     if (!row) throw new Error('This operation key was already used; it cannot enter again.');
     return { seq: row.seq, state: claim(board, db, row.seq) };
   });
@@ -194,7 +195,10 @@ export async function acquireOperation(store: WorkspaceStore, attempt: Assignmen
       }
     }
     if (!signal?.aborted) await Bun.sleep(pollMs);
-    request.state = store.mutate((board, db) => claim(board, db, request.seq, signal?.aborted));
+    request.state = store.mutate((board, db) => {
+      const aborted = signal?.aborted === true;
+      return claim(board, db, request.seq, aborted, aborted ? undefined : scoped?.(board, db));
+    });
   }
   if (request.state === 'held') return;
   signal?.throwIfAborted();
@@ -230,7 +234,7 @@ export async function acquireBranchSlot(store: WorkspaceStore, groupId: string, 
     const { seq } = db.query<{ seq: number }, [string, number, string, string, string, string]>(`
       INSERT INTO workspace_operation_queue(goal_id,epoch,attempt_id,call_id,ticket_id,group_id,owner,scope,state)
       VALUES (?,?,'branch-safe-point',?,'',?,?,?,'waiting') RETURNING seq`
-    ).get(goalId, runEpoch, token, groupId, token, '{"paths":null,"resources":[]}')!;
+    ).get(goalId, runEpoch, token, groupId, token, '{"paths":null}')!;
     const state = claim(board, db, seq);
     if (state === 'waiting' && !wait) return { seq, state: claim(board, db, seq, true) };
     return { seq, state };

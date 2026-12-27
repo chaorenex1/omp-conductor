@@ -1,68 +1,100 @@
 import type { Board } from '../planning/model.ts';
 import type { WorkspaceLease, WorkspaceStore } from '../storage/workspace-store.ts';
-import { issueReport, type Statement } from './reports.ts';
+import { executions, executionStatus } from '../planning/plan.ts';
+import { issueReport, type NativeTaskRow, type ProgressReport, type Statement } from './reports.ts';
 
 export const reportInterval = 180_000;
 
 function snapshot(board: Board) {
-  const blockers = board.tickets.filter(t => t.status === 'blocked' || t.status === 'rework' || t.status === 'escalated');
-  const failed = board.freeze?.state === 'blocked' ? board.freeze.failure?.code ?? 'blocked' : '';
-  const mode = board.control?.mode ?? 'running';
-  const attention = JSON.stringify([mode, failed, blockers.map(t => [t.id, t.version, t.status])]);
-  const milestone = JSON.stringify([board.publications?.length ?? 0, board.groupChecks?.submitted.length ?? 0,
-    board.control?.decisions.length ?? 0, board.control?.alternatives.map(choice => choice.choice?.groupId),
-    board.control?.feedback.map(item => item.decisions.length), board.freeze?.state]);
-  return { attention, milestone, blockers, failed, mode };
+  const mode = board.control?.mode ?? (board.paused ? 'paused' : 'running');
+  const work = executions(board);
+  const blocked = work.flatMap(execution => {
+    const status = executionStatus(execution, board);
+    return status === 'blocked' || (status === 'stale' && execution.active) ? [{ execution, status }] : [];
+  });
+  const batch = board.sealedBatches?.at(-1);
+  const pending = board.publicationPending;
+  const revision = board.goalPlan?.revision;
+  const completed = board.goalCompletions?.some(item => item.revision === revision) ?? false;
+  const attention = JSON.stringify([mode, pending?.batchId, pending?.state,
+    blocked.map(({ execution, status }) => [execution.id, status])]);
+  const milestone = JSON.stringify([revision, completed, batch?.batchId, work.flatMap(execution => {
+    const last = execution.history.at(-1);
+    return last?.state === 'sealed' && last.report?.outcome === 'submit' ? [last.attemptId] : [];
+  })]);
+  return { attention, milestone, work, blocked, batch, pending, revision, completed, mode };
 }
 
-function progress(board: Board): Statement {
-  const { blockers, failed, mode } = snapshot(board);
-  const done = board.tickets.filter(t => t.status === 'done').length;
-  const running = board.tickets.filter(t => t.active).length;
-  const evidence = blockers.slice(0, 4).map(t => `${t.id} ${t.name}: ${t.status} ${(t.reason ?? '').slice(0, 120)}`);
-  const last = board.publications?.at(-1);
-  if (last) evidence.push(`${last.sourceGroup}: ${last.paths.length} paths published at ${last.publishedRev}`);
-  if (board.freeze) evidence.push(`Candidate: ${board.freeze.state} ${failed}`);
-  evidence.push(`Workspace r${board.workspace!.goalRev}; control: ${mode}; ${board.control?.decisions.length ?? 0} decisions`);
-  return { summary: `${done}/${board.tickets.length} done, ${running} active, ${blockers.length} blocked or needing attention.`, evidence,
-    next: blockers.length || failed || mode !== 'running' ? 'Check blockers and decisions against the goal.' : 'Check progress, scope and acceptance evidence.' };
+function progress(board: Board, { work, blocked, batch, pending, revision, completed, mode }: ReturnType<typeof snapshot>): Statement {
+  const active = work.flatMap(execution => execution.active ? [execution.name] : []);
+  const evidence = blocked.slice(0, pending ? 2 : 3).map(({ execution, status }) => {
+    if (status === 'stale') return `${execution.name}: goal inputs or authorization changed; the old attempt is stale.`;
+    const last = execution.history.at(-1);
+    return `${execution.name}: ${last?.report?.summary ?? last?.reason ?? execution.reason ?? 'Execution blocked'}`.slice(0, 300);
+  });
+  if (pending) evidence.push(`Unsettled worktree operation: ${pending.batchId} (${pending.state})`);
+  if (batch) evidence.push(`${batch.ticketId}: ${batch.outcome === 'submit' ? 'final handoff' : 'intermediate handoff'} ${batch.batchId}`);
+  evidence.push(revision === undefined ? 'No goal revision registered.' :
+    `Goal r${revision}: ${completed ? 'completion recorded' : 'in progress'}.`);
+  evidence.push(`Workspace r${board.workspace!.goalRev}; control: ${mode}.`);
+  const open = active.length ? `${active.length} open attempts: ${active.slice(0, 6).join(', ')}${active.length > 6 ? ', …' : ''}.` : 'No open expert attempts.';
+  const needsAttention = blocked.length || pending;
+  return { summary: `${open} ${needsAttention ? 'Some work needs attention.' : 'No recorded execution blockers.'}`.slice(0, 500),
+    evidence, next: needsAttention || mode !== 'running' ? 'Inspect execution and worktree status against the current goal.' :
+      'Check actual handoff results against the current goal.' };
 }
 
-// Runs on the owner's existing job pulse. Never replace an unanswered report or
-// correction. Retain changes during review and coalesce them on the next pulse.
+// Runs on the owner's existing job pulse. Notices are best-effort and only go to the coordinator.
 export function coordinatorMonitor(store: WorkspaceStore, lease: WorkspaceLease, notify: (id: number) => void,
-  started = Date.now(), interval = reportInterval) {
-  let previous = snapshot(store.view());
-  let observed = -1;
-  let adjustment = 0;
-  return (board: Board, now = Date.now()) => {
-    const current = board.supervision?.current;
-    if (current?.status === 'adjust' && current.id !== adjustment) {
-      notify(current.id);
-      adjustment = current.id;
+  started = Date.now(), interval = reportInterval, nativeTasks?: () => readonly NativeTaskRow[] | undefined) {
+  const initial = store.view();
+  let previous = snapshot(initial);
+  let observed = initial.workspace!.goalRev;
+  let lastReportAt = started;
+  const seenAdvice = new Map<number, number>();
+  function notifyAdvice(report: ProgressReport) {
+    if (report.epoch !== lease.runEpoch) return;
+    const seen = seenAdvice.get(report.id) ?? 0;
+    const advice = report.feedback;
+    if (!advice || advice.length <= seen) return;
+    seenAdvice.set(report.id, advice.length);
+    for (let i = seen; i < advice.length; i++) {
+      if (advice[i]!.decision === 'adjust') {
+        notify(report.id);
+        break;
+      }
     }
-    if (current && current.status !== 'confirmed') return;
-    const due = now - Math.max(started, current?.at ?? 0) >= interval;
-    if (!due && observed === board.workspace!.goalRev) return;
-    const fresh = snapshot(board);
-    const reason = previous.attention !== fresh.attention ? 'blocker' : previous.milestone !== fresh.milestone ? 'milestone' : due ? 'interval' : undefined;
-    if (reason) store.updateSupervision(lease, state => issueReport(state, reason, progress(state), now));
-    previous = fresh;
-    observed = board.workspace!.goalRev;
-  };
-}
-
-export function mainMonitor(sid: string, notify: (id: number) => void) {
-  let sent: string | undefined;
-  return (board: Board) => {
+  }
+  return (board: Board, now = Date.now()) => {
     const ws = board.workspace;
-    const current = board.supervision?.current;
-    if (board.hostMainSid !== sid || !ws?.coordinator || ws.recovery || board.closed || board.delivery?.state === 'pending' ||
-        !current || current.status !== 'pending') return;
-    const key = `${ws.goalId}:${ws.runEpoch}:${current.id}`;
-    if (key !== sent) {
-      notify(current.id);
-      sent = key;
+    if (ws?.goalId !== lease.goalId || ws.runEpoch !== lease.runEpoch || ws.coordinator?.session !== lease.session ||
+        ws.recovery || board.closed) return;
+    const state = board.supervision;
+    const current = state?.current;
+    const due = now - Math.max(lastReportAt, current?.at ?? 0) >= interval;
+    if (due || ws.goalRev > observed) {
+      const fresh = snapshot(board);
+      const reason = previous.attention !== fresh.attention && (fresh.blocked.length || fresh.pending || previous.mode !== fresh.mode) ? 'blocker'
+        : previous.milestone !== fresh.milestone ? 'milestone'
+          : due ? 'interval' : undefined;
+      const report = reason && store.updateSupervision(lease, latest => {
+        const facts = latest.workspace!.goalRev === ws.goalRev ? fresh : snapshot(latest);
+        return issueReport(latest, reason, progress(latest, facts), now, nativeTasks?.());
+      });
+      previous = fresh;
+      observed = ws.goalRev;
+      if (report) {
+        lastReportAt = now;
+        notify(report.id);
+      }
+    }
+    if (current) notifyAdvice(current);
+    if (state) {
+      for (let i = state.history.length - 1; i >= 0; i--) {
+        const report = state.history[i]!;
+        if (report.epoch !== lease.runEpoch) break;
+        notifyAdvice(report);
+      }
     }
   };
 }

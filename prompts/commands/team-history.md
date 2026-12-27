@@ -1,1 +1,1 @@
-List closed team archives, newest first. Optional: BEFORE_ID
+List closed team archives, newest first. The coordinator's reported Git outcome is distinct from a historical Git receipt. An absent receipt does not establish whether delivery occurred. Use BEFORE_ID for older goals. Use `legacy` to list migrated goals or `legacy ID` to read an archive and its historical commitments. Follow the printed `legacy ID CURSOR [OFFSET]` command for the next page.

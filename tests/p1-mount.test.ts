@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { prepareBaseline } from '../src/baseline/baseline.ts';
 import { git } from '../src/baseline/baseline-git.ts';
-import { connectProvider, serveProvider, serveReviewProvider } from '../src/workspace/provider.ts';
+import { connectProvider, serveProvider } from '../src/workspace/provider.ts';
 import { assertWorkspaceAvailable, mountWorkspace, WorkspaceError, type Workspace, type WorkspaceCheckpoint } from '../src/workspace/workspace.ts';
 
 const live = test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_LIVE !== '1');
@@ -195,16 +195,15 @@ live('switch advances both affected directory revisions and preserves unrelated 
   }
 }, 10_000);
 
-live('review relay resolves an immutable root and producer relay scopes switching and publication', async () => {
+live('producer relay scopes switching, immutable check snapshots and terminal notification', async () => {
   const baseline = fixture();
   let workspace: Workspace | undefined;
   try {
     workspace = await mountWorkspace(baseline, 1);
     const [producer, other] = await Promise.all([workspace.openView('producer', 1), workspace.openView('other', 1)]);
     const shared = 'src/shared.txt';
-    writeFileSync(join(producer.cwd, shared), 'review bytes');
+    writeFileSync(join(producer.cwd, shared), 'check snapshot bytes');
     const pinned = await workspace.checkpoint('producer');
-    const review = await serveReviewProvider(workspace, 'producer', 'candidate', pinned.changes, () => {});
     const notified = Promise.withResolvers<void>();
     let active = true, terminalAuthorized = true, departures = 0, publications = 0;
     const owner = serveProvider(workspace, 'producer', () => {
@@ -214,27 +213,19 @@ live('review relay resolves an immutable root and producer relay scopes switchin
     }, () => {
       if (!terminalAuthorized) throw new WorkspaceError('ATTEMPT_REVOKED', 'Terminal notification identity changed.');
     });
-    const reader = connectProvider(review.capability, 'producer');
     const worker = connectProvider(owner.capability, 'producer');
     const wrongGroup = connectProvider(owner.capability, 'other');
     try {
       await expectRefusal(wrongGroup.switchView!('producer', 1, pinned.seq, []), 'WORKSPACE_RELAY');
       await expectRefusal(wrongGroup.switchView!('other', 1, 0, []), 'STALE');
-      await expectRefusal(reader.switchView!('producer', 1, pinned.seq, []), 'WORKSPACE_RELAY');
-      await expectRefusal(reader.checkpoint('producer'), 'WORKSPACE_RELAY');
-      await expectRefusal(reader.notifyPublished!(), 'WORKSPACE_RELAY');
       await expectRefusal(worker.snapshot('unbound', pinned.changes), 'WORKSPACE_RELAY');
+      const checked = await worker.snapshot('producer-check', pinned.changes);
       const switched = await worker.switchView!('producer', 1, pinned.seq, []);
       expect(switched.seq).toBe(pinned.seq + 1);
       expect(readFileSync(join(producer.cwd, shared), 'utf8')).toBe('old content');
       expect(readFileSync(join(other.cwd, shared), 'utf8')).toBe('old content');
-      expect((await reader.status()).views).toEqual({
-        producer: { ...review.root, generation: 0, seq: 0, writableHandles: 0 },
-      });
-      expect(await reader.inspect('producer', [shared])).toMatchObject([{ size: 'review bytes'.length }]);
-      expect(readFileSync(join(review.root.cwd, shared), 'utf8')).toBe('review bytes');
-      expect(() => writeFileSync(join(review.root.cwd, shared), 'attempted mutation')).toThrow();
-      expect(readFileSync(join(review.root.cwd, shared), 'utf8')).toBe('review bytes');
+      expect(readFileSync(join(checked, shared), 'utf8')).toBe('check snapshot bytes');
+      expect(() => writeFileSync(join(checked, shared), 'attempted mutation')).toThrow();
       active = false;
       await expectRefusal(worker.status(), 'ATTEMPT_SEALED');
       await expectRefusal(worker.switchView!('producer', 1, switched.seq, pinned.changes), 'ATTEMPT_SEALED');
@@ -247,8 +238,7 @@ live('review relay resolves an immutable root and producer relay scopes switchin
       await worker.departed();
       expect({ publications, departures }).toEqual({ publications: 1, departures: 1 });
     } finally {
-      await Promise.all([reader.close(), worker.close(), wrongGroup.close()]);
-      review.close();
+      await Promise.all([worker.close(), wrongGroup.close()]);
       owner.close();
     }
   } finally {

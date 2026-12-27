@@ -1,134 +1,132 @@
 import { strict as assert } from 'node:assert';
-import { expertAssignment, type Fixture, type Turn } from './p0-driver.ts';
-import { object, rows, string } from './p1-live-driver.ts';
+import { expertActor, json, type Fixture, type Turn } from './p0-driver.ts';
+import { object, rows } from './p1-live-driver.ts';
 
-export interface ReviewAssignment {
-  snapshotId: string;
-  tree: string;
-  check: string;
-  owners: string[];
-  name: string;
-  member: string;
-}
-
-export function reviewAssignment(turn: Turn, criterion: string, expectedCheck: string): ReviewAssignment {
-  const assignment = expertAssignment(turn.text);
-  assert(assignment && typeof assignment.brief === 'string' && assignment.brief.startsWith('P0Actor_V:'),
-    'The actual reviewer assignment did not contain its scheduled duty packet');
-  assert.equal(assignment.access, 'inspect');
-  assert.deepEqual(assignment.resources, []);
-  assert.deepEqual(assignment.criteria, [criterion]);
-  const review = object(assignment.review);
-  const proof = object(review.proof);
-  assert.deepEqual(proof.criteria, [criterion]);
-  const checks = rows(proof.checks);
-  assert.deepEqual(checks, [{ criterion, check: expectedCheck }]);
-  const authorized = object(proof.repairOwners);
-  assert.deepEqual(Object.keys(authorized), [criterion]);
-  const owners = authorized[criterion];
-  assert(Array.isArray(owners) && owners.length === 1, 'Fixture criterion must identify exactly one repair owner');
-  return { snapshotId: string(review.snapshotId), tree: string(review.tree), check: string(checks[0]?.check),
-    owners: owners.map(string), name: string(assignment.name), member: string(assignment.member) };
-}
-
-export function assertWireAccess(f: Fixture, turn: Turn, coordinatorName: string) {
+export function assertWireAccess(f: Fixture, turn: Turn) {
   const { actor, tools, wire, text } = turn;
-  const management = actor === 'Main' || actor === 'Coordinator';
-  const binding = actor === 'Main' ? {
-    allow: ['task', 'board', 'supervise'], deny: ['project', 'ticket', 'group', 'handoff', 'edit', 'review_check'],
-    instructions: [/you do not implement tickets/i, /(?:not (?:delivery|a git commit)|verified .*delivery)/i],
-  } : actor === 'Coordinator' ? {
-    allow: ['task', 'board', 'project', 'ticket', 'group', 'supervise'], deny: ['handoff', 'edit', 'bash', 'review_check'],
-    instructions: [/coordinate the shared.workspace goal/i, /do not repair, stage or commit the real repository/i],
-  } : actor === 'V' ? {
-    allow: ['board', 'read', 'group', 'handoff', 'review_check'], deny: ['project', 'ticket', 'task', 'supervise', 'edit', 'ast_edit', 'bash'],
-    instructions: [/pinned independent checks/i, /never repair the candidate/i, /retain the returned .*evidenceRef/i],
+  const main = actor === 'Main', coordinator = actor === 'Coordinator';
+  const expert = !main && !coordinator;
+  const binding = main ? {
+    allow: ['task', 'board', 'board_query', 'supervise', 'todo'],
+    deny: ['project', 'ticket', 'group', 'handoff', 'edit', 'team_todo'],
+    instructions: [/you do not implement tickets/i, /use native `task` with exactly one item/i],
+  } : coordinator ? {
+    allow: ['task', 'board', 'board_query', 'project', 'ticket', 'group', 'supervise', 'team_todo', 'bash'],
+    deny: ['handoff', 'edit'],
+    instructions: [/maintain ticket records separately from execution/i, /unless the user explicitly says not to commit/i,
+      /after calling Git, verify the actual new commit ID/i],
   } : {
-    allow: ['board', 'read', 'write', 'group', 'handoff'], deny: ['project', 'ticket', 'task', 'supervise', 'review_check'],
-    instructions: [/scoped write access/i, /never write directly to the original worktree/i, /at most one selection/i],
+    allow: ['board', 'board_query', 'project', 'handoff', 'team_todo'],
+    deny: ['ticket', 'group', 'supervise'],
+    instructions: [/own the work described in your native task and shared context/i,
+      /these are your only project actions/i, /three-way merges write the submitted changes to the real worktree immediately/i],
   };
-  const obsolete = ['role', 'reviewer', 'roleLabel', 'roleSource', 'taskSummary', 'reviewSummary', 'phase'];
-  if (!management) {
-    const assignment = object(expertAssignment(text));
-    const name = string(assignment.name);
-    assert.match(name, /^[A-Za-z][A-Za-z0-9]{0,31}$/);
-    assert.equal(assignment.member, `${coordinatorName}.${name}`);
-    for (const key of obsolete) assert(!Object.hasOwn(assignment, key), `Expert assignment exposes ${key}`);
-  }
   for (const name of binding.allow) assert(tools.includes(name), `${actor} wire omits ${name}: ${tools}`);
-  for (const name of binding.deny) assert(!tools.includes(name), `${actor} wire exposes unauthorized ${name}: ${tools}`);
-  const instructionText = [...wire.instructions, text].join('\n');
+  for (const name of [...binding.deny, 'review_check', 'goal', 'git_commit', 'workspace_writeback']) {
+    assert(!tools.includes(name), `${actor} wire exposes ${name}: ${tools}`);
+  }
+  if (expert) {
+    assert.equal(expertActor(text), actor, 'The expert must receive its own native task description');
+    assert.doesNotMatch(text, /^\s*\{"ticket":/m, 'Native input contains an injected ticket record');
+  }
+  const instructions = wire.instructions.join('\n');
+  if (expert) {
+    assert.match(instructions, /^Current team expert: [^\r\n]+\.\r?$/m);
+    const source = /^Expert role source: (\{[^\r\n]+\})\.\r?$/m.exec(instructions);
+    assert(source, `${actor} wire omits its native role source`);
+    const { kind, name, source: provenance, digest } = json(source[1]!);
+    assert.equal(kind, 'task', `${actor} was dispatched as an explicitly named Agent`);
+    assert.equal(name, 'task');
+    assert.equal(provenance, 'bundled');
+    assert.match(String(digest), /^[a-f0-9]{64}$/);
+  }
+  assert.doesNotMatch(instructions, /task\(\{auto:true\}\)|retireFailedDrafts|awaitSnapshot|review_check|\/reconcile stage/i);
   const matched = binding.instructions.map(pattern => {
-    const match = instructionText.match(pattern);
+    const match = instructions.match(pattern);
     assert(match, `${actor} wire omits capability instruction ${pattern}`);
     return match[0];
   });
   const recorded: Turn['wire']['functions'] = [];
-  const schema = (name: string) => {
+  const schema = (name: string, native = false) => {
     const definition = wire.functions.find(tool => tool.name === name);
     assert(definition, `${actor} is missing ${name} wire definition`);
-    assert.equal(definition.strict, false, `${actor} ${name} must opt out of provider argument completion`);
+    if (!native) assert.equal(definition.strict, false, `${actor} ${name} must opt out of provider argument completion`);
     recorded.push(definition);
     const root = object(definition.parameters);
-    assert.equal(root.type, 'object', `${name} must have an object wire envelope`);
-    return { root, props: object(root.properties) };
+    return { root, props: object(root.properties), description: definition.description ?? '' };
+  };
+  const actions = (fields: unknown, expected: string[]) => {
+    assert.deepEqual((object(fields).enum as string[]).slice().sort(), expected.slice().sort());
   };
   const overview = schema('board').props;
   for (const key of ['view', 'cursor', 'limit', 'detailPath', 'detailVersion', 'detailOffset']) {
     assert(!Object.hasOwn(overview, key), `${actor} startup read exposes ${key}`);
   }
-  const board = schema('board_query').props;
-  assert.deepEqual(object(board.view).enum, ['changes', 'diff', 'inputs', 'disputes']);
-  assert.equal(object(board.cursor).type, 'integer');
-  assert.equal(object(board.limit).maximum, 50);
-  assert.equal(object(board.attemptId).type, 'string');
-  assert.equal(object(board.key).type, 'string');
-  if (management) {
-    const task = schema('task').props;
-    assert.equal(object(task.name).type, 'string');
-    assert.equal(object(task.auto).const, true);
-    assert.equal(object(task.goal).type, 'string');
-    assert.equal(object(task.resume).type, 'boolean');
-    assert.equal(object(object(task.ids).items).type, 'string');
+  const query = schema('board_query').props;
+  actions(query.action, ['view', 'receipt', 'changes', 'inputs', 'conflicts', 'plan', 'plans', 'history', ...(coordinator ? ['roles'] : [])]);
+  actions(query.view, ['changes', 'inputs', 'conflicts']);
+  assert.equal(object(query.limit).maximum, 50);
+  assert.equal(object(query.executionId).type, 'string');
+  assert.equal(object(query.attemptId).type, 'string');
+  assert.equal(object(query.key).type, 'string');
+
+  if (!expert) {
+    const { props: task } = schema('task', true);
+    assert.equal(object(task.context).type, 'string');
+    const item = object(object(task.tasks).items);
+    const fields = object(item.properties);
+    for (const key of ['name', 'agent', 'task', 'solutionSpace']) assert.equal(object(fields[key]).type, 'string');
+    if (coordinator) assert(!Array.isArray(item.required) || !item.required.includes('agent'), 'The coordinator cannot omit the Agent for a temporary task');
+    for (const key of ['ids', 'goal', 'resume', 'auto']) assert(!Object.hasOwn(task, key));
+    const { props: supervise } = schema('supervise');
+    actions(supervise.action, ['feedback', 'inspect', 'report']);
+    actions(supervise.decision, ['confirm', 'adjust']);
+    assert.equal(object(supervise.goalId).type, 'string');
+    assert.equal(object(supervise.reportId).type, 'integer');
+    const variants = rows(object(supervise.git).anyOf);
+    assert(variants.some(variant => object(object(variant.properties).state).const === 'committed'));
   }
-  if (actor === 'Coordinator') {
-    const project = schema('project').props;
-    for (const action of ['prepare', 'finish', 'decide', 'retireFailedDrafts', 'rework']) assert((object(project.action).enum as unknown[]).includes(action));
-    assert.equal(object(project.reviewTicketId).type, 'string');
-    const check = object(object(object(project.reviewChecks).items).properties);
-    assert.equal(object(check.criterion).type, 'string');
-    assert.equal(object(check.check).type, 'string');
+  if (!main) {
+    const { props: project } = schema('project');
+    actions(project.action, expert ? ['view', 'history'] : ['baseline', 'create', 'update', 'view', 'history', 'complete']);
+    for (const key of ['approval', 'commit', 'batchIds', 'userPaths', 'ticketId', 'candidateDecision']) {
+      assert(!Object.hasOwn(project, key));
+    }
+    if (coordinator) {
+      const conditions = object(project.conditions);
+      const fields = object(object(conditions.items).properties);
+      for (const key of ['id', 'text']) assert.equal(object(fields[key]).type, 'string');
+      assert.equal(object(object(fields.memberNames).items).type, 'string');
+      assert.equal(object(object(project.removeConditions).items).type, 'string');
+    } else {
+      for (const key of ['conditions', 'removeConditions']) assert(!Object.hasOwn(project, key));
+    }
+    const todo = schema('team_todo').props;
+    actions(todo.op, ['init', 'append', 'start', 'done', 'rm', 'abandon', 'view']);
+    const revision = object(todo.revision);
+    assert.equal(revision.type, 'integer');
+    assert(revision.minimum === 1 || revision.exclusiveMinimum === 0);
+    assert.equal(object(todo.itemId).type, 'string');
+    for (const key of ['action', 'group', 'ticket', 'ownerKey', 'attemptId', 'detailVersion']) assert(!Object.hasOwn(todo, key));
+  }
+  if (coordinator) {
     const ticket = schema('ticket').props;
-    assert((object(ticket.action).enum as unknown[]).includes('diagnose'));
-    assert.equal(object(ticket.version).type, 'integer');
-    const specSchema = object(ticket.spec);
-    const spec = object(specSchema.properties);
-    assert.equal(object(spec.name).type, 'string');
-    assert(Array.isArray(specSchema.required) && specSchema.required.includes('name'));
-    assert.deepEqual(object(spec.access).enum, ['inspect', 'produce']);
-    assert.equal(object(spec.awaitSnapshot).type, 'boolean');
-    for (const key of obsolete) assert(!Object.hasOwn(spec, key), `Ticket spec exposes ${key}`);
-  }
-  if (actor !== 'Main') {
+    actions(ticket.action, ['cancel', 'create', 'revise', 'status']);
+    assert.equal(object(ticket.expectedRecordRev).minimum, 0);
+    const spec = object(object(ticket.spec).properties);
+    for (const key of ['access', 'resources', 'submissionCheck', 'criteria', 'outputs', 'dependsOn']) assert(!Object.hasOwn(spec, key));
+    for (const key of ['executionIds', 'attemptIds', 'handoffIds']) assert.equal(object(object(spec[key]).items).type, 'string');
     const group = schema('group').props;
-    for (const action of ['review', 'consume', 'withdraw', 'resolve']) assert((object(group.action).enum as unknown[]).includes(action));
-    assert.deepEqual(object(group.resolution).enum, ['designate', 'propose', 'confirm', 'apply']);
-    assert.equal(object(group.generation).type, 'integer');
+    actions(group.action, ['create', 'revise', 'pause', 'resume', 'discard']);
+    assert.equal(object(object(group.memberNames).items).type, 'string');
+    for (const key of ['to', 'text', 'conflictId', 'reportId', 'decisionId', 'resolution']) assert(!Object.hasOwn(group, key));
   }
-  if (!management) {
-    const handoff = schema('handoff').props;
-    assert.deepEqual(object(handoff.outcome).enum, ['ready', 'submit', 'blocked', 'pass', 'reject']);
-    for (const key of ['paths', 'changeIds', 'outputs']) assert.equal(object(object(handoff[key]).items).type, 'string');
-    const criteria = object(object(object(handoff.results).items).properties);
-    assert.equal(object(criteria.criterion).type, 'string');
-    assert.equal(object(criteria.observed).type, 'string');
-    assert.equal(object(object(criteria.evidence).items).type, 'string');
-    assert.equal(object(object(criteria.producerTicketIds).items).type, 'string');
-  }
-  if (actor === 'V') {
-    const check = schema('review_check');
-    assert.deepEqual(check.root.required, ['check']);
-    assert.deepEqual(Object.keys(check.props), ['check']);
+  if (expert) {
+    const { props: handoff, description } = schema('handoff');
+    actions(handoff.outcome, ['ready', 'submit', 'blocked']);
+    for (const key of ['paths', 'changeIds']) assert.equal(object(object(handoff[key]).items).type, 'string');
+    for (const key of ['share', 'outputs', 'results']) assert(!Object.hasOwn(handoff, key));
+    assert.match(description, /real worktree/i);
   }
   f.evidence.note('provider-wire-role-observed', { actor, tools, matched, functions: recorded });
 }

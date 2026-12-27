@@ -45,7 +45,8 @@ export function saveRevision(db: Database, baseline: Baseline, rev: string, tree
 
 /** Exchange the complete draft ledger and its working reference in the caller's publication/sync transaction. */
 export function advanceBranch(tx: LedgerTransaction, rev: string, point: WorkspaceCheckpoint | undefined,
-  pending: readonly Fragment[], equivalent: readonly string[]): void {
+  pending: readonly Fragment[], equivalent: readonly string[],
+  options: { realThrough?: string; superseded?: readonly string[] } = {}): void {
   const { group, state, epoch } = tx;
   const previous = fragmentHistory(tx);
   if (state.issue || unfinished(tx).length) throw new ContributionError('WRITERS_PENDING', 'Unresolved writes prevent a branch transition.');
@@ -66,8 +67,13 @@ export function advanceBranch(tx: LedgerTransaction, rev: string, point: Workspa
   if (rev === group.head && !point) return;
   const changed = rev !== group.head || point?.id !== state.checkpoint?.id || !isDeepStrictEqual(previous, pending);
   const operationRefs = state.checkpoint?.operationRefs ?? [];
-  replaceDrafts(tx, previous, pending, equivalent, rev);
-  group.head = group.syncedRev = rev;
+  replaceDrafts(tx, previous, pending, equivalent, rev, options.superseded);
+  group.head = rev;
+  if (options.realThrough) state.realThrough = options.realThrough;
+  else {
+    delete state.realThrough;
+    group.syncedRev = rev;
+  }
   if (point) {
     recordCheckpoint(tx, point, changed, operationRefs);
   } else {

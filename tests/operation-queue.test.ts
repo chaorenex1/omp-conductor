@@ -3,7 +3,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { acquireOperation, releaseOperation, releaseOperationTransaction } from '../src/workspace/operation-queue.ts';
-import { bindAttempt, closeAttempt, createPlanGroup, createPlanTicket, logicalGroup, pausePlanGroup, reservePlan, startAttempt } from '../src/planning/plan.ts';
+import { bindAttempt, closeAttempt, createPlanGroup, logicalGroup, pausePlanGroup, revisePlanGroup, startAttempt } from '../src/planning/plan.ts';
+import { beginExecution } from './execution-fixture.ts';
 import { openWorkspaceStore } from '../src/storage/workspace-store.ts';
 import type { WorkspaceStore } from '../src/storage/workspace-store.ts';
 
@@ -29,14 +30,13 @@ function fixture() {
   store.start('Coordinate operation windows');
   const lease = store.claimCoordinator(coordinator);
   store.mutate(board => { board.workspace!.head = 'a'.repeat(64); });
-  const producer = (group: string, name: string, sharedResources: string[] = []) => store.mutate((board, db) => {
-    if (!board.groups?.some(entry => entry.groupId === group)) createPlanGroup(board, group);
-    const ticket = createPlanTicket(board, { group, title: 'Change files', name,
-      brief: 'Edit planned files.', access: 'produce', criteria: ['Changes verified.'],
-      depends: [], resources: ['src', 'out'], sharedResources });
-    const [attempt] = reservePlan(board, db, [ticket.id], coordinator);
-    const starting = startAttempt(board, attempt!, `view-${group}`, `root-${group}`);
-    return bindAttempt(board, starting, `session-${ticket.id}`);
+  const producer = (group: string, name: string) => store.mutate(board => {
+    const existing = board.groups?.find(entry => entry.groupId === group);
+    if (!existing) createPlanGroup(board, group, { memberNames: [name] });
+    else revisePlanGroup(board, group, existing.planRev, { memberNames: [...existing.memberNames ?? [], name] });
+    const attempt = beginExecution(board, { name, parentSid: coordinator });
+    const starting = startAttempt(board, attempt, `view-${group}`, `root-${group}`);
+    return bindAttempt(board, starting, `session-${attempt.id}`);
   });
   return { store, connect, producer, lease };
 }
@@ -58,28 +58,32 @@ test('subtree moves lock both ends; disjoint writes and matching paths in other 
   releaseOperation(peer, c, 'other-group');
 });
 
-test('a blocked multi-resource request owns nothing, but can be bypassed only once by conflicting requests', async () => {
+test('a multi-path window can be bypassed once; ticket records cannot revoke its reservation', async () => {
   const { store, connect, producer } = fixture();
   const peer = connect();
-  const ports = producer('backend', 'UsePort', ['port:P']);
-  const both = producer('frontend', 'UsePortAndDevice', ['device:Z', 'port:P']);
-  const device = producer('docs', 'UseDevice', ['device:Z']);
+  const holder = producer('backend', 'HoldPath');
+  const both = producer('backend', 'MovePair');
+  const editor = producer('backend', 'EditPath');
   const independent = producer('tools', 'EditTools');
-  await acquireOperation(store, ports, 'holder', ['src/p']);
+  await acquireOperation(store, holder, 'holder', ['src/old']);
   const order: string[] = [];
-  const pair = acquireOperation(peer, both, 'pair', ['src/p']).then(() => { order.push('pair'); });
-  await acquireOperation(store, device, 'bypass', ['src/device']);
-  releaseOperation(store, device, 'bypass');
-  const later = acquireOperation(store, device, 'later', ['src/another']).then(() => { order.push('later'); });
-  await acquireOperation(peer, independent, 'independent', ['src/p']);
+  const pair = acquireOperation(peer, both, 'pair', ['src/old', 'src/new']).then(() => { order.push('pair'); });
+  store.mutate(board => {
+    board.tickets.push({ id: 'record', name: 'Task', title: 'Work record', brief: 'Independent from the writer.',
+      depends: ['unready'], executionIds: [both.id], recordStatus: 'cancelled' });
+  });
+  await acquireOperation(store, editor, 'bypass', ['src/new']);
+  releaseOperation(store, editor, 'bypass');
+  const later = acquireOperation(store, editor, 'later', ['src/new/child']).then(() => { order.push('later'); });
+  await acquireOperation(peer, independent, 'independent', ['src/old']);
   expect(order).toEqual([]);
-  releaseOperation(store, ports, 'holder');
+  releaseOperation(store, holder, 'holder');
   await pair;
   expect(order).toEqual(['pair']);
   releaseOperation(peer, both, 'pair');
   await later;
   expect(order).toEqual(['pair', 'later']);
-  releaseOperation(store, device, 'later');
+  releaseOperation(store, editor, 'later');
   releaseOperation(peer, independent, 'independent');
 });
 
@@ -104,10 +108,10 @@ test('a releasable branch fence does not unblock its waiters if the checkpoint t
   releaseOperation(peer, c, 'other-shell');
 });
 
-test('pause and resume revoke queued keys even between polls, without revoking a live holder', async () => {
+test('pause and resume revoke queued keys without revoking a live holder', async () => {
   const { store, producer } = fixture();
-  const a = producer('backend', 'HoldDevice', ['device:shared']), b = producer('backend', 'WaitInBranch', ['device:shared']);
-  const c = producer('frontend', 'WaitAcrossBranches', ['device:shared']);
+  const a = producer('backend', 'HoldGroup'), b = producer('backend', 'WaitInGroup');
+  const c = producer('backend', 'WaitForTeam');
   await acquireOperation(store, a, 'held', null);
   const pausedGroup = acquireOperation(store, b, 'group-waiter', ['src/file']).catch(error => error);
   store.mutate(board => pausePlanGroup(board, 'backend', logicalGroup(board, 'backend').planRev, true));
@@ -115,7 +119,7 @@ test('pause and resume revoke queued keys even between polls, without revoking a
   expect(await pausedGroup).toMatchObject({ message: expect.stringContaining('cancelled') });
   const pausedTeam = acquireOperation(store, c, 'team-waiter', ['src/file']).catch(error => error);
   store.mutate(board => { board.paused = true; });
-  await expect(acquireOperation(store, b, 'while-paused', ['src/file'])).rejects.toThrow(/cannot execute/);
+  await expect(acquireOperation(store, b, 'while-paused', ['src/file'])).rejects.toThrow(/not open/);
   store.mutate(board => { board.paused = false; });
   expect(await pausedTeam).toMatchObject({ message: expect.stringContaining('cancelled') });
   await expect(acquireOperation(store, b, 'group-waiter', ['src/file'])).rejects.toThrow(/already used/);
@@ -131,16 +135,17 @@ test('pause and resume revoke queued keys even between polls, without revoking a
   releaseOperation(store, c, 'fresh-key');
 });
 
-test('an unclaimed offer expires but an admitted holder retains its resources until release', async () => {
+test('an unclaimed offer expires but an admitted holder retains its path until release', async () => {
   const { store, producer } = fixture();
-  const a = producer('backend', 'HoldCamera', ['device:camera']), b = producer('frontend', 'MissCameraOffer', ['device:camera']);
-  const c = producer('docs', 'ClaimCamera', ['device:camera']), d = producer('tools', 'HoldPrinter', ['device:printer']);
-  await acquireOperation(store, a, 'camera-holder', []);
-  await acquireOperation(store, d, 'printer-holder', []);
-  const expired = acquireOperation(store, b, 'missed-offer', []).catch(error => error);
-  const nextCamera = acquireOperation(store, c, 'next-camera', []);
+  const a = producer('backend', 'HoldCamera'), b = producer('backend', 'MissCameraOffer');
+  const c = producer('backend', 'ClaimCamera'), d = producer('backend', 'HoldPrinter');
+  const camera = ['camera.txt'], printer = ['printer.txt'];
+  await acquireOperation(store, a, 'camera-holder', camera);
+  await acquireOperation(store, d, 'printer-holder', printer);
+  const expired = acquireOperation(store, b, 'missed-offer', camera).catch(error => error);
+  const nextCamera = acquireOperation(store, c, 'next-camera', camera);
   let nextPrinterEntered = false;
-  const nextPrinter = acquireOperation(store, d, 'next-printer', []).then(() => { nextPrinterEntered = true; });
+  const nextPrinter = acquireOperation(store, d, 'next-printer', printer).then(() => { nextPrinterEntered = true; });
   releaseOperation(store, a, 'camera-holder');
   const claimUntil = store.mutate((_board, db) => db.query<{ claim_until: number }, [string]>(
     'SELECT claim_until FROM workspace_operation_queue WHERE call_id = ?',
@@ -149,7 +154,7 @@ test('an unclaimed offer expires but an admitted holder retains its resources un
   Bun.sleepSync(Math.max(0, claimUntil - Date.now() + 5));
   expect(await expired).toMatchObject({ message: expect.stringContaining('expired before it was claimed') });
   await nextCamera;
-  await expect(acquireOperation(store, b, 'missed-offer', [])).rejects.toThrow(/already used/);
+  await expect(acquireOperation(store, b, 'missed-offer', camera)).rejects.toThrow(/already used/);
   expect(nextPrinterEntered).toBe(false);
   releaseOperation(store, d, 'printer-holder');
   await nextPrinter;
@@ -199,7 +204,7 @@ test('hook failure withdraws an already offered reservation; abort also withdraw
 
 test('an interrupted attempt cannot claim a queued key, and old-epoch holdings cannot block a new run', async () => {
   const { store, producer, lease } = fixture();
-  const a = producer('backend', 'HoldPort', ['port:P']), b = producer('frontend', 'WaitForPort', ['port:P']);
+  const a = producer('backend', 'HoldPath'), b = producer('backend', 'WaitForPath');
   await acquireOperation(store, a, 'old-hold', ['src/file']);
   const refused = acquireOperation(store, b, 'old-request', ['src/file']).catch(error => error);
   store.mutate(board => closeAttempt(board, b, 'interrupt', 'Stop queued duty'));
@@ -207,7 +212,7 @@ test('an interrupted attempt cannot claim a queued key, and old-epoch holdings c
   store.mutate(board => closeAttempt(board, a, 'interrupt', 'Old run shut down'));
   store.releaseCoordinator(lease);
   store.claimCoordinator(coordinator);
-  const fresh = producer('backend', 'ClaimReleasedPort', ['port:P']);
+  const fresh = producer('backend', 'ClaimReleasedPath');
   await expect(acquireOperation(store, a, 'stale-callback', ['src/file'])).rejects.toThrow(/stale/);
   await acquireOperation(store, fresh, 'new-hold', ['src/file']);
   expect(() => releaseOperation(store, a, 'old-hold')).toThrow(/run epoch changed/);

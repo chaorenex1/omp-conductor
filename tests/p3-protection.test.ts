@@ -208,6 +208,10 @@ posix('publishes a mixed batch under one worktree lock, reopens the journal and 
   git(root, ['init', '--initial-branch=main']).check();
   git(root, ['add', '.']).check();
   git(root, ['-c', 'user.name=Conductor Test', '-c', 'user.email=author@example.com', 'commit', '-m', 'base']).check();
+  const user = join(root, 'user');
+  writeFileSync(user, 'User staged version');
+  git(root, ['add', '--', 'user']).check();
+  writeFileSync(user, 'User worktree version');
   const baseline = prepareBaseline(root);
   expect(baseline.worktreeCapabilities?.issue).toBeNull();
   const write = objectWriter(root);
@@ -286,7 +290,11 @@ posix('publishes a mixed batch under one worktree lock, reopens the journal and 
   expect(lstatSync(join(root, 'sub/执行')).mode & 0o100).toBe(0);
   expect(readFileSync(join(root, 'edited'), 'utf8')).toBe('short');
   expect(inode(root, 'edited')).toBe(source);
-  gate.push({ source: 'protectDisk', production: true, result: 'cooperative publication', head, index });
+  expect(git(root, ['rev-parse', 'HEAD']).text()).toBe(initial.head);
+  expect(digest(readFileSync(baseline.repository.indexPath))).toBe(initial.index);
+  expect(git(root, ['show', ':user']).check().toString()).toBe('User staged version');
+  expect(readFileSync(user, 'utf8')).toBe('User worktree version');
+  gate.push({ source: 'protectDisk', production: true, result: 'cooperative worktree writeback', head, index });
   files.push({ scenario: 'mixed-publication', before: initial, receipts });
 }));
 
@@ -330,9 +338,8 @@ test.skipIf(!(unix && lp64) && !(process.platform === 'win32' && process.arch ==
 });
 
 afterAll(() => {
-  const output = process.env.OMP_CONDUCTOR_P3_PROTECTION_EVIDENCE;
-  if (!output || !unix) return;
-  const evidence = mkdtempSync(join(realpathSync(output), `${process.platform}-protection-`));
+  if (!unix || !lp64 || process.env.OMP_CONDUCTOR_LIVE !== '1') return;
+  const evidence = mkdtempSync(join(realpathSync(tmpdir()), `conductor-${process.platform}-protection-`));
   writeFileSync(join(evidence, 'trace.jsonl'), trace.map(row => JSON.stringify(row)).join('\n') + '\n');
   writeFileSync(join(evidence, 'files.json'), JSON.stringify(files, null, 2) + '\n');
   writeFileSync(join(evidence, 'gate.json'), JSON.stringify(gate, null, 2) + '\n');

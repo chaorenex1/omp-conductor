@@ -8,20 +8,25 @@ import { GrepTool } from '@oh-my-pi/pi-coding-agent/tools/grep';
 import type { ToolSession } from '@oh-my-pi/pi-coding-agent/tools';
 import { prepareBaseline } from '../src/baseline/baseline.ts';
 import { git } from '../src/baseline/baseline-git.ts';
-import { recoverGroup } from '../src/workspace/checkpoints.ts';
-import { beginOperation, endOperation } from '../src/collaboration/contributions.ts';
+import { advanceBranch, saveRevision } from '../src/workspace/branch-state.ts';
+import { ledger, recoverGroup } from '../src/workspace/checkpoints.ts';
+import { contributionObjects, describeDelta, overlayTree } from '../src/collaboration/contribution-replay.ts';
+import { acquireBranchFence, beginOperation, endOperation } from '../src/collaboration/contributions.ts';
 import type { Assignment } from '../src/planning/model.ts';
 import { assertWriteObservation, beginReadObservation, recordReadObservation } from '../src/workspace/observations.ts';
-import { bindAttempt, createPlanGroup, createPlanTicket, reservePlan, startAttempt } from '../src/planning/plan.ts';
+import { bindAttempt, createPlanGroup, startAttempt } from '../src/planning/plan.ts';
+import { beginExecution } from './execution-fixture.ts';
 import { mountWorkspace, type Workspace } from '../src/workspace/workspace.ts';
-import { openWorkspaceStore, type WorkspaceStore } from '../src/storage/workspace-store.ts';
+import { openWorkspaceStore, type WorkspaceLease, type WorkspaceStore } from '../src/storage/workspace-store.ts';
+import { publishContribution } from '../src/publication/publication.ts';
+import { syncGroup } from '../src/collaboration/sync.ts';
 
 const live = test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_LIVE !== '1');
 const source = 'shared.txt';
 const initial = ['old top', ...Array.from({ length: 24 }, (_, i) => `separator ${i}`), 'old bottom', ''].join('\n');
 
 async function withView(run: (fixture: {
-  workspace: Workspace; store: WorkspaceStore; cwd: string; a: Assignment; b: Assignment; reader: ReadTool; grep: GrepTool;
+  workspace: Workspace; store: WorkspaceStore; lease: WorkspaceLease; cwd: string; a: Assignment; b: Assignment; reader: ReadTool; grep: GrepTool;
 }) => Promise<void>, content = initial) {
   const root = mkdtempSync(join(tmpdir(), 'conductor-observation-'));
   let store: WorkspaceStore | undefined;
@@ -37,24 +42,20 @@ async function withView(run: (fixture: {
     store.start('Stable read evidence');
     const lease = store.claimCoordinator('coordinator');
     store.setBaseline(baseline, lease);
-    const tickets = store.mutate(board => {
-      createPlanGroup(board, 'workers');
-      return ['WriteTop', 'WriteBottom'].map(name => createPlanTicket(board, {
-        group: 'workers', title: name, name, brief: 'Edit the assigned file.',
-        access: 'produce', criteria: ['Preserve independent changes.'],
-        resources: [source, 'peer.txt', 'fresh.txt'], depends: [],
-      }).id);
-    }, lease);
+    const members = ['WriteTop', 'WriteBottom'];
+    store.mutate(board => { createPlanGroup(board, 'workers', { memberNames: members }); }, lease);
     workspace = await mountWorkspace(baseline, lease.runEpoch);
     const mounted = await recoverGroup(store, workspace, 'workers');
     const { cwd, rootIdentity } = mounted;
-    const [a, b] = store.mutate((board, db) => reservePlan(board, db, tickets, lease.session).map((reservation, index) =>
-      bindAttempt(board, startAttempt(board, reservation, cwd, rootIdentity), `session-${index}`)), lease);
+    const [a, b] = store.mutate(board => members.map((name, index) => {
+      const reservation = beginExecution(board, { name, parentSid: lease.session });
+      return bindAttempt(board, startAttempt(board, reservation, cwd, rootIdentity), `session-${index}`);
+    }), lease);
     const session: ToolSession = { cwd, settings: Settings.isolated(), hasUI: false, getSessionFile: () => null, getSessionSpawns: () => '*' };
-    await run({ store, workspace, cwd, a: a!, b: b!, reader: new ReadTool(session), grep: new GrepTool(session) });
+    await run({ store, workspace, lease, cwd, a: a!, b: b!, reader: new ReadTool(session), grep: new GrepTool(session) });
   } finally {
-    await workspace?.close();
-    store?.close();
+    try { await workspace?.close(); }
+    finally { store?.close(); }
     rmSync(root, { force: true, recursive: true });
   }
 }
@@ -98,13 +99,77 @@ for (const ending of ['LF', 'CRLF']) live(`stale overwrite and overlapping edit 
   }, original);
 }, 10_000);
 
-live('a stale anchored edit between two saves uses canonical comparison and retains overlap evidence', async () => {
-  const content = 'head=old\r\nmiddle=old\r\nend=old\r\n';
+for (const partial of [false, true]) live(`an unresolved cross-group path needs a fresh read ${partial ? 'after partial sync' : 'without partial sync'}`, async () => {
+  await withView(async ({ workspace, store, lease, cwd, a, reader }) => {
+    const local = initial.replace('old top', 'AAAA');
+    const remote = initial.replace('old top', 'BBBB');
+    await beginOperation(store, workspace, a, 'local-draft', [source]);
+    writeFileSync(join(cwd, source), local);
+    await endOperation(store, workspace, a, 'local-draft', true);
+    await observe(store, workspace, a, reader, source);
+
+    store.mutate(board => { createPlanGroup(board, 'other', { memberNames: ['Independent'] }); }, lease);
+    const other = await recoverGroup(store, workspace, 'other');
+    const publisher = store.mutate(board => {
+      const reserved = beginExecution(board, { name: 'Independent', parentSid: lease.session });
+      return bindAttempt(board, startAttempt(board, reserved, other.cwd, other.rootIdentity), 'other-session');
+    }, lease);
+    const { goalId, goalRev, runEpoch, root, baselineId } = store.view().workspace!;
+    const head = baselineId!;
+    const publishRemote = async (id: string, text: string, independent: boolean) => {
+      await beginOperation(store, workspace, publisher, `draft-${id}`, independent ? [source, 'peer.txt'] : [source]);
+      writeFileSync(join(other.cwd, source), text);
+      if (independent) writeFileSync(join(other.cwd, 'peer.txt'), 'remote independent work\n');
+      await endOperation(store, workspace, publisher, `draft-${id}`, true);
+      const incoming = await publishContribution(store, workspace, publisher, {
+        goalId, runEpoch, actorSid: publisher.sid!, attemptId: publisher.attemptId, opKey: id, expectedRevision: goalRev,
+        kind: 'contribution', authRev: publisher.authRev, mountGeneration: publisher.generation, rootIdentity: publisher.rootIdentity,
+      }, { outcome: 'ready', summary: 'Publish the incoming paths', evidence: ['Fixture content'] });
+      expect(incoming).toMatchObject({ state: 'succeeded', result: { disposition: 'published' } });
+      expect(readFileSync(join(root, source), 'utf8')).toBe(text);
+    };
+    await publishRemote('remote-first', remote, partial);
+    const compared = await syncGroup(store, workspace, 'workers', { lease });
+    expect(compared).toMatchObject({ status: 'conflict', conflicts: [{ paths: [source] }] });
+    expect(readFileSync(join(cwd, 'peer.txt'), 'utf8')).toBe(partial ? 'remote independent work\n' : 'independent\n');
+    if (!partial) expect(compared.appliedRev).toBe(head);
+    expect(readFileSync(join(cwd, source), 'utf8')).toBe(local);
+
+    const input = { path: source, old_string: 'AAAA', new_string: 'BBBB' };
+    const edit = () => assertWriteObservation(store, workspace, a, 'edit', input, [source], 'replace');
+    await refuses(edit(), 'STALE_WRITE');
+    await observe(store, workspace, a, reader, source);
+    let resolved = remote;
+    if (!partial) {
+      input.new_string = 'CCCC';
+      resolved = initial.replace('old top', input.new_string);
+      await publishRemote('remote-newer', resolved, false);
+      expect(await syncGroup(store, workspace, 'workers', { lease })).toMatchObject({ status: 'conflict', appliedRev: head });
+      await refuses(edit(), 'STALE_WRITE');
+      await observe(store, workspace, a, reader, source);
+    }
+    await beginOperation(store, workspace, a, 'resolve', [source]);
+    try {
+      await edit();
+      writeFileSync(join(cwd, source), resolved);
+    } finally { await endOperation(store, workspace, a, 'resolve', true); }
+    expect(readFileSync(join(cwd, source), 'utf8')).toBe(resolved);
+    expect(readFileSync(join(root, source), 'utf8')).toBe(resolved);
+  });
+}, 15_000);
+
+for (const { kind, content, current, overlap, independent } of [
+  { kind: 'overlap', content: 'head=AAA\r\nmiddle=CCC\r\nend=EEE\r\n', current: 'head=BBB\r\nmiddle=CCC\r\nend=FFF\r\n',
+    overlap: ['head=AAA', 'head=XXX'], independent: ['middle=CCC', 'middle=YYY'] },
+  { kind: 'ambiguous', content: 'head=old\r\nmiddle=old\r\nend=old\r\n', current: 'head=new\r\nmiddle=old\r\nend=new\r\n',
+    overlap: ['head=old', 'head=other'], independent: ['middle=old', 'middle=other'] },
+] as const) live(`stale anchored edits preserve ${kind} evidence without blocking an independent edit`, async () => {
+  const [middleBefore, middleAfter] = independent;
+  const resolved = current.replace(middleBefore, middleAfter);
   await withView(async ({ workspace, store, cwd, a, b, reader }) => {
     await observe(store, workspace, a, reader, source);
     await observe(store, workspace, b, reader, source);
     const path = join(cwd, source);
-    const current = 'head=new\r\nmiddle=old\r\nend=new\r\n';
     await beginOperation(store, workspace, a, 'outer-save', [source]);
     try {
       await assertWriteObservation(store, workspace, a, 'write', { path: source, content: current }, [source]);
@@ -113,17 +178,52 @@ live('a stale anchored edit between two saves uses canonical comparison and reta
 
     await beginOperation(store, workspace, b, 'middle-save', [source]);
     try {
-      const overlap = await assertWriteObservation(store, workspace, b, 'edit',
-        { path: source, old_string: 'head=old', new_string: 'head=other' }, [source], 'replace').catch((error: unknown) => error);
-      expect(overlap).toMatchObject({ code: 'STALE_WRITE', evidence: { conflicts: [{ kind: 'overlap', path: source,
+      const error = await assertWriteObservation(store, workspace, b, 'edit',
+        { path: source, old_string: overlap[0], new_string: overlap[1] }, [source], 'replace').catch((error: unknown) => error);
+      expect(error).toMatchObject({ code: 'STALE_WRITE', evidence: { conflicts: [{ kind, path: source,
         contributors: [{ side: 'theirs', callId: 'outer-save' }] }] } });
       await assertWriteObservation(store, workspace, b, 'edit',
-        { path: source, old_string: 'middle=old', new_string: 'middle=other' }, [source], 'replace');
+        { path: source, old_string: middleBefore, new_string: middleAfter }, [source], 'replace');
       expect(readFileSync(path, 'utf8')).toBe(current);
-      writeFileSync(path, current.replace('middle=old', 'middle=other'));
+      writeFileSync(path, resolved);
     } finally { await endOperation(store, workspace, b, 'middle-save', true); }
-    expect(readFileSync(path, 'utf8')).toBe('head=new\r\nmiddle=other\r\nend=new\r\n');
+    expect(readFileSync(path, 'utf8')).toBe(resolved);
   }, content);
+}, 10_000);
+
+for (const cutover of [false, true]) live(`a stale overwrite distinguishes ${cutover ? 'neutral cutover input' : 'verified external input'}`, async () => {
+  await withView(async ({ workspace, store, lease, cwd, a, reader }) => {
+    await observe(store, workspace, a, reader, source);
+    const baseline = store.baseline();
+    const objects = contributionObjects(baseline.root);
+    const [local] = await workspace.inspect('workers', [source]);
+    const before = { ...baseline.entries.find(file => file.path === source)!, fileId: local!.fileId };
+    const content = initial.replace('old top', 'reconciled content');
+    const after = { ...before, object: objects.write(Buffer.from(content)), size: Buffer.byteLength(content), baseFileId: before.fileId };
+    const fence = await acquireBranchFence(store, workspace, 'workers');
+    try {
+      const current = fence.checkpoint!;
+      const next = await workspace.switchView!('workers', current.generation, current.seq, [after]);
+      ledger(store, 'workers', tx => {
+        const revision = 'input-revision';
+        saveRevision(tx.db, baseline, revision, overlayTree(baseline.entries, [after]));
+        (tx.board.externalInputs ??= []).push({ previousRev: tx.group.head, revision, identities: {},
+          files: [describeDelta({ path: source, before, after }, objects)], ...(cutover && { cutover: true as const }) });
+        tx.board.workspace!.head = revision;
+        advanceBranch(tx, revision, next, [], []);
+      }, lease);
+    } finally { fence.release(); }
+
+    const error = await assertWriteObservation(store, workspace, a, 'write', { path: source, content: initial }, [source])
+      .catch((failure: unknown) => failure);
+    expect(error).toMatchObject({ code: 'STALE_WRITE', evidence: {
+      conflicts: [{ contributors: [{ side: 'theirs', changeId: 'input-revision' }] }],
+    } });
+    const message = (error as Error).message;
+    if (cutover) expect(message).not.toContain('verified external change');
+    else expect(message).toContain('verified external change');
+    expect(readFileSync(join(cwd, source), 'utf8')).toBe(content);
+  });
 }, 10_000);
 
 live('a range or match never authorizes an overwrite and only its actor can use the evidence', async () => {

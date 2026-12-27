@@ -1,4 +1,6 @@
 import { strict as assert } from 'node:assert';
+import { isAbsolute, join } from 'node:path';
+import { Database } from 'bun:sqlite';
 import { Driver, call, json, type Fixture, type Json, type Step, type ToolResult, type Turn } from './p0-driver.ts';
 
 export const prompt = 'P0-fixture-command: exercise a disposable project through its publication and delivery tools.';
@@ -63,30 +65,57 @@ export const finished = (driver: Driver, actor: string) => driver.until(`${actor
   actor === 'Coordinator' ? 60_000 : undefined);
 export const project = (action: string, fields: Json = {}, label = action) => call('project', { action, ...fields }, label);
 export const group = (name: string, fields: Json = {}) => call('group', { action: 'create', name, purpose: 'Disposable publication fixture', ...fields }, `group-${name}`);
-export const ticket = (actor: string, name: string, groupId: string, resources: string[], fields: Json = {}) => call('ticket', {
-  action: 'create', spec: { groupId, name, title: `Fixture ${actor}`, brief: `P0Actor_${actor}: perform only the scripted fixture steps.`,
-    access: 'produce', criteria: ['Verify the scoped fixture files.'], resources, ...fields },
+export const ticket = (actor: string, name: string, groupId: string, fields: Json = {}) => call('ticket', {
+  action: 'create', spec: { groupId, name, title: `Fixture ${actor}`, brief: `Record the work of ${name}.`, ...fields },
 }, `ticket-${actor}`);
 export const board = (label: string, fields: Json = {}) =>
-  call(Object.keys(fields).some(key => key !== 'id' && key !== 'groupId') ? 'board_query' : 'board', fields, label);
-export const ids = (d: Driver, ...actors: string[]) => actors.map(actor => string(result(d, `ticket-${actor}`).id));
-export const dispatch = (d: Driver, label: string, ...actors: string[]) => call('task', { ids: ids(d, ...actors) }, label);
+  call(Object.keys(fields).some(key => !['id', 'groupId', 'executionId'].includes(key)) ? 'board_query' : 'board', fields, label);
+
+export type NativeFixtureTask = { actor: string; name: string; task?: string; solutionSpace?: string };
+
+export function launch(name: string, task: string, label = 'launch', solutionSpace = 'Use the disposable project and its native tools.') {
+  return call('task', { context: 'Coordinate the current fixture in the real project.', tasks: [{ name, agent: 'task', task, solutionSpace }] }, label);
+}
+
+export function dispatch(label: string, tasks: NativeFixtureTask[], context = 'Work only on the disposable fixture.') {
+  return call('task', { context, tasks: tasks.map(({ actor, name, task = 'Perform the fixture work.',
+    solutionSpace = 'Use the mounted view.' }) => ({ name, task: `P0Actor_${actor}: ${task}`, solutionSpace })) }, label);
+}
 export const wait = (label: string) => call('wait', {}, label);
 export const handoff = (label: string, outcome: 'ready' | 'submit' | 'blocked', fields: Json = {}) => call('handoff', {
   outcome, summary: `Fixture ${label}`, evidence: ['Independent observations are recorded in the fixture evidence.'], opKey: label, ...fields,
 }, label);
 export const branches = (overview: Json, id: string) => object(rows(overview.groups).find(group => group.groupId === id));
-export const duty = (overview: Json, id: string) => object(rows(overview.tickets).find(ticket => ticket.id === id));
+export const execution = (overview: Json, name: string) => object(rows(overview.executions).find(row => row.name === name));
 export const receipt = (attemptId: string, key: string, label: string) => board(label, { action: 'receipt', attemptId, key });
 
-export function publication(data: Json, paths: string[], sealed = false) {
+function exactPaths(actual: unknown, expected: string[]) {
+  assert(Array.isArray(actual));
+  assert.deepEqual([...actual].sort(), [...expected].sort());
+}
+
+function batch(data: Json, paths: string[], submitted: boolean) {
   assert.equal(data.state, 'succeeded', JSON.stringify(data));
-  assert.equal(data.disposition, 'published', JSON.stringify(data));
-  assert.equal(data.sealed, sealed);
-  assert.deepEqual([...(data.paths as string[])].sort(), [...paths].sort());
-  assert.notEqual(string(data.publishedRev), string(data.previousRev));
-  assert.equal(data.treeRef, data.publishedRev);
+  assert.equal(data.outcome, submitted ? 'submit' : 'ready');
+  assert.equal(data.sealed, submitted);
+  exactPaths(data.paths, paths);
   string(data.batchId);
+  assert.equal(data.treeRef, string(data.publishedRev));
+  assert.equal(data.mainRev, data.publishedRev);
+}
+
+export function publication(data: Json, paths: string[], submitted = false) {
+  batch(data, paths, submitted);
+  assert(paths.length > 0);
+  assert.equal(data.disposition, 'published', JSON.stringify(data));
+  assert.notEqual(data.publishedRev, string(data.previousRev));
+  return data;
+}
+
+export function reportOnly(data: Json, submitted = true) {
+  batch(data, [], submitted);
+  assert.equal(data.disposition, 'no_change', JSON.stringify(data));
+  assert.equal(data.mainRev, string(data.previousRev));
   return data;
 }
 
@@ -103,16 +132,33 @@ export function assertFiles(fixture: Fixture, label: string, root: string, expec
   for (const [path, value] of Object.entries(expected)) assert.equal(files[path]?.bytes ?? null, value, `${label}: ${path}`);
 }
 
-const backends: Partial<Record<NodeJS.Platform, string>> = { win32: 'winfsp', linux: 'fuse3', darwin: 'macfuse' };
-
-export function workspaceProvider(status: Json, backend = backends[process.platform]) {
-  assert(backend, `No workspace provider for ${process.platform}`);
-  const provider = object(status.provider);
-  assert.equal(provider.backend, backend);
-  assert.equal(status.recovery, undefined);
-  return provider;
+export function savedBoard(fixture: Fixture) {
+  using db = new Database(join(fixture.cwd, '.omp', 'conductor', 'state.db'), { readonly: true });
+  const row = db.query<{ snapshot: string }, []>('SELECT snapshot FROM goals ORDER BY id DESC LIMIT 1').get();
+  assert(row, 'No live goal persisted by the launcher');
+  return object(json(row.snapshot).board);
 }
 
-export function winfsp(status: Json) {
-  return workspaceProvider(status, 'winfsp');
+export function workspaceProvider(fixture: Fixture, label = 'mounted-provider') {
+  const board = savedBoard(fixture);
+  const workspace = object(board.workspace);
+  const provider = object(workspace.provider);
+  assert.equal(workspace.mode, fixture.evidence.mode);
+  assert.equal(provider.state, 'mounted');
+  const { pid } = provider;
+  const instance = string(provider.instance), mountRoot = string(provider.mountRoot), rootIdentity = string(provider.rootIdentity);
+  assert(typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 0);
+  assert(isAbsolute(mountRoot));
+  assert(rootIdentity.startsWith(`${instance}:`));
+  const epoch = workspace.runEpoch;
+  assert(typeof epoch === 'number' && Number.isSafeInteger(epoch) && epoch > 0);
+  const views = Object.fromEntries(rows(board.groups).flatMap(group => {
+    if (!group.view) return [];
+    const view = object(group.view);
+    if (view.epoch !== epoch || view.generation !== group.mountGeneration) return [];
+    return [[string(group.groupId), view] as const];
+  }));
+  const result = { pid, instance, mountRoot, rootIdentity, epoch, mode: workspace.mode, views };
+  fixture.evidence.note('provider-mount-observed', { label, provider: result });
+  return result;
 }

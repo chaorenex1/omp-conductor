@@ -1,101 +1,72 @@
-import guidance from '../../prompts/guidance.json';
+import { randomUUID } from 'node:crypto';
 import type { Database } from 'bun:sqlite';
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from '@oh-my-pi/pi-coding-agent';
-import {
-  agreementProjection, confirmAgreement, consumeOutput, groupsProjection, proposeAgreement, reassignAgreement, requestGroupReview,
-  submitGroup, transferCommitment, withdrawOutput,
-} from '../planning/agreements.ts';
-import { boardResponse } from './board-response.ts';
-import { cancelTicketWithDrafts } from '../collaboration/cancel-drafts.ts';
-import { ContributionError } from '../workspace/checkpoints.ts';
-import { ackCollaboration, collaborationPage } from '../collaboration/collaboration.ts';
-import { assignDiagnosis, feedbackStatus } from '../planning/control.ts';
-import { confirmContributionSelection } from '../collaboration/contributions.ts';
-import { deliveryStatus } from '../delivery/delivery.ts';
-import { response } from './response.ts';
-import { freezeStatus } from '../delivery/freeze.ts';
-import { commitment } from '../planning/group-checks.ts';
-import type { Assignment, Board, Ticket } from '../planning/model.ts';
-import {
-  createPlanGroup, createPlanTicket, discardPlanGroup, logicalGroup, pausePlanGroup, PlanError,
-  planCoverage, planWaits, readyPlan, revisePlanGroup, revisePlanTicket, teamMemberName, unblockPlanTicket,
-  type LogicalGroup, type PlanBlocker, type SharedAssignment,
+import { collaborationPage } from '../collaboration/collaboration.ts';
+import { publicRequiredChecks } from '../collaboration/submission-check.ts';
+import { historicalCommitments } from '../delivery/delivery-archive.ts';
+import { attemptSuperseded, feedbackStatus } from '../planning/control.ts';
+import type { Assignment, Board, TicketRecord, TicketRecordStatus } from '../planning/model.ts';
+import { createPlanGroup, discardPlanGroup, executions, executionStatus, logicalGroup, pausePlanGroup, PlanError, requireActiveAttempt,
+  revisePlanGroup, teamMemberName, type LogicalGroup, type SharedAssignment,
 } from '../planning/plan.ts';
+import { publicPlans, publicTodo, TodoRevisionError, todoOwner, viewTodos } from '../planning/team-todo.ts';
 import { prompt } from '../resources/prompts.ts';
+import type { WorkspaceStore } from '../storage/workspace-store.ts';
+import { latestGitReport, publicOmpTasks, type NativeTaskRow } from '../supervision/reports.ts';
 import { toolDisplay } from '../ui/tool-renderer.ts';
+import { ContributionError } from '../workspace/checkpoints.ts';
+import { boardResponse, type BoardDetailQuery } from './board-response.ts';
 import { workspaceReceiptDetails } from './receipt.ts';
-import { designateSyncResolver, resolveSync } from '../collaboration/sync.ts';
-import type { Workspace } from '../workspace/workspace.ts';
-import type { WorkspaceLease, WorkspaceStore } from '../storage/workspace-store.ts';
+import { response } from './response.ts';
 
-type Zod = ExtensionAPI['zod'];
-interface PlanActor { actorSid: string; member?: string; groupId?: string; attempt?: SharedAssignment }
+interface PlanActor { actorSid: string; attempt?: SharedAssignment }
 interface PlanTools {
   store(ctx: ExtensionContext): WorkspaceStore;
   authorize(ctx: ExtensionContext, access: 'read' | 'write', board: Board): PlanActor;
-  workspace?(ctx: ExtensionContext): Workspace | undefined;
-  lease?(ctx: ExtensionContext): WorkspaceLease;
+  authorizeTodo(ctx: ExtensionContext, board: Board): PlanActor;
+  nativeTasks?(ctx: ExtensionContext, board: Board): readonly NativeTaskRow[] | undefined;
+  discoverRoles?(): Promise<readonly { name: string; source: string; digest: string; tools?: readonly string[]; spawns?: readonly string[] }[]>;
 }
 
-export function goalPlanSchema(z: Zod) {
-  return z.object({ text: z.string(), constraints: z.array(z.string()).optional(), exclusions: z.array(z.string()).optional(),
-    conditions: z.array(z.object({ id: z.string(), text: z.string(), required: z.boolean().optional(), priority: z.number().int().optional(),
-      disputed: z.boolean().optional() })), openIssues: z.array(z.string()).optional() });
+function publicTicket(ticket: TicketRecord) {
+  const { id, name, title, brief, groupId, assignee, progress, depends, executionIds, attemptIds, handoffIds,
+    recordStatus = 'pending', recordRev = 0, recordBy, reason, migrationWarning } = ticket;
+  return { id, name, title, brief, groupId, assignee, progress, depends, executionIds, attemptIds, handoffIds,
+    recordStatus, recordRev, recordBy, reason: recordStatus === 'cancelled' ? reason : undefined, migrationWarning };
 }
 
-function publicAttempt(attempt: Assignment) {
-  const { id, member, group, cwd, state, attemptId, version, generation } = attempt;
-  return { id, member: teamMemberName(member), group, cwd, state, attemptId, version, generation };
+function publicAttempt(board: Board, execution: { id: string; name: string }, attempt: Assignment, branchAccess: boolean) {
+  const { id, member, role, group, cwd, state, attemptId, version, generation, nativeJob, roleSource, goalRevision,
+    conditionRevisions, revokedByGoalRevision, inputVersions } = attempt;
+  return { executionId: id, member: teamMemberName(member), address: `agent://${member}`, role, roleSource, groupId: group,
+    cwd: branchAccess ? cwd : undefined, state, attemptId, version, generation, nativeJob, goalRevision,
+    conditionRevisions, revokedByGoalRevision, inputVersions, stale: attemptSuperseded(board, execution, attempt) || undefined };
 }
-function publicTicketSummary(ticket: Ticket) {
-  return { id: ticket.id, groupId: ticket.groupId, status: ticket.status,
-    member: ticket.active && teamMemberName(ticket.active.member) };
-}
-function publicGroup(group: LogicalGroup, board: Board) {
-  const { groupId, name, purpose, covers, required, integrationOwner, criteria, milestones, promises, state, charterRev, planRev,
-    source, syncedRev, head, mountGeneration, workRev, checkpointId, members, reason } = group;
-  const tickets = board.tickets.filter(t => t.groupId === groupId);
-  const view = group.view;
+
+function publicGroup(group: LogicalGroup, board: Board, branchAccess: boolean) {
+  const { groupId, name, purpose, memberNames, state, planRev, reason, syncedRev, head, mountGeneration, workRev, checkpointId, view } = group;
   const cwd = view && view.epoch === board.workspace?.runEpoch && view.generation === mountGeneration ? view.cwd : undefined;
-  return { groupId, name, purpose, covers, required, integrationOwner, criteria, milestones, state, charterRev, planRev,
-    source, syncedRev, head, mountGeneration, workRev, checkpointId, cwd, reason,
-    members: members.map(({ dutyId, ticketId, attemptId, member, joinedSeq, leftSeq, successors }) => ({
-      dutyId, ticketId, attemptId, member: teamMemberName(member), joinedSeq, leftSeq,
-      successors: successors?.map(entry => ({ ticketId: entry.ticketId, member: teamMemberName(entry.member) })),
-    })),
-    ticketIds: tickets.map(t => t.id), active: tickets.flatMap(t => t.active ? [publicAttempt(t.active)] : []),
-    promises: (promises ?? []).map(promise => commitment(board, group, promise)),
-    incoming: (board.groups ?? []).flatMap(g => (g.promises ?? []).filter(p => p.consumerGroupIds.includes(groupId))
-      .map(promise => commitment(board, g, promise))),
-    decisions: group.decisions, openIssues: group.openIssues, exclusions: group.exclusions };
-}
-function publicTicket(ticket: Ticket) {
-  const { id, name, title, groupId, status, version, reason, access, phase, priority, required,
-    covers, depends, edges, outputs, criteria, active, history, successorOf, planArtifacts, submissionCheck } = ticket;
-  return { id, name, title, group: groupId, groupId, status, version, reason,
-    access, awaitSnapshot: phase === 'review' || phase === 'verify', priority, required,
-    covers, depends, edges, outputs, criteria, successorOf, planArtifacts, submissionCheck,
-    active: active && publicAttempt(active), history: history.map(entry => ({ ...publicAttempt(entry), reason: entry.reason, report: entry.report })),
-    brief: ticket.brief, resources: ticket.resources, inputs: ticket.inputs, generated: ticket.generated, sharedResources: ticket.sharedResources };
-}
-function actorGroup(board: Board, actor: PlanActor) {
-  return actor.groupId ?? board.tickets.find(ticket => ticket.active?.sid === actor.actorSid ||
-    ticket.history.some(entry => entry.sid === actor.actorSid))?.groupId;
-}
-
-function publicWaits(board: Board, ownGroup: string | undefined) {
-  const waits = planWaits(board);
-  if (!ownGroup) return waits;
-  // Expert-provided blocker summaries can contain paths, including inside another duty's wait chain.
-  const redact = (items: PlanBlocker[]) => items.map(item => item.reasonGroup && item.reasonGroup !== ownGroup
-    ? { ...item, reason: 'The responsible group reported a blocker.' } : item);
-  return waits.map(wait => ({ ...wait, blockers: redact(wait.blockers), chain: redact(wait.chain) }));
+  return { groupId, name, purpose, memberNames, state, planRev, reason,
+    ...(branchAccess && { syncedRev, head, mountGeneration, workRev, checkpointId, cwd }) };
 }
 
 function publicWorkspace(board: Board) {
   if (!board.workspace) return;
-  const { goalId, mode, runEpoch, goalRev, baselineId, head, targetRef, coordinatorMember } = board.workspace;
-  return { goalId, mode, runEpoch, goalRev, baselineId, head, targetRef, coordinatorMember };
+  const { goalId, mode, runEpoch, goalRev, baselineId, head, realRev, targetRef, coordinatorMember } = board.workspace;
+  return { goalId, mode, runEpoch, goalRev, baselineId, head, realRev, targetRef, coordinatorMember };
+}
+
+function recordReferences(board: Board, id: string) {
+  const ticket = board.tickets.find(ticket => ticket.id === id);
+  const executionIds = new Set(ticket?.executionIds);
+  const attemptIds = new Set(ticket?.attemptIds);
+  const handoffIds = new Set(ticket?.handoffIds);
+  if (handoffIds.size) {
+    for (const batch of board.sealedBatches ?? []) {
+      if (handoffIds.has(batch.batchId)) attemptIds.add(batch.producerAttemptId);
+    }
+  }
+  return { executionIds, attemptIds, handoffIds };
 }
 
 export function planToolBlocker(error: unknown) {
@@ -106,355 +77,339 @@ export function planToolBlocker(error: unknown) {
   throw error;
 }
 
-function issueReceipt(board: Board, issueId: string, ownGroup?: string) {
-  return { issue: agreementProjection(board, ownGroup).issues.find(row => row.issueId === issueId) };
-}
-
-function scopedGroups(board: Board, ownGroup?: string, groupId?: string) {
-  const { groups, issues, stages, consumption, transfers } = groupsProjection(board, ownGroup);
-  const scope = groupId ?? ownGroup;
-  const inScope = (id: string) => !scope || scope === id;
-  const local = (id: string) => inScope(id) && (!ownGroup || ownGroup === id);
-  return {
-    groups: groups.filter(group => inScope(group.groupId)).map(group => ownGroup && ownGroup !== group.groupId
-      ? { groupId: group.groupId, phase: group.phase } : group),
-    issues: issues.filter(issue => !scope || issue.groupIds.includes(scope)),
-    stages: stages.filter(stage => local(stage.groupId) || (!groupId && ownGroup && board.tickets.some(ticket =>
-      ticket.groupId === ownGroup && [...ticket.inputs ?? [], ...ticket.edges?.filter(edge => edge.kind !== 'exclusive') ?? []]
-        .some(ref => ref.ticketId === stage.ticketId && ref.output === stage.output)))),
-    consumption: consumption.filter(item => local(item.groupId)),
-    transfers: transfers.filter(item => local(item.groupId)),
-  };
-}
-
-export function registerPlanTools(pi: ExtensionAPI, options: PlanTools) {
+export function registerPlanTools(pi: ExtensionAPI, options: PlanTools, role: 'main' | 'coordinator' | 'expert' = 'coordinator') {
   const { zod: z } = pi;
   const strings = z.array(z.string());
+  const text = z.string().trim().min(1);
+  const references = z.array(text);
   const revision = z.number().int().positive();
-  const decisionList = strings.optional();
-  const groupId = z.string().optional();
-  const planActions = ['create', 'revise', 'pause', 'resume', 'discard'] as const;
-  const groupFields = {
-    name: z.string().optional(), groupId,
-    planRev: z.number().int().positive().optional(), from: z.string().nullable().optional(), at: z.string().nullable().optional(),
-    reason: z.string().nullable().optional(), purpose: z.string().optional(), exclusions: decisionList,
-    covers: decisionList, required: z.boolean().optional(), integrationOwner: z.string().optional(),
-    criteria: decisionList, milestones: decisionList, decisions: decisionList, openIssues: decisionList,
-    promises: z.array(z.object({ promiseId: z.string(), output: z.string(), consumerGroupIds: z.array(z.string()),
-      contactDuty: z.string(), neededAt: z.string(), acceptance: z.string() })).optional(),
-  };
-  const link = { ticketId: z.string(), output: z.string().optional(), generation: revision.optional() };
-  const groupRef = { groupId: z.string(), planRev: revision };
-  const outputRef = { providerTicketId: z.string(), output: z.string(), generation: revision };
-  const issueRef = { issueId: z.string(), expectedVersion: revision };
-  const checks = z.array(z.object({ criterion: z.string(), check: z.string() }).strict()).optional();
-  const kind = z.enum(['agreement', 'question']).optional();
-  const decision = z.enum(['accept', 'decline']);
-  const choice = z.enum(['mainline', 'local', 'custom']);
-  const replacement = z.union([z.string(), strings]).optional();
-  const cursor = z.number().int().nonnegative();
-  const affectedRefs = z.array(z.object(link).strict()).optional();
+  const cursor = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
+  const groupId = text.optional();
+  const groupActions = ['create', 'revise', 'pause', 'resume', 'discard'] as const;
+  const groupFields = { purpose: text.optional(), memberNames: references.optional() };
+  const group = z.object({ action: z.enum(groupActions), groupId, name: text.optional(), planRev: revision.optional(),
+    reason: text.optional(), ...groupFields }).strict();
   const groupAction = z.union([
-    z.object({ action: z.enum(planActions), ...groupFields }).strict(),
-    z.object({ action: z.literal('submit'), ...groupRef }).strict(),
-    z.object({ action: z.literal('review'), ...groupRef, ticketId: z.string(), criteria: strings, producerTicketIds: strings, checks }).strict(),
-    z.object({ action: z.literal('propose'), issueId: issueRef.issueId.optional(), expectedVersion: revision.optional(),
-      groupIds: decisionList, kind, proposal: z.string(), evidence: decisionList, affectedRefs, contactTicketId: z.string().optional() }).strict(),
-    z.object({ action: z.literal('confirm'), ...issueRef, decision, reason: z.string() }).strict(),
-    z.object({ action: z.literal('reassign'), ...issueRef, ticketId: z.string() }).strict(),
-    z.object({ action: z.literal('consume'), groupId: z.string(), ...outputRef }).strict(),
-    z.object({ action: z.literal('withdraw'), ...outputRef, reason: z.string() }).strict(),
-    z.object({ action: z.literal('transfer'), ...groupRef, promiseId: z.string(), successorTicketId: z.string(),
-      successorOutput: z.string().optional(), reason: z.string() }).strict(),
-    z.object({ action: z.literal('ack'), cursor }).strict(),
-    z.object({ action: z.literal('confirmChanges'), selectionId: z.string(), changeIds: strings }).strict(),
-    z.object({ action: z.literal('resolve'), resolution: z.literal('designate'), conflictId: z.string(), attemptId: z.string() }).strict(),
-    z.object({ action: z.literal('resolve'), resolution: z.literal('propose'), conflictId: z.string(),
-      choice, replacement }).strict(),
-    z.object({ action: z.literal('resolve'), resolution: z.enum(['confirm', 'apply']), decisionId: z.string() }).strict(),
+    z.object({ action: z.literal('create'), groupId, name: text.optional(), ...groupFields }).strict(),
+    z.object({ action: z.literal('revise'), groupId: text, planRev: revision, name: text.optional(), ...groupFields }).strict(),
+    z.object({ action: z.enum(['pause', 'resume']), groupId: text, planRev: revision }).strict(),
+    z.object({ action: z.literal('discard'), groupId: text, planRev: revision, reason: text }).strict(),
   ]);
-  // Native providers require an object at the wire root. Check the tagged action locally before dispatch.
-  const group = z.object({
-    action: z.enum([...planActions, 'submit', 'review', 'propose', 'confirm', 'reassign', 'consume',
-      'withdraw', 'transfer', 'ack', 'confirmChanges', 'resolve'] as const), ...groupFields,
-    ticketId: z.string().optional(), producerTicketIds: decisionList, checks, issueId: issueRef.issueId.optional(),
-    expectedVersion: revision.optional(), groupIds: decisionList, kind, proposal: z.string().optional(), evidence: decisionList,
-    affectedRefs, contactTicketId: z.string().optional(), decision: decision.optional(),
-    providerTicketId: outputRef.providerTicketId.optional(), output: outputRef.output.optional(), generation: revision.optional(),
-    promiseId: z.string().optional(), successorTicketId: z.string().optional(), successorOutput: z.string().optional(),
-    cursor: cursor.optional(), selectionId: z.string().optional(), changeIds: decisionList,
-    resolution: z.enum(['designate', 'propose', 'confirm', 'apply']).optional(),
-    conflictId: z.string().optional(), attemptId: z.string().optional(), decisionId: z.string().optional(), choice: choice.optional(), replacement,
-  }).strict();
-  const milestoneRef = z.object(link).strict();
-  const spec = z.object({ name: z.string(), group: z.string().optional(), groupId, title: z.string(), brief: z.string(),
-    access: z.enum(['inspect', 'produce']), awaitSnapshot: z.boolean().optional(),
-    criteria: strings, resources: strings, depends: decisionList, covers: decisionList,
-    inputs: z.array(milestoneRef).optional(), generated: decisionList, sharedResources: decisionList,
-    edges: z.array(z.union([z.object({ ...link, kind: z.enum(['start', 'accept', 'observe']) }).strict(),
-      z.object({ kind: z.literal('exclusive'), resource: z.string() }).strict()])).optional(),
-    outputs: z.array(z.object({ name: z.string(), paths: strings, prerequisites: z.array(milestoneRef).optional(),
-      criteria: decisionList, allowedGroups: decisionList }).strict()).optional(),
-    integrator: z.string().optional(), priority: z.number().int().optional(), required: z.boolean().optional(),
-    decisionRefs: decisionList, blockedByDecisions: decisionList, successorOf: z.string().optional(),
-    submissionCheck: z.string().optional(),
-  }).strict();
-  const ticket = z.object({ action: z.enum(['create', 'revise', 'unblock', 'cancel', 'diagnose']),
-    id: z.string().optional(), version: revision.optional(), spec: spec.optional(), reason: z.string().nullable().optional() }).strict();
-  // Keep continuation fields off the startup schema, even for providers that fill every optional property.
-  const selectors = { id: z.string().optional(), groupId };
+  const recordFields = { name: text, title: text, brief: text, groupId: text.nullable().optional(), assignee: text.nullable().optional(),
+    progress: text.nullable().optional(), depends: references.optional(), executionIds: references.optional(),
+    attemptIds: references.optional(), handoffIds: references.optional() };
+  const spec = z.object(recordFields).strict();
+  const patch = spec.partial();
+  const recordStatus = z.enum(['pending', 'in_progress', 'blocked', 'completed', 'cancelled']);
+  const recordIdentity = { id: text, expectedRecordRev: cursor };
+  const ticket = z.object({ action: z.enum(['create', 'revise', 'status', 'cancel']), id: text.optional(),
+    expectedRecordRev: cursor.optional(), spec: patch.optional(), status: recordStatus.optional(), reason: text.optional() }).strict();
+  const ticketAction = z.union([
+    z.object({ action: z.literal('create'), spec, status: recordStatus.optional() }).strict(),
+    z.object({ action: z.literal('revise'), ...recordIdentity, spec: patch }).strict(),
+    z.object({ action: z.literal('status'), ...recordIdentity, status: recordStatus }).strict(),
+    z.object({ action: z.literal('cancel'), ...recordIdentity, reason: text.optional() }).strict(),
+  ]);
+  const selectors = { id: text.optional(), groupId, executionId: text.optional() };
+  const planSelectors = { ...selectors, member: text.optional(), all: z.boolean().optional() };
+  // Keep continuation fields off the startup board schema.
   const board = z.object({ action: z.literal('view').optional(), ...selectors }).strict();
-  const query = z.object({ action: z.enum(['view', 'receipt', 'changes', 'diff', 'inputs', 'disputes']).optional(),
-    ...selectors, attemptId: z.string().optional(), key: z.string().optional(),
-    view: z.enum(['changes', 'diff', 'inputs', 'disputes']).optional(),
-    cursor: z.number().int().nonnegative().optional(), limit: z.number().int().positive().max(50).optional(),
-    detailPath: z.array(z.union([z.string(), z.number().int().nonnegative()])).optional(),
-    detailOffset: z.number().int().nonnegative().optional(), detailVersion: z.string().regex(/^[0-9a-f]{64}$/).optional() }).strict();
-  const todo = z.object({ action: z.literal('view').optional(), op: z.literal('view').optional(), groupId, group: z.string().optional(),
-    member: z.string().optional(), id: z.string().optional(), ticket: z.string().optional() });
+  const detailFields = { detailPath: z.array(z.union([z.string(), cursor])).optional(), detailOffset: cursor.optional(),
+    detailVersion: z.string().regex(/^[0-9a-f]{64}$/).optional() };
+  const pageFields = { cursor: cursor.optional(), limit: revision.max(50).optional() };
+  const teamView = z.enum(['changes', 'inputs', 'conflicts']);
+  const boardActions = ['view', 'receipt', 'changes', 'inputs', 'conflicts', 'plan', 'plans', 'history'] as const;
+  const query = z.object({ action: z.enum(role === 'coordinator' ? [...boardActions, 'roles'] as const : boardActions).optional(),
+    ...planSelectors, attemptId: text.optional(), key: text.optional(), view: teamView.optional(), ...pageFields, ...detailFields }).strict();
+  const boardAction = z.union([
+    z.object({ action: z.literal('view').optional(), ...selectors, view: teamView.optional(), ...pageFields, ...detailFields }).strict(),
+    z.object({ action: teamView, groupId, ...pageFields, ...detailFields }).strict(),
+    z.object({ action: z.literal('receipt'), attemptId: text, key: text, ...detailFields }).strict(),
+    z.object({ action: z.literal('history'), ...pageFields, ...detailFields }).strict(),
+    z.object({ action: z.literal('roles'), ...detailFields }).strict(),
+    z.object({ action: z.literal('plan'), ...detailFields }).strict(),
+    z.object({ action: z.literal('plans'), ...planSelectors, ...detailFields }).strict(),
+  ]);
+  const list = z.array(z.object({ phase: z.string(), items: strings }).strict());
+  const itemAction = z.enum(['start', 'done', 'rm', 'abandon']);
+  const todo = z.object({ op: z.enum(['init', 'append', 'start', 'done', 'rm', 'abandon', 'view']).optional(),
+    list: list.optional(), phase: z.string().optional(), items: strings.optional(), revision: revision.optional(),
+    itemId: text.optional(), ...planSelectors }).strict();
+  const todoAction = z.union([
+    z.object({ op: z.literal('view').optional(), ...planSelectors }).strict(),
+    z.object({ op: z.literal('init'), list }).strict(),
+    z.object({ op: z.literal('append'), revision, phase: z.string(), items: strings }).strict(),
+    z.object({ op: itemAction, revision, itemId: text }).strict(),
+  ]);
+  type PlanSelectors = { id?: string; groupId?: string; executionId?: string; member?: string; all?: boolean };
 
   function coordinator(ctx: ExtensionContext, before: Board) {
     const actor = options.authorize(ctx, 'write', before);
     const workspace = before.workspace;
-    if (!workspace || !actor.actorSid || actor.actorSid !== workspace.coordinator?.session) throw new Error('Only the current coordinator may change the plan.');
+    if (!workspace || actor.attempt || !actor.actorSid || actor.actorSid !== workspace.coordinator?.session) {
+      throw new Error('Only the current coordinator may manage groups and ticket records.');
+    }
     return { goalId: workspace.goalId, runEpoch: workspace.runEpoch, actorSid: actor.actorSid };
   }
 
-  function lease(ctx: ExtensionContext, store: WorkspaceStore, before: Board) {
-    coordinator(ctx, before);
-    const current = options.lease?.(ctx);
-    if (!current) throw new Error('A current workspace lease is required.');
-    store.assertLease(current);
-    return current;
-  }
-
-  function mutate(ctx: ExtensionContext, key: string, tool: string, input: unknown, change: (board: Board, db: Database) => object) {
-    const store = options.store(ctx);
-    const identity = coordinator(ctx, store.view());
-    try {
-      return response(store.applyPlan(identity, key, { tool, input }, (state, db) => ({
-        state: 'accepted', receipt: { attemptId: 'coordinator', key }, blockers: [], nextActions: [], ...change(state, db),
-      }), (value, revision) => ({ ...value, revision })));
-    } catch (error) { return planToolBlocker(error); }
-  }
-
-  function expertMutation(store: WorkspaceStore, before: Board, actor: PlanActor, key: string, input: unknown,
-    change: (board: Board, db: Database, attempt: SharedAssignment) => object) {
-    const attempt = actor.attempt;
-    if (!attempt || !before.workspace) throw new Error('Only an admitted expert may perform this action.');
-    const intent = { kind: 'handoff' as const, goalId: before.workspace.goalId, runEpoch: attempt.runEpoch, actorSid: actor.actorSid,
-      expectedRevision: before.workspace.goalRev, attemptId: attempt.attemptId, authRev: attempt.authRev,
-      mountGeneration: attempt.generation, rootIdentity: attempt.rootIdentity, opKey: key };
-    const receipt = store.applyHandoff(intent, { tool: 'group', input }, (board, db) => change(board, db, attempt));
-    return response({ state: 'accepted', revision: receipt.publishedRevision, receipt: { attemptId: attempt.attemptId, key },
-      blockers: [], nextActions: [], ...receipt.result as object });
-  }
-
-  pi.registerTool<typeof group>({
+  if (role === 'coordinator') pi.registerTool<typeof group>({
     name: 'group', label: prompt('tools/group-label'), loadMode: 'essential', approval: 'write', strict: false, parameters: group,
-    description: prompt('tools/group'),
-    ...toolDisplay('group'),
+    description: prompt('tools/group'), ...toolDisplay('group'),
     async execute(call, args, signal, _update, ctx) {
       const input = groupAction.parse(args);
-      if (input.action !== 'create' && input.action !== 'revise' && input.action !== 'pause' &&
-          input.action !== 'resume' && input.action !== 'discard') {
-        const store = options.store(ctx);
-        const before = store.view();
-        try {
-          switch (input.action) {
-            case 'review': {
-              const actor = coordinator(ctx, before);
-              const review = requestGroupReview(store, actor, call, input);
-              return response({ ...review, revision: store.receipt(actor, 'coordinator', call)!.publishedRevision,
-                receipt: { attemptId: 'coordinator', key: call }, blockers: [],
-                nextActions: [prompt('events/dispatch-pinned-review', { ticketId: review.ticketId })] });
-            }
-            case 'submit':
-              return mutate(ctx, call, 'group', input, (state, db) => submitGroup(state, db, input));
-            case 'transfer':
-              return mutate(ctx, call, 'group', input, (state, db) => ({ transfer: transferCommitment(state, db, input) }));
-            case 'withdraw':
-              return mutate(ctx, call, 'group', input, (state, db) => ({ output: withdrawOutput(state, db, input) }));
-            case 'reassign':
-              return mutate(ctx, call, 'group', input, (state, db) =>
-                issueReceipt(state, reassignAgreement(state, db, input).issueId));
-            case 'resolve':
-              if (input.resolution === 'designate') {
-                designateSyncResolver(store, lease(ctx, store, before), input.conflictId, input.attemptId);
-                return response({ state: 'accepted', conflictId: input.conflictId, resolverAttemptId: input.attemptId });
-              }
-              break;
+      const store = options.store(ctx);
+      const actor = coordinator(ctx, store.view());
+      try {
+        signal?.throwIfAborted();
+        return response(store.applyPlan(actor, call, { tool: 'group', input }, (state, db) => {
+          let result: LogicalGroup;
+          if (input.action === 'create') {
+            const { name, groupId, purpose, memberNames } = input;
+            const id = groupId ?? name;
+            if (!id) throw new PlanError('Supply a group name or groupId.');
+            if (name && name !== id) throw new PlanError('At creation the name must match the groupId.');
+            result = createPlanGroup(state, id, { ...(purpose !== undefined && { purpose }), ...(memberNames !== undefined && { memberNames }) });
+          } else if (input.action === 'revise') {
+            const { action: _action, groupId, planRev, name, ...definition } = input;
+            result = revisePlanGroup(state, groupId, planRev, definition, name);
+          } else if (input.action === 'discard') {
+            result = discardPlanGroup(state, input.groupId, input.planRev, input.reason, db);
+          } else {
+            result = pausePlanGroup(state, input.groupId, input.planRev, input.action === 'pause');
           }
-          const actor = options.authorize(ctx, 'read', before);
-          switch (input.action) {
-            case 'confirm':
-              if (!actor.attempt) return mutate(ctx, call, 'group', input, (state, db) =>
-                issueReceipt(state, confirmAgreement(state, db, undefined, input).issueId));
-              return expertMutation(store, before, actor, call, input, (state, db, attempt) =>
-                issueReceipt(state, confirmAgreement(state, db, attempt, input).issueId, attempt.group));
-            case 'consume':
-              if (!actor.attempt) return mutate(ctx, call, 'group', input, (state, db) => ({ input: consumeOutput(state, db, undefined, input) }));
-              return expertMutation(store, before, actor, call, input, (state, db, attempt) => ({ input: consumeOutput(state, db, attempt, input) }));
-            case 'propose':
-              return expertMutation(store, before, actor, call, input, (state, db, attempt) =>
-                issueReceipt(state, proposeAgreement(state, db, attempt, input).issueId, attempt.group));
-            case 'confirmChanges':
-              return expertMutation(store, before, actor, call, input, (state, db, attempt) => ({
-                confirmation: confirmContributionSelection(state, db, attempt, input.selectionId, input.changeIds),
-              }));
-            case 'ack':
-              if (!actor.attempt) throw new Error('Only the inbox owner may acknowledge its notices.');
-              return response({ state: 'accepted', ...ackCollaboration(store, actor.attempt, input.cursor) });
-            case 'resolve': {
-              if (!actor.attempt) throw new Error('An affected expert must resolve the sync conflict.');
-              const workspace = options.workspace?.(ctx);
-              if (!workspace) throw new Error('Sync resolution requires the admitted mounted branch.');
-              const request = input.resolution === 'propose' ? { action: input.resolution, conflictId: input.conflictId,
-                choice: input.choice, replacement: input.replacement } : { action: input.resolution, decisionId: input.decisionId };
-              return response(await resolveSync(store, workspace, actor.attempt, request, signal));
-            }
-            default:
-              throw new Error('Unsupported group action.');
-          }
-        } catch (error) { return planToolBlocker(error); }
-      }
-      return mutate(ctx, call, 'group', input, (state, db) => {
-        const { action, name, groupId, planRev, from, at, reason, ...definition } = input;
-        let result: LogicalGroup;
-        if (action === 'create') {
-          if (!name && !groupId) throw new PlanError(guidance.groupName);
-          if (name && groupId && name !== groupId) throw new PlanError('At creation the group name is its branch ID.');
-          result = createPlanGroup(state, name ?? groupId!, definition, from ?? undefined, at ?? undefined);
-        } else {
-          const id = groupId ?? name;
-          if (!id) throw new PlanError(guidance.groupId);
-          if (action === 'revise') result = revisePlanGroup(state, id, planRev, definition, groupId ? name : undefined);
-          else if (action === 'discard') result = discardPlanGroup(state, id, planRev, reason ?? '', db);
-          else result = pausePlanGroup(state, id, planRev, action === 'pause');
-        }
-        return { group: publicGroup(result, state) };
-      });
+          return { state: 'accepted', group: publicGroup(result, state, true), revision: state.workspace!.goalRev };
+        }, (value, revision) => ({ ...value, revision })));
+      } catch (error) { return planToolBlocker(error); }
     },
   });
-  pi.registerTool<typeof ticket>({
+
+  if (role === 'coordinator') pi.registerTool<typeof ticket>({
     name: 'ticket', label: prompt('tools/ticket-label'), loadMode: 'essential', approval: 'write', strict: false, parameters: ticket,
-    description: prompt('tools/ticket'),
-    ...toolDisplay('ticket'),
-    async execute(call, input, signal, _update, ctx) {
-      if (input.action === 'cancel') {
-        const store = options.store(ctx);
-        const current = lease(ctx, store, store.view());
-        try {
-          if (!input.id || input.version === undefined || !input.reason?.trim()) throw new PlanError(guidance.cancelTicket);
-          return response(await cancelTicketWithDrafts(store, options.workspace?.(ctx), current,
-            { opKey: call, ticketId: input.id, version: input.version, reason: input.reason }, signal));
-        } catch (error) { return planToolBlocker(error); }
-      }
-      return mutate(ctx, call, 'ticket', input, state => {
-        const { action, id, version, spec, reason } = input;
-        if (action !== 'create' && !id) throw new PlanError(guidance.ticketId);
-        if (action === 'unblock') return { ticket: publicTicket(unblockPlanTicket(state, id!, version, reason ?? '')) };
-        if (!spec) throw new PlanError(guidance.ticketSpec);
-        const { groupId, awaitSnapshot, ...definition } = spec;
-        if (definition.group && groupId && definition.group !== groupId) throw new PlanError('Ticket group and groupId disagree.');
-        if (awaitSnapshot && definition.access !== 'inspect') throw new PlanError('Only read-only (inspect) tickets may set awaitSnapshot.');
-        const normalized = { ...definition, group: groupId ?? definition.group, depends: definition.depends ?? [],
-          phase: awaitSnapshot ? 'review' as const : undefined };
-        if (action === 'diagnose') {
-          if (version === undefined || definition.access !== 'inspect') throw new PlanError(guidance.diagnosisSpec);
-          if (awaitSnapshot) throw new PlanError('Diagnosis is an independent inspection; omit awaitSnapshot.');
-          const diagnostic = createPlanTicket(state, normalized);
-          const diagnosis = assignDiagnosis(state, { ticketId: id!, version, diagnosticTicketId: diagnostic.id });
-          return { id: diagnostic.id, ticket: publicTicket(diagnostic), diagnosis };
-        }
-        const result = action === 'create' ? createPlanTicket(state, normalized)
-          : revisePlanTicket(state, id!, version, normalized);
-        return { id: result.id, ticket: publicTicket(result) };
-      });
+    description: prompt('tools/ticket'), ...toolDisplay('ticket'),
+    async execute(call, args, signal, _update, ctx) {
+      const input = ticketAction.parse(args);
+      const store = options.store(ctx);
+      const actor = coordinator(ctx, store.view());
+      try {
+        signal?.throwIfAborted();
+        const result = store.applyTicketRecord(actor, call, input, state => {
+          const recordBy = state.workspace!.coordinatorMember ?? actor.actorSid;
+          if (input.action === 'create') {
+            const { groupId, depends, ...fields } = input.spec;
+            const entry: TicketRecord = { ...fields, id: randomUUID(), groupId: groupId ?? undefined, depends: depends ?? [],
+              recordStatus: input.status ?? 'pending', recordRev: 1, recordBy };
+            state.tickets.push(entry);
+            return publicTicket(entry);
+          }
+          const entry = state.tickets.find(record => record.id === input.id);
+          if (!entry) throw new PlanError(`Unknown ticket record: ${input.id}.`);
+          const recordRev = entry.recordRev ?? 0;
+          if (input.expectedRecordRev !== recordRev) throw new PlanError(`Stale ticket ${input.id}; current recordRev is ${recordRev}.`);
+          if (input.action === 'revise') {
+            const { groupId, ...fields } = input.spec;
+            if (!Object.keys(input.spec).length) throw new PlanError('Supply at least one field to revise.');
+            Object.assign(entry, fields);
+            if (groupId !== undefined) entry.groupId = groupId ?? undefined;
+          } else {
+            const status: TicketRecordStatus = input.action === 'cancel' ? 'cancelled' : input.status;
+            entry.recordStatus = status;
+            if (input.action === 'cancel') entry.reason = input.reason;
+            else if (status !== 'cancelled') delete entry.reason;
+          }
+          entry.recordBy = recordBy;
+          entry.recordRev = recordRev + 1;
+          return publicTicket(entry);
+        });
+        return response({ state: 'accepted', id: result.id, ticket: result });
+      } catch (error) { return planToolBlocker(error); }
     },
   });
-  const readBoard: ToolDefinition<typeof query>['execute'] = async (_call, input, _signal, _update, ctx) => {
-    const { action, id, attemptId, key, view, cursor, limit, detailPath, detailOffset, detailVersion } = input;
-    const groupId = input.groupId || undefined;
+
+  function readPlans(ctx: ExtensionContext, store: WorkspaceStore, input: PlanSelectors, detail: BoardDetailQuery, single = false) {
+    const { all, id, groupId, executionId, member } = input;
+    const filtered = id !== undefined || groupId !== undefined || executionId !== undefined || member !== undefined;
+    if (all && filtered) throw new PlanError('Select all plans or filter by member, groupId, executionId, and ticket id.');
+    const plans = store.read(state => {
+      const main = ctx.agent.kind === 'main' && ctx.agent.depth === 0;
+      if (main) {
+        options.authorize(ctx, 'read', state);
+        if (single) return [];
+      }
+      const rows = main ? publicPlans(state) : viewTodos(state, todoOwner(state, options.authorizeTodo(ctx, state)), { all: all || filtered });
+      if (!filtered) return rows;
+      const refs = id && recordReferences(state, id);
+      return rows.filter(plan => (!groupId || plan.group === groupId) && (!executionId || plan.executionId === executionId) &&
+        (!member || plan.member === teamMemberName(member)) && (!refs || plan.executionId && refs.executionIds.has(plan.executionId) ||
+          plan.attemptId && refs.attemptIds.has(plan.attemptId) || plan.legacy && plan.ticket === id));
+    });
+    return single ? boardResponse({ plan: plans[0] ?? null }, detail, { action: 'plan' })
+      : boardResponse({ plans }, detail, { action: 'plans', ...input });
+  }
+
+  const readBoard: ToolDefinition<typeof query>['execute'] = async (_call, args, signal, _update, ctx) => {
+    const { detailPath, detailOffset, detailVersion, ...input } = boardAction.parse(args);
     const detail = { detailPath, detailOffset, detailVersion };
     const store = options.store(ctx);
+    if (input.action === 'roles') {
+      const authorizeDiscovery = () => store.read(state => {
+        const actor = options.authorize(ctx, 'read', state);
+        const ws = state.workspace;
+        if (role !== 'coordinator' || !ws?.coordinator || state.closed || actor.attempt || actor.actorSid !== ws.coordinator.session) {
+          throw new PlanError('Only the current coordinator may discover OMP roles.');
+        }
+        return { goalId: ws.goalId, runEpoch: ws.runEpoch };
+      });
+      try {
+        const before = authorizeDiscovery();
+        if (!options.discoverRoles) throw new PlanError('The host did not provide OMP role discovery.');
+        signal?.throwIfAborted();
+        const roles = await options.discoverRoles();
+        signal?.throwIfAborted();
+        const after = authorizeDiscovery();
+        if (before.goalId !== after.goalId || before.runEpoch !== after.runEpoch) throw new PlanError('The coordinator run changed during role discovery.');
+        return boardResponse({ roles }, detail, input);
+      } catch (error) { return planToolBlocker(error); }
+    }
+    if (input.action === 'history') {
+      const archived = store.read((state, db) => {
+        options.authorize(ctx, 'read', state);
+        if (!state.workspace) return { archiveId: null, format: null, commitments: [], total: 0, nextCursor: null };
+        return historicalCommitments(db, state.workspace.goalId, input.cursor, input.limit);
+      });
+      return boardResponse(archived, detail, input);
+    }
+    if (input.action === 'plans') return readPlans(ctx, store, input, detail);
+    if (input.action === 'plan') return readPlans(ctx, store, {}, detail, true);
     const initial = store.view();
-    if (action === 'receipt') {
+    if (input.action === 'receipt') {
       const actor = options.authorize(ctx, 'read', initial);
       const ws = initial.workspace;
-      if (!ws || !attemptId || !key) throw new Error('A recorded goal, attemptId and operation key are required for a receipt.');
+      if (!ws) throw new Error('A recorded goal is required for a receipt.');
+      const { attemptId, key } = input;
       const receipt = store.receipt({ goalId: ws.goalId, runEpoch: ws.runEpoch, actorSid: actor.actorSid }, attemptId, key);
-      const result = receipt ? { receipt: { attemptId, key, state: receipt.state, kind: receipt.kind,
-        result: workspaceReceiptDetails(store, receipt),
-        publishedRevision: receipt.publishedRevision } } : { receipt: null };
-      return boardResponse(result, detail);
+      return boardResponse({ receipt: receipt ? { attemptId, key, state: receipt.state, kind: receipt.kind, legacy: receipt.legacy,
+        result: workspaceReceiptDetails(store, receipt), publishedRevision: receipt.publishedRevision } : null }, detail, input);
     }
     const project = (state: Board, db?: Database) => {
       const actor = options.authorize(ctx, 'read', state);
-      const assignedGroup = actorGroup(state, actor);
-      const canRead = (scope: string | undefined) => !assignedGroup || assignedGroup === scope;
-      const canSupervise = !assignedGroup && !actor.attempt && (actor.actorSid === state.workspace?.coordinator?.session ||
-        ctx.agent.kind === 'main' && ctx.agent.depth === 0);
+      const attempt = actor.attempt && requireActiveAttempt(state, actor.attempt, actor.actorSid);
+      const groupId = input.groupId;
       if (groupId) logicalGroup(state, groupId);
-      const actionView = action !== 'view' ? action : undefined;
-      if (view && actionView && view !== actionView) throw new Error('Board action and view disagree.');
-      if (assignedGroup && !actor.attempt) throw new Error('An admitted attempt is required to view a branch.');
-      const page = { attempt: actor.attempt, groupId, view: view ?? actionView, cursor, limit };
-      if (page.view || cursor !== undefined || limit !== undefined) return boardResponse(collaborationPage(state, db, page), detail);
-      const scope = groupId ?? assignedGroup;
-      const selected = state.tickets.filter(ticket => (!id || ticket.id === id) && (!scope || ticket.groupId === scope) &&
-        (id || groupId || state.closed || ticket.status !== 'done' && ticket.status !== 'cancelled'));
-      const waits = publicWaits(state, assignedGroup);
-      return boardResponse({ goal: state.goal, paused: state.paused, closed: state.closed, workspace: publicWorkspace(state),
-        ...(canSupervise ? { supervision: state.supervision } : {}),
-        goalPlan: assignedGroup ? undefined : state.goalPlan, decisions: assignedGroup ? undefined : state.control?.decisions ?? state.decisions,
-        groups: (state.groups ?? []).filter(group => !scope || group.groupId === scope).map(group => canRead(group.groupId)
-          ? publicGroup(group, state) : { groupId: group.groupId, name: group.name, state: group.state }),
-        tickets: selected.map(ticket => canRead(ticket.groupId) ? publicTicket(ticket) : publicTicketSummary(ticket)),
-        ready: readyPlan(state).filter(ticket => !scope || ticket.groupId === scope).map(ticket => ticket.id),
-        coverage: planCoverage(state), blockers: waits.filter(wait => selected.some(ticket => ticket.id === wait.id)),
-        collaboration: groupId && !canRead(groupId) ? undefined : collaborationPage(state, db, page),
-        groupProgress: scopedGroups(state, assignedGroup, groupId), controlMode: state.control?.mode,
-        feedback: assignedGroup ? undefined : feedbackStatus(state).filter(row => !row.replied),
-        freeze: assignedGroup ? undefined : freezeStatus(state), delivery: assignedGroup ? undefined : deliveryStatus(state),
-        recovery: assignedGroup ? undefined : state.publicationPending }, detail);
+      const view = input.action === 'changes' || input.action === 'inputs' || input.action === 'conflicts' ? input.action :
+        'view' in input ? input.view : undefined;
+      const cursor = 'cursor' in input ? input.cursor : undefined;
+      const limit = 'limit' in input ? input.limit : undefined;
+      const page = { attempt, groupId, view, cursor, limit };
+      const id = 'id' in input ? input.id : undefined;
+      const selectedExecution = 'executionId' in input ? input.executionId : undefined;
+      if (view || cursor !== undefined || limit !== undefined) {
+        if (id || selectedExecution) throw new Error('Ticket and execution filters are supported only for board snapshots.');
+        return boardResponse(collaborationPage(state, db, page), detail, input);
+      }
+      const refs = id && recordReferences(state, id);
+      const visible = (scope?: string) => !attempt || attempt.group === scope;
+      const executionRows = executions(state);
+      const canSupervise = !attempt && (actor.actorSid === state.workspace?.coordinator?.session || ctx.agent.kind === 'main' && ctx.agent.depth === 0);
+      const supervision = canSupervise ? state.supervision : undefined;
+      const gitReport = canSupervise ? latestGitReport(state) : undefined;
+      const jobs = canSupervise ? options.nativeTasks?.(ctx, state) : undefined;
+      const filtered = id !== undefined || selectedExecution !== undefined || groupId !== undefined;
+      const relevant = filtered ? executionRows.filter(row => (!groupId || row.groupId === groupId) &&
+        (!selectedExecution || row.id === selectedExecution) && (!refs || refs.executionIds.has(row.id) ||
+          row.active?.attemptId && refs.attemptIds.has(row.active.attemptId) ||
+          row.history.some(entry => entry.attemptId && refs.attemptIds.has(entry.attemptId)))) : executionRows;
+      const executionIds = jobs && filtered ? new Set(relevant.map(row => row.id)) : undefined;
+      const coordinator = state.workspace?.coordinator && state.workspace.coordinatorMember;
+      const experts = executionRows.flatMap(row => {
+        const active = row.active;
+        return active?.state === 'active' && active.sid && active.runEpoch === state.workspace?.runEpoch &&
+          !attemptSuperseded(state, row, active) ? [publicAttempt(state, row, active, visible(row.groupId))] : [];
+      });
+      const handoffs = (state.sealedBatches ?? []).filter(batch => (!groupId || batch.sourceGroup === groupId) &&
+        (!selectedExecution || batch.ticketId === selectedExecution) && (!refs || refs.handoffIds.has(batch.batchId) ||
+          refs.attemptIds.has(batch.producerAttemptId) || refs.executionIds.has(batch.ticketId)))
+        .map(({ batchId, sourceGroup, outcome, paths, producerAttemptId, ticketId, sharedRev, realRev, historical, goalRevision, conditionRevisions,
+          issuerSuperseded, referencedBatchId }) => ({
+          batchId, groupId: sourceGroup, outcome, paths, attemptId: producerAttemptId, executionId: ticketId, sharedRev, realRev, historical,
+          goalRevision, conditionRevisions, issuerSuperseded, referencedBatchId,
+        }));
+      const selectedAttempts = selectedExecution ? new Set<string>() : undefined;
+      const selectedHandoffs = selectedExecution ? new Set(handoffs.map(batch => batch.batchId)) : undefined;
+      if (selectedAttempts) {
+        for (const row of relevant) {
+          if (row.active?.attemptId) selectedAttempts.add(row.active.attemptId);
+          for (const entry of row.history) if (entry.attemptId) selectedAttempts.add(entry.attemptId);
+        }
+      }
+      const goal = state.goalPlan?.text ?? state.goal;
+      return boardResponse({ goal, goalPlan: state.goalPlan, goalRevision: state.goalPlan?.revision,
+        historicalOriginal: goal !== state.goal ? state.goal : undefined,
+        completion: state.goalCompletions?.find(record => record.revision === state.goalPlan?.revision),
+        paused: state.paused, closed: state.closed, workspace: publicWorkspace(state),
+        members: { coordinator: coordinator && { member: teamMemberName(coordinator), address: `agent://${coordinator}` }, experts },
+        supervision,
+        requiredChecks: canSupervise ? publicRequiredChecks(state) : undefined,
+        reportedGit: gitReport && { ...gitReport.git, reportId: gitReport.id, at: gitReport.at, coordinator: gitReport.coordinator,
+          goalRevision: gitReport.goalRevision },
+        groups: (state.groups ?? []).filter(group => !groupId || group.groupId === groupId)
+          .map(group => publicGroup(group, state, visible(group.groupId))),
+        tickets: state.tickets.filter(ticket => (!id || id === ticket.id) && (!groupId || groupId === ticket.groupId) &&
+          (!selectedExecution || ticket.executionIds?.includes(selectedExecution) ||
+            ticket.attemptIds?.some(attemptId => selectedAttempts?.has(attemptId)) ||
+            ticket.handoffIds?.some(batchId => selectedHandoffs?.has(batchId)))).map(publicTicket),
+        executions: relevant.map(row => ({ executionId: row.id, name: row.name, groupId: row.groupId, status: executionStatus(row, state),
+          active: row.active && publicAttempt(state, row, row.active, visible(row.groupId)), history: row.history.map(entry => ({
+            ...publicAttempt(state, row, entry, visible(row.groupId)), reason: visible(row.groupId) ? entry.reason : undefined,
+            report: visible(row.groupId) || entry.report?.outcome === 'submit' ? entry.report : undefined, batchId: entry.batchId,
+          })) })),
+        plans: publicPlans(state).filter(plan => (!groupId || plan.group === groupId) &&
+          (!selectedExecution || plan.executionId === selectedExecution) && (!refs ||
+            plan.executionId && refs.executionIds.has(plan.executionId) || plan.attemptId && refs.attemptIds.has(plan.attemptId) ||
+            plan.legacy && plan.ticket === id)),
+        ompTasks: jobs && publicOmpTasks(state, jobs).filter(task => !executionIds || executionIds.has(task.executionId)),
+        handoffs, collaboration: groupId && !visible(groupId) ? undefined : collaborationPage(state, db, page),
+        controlMode: state.control?.mode, feedback: canSupervise ? feedbackStatus(state) : undefined,
+        recovery: canSupervise ? state.publicationPending : undefined,
+      }, detail, input);
     };
     return initial.workspace ? store.read(project) : project(initial);
   };
 
   pi.registerTool<typeof board>({
     name: 'board', label: prompt('tools/board-label'), loadMode: 'essential', approval: 'read', strict: false, parameters: board,
-    description: prompt('tools/board'),
-    ...toolDisplay('board'),
-    execute: readBoard,
+    description: prompt('tools/board'), ...toolDisplay('board'), execute: readBoard,
   });
   pi.registerTool<typeof query>({
     name: 'board_query', label: prompt('tools/board-query-label'), loadMode: 'essential', approval: 'read', strict: false, parameters: query,
-    description: prompt('tools/board-query', { detailInstructions: prompt('events/board-detail-instructions') }),
-    ...toolDisplay('board_query'),
-    execute: readBoard,
+    description: prompt('tools/board-query', { detailInstructions: prompt('events/board-detail-instructions') }) +
+      (role === 'coordinator' ? '\n\nDiscover OMP Agent definitions with board_query({action:"roles"}). An omitted tools list means OMP defaults.' : ''),
+    ...toolDisplay('board_query'), execute: readBoard,
   });
-  pi.registerTool<typeof todo>({
+  return () => pi.registerTool<typeof todo>({
     name: 'team_todo', label: prompt('tools/team-todo-label'), loadMode: 'essential', approval: 'read', strict: false, parameters: todo,
-    description: prompt('tools/team-todo'),
-    ...toolDisplay('team_todo'),
-    async execute(_call, input, _signal, _update, ctx) {
-      const state = options.store(ctx).view();
-      const actor = options.authorize(ctx, 'read', state);
-      const ownGroup = actorGroup(state, actor);
-      const groupId = input.groupId ?? input.group ?? (input.member ? undefined : ownGroup);
-      const id = input.id ?? input.ticket;
-      const waits = publicWaits(state, ownGroup);
-      const matchesMember = (member: string) => teamMemberName(member) === input.member;
-      const scoped = (state.groups ?? []).filter(g => (!groupId || g.groupId === groupId) &&
-        (!input.member || g.members.some(member => matchesMember(member.member))));
-      const tickets = state.tickets.filter(t => scoped.some(g => g.groupId === t.groupId) && (!id || t.id === id) &&
-        (!input.member || t.active && matchesMember(t.active.member) || t.history.some(h => matchesMember(h.member))));
-      return response({ coordinator: ownGroup ? undefined : { ready: readyPlan(state).map(t => t.id), coverage: planCoverage(state) },
-        groups: scoped.map(g => ownGroup && ownGroup !== g.groupId
-          ? { groupId: g.groupId, name: g.name, state: g.state } : publicGroup(g, state)),
-        duties: tickets.map(t => ownGroup && ownGroup !== t.groupId
-          ? publicTicketSummary(t) : { ...publicTicket(t), wait: waits.find(w => w.id === t.id) }) });
+    description: prompt('tools/team-todo'), ...toolDisplay('team_todo'),
+    async execute(call, args, signal, _update, ctx) {
+      const input = todoAction.parse(args);
+      const store = options.store(ctx);
+      try {
+        if (!('list' in input) && !('revision' in input)) {
+          const { op: _op, ...selectors } = input;
+          return readPlans(ctx, store, selectors, {});
+        }
+        const state = store.view();
+        const actor = options.authorizeTodo(ctx, state);
+        const workspace = state.workspace;
+        if (!workspace) throw new PlanError('A live workspace goal is required.');
+        signal?.throwIfAborted();
+        const plan = store.applyTodo({ goalId: workspace.goalId, runEpoch: workspace.runEpoch, actorSid: actor.actorSid }, call, input,
+          current => todoOwner(current, actor));
+        return boardResponse({ plan: publicTodo(plan, false) }, {}, { action: 'plan' });
+      } catch (error) {
+        if (error instanceof TodoRevisionError) {
+          return { ...response({ state: 'blocked', code: 'PLAN_REVISION_CHANGED', revision: error.revision, message: error.message }), isError: true };
+        }
+        return planToolBlocker(error);
+      }
     },
   });
 }

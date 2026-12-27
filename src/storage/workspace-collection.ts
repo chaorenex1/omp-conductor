@@ -3,10 +3,13 @@ import { readdirSync, unlinkSync } from 'node:fs';
 import { join, parse } from 'node:path';
 import { digest, directoryIdentity, identity, optionalFile, stat } from '../baseline/baseline-git.ts';
 import { readStable } from '../baseline/baseline-files.ts';
+import type { Ticket } from '../planning/model.ts';
+import { executions } from '../planning/plan.ts';
 import { PosixWorktree } from '../publication/posix-worktree.ts';
 import { NtfsHandles, type NtfsObject } from '../publication/protected-ntfs.ts';
 import { assertWorktreePublicationClear } from '../publication/publication-input.ts';
-import { controlLocation, latestControlGoal, readControlBoard } from './control-db.ts';
+import { controlLocation, currentGoalFormat, firstExecutionFormat, firstWorkspaceFormat,
+  isWorkspaceFormat, latestControlGoal, readControlBoard } from './control-db.ts';
 import type { WorkspaceStore } from './workspace-store.ts';
 
 /** Conservative sweep: every archived checkpoint, notice, draft, journal and receipt is a root. */
@@ -27,15 +30,35 @@ export function collectWorkspaceObjects(store: WorkspaceStore, approval?: string
     // No provider can start while this transaction owns the latest, already drained archive.
     return db.transaction(() => {
       const row = latestControlGoal(db).get();
-      if (row?.format !== 2) throw new Error('Collection requires a closed workspace delivery.');
+      if (!row || !isWorkspaceFormat(row.format)) throw new Error('Collection requires a closed workspace.');
       const board = readControlBoard(row);
       const ws = board.workspace;
-      if (!ws || !board.closed || !board.delivery || board.delivery.state === 'pending' || ws.coordinator || ws.provider || ws.recovery ||
-          board.publicationPending || board.tickets.some(ticket => ticket.active) || ws.goalId !== current.goalId || ws.runEpoch !== current.runEpoch ||
-          ws.rootIdentity !== directoryIdentity(root) || db.query(`SELECT 1 FROM goals WHERE format NOT IN (1,2) OR
-            json_extract(snapshot, '$.board.closed') IS NOT 1 LIMIT 1`).get() ||
+      if (!ws || !board.closed || board.delivery?.state === 'pending' || ws.coordinator || ws.provider || ws.recovery ||
+          board.publicationPending || (row.format < firstExecutionFormat ? board.tickets as Ticket[] : executions(board)).some(attempt => attempt.active) ||
+          ws.goalId !== current.goalId || ws.runEpoch !== current.runEpoch ||
+          ws.rootIdentity !== directoryIdentity(root) || db.query(`SELECT 1 FROM goals WHERE
+            (format <> 1 AND format NOT BETWEEN ${firstWorkspaceFormat} AND ${currentGoalFormat}) OR
+            json_extract(snapshot, '$.board.closed') IS NOT 1 OR
+            json_type(snapshot, '$.board.workspace.coordinator')='object' OR
+            json_type(snapshot, '$.board.workspace.provider')='object' OR
+            json_type(snapshot, '$.board.workspace.recovery')='object' OR
+            json_type(snapshot, '$.board.publicationPending')='object' OR
+            json_extract(snapshot, '$.board.delivery.state')='pending' OR EXISTS (
+              SELECT 1 FROM json_each(snapshot, CASE WHEN format < ${firstExecutionFormat} THEN '$.board.tickets' ELSE '$.board.executions' END)
+              WHERE json_type(value, '$.active')='object'
+            ) LIMIT 1`).get() ||
           db.query(`SELECT 1 FROM workspace_receipts WHERE json_extract(payload, '$.state')='pending' LIMIT 1`).get()) {
         throw new Error('Collection requires all writers, pending intents and mounts to have been settled.');
+      }
+      if (db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='workspace_publication_plans'").get() &&
+          db.query(`SELECT 1 FROM workspace_publication_plans WHERE
+            COALESCE(json_extract(payload, '$.state'),'') NOT IN ('published','aborted','aborted_partial') LIMIT 1`).get()) {
+        throw new Error('Collection requires all publication journals to have been settled.');
+      }
+      if (db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='workspace_draft_cancellations'").get() &&
+          db.query(`SELECT 1 FROM workspace_draft_cancellations
+            WHERE COALESCE(json_extract(payload, '$.outcome.state'),'') NOT IN ('cancelled','retired','blocked') LIMIT 1`).get()) {
+        throw new Error('Collection requires all historical draft repairs to have been settled.');
       }
       assertWorktreePublicationClear(baseline);
       const nt = worktree ? undefined : new NtfsHandles();

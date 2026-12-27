@@ -1,3 +1,0 @@
-## Choose names that explain the work
-
-Choose concise English CamelCase names such as `AccountRecovery`, `ClientSync`, or `VerifySessionExpiry`. A single lowercase word such as `backend` is also valid. Use at most 32 ASCII letters or digits, starting with a letter. Names must be unique across the coordinator, branches and expert tickets, ignoring case. Do not use reserved names such as `Main` or `integration`, UUIDs, separators, counters or generated prefixes or suffixes. Choose a different meaningful name when one is already taken.

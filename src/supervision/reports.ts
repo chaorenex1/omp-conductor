@@ -1,114 +1,192 @@
-import type { Board } from '../planning/model.ts';
-import { freezeVerificationCurrent } from '../delivery/freeze-binding.ts';
+import { agentProgress, type AsyncJob } from '@oh-my-pi/pi-coding-agent/async/job-manager';
+import { attemptSuperseded } from '../planning/control.ts';
+import type { Assignment, Board } from '../planning/model.ts';
+import { publicPlans } from '../planning/team-todo.ts';
+import { executions, executionStatus } from '../planning/plan.ts';
 
-export interface Statement { summary: string; evidence: string[]; next: string }
-type Reason = 'interval' | 'blocker' | 'milestone' | 'manual' | 'resolution';
-interface Feedback extends Omit<Statement, 'next'> {
+export type ReportedGit = { state: 'committed'; commit: string } | { state: 'no_change' | 'not_committed' | 'blocked' };
+export interface Statement { summary: string; evidence: string[]; next: string; git?: ReportedGit }
+type Reason = 'interval' | 'blocker' | 'milestone' | 'manual';
+export interface ReportFeedback extends Pick<Statement, 'summary' | 'evidence'> {
+  source: 'main';
   at: number;
   decision: 'adjust' | 'confirm';
-  inspectedRevision: number;
+  inspectedRevision?: number;
 }
+export type NativeTaskRow = Pick<AsyncJob, 'type' | 'status' | 'agentId' | 'latestDetails'> &
+  Partial<Pick<AsyncJob, 'id' | 'generation'>>;
+export interface OmpTaskActivity {
+  executionId: string;
+  attemptId: string;
+  member: string;
+  status: NativeTaskRow['status'];
+  stale?: true;
+  currentTool?: string;
+  toolCount?: number;
+}
+
+export function publicOmpTasks(board: Board, jobs?: readonly NativeTaskRow[]) {
+  const epoch = board.workspace?.runEpoch;
+  if (!jobs?.length || epoch === undefined) return [];
+  const attempts = new Map<string, { attempt: Assignment; stale?: true }>();
+  const key = (id: string, generation: number | undefined) => `${id}\0${generation ?? ''}`;
+  for (const execution of executions(board)) {
+    const add = (attempt: Assignment) => {
+      if (attempt.runEpoch === epoch && attempt.attemptId && attempt.nativeJob) {
+        attempts.set(key(attempt.nativeJob.id, attempt.nativeJob.generation), {
+          attempt, stale: attemptSuperseded(board, execution, attempt) || undefined,
+        });
+      }
+    };
+    for (const prior of execution.history) add(prior);
+    if (execution.active) add(execution.active);
+  }
+  const activity: OmpTaskActivity[] = [];
+  for (const job of jobs) {
+    if (job.type !== 'task' || !job.id || !job.agentId) continue;
+    const match = attempts.get(key(job.id, job.generation));
+    if (!match || match.attempt.member !== job.agentId) continue;
+    const { attempt, stale } = match;
+    const progress = agentProgress(job.latestDetails, job.agentId);
+    const row: OmpTaskActivity = { executionId: attempt.id, attemptId: attempt.attemptId!, member: attempt.member, status: job.status, stale };
+    if (progress?.id === job.agentId) {
+      if (typeof progress.currentTool === 'string') row.currentTool = progress.currentTool.slice(0, 64);
+      if (typeof progress.toolCount === 'number') row.toolCount = progress.toolCount;
+    }
+    activity.push(row);
+  }
+  return activity;
+}
+
+function boundedOmpTasks(board: Board, jobs?: readonly NativeTaskRow[]) {
+  if (!jobs) return;
+  const activity = publicOmpTasks(board, jobs);
+  const limit = 12;
+  if (activity.length <= limit) return { ompTasks: activity };
+  const ompTasks: OmpTaskActivity[] = [];
+  for (const running of [true, false]) {
+    for (let i = activity.length - 1; i >= 0 && ompTasks.length < limit; i--) {
+      const row = activity[i]!;
+      if ((row.status === 'running') === running) ompTasks.push(row);
+    }
+  }
+  return { ompTasks, ompTasksOmitted: activity.length - ompTasks.length };
+}
+
 export interface ProgressReport extends Statement {
   id: number;
   epoch: number;
   coordinator: string;
   at: number;
   reason: Reason;
-  status: 'pending' | 'confirmed' | 'adjust' | 'answered';
   revision: number;
+  goalRevision?: number;
+  mainRev?: string;
+  /** Virtual revision in older reports. */
   head?: string;
-  replyTo?: number;
-  feedback?: Feedback;
+  feedback?: ReportFeedback[];
+  ompTasks?: (OmpTaskActivity | (Omit<OmpTaskActivity, 'executionId'> & { ticketId: string }))[];
+  ompTasksOmitted?: number;
 }
 export interface SupervisionState {
   current?: ProgressReport;
   history: ProgressReport[];
+  /** Older closed-goal snapshots only. */
   final?: { at: number; epoch: number; coordinator: string; summary: string; commit?: string };
 }
 
-export function issueReport(board: Board, reason: Reason, statement: Statement, now = Date.now(), replyTo?: number) {
+function hasGitReport(report: ProgressReport | undefined): report is ProgressReport & { git: ReportedGit } {
+  return !!report?.git;
+}
+
+/** Reports are accepted as statements, not independently verified Git evidence. */
+export function latestGitReport(board: Board) {
+  const state = board.supervision;
+  const current = state?.current;
+  return hasGitReport(current) ? current : state?.history.findLast(hasGitReport);
+}
+
+export function issueReport(board: Board, reason: Reason, statement: Statement, now = Date.now(), jobs?: readonly NativeTaskRow[]) {
   const ws = board.workspace!;
+  if (!ws.coordinatorMember) throw new Error('The active coordinator has no report identity.');
   const state: SupervisionState = board.supervision ??= { history: [] };
-  const prior = state.current;
-  if (reason === 'resolution') {
-    if (!prior || prior.status !== 'adjust' || prior.id !== replyTo) throw new Error('No matching open correction. Inspect board.supervision.');
-    if (statement.evidence.every(item => prior.evidence.includes(item))) throw new Error('Provide new evidence of the correction.');
-    prior.status = 'answered';
-  } else if (prior && prior.status !== 'confirmed') {
-    throw new Error(prior.status === 'adjust' ? 'Resolve the outstanding correction first.' : 'Main has not reviewed the current report yet.');
-  }
-  if (prior) {
-    state.history.push(prior);
-    if (state.history.length > 6) state.history.shift();
-  }
-  const report: ProgressReport = { ...statement, id: (prior?.id ?? 0) + 1, epoch: ws.runEpoch, coordinator: ws.coordinatorMember!,
-    at: now, reason, status: 'pending', revision: ws.goalRev, head: ws.head, replyTo };
+  if (state.current) state.history.push(state.current);
+  const report: ProgressReport = { ...statement, id: (state.history.at(-1)?.id ?? 0) + 1, epoch: ws.runEpoch, coordinator: ws.coordinatorMember,
+    at: now, reason, revision: ws.goalRev, goalRevision: board.goalPlan?.revision, mainRev: ws.head, ...boundedOmpTasks(board, jobs) };
   state.current = report;
   return report;
 }
 
-export function finalReport(board: Board) {
-  const ws = board.workspace!;
-  if (!ws.coordinatorMember || !board.hostMainSid) return;
-  const state: SupervisionState = board.supervision ??= { history: [] };
-  const delivery = board.delivery;
-  const delivered = board.closed && delivery && delivery.state !== 'pending' ? delivery : undefined;
-  state.final = { at: Date.now(), epoch: ws.runEpoch, coordinator: ws.coordinatorMember,
-    summary: delivered?.state ?? (board.control?.mode === 'stopped' ? 'stopped' : 'unfinished'), commit: delivered?.commit };
-}
-
-export function needsCorrection(board: Board) {
-  const current = board.supervision?.current;
-  return current?.status === 'adjust' || current?.reason === 'resolution' && current.status === 'pending';
-}
-
-export function currentReport(board: Board, id: number) {
-  const report = board.supervision?.current;
-  if (!report || report.id !== id) throw new Error('The report is not current. Read board.supervision again.');
+type ReportReference = { goalId: string; reportId: number };
+function reportById(board: Board, { goalId, reportId }: ReportReference) {
+  if (board.workspace?.goalId !== goalId) throw new Error('This supervision report belongs to a different workspace goal.');
+  const state = board.supervision;
+  const report = state?.current?.id === reportId ? state.current : state?.history.findLast(row => row.id === reportId);
+  if (!report) throw new Error('No supervision report has that ID. Read board.supervision for available IDs.');
   return report;
 }
 
 // The report is a claim. Inspection reads independent evidence from the current
 // board, not text or purported counts supplied by its author.
-export function inspectReport(board: Board, id: number) {
-  const report = currentReport(board, id);
+export function inspectReport(board: Board, reference: ReportReference, jobs?: readonly NativeTaskRow[]) {
+  const report = reportById(board, reference);
   const ws = board.workspace!;
-  const freeze = board.freeze;
   const tickets = board.tickets;
-  const batches = board.publications ?? [];
+  const members = executions(board);
+  const shared = board.publications ?? [];
+  const batches = board.sealedBatches ?? [];
+  const currentGoal = board.goalPlan;
+  const completion = board.goalCompletions?.find(item => item.revision === currentGoal?.revision);
   const groups = board.groups ?? [];
+  const plans = publicPlans(board);
   return {
-    report, revision: ws.goalRev, head: ws.head, changedSinceReport: report.epoch !== ws.runEpoch || report.revision !== ws.goalRev,
-    goal: board.goal.slice(0, 500), control: board.control?.mode, closed: board.closed,
-    decisions: board.control?.decisions.slice(-4).map(d => ({ id: d.id, reason: d.reason.slice(0, 200) })),
-    totalTickets: tickets.length, done: tickets.filter(t => t.status === 'done').length,
+    goalId: ws.goalId, report, revision: ws.goalRev, mainRev: ws.head,
+    changedSinceReport: report.epoch !== ws.runEpoch || report.revision !== ws.goalRev || report.goalRevision !== currentGoal?.revision,
+    ...boundedOmpTasks(board, jobs),
+    goal: (currentGoal?.text ?? board.goal).slice(0, 500),
+    goalRevision: currentGoal?.revision,
+    goalConditions: currentGoal?.conditions.slice(0, 12).map(condition => ({ ...condition, text: condition.text.slice(0, 180) })),
+    completion, control: board.control?.mode, closed: board.closed,
+    totalTickets: tickets.length,
+    totalExecutions: members.length,
+    totalPlans: plans.length,
+    plans: plans.slice(-12).map(({ list, ...plan }) => {
+      const steps: Record<string, number> = {};
+      for (const phase of list) for (const item of phase.items) steps[item.status] = (steps[item.status] ?? 0) + 1;
+      return { ...plan, steps };
+    }),
     groups: groups.slice(0, 12).map(g => ({ name: g.name, groupId: g.groupId, state: g.state, workRev: g.workRev, syncedRev: g.syncedRev })),
-    tickets: tickets.slice(-12).map(t => {
-      const last = t.history.at(-1);
-      return { id: t.id, name: t.name, group: t.groupId, version: t.version, status: t.status, reason: t.reason?.slice(0, 180),
-        active: t.active?.member, attempt: last?.attemptId, outcome: last?.report?.outcome,
+    tickets: tickets.slice(-12).map(t => ({ id: t.id, name: t.name, group: t.groupId, recordStatus: t.recordStatus,
+      recordRev: t.recordRev, assignee: t.assignee, executionIds: t.executionIds?.slice(0, 12) })),
+    executions: members.slice(-12).map(e => {
+      const last = e.history.at(-1);
+      const facts = e.active ?? last;
+      return { executionId: e.id, name: e.name, groupId: e.groupId, status: executionStatus(e, board), reason: e.reason?.slice(0, 180),
+        active: e.active?.member, activeState: e.active?.state, activeAttempt: e.active?.attemptId,
+        attempt: last?.attemptId, attemptState: last?.state, outcome: last?.report?.outcome,
+        roleSource: facts?.roleSource, goalRevision: facts?.goalRevision, conditionRevisions: facts?.conditionRevisions,
+        revokedByGoalRevision: facts?.revokedByGoalRevision,
         evidence: last?.report?.evidence.slice(0, 2).map(line => line.slice(0, 160)) };
     }),
-    totalBatches: batches.length, publications: batches.slice(-3).map(b => ({ batch: b.batchId, group: b.sourceGroup,
-      revision: b.publishedRev, paths: b.paths.slice(0, 10), totalPaths: b.paths.length, diskReceipts: b.diskReceipts.length })),
-    pending: board.publicationPending, submitted: board.groupChecks?.submitted.slice(-12).map(g => g.groupId),
-    verification: freeze && { state: freeze.state === 'verified' && !board.closed && !freezeVerificationCurrent(board) ? 'stale' : freeze.state,
-      failure: freeze.failure?.reason.slice(0, 240), review: freeze.review?.result?.outcome,
-      checks: freeze.checks?.map(({ name, outcome }) => ({ name, outcome })) },
-    delivery: board.delivery?.state,
-    ...(tickets.length > 12 || groups.length > 12 || batches.length > 3 ? { more: 'Use board selectors and board_query for complete records.' } : {}),
+    handoffs: batches.slice(-3).map(b => ({ batch: b.batchId, executionId: b.ticketId, attemptId: b.producerAttemptId, outcome: b.outcome,
+      realRev: b.realRev, sharedRev: b.sharedRev, goalRevision: b.goalRevision, conditionRevisions: b.conditionRevisions,
+      issuerSuperseded: b.issuerSuperseded, referencedBatchId: b.referencedBatchId, paths: b.paths.slice(0, 10) })),
+    publications: shared.slice(-3).map(b => ({ batch: b.batchId, group: b.sourceGroup,
+      revision: b.publishedRev, paths: b.paths.slice(0, 10) })),
+    pending: board.publicationPending,
+    ...(tickets.length > 12 || members.length > 12 || groups.length > 12 || batches.length > 3 || shared.length > 3 || plans.length > 12 ||
+      (currentGoal?.conditions.length ?? 0) > 12
+      ? { more: 'Use board selectors and board_query for complete records.' } : {}),
   };
 }
 
-export type Inspection = { goalId: string; epoch: number; reportId: number; revision: number };
-export function recordFeedback(board: Board, id: number, proof: Inspection | undefined, feedback: Omit<Feedback, 'at' | 'inspectedRevision'>) {
-  const ws = board.workspace!;
-  const report = currentReport(board, id);
-  if (report.status !== 'pending') throw new Error('This report already has a decision.');
-  if (proof?.goalId !== ws.goalId || proof.epoch !== ws.runEpoch || proof.reportId !== id || proof.revision !== ws.goalRev) {
-    throw new Error('Inspect the current report and latest workspace evidence before giving feedback.');
+export function recordFeedback(board: Board, reference: ReportReference, feedback: Pick<ReportFeedback, 'decision' | 'summary' | 'evidence'>) {
+  const report = reportById(board, reference);
+  if (report.epoch !== board.workspace!.runEpoch) throw new Error('Reports from earlier coordinator runs are read-only.');
+  const opinions = report.feedback ??= [];
+  if (!opinions.some(item => item.decision === feedback.decision && item.summary === feedback.summary &&
+      item.evidence.length === feedback.evidence.length && item.evidence.every((line, index) => line === feedback.evidence[index]))) {
+    opinions.push({ ...feedback, source: 'main', at: Date.now() });
   }
-  report.feedback = { ...feedback, at: Date.now(), inspectedRevision: proof.revision };
-  report.status = feedback.decision === 'adjust' ? 'adjust' : 'confirmed';
   return report;
 }

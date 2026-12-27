@@ -8,14 +8,14 @@ import { Evidence, Fixture } from './p0-driver.ts';
 import { contention } from './p1-live-contention.ts';
 import { external, externalControls } from './p1-live-external.ts';
 import { lineage } from './p1-live-lineage.ts';
-import { pagination, paginationWithdrawal } from './p1-live-pagination.ts';
+import { pagination } from './p1-live-pagination.ts';
 import { panelNavigation } from './p1-live-pty.ts';
 import { automaticPublication } from './p1-live-publication.ts';
 import { crossGroupSync } from './p1-live-sync.ts';
 
 if (import.meta.main) {
   assert.equal(process.env.OMP_CONDUCTOR_LIVE, '1', 'Set OMP_CONDUCTOR_LIVE=1 to run native live scenarios.');
-  const scenarios = { publication: automaticPublication, sync: crossGroupSync, pagination, withdrawal: paginationWithdrawal,
+  const scenarios = { publication: automaticPublication, sync: crossGroupSync, pagination,
     lineage, contention, pty: panelNavigation, external, 'external-controls': externalControls };
   const scenario = process.argv[2] ?? 'publication';
   assert(Object.hasOwn(scenarios, scenario), `Unknown P1 live scenario: ${scenario}`);
@@ -32,11 +32,11 @@ if (import.meta.main) {
     throw Error(reason);
   }
   const fixture = new Fixture(evidence, {
-    dirty: !['pagination', 'withdrawal', 'external', 'external-controls'].includes(scenario), isolated: mode === 'isolated',
+    dirty: !['pagination', 'external', 'external-controls'].includes(scenario), isolated: mode === 'isolated',
   });
   try {
     await run(fixture).finally(() => fixture.clean());
-    evidence.saveStatus('observed', scenario === 'pagination' ? 'T-A82 candidate review, real Git delivery and replay' : undefined);
+    evidence.saveStatus('observed', scenario === 'pagination' ? 'Failed and corrected worktree checks, native Git delivery, and committed-tree replay' : undefined);
     console.log(`P1 ${scenario} observed.`);
   } catch (error) {
     evidence.saveStatus('failed', error instanceof Error ? error.stack : String(error));

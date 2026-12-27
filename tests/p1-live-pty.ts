@@ -4,8 +4,8 @@ import { join } from 'node:path';
 import { isolateDaemonForSmokeTest } from '@oh-my-pi/pi-coding-agent/daemon/client';
 import { call, edit, read, terminal, x, type Driver, type Fixture, type Json } from './p0-driver.ts';
 import {
-  arrived, assertFiles, board, dispatch, finished, group, handoff, marked, native, project, prompt, publication, result,
-  run, scripted, sessionEnd, snapshot, ticket, unchangedGit, wait, workspaceProvider,
+  arrived, assertFiles, board, dispatch, execution, finished, group, handoff, launch, marked, native, object, project, prompt,
+  publication, rejected, reportOnly, result, rows, run, scripted, sessionEnd, snapshot, string, ticket, unchangedGit, wait, workspaceProvider,
 } from './p1-live-driver.ts';
 
 export async function panelNavigation(f: Fixture) {
@@ -14,6 +14,8 @@ export async function panelNavigation(f: Fixture) {
   // Use OMP's own isolated smoke lifecycle, never the user's per-user daemon.
   const stopDaemon = await isolateDaemonForSmokeTest();
   f.env.OMP_DAEMON_DIR = process.env.OMP_DAEMON_DIR!;
+  const abandonInPanel = Promise.withResolvers<void>();
+  const appendInPanel = Promise.withResolvers<void>();
   const publishInPanel = Promise.withResolvers<void>();
   const panelClosed = Promise.withResolvers<void>();
   const sealAfterPanel = Promise.withResolvers<void>();
@@ -22,41 +24,88 @@ export async function panelNavigation(f: Fixture) {
   const ticketTitle = 'Publish terminal draft';
   const waitingForCoordinator = `Waiting for background job ${coordinatorName}`;
   const boardScope = { groupId: 'TerminalFlow' };
+  const planDetail = { action: 'plan', detailPath: ['plan', 'list'] };
+  const finalStep = 'Record the appended terminal result';
   const d: Driver = scripted(f, {
     async *Main() {
-      yield* native(call('task', { name: coordinatorName, goal: 'Observe an active expert publishing through the narrow, read-only team panel.' }, 'launch'));
-      await arrived(d, 'terminal-read');
+      yield* native(launch(coordinatorName, 'Observe an active expert publishing through the narrow, read-only team panel.'));
+      await arrived(d, 'terminal-report');
+      const issued = result(d, 'terminal-report');
+      const reportId = object(issued.report).id;
+      const advice = yield* snapshot(f, call('supervise', { action: 'feedback', goalId: issued.goalId, reportId, decision: 'adjust',
+        summary: 'Consider checking the draft before publication.', evidence: ['The expert is still working.'] }, 'terminal-advice'));
+      assert.equal(object(advice.report).id, reportId);
+      assert(rows(object(advice.report).feedback).some(item => item.source === 'main' && item.decision === 'adjust'));
       yield* snapshot(f, board('pty-live-author-before-panel', boardScope));
       yield sessionEnd;
       yield* snapshot(f, board('pty-editor-still-accepts-tools', boardScope));
     },
     async *Coordinator() {
-      yield* run(project('prepare'));
-      yield* run(group(boardScope.groupId));
-      yield* run(ticket('A', expertName, boardScope.groupId, [x], { title: ticketTitle }));
-      yield* native(dispatch(d, 'terminal-dispatch', 'A'));
-      workspaceProvider(yield* snapshot(f, project('status', {}, 'pty-provider')));
-      await arrived(d, 'terminal-physical-batch');
+      yield* run(project('create', { text: prompt, source: 'startup' }));
+      yield* snapshot(f, call('team_todo', { op: 'init', list: [
+        { phase: 'Planning', items: ['Observe expert activity'] },
+        { phase: 'Long review', items: [...Array.from({ length: 145 }, (_, i) =>
+          `Review item ${i + 1}. ${'Compare the recorded result and the observed task activity. '.repeat(3)}`),
+          'Read the original final step'] },
+      ] }, 'terminal-lead-plan'));
+      const first = yield* snapshot(f, call('board_query', planDetail, 'terminal-first-plan-page'));
+      assert.equal(first.format, 'json');
+      const next = object(first.next);
+      yield* run(group(boardScope.groupId, { memberNames: [expertName] }));
+      yield* native(dispatch('terminal-dispatch', [{ actor: 'A', name: expertName, task: 'Publish the selected terminal patch.' }]));
+      await arrived(d, 'terminal-read');
+      const admitted = execution(yield* snapshot(f, board('terminal-admitted-attempt', boardScope)), expertName);
+      const executionId = string(admitted.executionId);
+      const attemptId = string(object(admitted.active).attemptId);
+      const record = yield* run(ticket('A', expertName, boardScope.groupId, { title: ticketTitle, executionIds: [executionId] }));
+      const registered = yield* snapshot(f, call('ticket', {
+        action: 'status', id: record.id, expectedRecordRev: object(record.ticket).recordRev, status: 'completed',
+      }, 'terminal-ticket-record'));
+      assert.equal(object(registered.ticket).recordStatus, 'completed');
+      yield* snapshot(f, call('supervise', { action: 'report', summary: 'The terminal expert is admitted.',
+        next: 'Continue the panel checks.', evidence: ['The active execution is independent of the completed record.'],
+        git: { state: 'blocked' } }, 'terminal-report'));
+      workspaceProvider(f, 'pty-provider');
+      await appendInPanel.promise;
+      const appended = yield* snapshot(f, call('team_todo', { op: 'append', revision: 1, phase: 'Long review', items: [finalStep] },
+        'terminal-lead-append'));
+      assert.equal(object(appended.plan).revision, 2);
+      rejected(yield call('board_query', { ...planDetail, ...next }, 'terminal-stale-plan-page'), /Board detail changed/);
+      await arrived(d, 'terminal-worktree-batch');
+      const completion = yield* snapshot(f, project('complete', { revision: 1 }, 'terminal-goal-complete'));
+      assert.equal(object(completion.completion).revision, 1);
       const stable = yield* snapshot(f, board('pty-before-reopen', boardScope));
-      const todo = yield* snapshot(f, call('team_todo', boardScope, 'pty-team-todo'));
-      assert(Array.isArray(todo.duties) && todo.duties.some(row => row.title === ticketTitle && row.status === 'running'));
+      assert.equal(execution(stable, expertName).status, 'running');
+      assert.equal(object(execution(stable, expertName).active).attemptId, attemptId);
+      assert(rows(stable.tickets).some(row => row.id === record.id && row.recordStatus === 'completed'));
+      assert(rows(stable.ompTasks).some(task => task.executionId === executionId && task.status === 'running'));
+      const todo = yield* snapshot(f, call('team_todo', { op: 'view', ...boardScope }, 'pty-team-todo'));
+      assert(rows(todo.plans).some(plan => plan.executionId === executionId && plan.revision === 4 && plan.historical === false));
       await panelClosed.promise;
       const after = yield* snapshot(f, board('pty-after-reopen', boardScope));
-      assert.deepEqual(after, stable, 'Panel navigation modified the public Board while no expert wrote');
+      for (const key of ['completion', 'tickets', 'executions', 'plans', 'handoffs', 'reportedGit']) {
+        assert.deepEqual(after[key], stable[key], `Panel navigation modified ${key}`);
+      }
       sealAfterPanel.resolve();
       await finished(d, 'A');
       yield* native(wait('terminal-author-exit'));
     },
     async *A() {
+      const created = yield* snapshot(f, call('team_todo', { op: 'init', list: [{ phase: 'Draft',
+        items: ['Original draft route', 'Optional review route'] }] }, 'terminal-author-plan'));
+      const [active, pending] = rows(rows(object(created.plan).list)[0]!.items);
+      yield* run(call('team_todo', { op: 'start', revision: 1, itemId: active!.itemId }, 'terminal-author-start'));
       yield* native(marked(read(x), 'terminal-read'));
+      await abandonInPanel.promise;
+      yield* run(call('team_todo', { op: 'abandon', revision: 2, itemId: pending!.itemId }, 'terminal-abandoned-pending'));
+      const allAbandoned = yield* snapshot(f, call('team_todo', { op: 'abandon', revision: 3, itemId: active!.itemId },
+        'terminal-abandoned-active'));
+      assert(rows(rows(object(allAbandoned.plan).list)[0]!.items).every(item => item.status === 'abandoned'));
       await publishInPanel.promise;
       yield* native(marked(edit(x, 'request=old', 'request=interactive'), 'terminal-draft'));
-      publication(yield* snapshot(f, handoff('terminal-physical-batch', 'ready', { paths: [x] })), [x]);
+      publication(yield* snapshot(f, handoff('terminal-worktree-batch', 'ready', { paths: [x] })), [x]);
       await sealAfterPanel.promise;
-      const sealed = yield* snapshot(f, handoff('terminal-sealed-after-navigation', 'submit'));
-      assert.equal(sealed.state, 'succeeded');
-      assert.equal(sealed.sealed, true);
-      assert.equal(sealed.disposition, 'no_change');
+      reportOnly(yield* snapshot(f, handoff('terminal-submit-after-navigation', 'submit')));
     },
   });
   try {
@@ -68,8 +117,8 @@ export async function panelNavigation(f: Fixture) {
         appendFileSync(join(f.evidence.dir, 'terminal-observed.txt'), `${label}: ${text}\n`);
       };
       await capture('initial main prompt complete before production', 'P0 finished Main', false);
-      await capture('coordinator dispatch card', '启动协调者', false);
-      await capture('async launch is not completion', '后台运行', false);
+      await capture('native coordinator is in a background job', waitingForCoordinator, false);
+      await capture('Main recommendation is recorded as nonblocking advice', 'Main 建议（不阻塞）', false);
       await capture('scoped board header', '团队看板', false);
       await capture('active ticket in compact summary', '执行中', false);
       await capture('ticket title in compact summary', ticketTitle, false);
@@ -77,43 +126,79 @@ export async function panelNavigation(f: Fixture) {
       assertFiles(f, 'pty-real-before-live-publication', f.cwd, { [x]: 'request=old\nresponse=old\n' });
       send('/team\r');
       await capture('narrow team command opens overview', '团队面板  /  Overview');
+      await capture('OMP still observes a live background job', '本会话活跃作业');
       send('2');
       await capture('narrow groups list', '团队面板  /  Groups');
       await capture('group fixture preserves its chosen case', boardScope.groupId);
       send('\r');
       await capture('Enter opens the single-column group detail', '▸ 详情');
-      await capture('group detail content', 'Goal: Disposable publication fixture');
+      await capture('group detail content', 'Disposable publication fixture');
       send('l');
       await capture('group links picker', 'Related');
       send('\r');
-      await capture('member linked from group', '团队面板  /  Members');
+      await capture('native execution linked from group', '团队面板  /  Executions');
+      await capture('actual expert work is still running', 'Execution status: running');
+      await capture('expert admission is independently confirmed', 'Expert admission confirmed');
+      send('3');
+      await capture('Members shows the expert separately', '团队面板  /  Members');
+      send('\r');
       await capture('member currently active', '· active');
       await capture('member uses the chosen expert name', expertName);
-      send('\x7f');
-      await capture('back to original group', '团队面板  /  Groups');
-      send('l');
-      await capture('group links reopen', 'Related');
-      send('\x1b[B');
-      await capture('ticket selected in relationship picker', '› Ticket ');
+      await capture('Main sees the assigned expert’s OMP task in the panel', 'OMP activity: running');
+      await capture('expert plan shows its recorded step state', 'in_progress: Original draft route');
+      abandonInPanel.resolve();
+      await arrived(d, 'terminal-abandoned-active');
+      await capture('open member details refresh after plan-only activity', 'Plan: current r4');
+      await capture('active planned step was directly abandoned', 'abandoned: Original draft route');
+      await capture('pending planned step was directly abandoned', 'abandoned: Optional review route');
+      assert(!d.completed.has('A') && !d.get('terminal-draft'));
+      send('4');
+      await capture('separate business records pane', '团队面板  /  Tickets');
       send('\r');
-      await capture('ticket linked from group', '团队面板  /  Tickets');
-      await capture('ticket has a live attempt', 'Current step: active');
+      await capture('business status is distinct from execution', 'Record status: completed');
+      await capture('ticket links the independently running execution', 'Execution references:');
+      await capture('ticket does not claim native activity', 'This record does not establish native activity');
+      send('3');
+      await capture('returns to Members after inspecting the ticket', '团队面板  /  Members');
+      await capture('member page is available again', expertName);
+      send('\r');
+      await capture('member list focused before selecting coordinator', '▸ 列表');
+      send('\x1b[B');
+      await capture('selects the coordinator by name', `› ${coordinatorName}`);
+      send('\r');
+      await capture('coordinator has a separate long plan', 'pending: Observe expert activity');
+      send('\x1b[F');
+      await capture('End reaches the original final plan step', 'Read the original final step');
+      send('\x1b[H');
+      await capture('Home returns to the start of the long plan', 'Plan: current r1');
+      appendInPanel.resolve();
+      await capture('open panel refreshes the coordinator plan revision', 'Plan: current r2');
+      send('\x1b[F');
+      await capture('new last step remains reachable', finalStep);
       send('6');
       await capture('changes opens before the expert writes', '团队面板  /  Changes');
       await capture('no publication in initial Changes', 'No evidence recorded for this view.');
       publishInPanel.resolve();
-      await arrived(d, 'terminal-physical-batch');
-      await capture('open panel refreshes while the actual expert publishes', 'Published batch ');
-      assertFiles(f, 'pty-real-after-expert-work-with-open-panel', f.cwd, { [x]: 'request=interactive\nresponse=old\n' });
+      await arrived(d, 'terminal-worktree-batch');
+      await capture('open panel refreshes after the real handoff', 'Verified worktree handoff');
+      assertFiles(f, 'pty-real-after-handoff-with-open-panel', f.cwd, { [x]: 'request=interactive\nresponse=old\n' });
       assert(!d.completed.has('A'), 'ready must not stop the author');
       send('\r');
-      await capture('open real publication evidence', 'Disk operation receipts: 1');
-      await capture('publication differs from Git', 'A worktree publication is not a Git commit.');
-      assert.equal(result(d, 'terminal-physical-batch').sealed, false);
+      await capture('worktree handoff identifies its revision', 'Worktree revision:');
+      await capture('handoff shows its verified physical receipt', 'Verified disk receipts: 1');
+      assert.equal(result(d, 'terminal-worktree-batch').sealed, false);
+      await arrived(d, 'terminal-goal-complete');
       send('8');
       await capture('delivery panel', '团队面板  /  Delivery');
       send('\r');
-      await capture('delivery has not created a verified Git commit', 'Final Git commit: Not verified');
+      await capture('delivery displays the coordinator report, not a Git result inferred from handoff', 'Coordinator reports: blocked');
+      await capture('the Git report is not independently verified', 'Conductor does not independently verify');
+      send('9');
+      await capture('reports are separate from delivery', '团队面板  /  Reports');
+      await capture('supervision reports are visible', 'Report #');
+      send('1');
+      await capture('overview separates goal status from delivery', '团队面板  /  Overview');
+      await capture('goal completion remains visible while delivery is blocked', 'r1 · Complete');
       send('\x1b');
       await capture('Escape returns to the live background job view', waitingForCoordinator);
       await arrived(d, 'pty-before-reopen');
@@ -122,7 +207,8 @@ export async function panelNavigation(f: Fixture) {
       await capture('agent activity opens with the coordinator waiting', 'Activity');
       send('\r');
       await capture('detached coordinator transcript renders the to-do card', '团队待办');
-      await capture('detached result shows the active ticket', ticketTitle);
+      await capture('detached result identifies the expert plan', expertName);
+      await capture('detached result shows the new plan revision', 'r4');
       send('\x13');
       await capture('closing the transcript returns to the running session', waitingForCoordinator);
       observedGit = unchangedGit(f, 'immediately-before-team-reopen', before);
@@ -138,24 +224,36 @@ export async function panelNavigation(f: Fixture) {
       send('/team\r');
       await capture('a second /team opens a new narrow overview', '团队面板  /  Overview');
       send('6');
-      await capture('reopened Changes retains the live batch', 'Published batch ');
+      await capture('reopened Changes retains the live batch', 'Verified worktree handoff');
       send('\r');
-      await capture('reopened batch has its physical receipt', 'Disk operation receipts: 1');
+      await capture('reopened batch retains its real revision', 'Worktree revision:');
       send('\x1b');
       await capture('reopened panel closes without stopping the active expert', waitingForCoordinator);
       assert(!d.completed.has('A'));
       panelClosed.resolve();
       await arrived(d, 'pty-after-reopen');
-      await arrived(d, 'terminal-sealed-after-navigation');
+      await arrived(d, 'terminal-submit-after-navigation');
       await capture('editor repaints after the active team drains', '╰─');
       d.reopen('Main');
       send(`${prompt} Read the board after reopening and closing the panel.\r`);
       await arrived(d, 'pty-editor-still-accepts-tools');
       await capture('editor accepts a fresh prompt after leaving the panel', 'P0 finished Main');
+      send('/team\r');
+      await capture('panel still opens after the expert hands off', '团队面板  /  Overview');
+      send('3');
+      await capture('previously active attempt is now historical', '· historical');
+      send('\r');
+      await capture('historical plan keeps its own final revision', 'Plan: historical r4');
+      await capture('historical handoff evidence remains independent of the abandoned plan', 'Outcome: submit');
+      send('\x1b');
+      // The editor status bar repaints after the overlay closes, even if its frame does not.
+      await capture('Escape restores the editor status bar before PTY shutdown', 'real-fixture');
     }, { cols: 78, rows: 26 });
     assert.deepEqual(f.gitState('immediately-after-team'), observedGit!);
     assertFiles(f, 'pty-real-after-navigation', f.cwd, { [x]: 'request=interactive\nresponse=old\n' });
   } finally {
+    abandonInPanel.resolve();
+    appendInPanel.resolve();
     publishInPanel.resolve();
     panelClosed.resolve();
     sealAfterPanel.resolve();

@@ -8,7 +8,7 @@ import { Evidence, Fixture } from './p0-driver.ts';
 import { external, externalControls } from './p1-live-external.ts';
 import { pagination } from './p1-live-pagination.ts';
 import { panelNavigation } from './p1-live-pty.ts';
-import { finishNet } from './p2-live-finish.ts';
+import { finishNet, finishWithoutCommit } from './p2-live-finish.ts';
 
 const windows = process.platform === 'win32';
 const posix = process.platform === 'linux' || process.platform === 'darwin';
@@ -16,7 +16,13 @@ const scenarios = {
   pagination, mixed: external, 'external-controls': externalControls, pty: panelNavigation,
   clean: (f: Fixture) => finishNet(f, 'clean'),
   'no-change': (f: Fixture) => finishNet(f, 'no-change'),
+  'no-work': (f: Fixture) => finishNet(f, 'no-work'),
   overlap: (f: Fixture) => finishNet(f, 'overlap'),
+  'mixed-commit': (f: Fixture) => finishNet(f, 'mixed-commit'),
+  'user-only': (f: Fixture) => finishNet(f, 'user-only'),
+  'report-only': (f: Fixture) => finishNet(f, 'report-only'),
+  'revised-commit-choice': (f: Fixture) => finishNet(f, 'revised-commit-choice'),
+  'not-committed': finishWithoutCommit,
 };
 // The external-controls case exercises Windows-only disk guarantees.
 export const p2Scenarios = Object.keys(scenarios).filter(scenario => windows || scenario !== 'external-controls');
@@ -40,13 +46,16 @@ export async function runP2Live(scenario: string, root: string, mode: Evidence['
   try {
     await scenarios[scenario as keyof typeof scenarios](fixture);
     if (installedLauncher) {
-      const board = JSON.parse(readFileSync(join(evidence.dir, 'board.json'), 'utf8')) as { provider?: unknown; workspace?: { mode: string } }[];
-      const statuses = board.flatMap(row => row.provider && row.workspace ? [row.workspace.mode] : []);
-      assert(statuses.length > 0, 'No real project status was observed for the installed launcher');
+      const board = JSON.parse(readFileSync(join(evidence.dir, 'board.json'), 'utf8')) as { workspace?: { mode?: string }; mode?: string }[];
+      const statuses = board.flatMap(row => {
+        const mode = row.workspace?.mode ?? row.mode;
+        return mode ? [mode] : [];
+      });
+      assert(statuses.length > 0, 'No workspace mode was observed for the installed launcher');
       assert(statuses.every(actual => actual === mode), `Installed launcher ran with mode(s) ${statuses.join(', ')}, expected ${mode}`);
     }
     evidence.saveStatus('observed', scenario === 'pagination'
-      ? 'T-A82 exact candidate review, real Git receipt and replay of the same requests from the actual tree' : undefined);
+      ? 'Failed and corrected worktree checks, native Git delivery, and committed-tree replay' : undefined);
     console.log(`P2 ${scenario} observed.`);
   } catch (error) {
     evidence.saveStatus('failed', error instanceof Error ? error.stack : String(error));

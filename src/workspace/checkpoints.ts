@@ -4,20 +4,21 @@ import { createHash } from 'node:crypto';
 import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { checkPath, digest, git, isControl, nul, records } from '../baseline/baseline-git.ts';
-import { privatePath, safeControl } from '../baseline/baseline-files.ts';
-import { findBaselineExclusion, type Baseline } from '../baseline/baseline.ts';
+import { checkPath, digest, isControl } from '../baseline/baseline-git.ts';
+import { directoryMode, safeControl } from '../baseline/baseline-files.ts';
+import type { Baseline } from '../baseline/baseline.ts';
 import { revisionTree } from './branch-state.ts';
 import { recordSaves } from '../collaboration/collaboration.ts';
 import { contributionObjects, coversPath, describeDelta, fragmentFiles, fragmentPrerequisites, overlayTree,
   portableDelta, relatedPaths, treeDeltas, type FileDelta, type Fragment, type TreeEntry } from '../collaboration/contribution-replay.ts';
 import type { Assignment, Board } from '../planning/model.ts';
-import { logicalGroup, type LogicalGroup } from '../planning/plan.ts';
+import { executions, logicalGroup, type LogicalGroup } from '../planning/plan.ts';
 import { recoveredSourceSeed } from '../publication/publication-state.ts';
-import { stoppedWorkspaceTail, workspaceBackend, type Workspace, type WorkspaceCheckpoint } from './workspace.ts';
+import { stoppedWorkspaceTail, verifyViewFiles, workspaceBackend, type Workspace, type WorkspaceCheckpoint } from './workspace.ts';
 import type { WorkspaceLease, WorkspaceState, WorkspaceStore } from '../storage/workspace-store.ts';
 
 type CallPhase = 'running' | 'held' | 'terminal' | 'settled' | 'abandoned';
+// Keep historical reasons readable; new fragments do not classify by an estimated write scope or by Git ignore.
 export interface OperationAnomaly { path: string; reason: 'unknown-author' | 'outside-resources' | 'ignored-output' | 'private-path' | 'mixed-generated'; }
 export interface OperationResult {
   status: 'pending' | 'succeeded' | 'failed' | 'unknown';
@@ -33,7 +34,7 @@ export interface OperationJob {
   terminal?: { id: string; owner: string; status: 'completed' | 'failed' | 'cancelled'; endTime: number }[];
 }
 export interface OperationRecord {
-  callId: string; attempt: Assignment; paths: string[] | null; resources: string[]; generated: string[];
+  callId: string; attempt: Assignment; paths: string[] | null;
   start: { id: string; seq: number }; phase: CallPhase; terminalSeq?: number;
   success?: boolean; result?: OperationResult; job?: OperationJob;
 }
@@ -44,6 +45,7 @@ interface NativeRoot { cwd: string; rootIdentity: string; generation: number; se
 interface Fence { token: string; epoch: number; kind: 'checkpoint' | 'restore' | 'advance'; generation?: number; }
 interface Issue { id: string; seq: number; anomalies: OperationAnomaly[]; files: FileDelta[]; }
 export interface LedgerState {
+  realThrough?: string;
   checkpoint?: DurableCheckpoint;
   checkpointRef?: string;
   restoreCheckpointId?: string;
@@ -228,16 +230,17 @@ function archiveFragment({ db, key }: LedgerTransaction, fragment: Fragment) {
 }
 
 export function replaceDrafts(tx: LedgerTransaction, previous: readonly Fragment[], pending: readonly Fragment[],
-  equivalent: readonly string[], revision: string): void {
+  equivalent: readonly string[], revision: string, superseded: readonly string[] = []): void {
   const { db, key, state } = tx;
   const prior = new Map(previous.map(fragment => [fragment.id, fragment]));
   const retained = new Set(pending.map(fragment => fragment.id));
   const redundant = new Set(equivalent);
+  const displaced = new Set(superseded);
   if (retained.size !== pending.length || redundant.size !== equivalent.length ||
-    equivalent.some(id => retained.has(id) || !prior.has(id))) {
+    equivalent.some(id => retained.has(id) || !prior.has(id)) || superseded.some(id => !prior.has(id))) {
     throw new ContributionError('AUDIT_UNKNOWN', 'A branch transition assigned a draft to multiple destinations.');
   }
-  if (isDeepStrictEqual(previous, pending)) return;
+  if (!superseded.length && isDeepStrictEqual(previous, pending)) return;
   const keys: [string, string] = [key.goalId, key.groupId];
   const record = db.query(`INSERT INTO workspace_proof_fragment_transitions
     (goal_id,group_id,change_id,revision,disposition,payload) VALUES (?,?,?,?,?,?)`);
@@ -256,10 +259,12 @@ export function replaceDrafts(tx: LedgerTransaction, previous: readonly Fragment
       { ...next, revision: next.revision + 1 } : next;
     const payload = JSON.stringify(updated);
     db.run('INSERT INTO workspace_proof_pending VALUES (?,?,?,?)', [...keys, slot, payload]);
-    if (old && updated.revision !== old.revision) record.run(...keys, fragment.id, revision, 'rebased', payload);
+    if (old && updated.revision !== old.revision) record.run(...keys, fragment.id, revision,
+      displaced.has(fragment.id) ? 'partially-superseded' : 'rebased', payload);
   }
   for (const fragment of previous) if (!retained.has(fragment.id)) {
-    record.run(...keys, fragment.id, revision, redundant.has(fragment.id) ? 'equivalent' : 'retired', JSON.stringify(fragment));
+    record.run(...keys, fragment.id, revision, displaced.has(fragment.id) ? 'superseded' :
+      redundant.has(fragment.id) ? 'equivalent' : 'retired', JSON.stringify(fragment));
   }
   state.draftTransition = true;
 }
@@ -278,8 +283,11 @@ export function windowsOverlap(a: string[] | null, b: string[] | null): boolean 
   return !a || !b || a.some(path => b.some(other => relatedPaths(path, other)));
 }
 
-export function matches(call: OperationRecord, path: string): boolean {
-  return !call.paths || call.paths.some(scope => coversPath(scope, path));
+export function matches(call: OperationRecord, file: FileDelta): boolean {
+  // A file save may create its missing parents, but does not own unrelated
+  // entries there or gain permission to replace existing ancestor directories.
+  const scaffolding = !file.before && file.after?.mode === directoryMode;
+  return !call.paths || call.paths.some(scope => coversPath(scope, file.path) || scaffolding && coversPath(file.path, scope));
 }
 
 export function mountedRoot(tx: LedgerTransaction, attempt?: Assignment): NativeRoot {
@@ -293,7 +301,9 @@ export function mountedRoot(tx: LedgerTransaction, attempt?: Assignment): Native
   return { ...view, seq: tx.state.checkpoint?.seq ?? 0, writableHandles: 0 };
 }
 
-export async function verifyRoot(workspace: Workspace, groupId: string, epoch: number, expected: NativeRoot) {
+export type CheckpointWorkspace = Pick<Workspace, 'status' | 'capture' | 'checkpoint'>;
+
+export async function verifyRoot(workspace: Pick<Workspace, 'status'>, groupId: string, epoch: number, expected: NativeRoot) {
   const status = await workspace.status();
   const live = status.views[groupId];
   if (status.backend !== workspaceBackend || status.epoch !== epoch || !live || live.generation !== expected.generation ||
@@ -304,7 +314,7 @@ export async function verifyRoot(workspace: Workspace, groupId: string, epoch: n
   return { live, instance: status.instance };
 }
 
-export async function checkedCapture(workspace: Workspace, groupId: string, epoch: number, root: NativeRoot, durable: boolean) {
+export async function checkedCapture(workspace: CheckpointWorkspace, groupId: string, epoch: number, root: NativeRoot, durable: boolean) {
   const before = await verifyRoot(workspace, groupId, epoch, root);
   if (before.live.writableHandles) throw new ContributionError('WRITERS_PENDING', `Writable handles remain in ${groupId}.`);
   const point = await (durable ? workspace.checkpoint(groupId) : workspace.capture(groupId));
@@ -406,75 +416,52 @@ export function verifyPreimages(baseline: Baseline, point: WorkspaceCheckpoint) 
   }
 }
 
-function ignoredNewPaths(baseline: Baseline, files: FileDelta[], cwd: string) {
-  const paths = files.filter(({ before, after }) => !before && after).map(file => file.path);
-  if (!paths.length) return new Set<string>();
-  const result = git(cwd, ['check-ignore', '--no-index', '--stdin', '-z'], { dir: baseline.repository.gitDir, input: nul(paths) });
-  return new Set(result.code === 1 ? [] : records(result.check()));
-}
-
-function anomaly(call: OperationRecord | undefined, path: string, baseline: Baseline, ignored: Set<string>): OperationAnomaly['reason'] | undefined {
-  if (!call) return 'unknown-author';
-  if (path.split('/').some(privatePath)) return 'private-path';
-  const excluded = findBaselineExclusion(baseline.workingTree.exclusions, path);
-  // A generated-output grant cannot override a baseline review exclusion.
-  if (excluded?.review) return 'ignored-output';
-  if (call.generated.some(scope => coversPath(scope, path))) return;
-  if (ignored.has(path) || excluded) return 'ignored-output';
-  if (!call.resources.some(scope => coversPath(scope, path))) return 'outside-resources';
-}
-
 interface FinishedWindows { fragments: Fragment[]; results: Map<OperationRecord, OperationResult>; }
 
 export function prepareWindows(key: LedgerKey, baseline: Baseline, previous: WorkspaceCheckpoint | undefined,
-  history: Fragment[], point: WorkspaceCheckpoint, calls: OperationRecord[], cwd = baseline.root): FinishedWindows {
-  const deltas = snapshotDeltas(baseline, previous, point);
-  const ignored = ignoredNewPaths(baseline, deltas, cwd);
+  history: Fragment[], point: WorkspaceCheckpoint, calls: OperationRecord[]): FinishedWindows {
+  const tree = overlayTree(baseline.entries, point.changes);
+  const deltas = treeDeltas(overlayTree(baseline.entries, previous?.changes ?? []), tree, point.changes);
   const objects = contributionObjects(baseline.root);
   const results = new Map<OperationRecord, OperationResult>(calls.map(call => [call, {
     status: call.success ? 'succeeded' : 'failed', changes: [], anomalies: [], checkpointId: point.id,
   }]));
   const revisions = new Map(point.revisions.map(entry => [entry.path, BigInt(entry.revision)]));
   const checkpointSeq = BigInt(point.seq);
-  const pieces = fragmentFiles(deltas).map(piece => {
-    const owners = piece.map(file => {
-      const revision = revisions.get(file.path);
-      if (revision === undefined || revision > checkpointSeq) return [];
-      return calls.filter(call => matches(call, file.path) && call.terminalSeq !== undefined &&
-        revision > BigInt(call.start.seq) && revision <= BigInt(call.terminalSeq));
-    });
-    const owner = owners[0]?.[0];
-    const unique = owner && owners.every(matches => matches.length === 1 && matches[0] === owner) ? owner : undefined;
-    const generated = piece.map(file => Boolean(unique?.generated.some(scope => coversPath(scope, file.path))));
-    const mixed = generated.some(Boolean) && !generated.every(Boolean);
-    const anomalies: OperationAnomaly[] = [];
-    for (const file of piece) {
-      const reason = anomaly(unique, file.path, baseline, ignored) ?? (mixed ? 'mixed-generated' : undefined);
-      if (reason) anomalies.push({ path: file.path, reason });
-    }
-    return { piece, unique, generated, anomalies };
-  });
-  const blocked = new Set(pieces.filter(piece => piece.anomalies.length).map(piece => piece.unique));
   const fragments: Fragment[] = [];
-  for (const { piece, unique, generated, anomalies } of pieces) {
+  for (const piece of fragmentFiles(deltas)) {
+    let unique: OperationRecord | undefined;
+    for (const file of piece) {
+      const revision = revisions.get(file.path);
+      const owners = revision === undefined || revision > checkpointSeq ? [] : calls.filter(call =>
+        matches(call, file) && call.terminalSeq !== undefined &&
+        revision > BigInt(call.start.seq) && revision <= BigInt(call.terminalSeq));
+      if (owners.length !== 1 || (unique && owners[0] !== unique)) {
+        unique = undefined;
+        break;
+      }
+      unique = owners[0];
+    }
+    const paths = unique?.paths;
+    if (paths && !piece.some(file => paths.some(scope => coversPath(scope, file.path)))) {
+      // A matching ancestor alone cannot prove this call caused the directory to be created.
+      unique = undefined;
+    }
     const first = piece[0]!;
     const fragment: Fragment = {
       id: digest(JSON.stringify([key.goalId, key.groupId, point.id, unique?.attempt.attemptId, unique?.callId, first.path])),
       revision: 1, callId: unique?.callId ?? 'unattributed', attemptId: unique?.attempt.attemptId ?? null,
       ticketId: unique?.attempt.id ?? null, member: unique?.attempt.member ?? null, specRev: unique?.attempt.version ?? null,
       seq: point.seq, files: piece.map(file => describeDelta(file, objects)), prerequisites: [],
-      status: !unique ? 'unknown' : blocked.has(unique) ? 'unauthorized' : !unique.success ? 'failed' :
-        generated.every(Boolean) ? 'generated' : 'eligible',
+      status: !unique ? 'unknown' : unique.success ? 'eligible' : 'failed',
     };
     fragment.prerequisites = fragmentPrerequisites(history, fragment);
     history.push(fragment);
     fragments.push(fragment);
-    if (unique) {
-      const result = results.get(unique)!;
-      result.changes.push(fragment);
-      result.anomalies.push(...anomalies);
-    } else {
-      // With no unique author, expose the incident to the window owners without assigning it to any of them.
+    if (unique) results.get(unique)!.changes.push(fragment);
+    else {
+      // With no unique author, expose the incident without assigning it to any of the writers.
+      const anomalies = piece.map(({ path }): OperationAnomaly => ({ path, reason: 'unknown-author' }));
       for (const result of results.values()) {
         result.status = 'unknown';
         result.anomalies.push(...anomalies);
@@ -545,7 +532,7 @@ export async function recoverGroup(store: WorkspaceStore, workspace: Workspace, 
       readNativeCheckpoint(tx.db, tx.key, state.restoreCheckpointId) : undefined);
     if (state.restoreCheckpointId && !restore) throw new ContributionError('AUDIT_UNKNOWN', 'The prior native restore manifest is missing.');
     const previous = Boolean(group.view || restore || state.triedGeneration);
-    if (previous && board.tickets.some(ticket => ticket.active?.group === groupId)) {
+    if (previous && executions(board).some(execution => execution.active?.group === groupId)) {
       throw new ContributionError('WRITERS_PENDING', guidance.settleOldJobs);
     }
     if (outstanding.some(call => call.attempt.runEpoch === epoch)) {
@@ -581,10 +568,13 @@ export async function recoverGroup(store: WorkspaceStore, workspace: Workspace, 
     }
     const point = start.seed ?
       await workspace.switchView!(groupId, start.generation, restored.seq, start.seed) : restored;
-    const expected: readonly TreeEntry[] = start.seed ?? restored.changes;
+    const original = overlayTree(disk.entries, []);
+    const expected = overlayTree(disk.entries, start.seed ?? restored.changes);
+    await verifyViewFiles(root.cwd, treeDeltas(original, expected, start.seed ?? restored.changes));
     const confirmed = await checkedCapture(workspace, groupId, start.epoch, { ...root, seq: point.seq }, !start.seed);
+    const installed = overlayTree(disk.entries, confirmed.changes);
     if (confirmed.seq !== point.seq || (start.seed !== undefined && (point.seq !== restored.seq + 1 || confirmed.id !== point.id)) ||
-      treeDeltas(overlayTree(disk.entries, expected), overlayTree(disk.entries, confirmed.changes), confirmed.changes).length) {
+      treeDeltas(expected, installed, confirmed.changes).length) {
       throw new ContributionError('AUDIT_UNKNOWN', 'Restored view was modified before it could be confirmed.');
     }
     ledger(store, groupId, tx => {

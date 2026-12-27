@@ -1,1 +1,1 @@
-Plan a workspace duty
+Record work assignments and progress

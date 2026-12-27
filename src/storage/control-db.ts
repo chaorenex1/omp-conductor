@@ -13,6 +13,15 @@ export interface ControlGoal {
   snapshot: string;
 }
 
+export const firstWorkspaceFormat = 2;
+export const firstFullWorkspaceFormat = 5;
+export const firstExecutionFormat = 6;
+export const currentGoalFormat = 7;
+
+export function isWorkspaceFormat(format: number): boolean {
+  return Number.isInteger(format) && format >= firstWorkspaceFormat && format <= currentGoalFormat;
+}
+
 export function readControlBoard(row: ControlGoal): Board {
   const snapshot = JSON.parse(row.snapshot) as Partial<Snapshot> | null;
   const board = snapshot?.board;

@@ -11,7 +11,7 @@ function terminal(tickets: { id: string; title: string; brief: string }[], readJ
   const size = { columns: 124, rows: 26 };
   let reads = 0;
   const panel = createPanelRenderer({
-    tabs: ['Tickets'],
+    tabs: ['Executions'],
     sample() {
       if (reads) return;
       reads++;
@@ -64,6 +64,8 @@ test('narrow layout filters, expands, scrolls evidence, and reflows without term
   }
   term.key('\t');
   expect(term.screen()).toContain('TK99');
+  Object.assign(term.size, { columns: 84, rows: 14 });
+  expect(term.screen()).toContain('1 Executions');
   term.key('\x1b');
   term.panel.dispose!();
   expect(term.closed).toBe(true);

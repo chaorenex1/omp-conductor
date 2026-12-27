@@ -402,15 +402,21 @@ windows('protected inspection fails closed on file replacement, missing targets 
   await expect(inspectDisk(baseline, changes)).rejects.toThrow(/Original parent identity changed/);
 }));
 
-windows('protected inspection never captures excluded paths or newly detected credential content', () => fixture(async baseline => {
+windows('protected inspection captures actual bytes, not control paths or junction targets', () => fixture(async baseline => {
   const { root } = baseline;
   const path = 'parent/b.txt';
   const changes = [delta(baseline, path, 'team')];
   const secret = `API_KEY=${'x'.repeat(32)}\n`;
   writeFileSync(join(root, path), secret);
-  await expect(inspectDisk(baseline, changes)).rejects.toThrow(/may contain a credential/);
-  expect(() => readFileSync(join(root, '.omp/conductor/objects', digest(secret)))).toThrow(/ENOENT/);
-  await expect(inspectDisk(baseline, [delta(baseline, '.env', 'placeholder')])).rejects.toThrow(/Excluded original worktree path/);
+  const inspection = await inspectDisk(baseline, changes);
+  try {
+    expect(inspection.entries.get(path)?.entry?.object).toBe(digest(secret));
+    expect(readFileSync(join(root, '.omp/conductor/objects', digest(secret)), 'utf8')).toBe(secret);
+  } finally { await inspection.close(); }
+  const local = await inspectDisk(baseline, [delta(baseline, '.env', 'fixture')]);
+  try { expect(local.entries.get('.env')).toEqual({ entry: null, identity: null }); }
+  finally { await local.close(); }
+  await expect(inspectDisk(baseline, [delta(baseline, '.omp/conductor/private', 'fixture')])).rejects.toThrow(/Excluded original worktree path/);
   rmSync(join(root, 'parent'), { recursive: true });
   symlinkSync(join(root, 'empty'), join(root, 'parent'), 'junction');
   await expect(inspectDisk(baseline, changes)).rejects.toThrow(/Reparse point in protected path/);

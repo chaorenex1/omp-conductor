@@ -1,12 +1,15 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { closeSync, fstatSync, lstatSync, openSync, readSync } from 'node:fs';
+import { closeSync, createReadStream, fstatSync, lstatSync, openSync, readSync } from 'node:fs';
+import { lstat } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { backend as workspaceBackend, driver, protocol, providerPath, WorkspaceError } from '../../bin/workspace-component.mjs';
 export { workspaceBackend, WorkspaceError };
 import type { Readable } from 'node:stream';
 import type { BaseEntry, Baseline } from '../baseline/baseline.ts';
-import { digest, directoryIdentity } from '../baseline/baseline-git.ts';
-import { safeControl } from '../baseline/baseline-files.ts';
+import { digest, directoryIdentity, fold } from '../baseline/baseline-git.ts';
+import { directoryMode, executableMode, safeControl } from '../baseline/baseline-files.ts';
+import type { FileDelta } from '../collaboration/contribution-replay.ts';
 import { processIdentity } from '../storage/process-identity.ts';
 
 const maxFrame = 128 * 1024 * 1024;
@@ -61,6 +64,39 @@ export interface Workspace {
     changes: readonly (BaseEntry & { fileId?: string })[]): Promise<WorkspaceCheckpoint>;
   notifyPublished?(): Promise<void>;
   close(): Promise<void>;
+}
+
+/** Confirm new opens through the mounted directory, not just the native journal. */
+export async function verifyViewFiles(cwd: string, files: readonly FileDelta[], signal?: AbortSignal): Promise<void> {
+  const newNames = process.platform === 'win32' ? new Set(files.flatMap(file => file.after ? [fold(file.path)] : [])) : undefined;
+  for (const { path, after } of files) {
+    signal?.throwIfAborted();
+    // Old case aliases resolve on Windows even when the provider has replaced
+    // the namespace spelling. The checkpoint verifies the exact new name.
+    if (!after && newNames?.has(fold(path))) continue;
+    const target = join(cwd, path);
+    const state = await lstat(target).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error;
+    });
+    let matches = !state && !after || !!state && !!after &&
+      (after.mode === directoryMode ? state.isDirectory() :
+        state.isFile() && state.size === after.size &&
+        (process.platform === 'win32' || Boolean(state.mode & 0o100) === (after.mode === executableMode)));
+    if (matches && after?.object) {
+      const hash = createHash('sha256');
+      const stream = createReadStream(target, { signal });
+      const closed = Promise.withResolvers<void>();
+      stream.once('close', closed.resolve);
+      try {
+        for await (const bytes of stream) hash.update(bytes);
+      } finally {
+        stream.destroy();
+        await closed.promise;
+      }
+      matches = hash.digest('hex') === after.object;
+    }
+    if (!matches) throw new WorkspaceError('AUDIT_UNKNOWN', `The mounted view does not expose the verified working image at ${path}.`);
+  }
 }
 
 /** Read-only prerequisite check; does not launch a mounted workspace or open project data. */
@@ -282,7 +318,10 @@ class Control implements Workspace {
       const frame = request.frame();
       this.sequence = id;
       const deadline = Promise.withResolvers<never>();
-      const timeout = setTimeout(() => deadline.reject(new Error('Workspace provider did not answer in time.')), controlTimeout);
+      const timeout = setTimeout(() => {
+        const action = Object.entries(Command).find(([, value]) => value === command)?.[0] ?? command;
+        deadline.reject(new Error(`Workspace provider did not answer ${action} in time.`));
+      }, controlTimeout);
       try {
         const transmission = (async () => {
           const reply = this.reader.frame();

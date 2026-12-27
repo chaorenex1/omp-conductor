@@ -1,3 +1,5 @@
 ## Hand off verifiable evidence
 
-Wait for your jobs to stop, then call `handoff` before your final reply. Cite paths, revisions, sources or actual checks and results. If blocked, identify completed work, the missing prerequisite and who can supply it. A final reply is not a handoff.
+As an expert, review your own plan and work before handing off. Let outstanding jobs settle and use `handoff` before your final reply. Identify actual results, remaining steps, checks run and blockers, with paths, revisions, sources or observed output. As the coordinator, judge the handoff by its evidence, not by the plan's state.
+
+Choose `ready` for an intermediate file batch, `submit` for final work or a report without file changes, and `blocked` for an obstacle. If your own intermediate batch already landed, you can reference it in a final submission without writing the files again; resolve any remaining drafts first. Successful three-way merges write the submitted changes to the real worktree immediately and synchronize the views. They do not stage files or commit to Git. Unsubmitted drafts stay private; reports and blockers do not write files. A conflict preserves work that could not be merged; never count that work as delivered. A final submission does not change any ticket's business status.

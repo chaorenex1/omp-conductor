@@ -6,6 +6,7 @@ import { git } from '../src/baseline/baseline-git.ts';
 import { recoverGroup } from '../src/workspace/checkpoints.ts';
 import { epochRecoveryStatus, reconcileEpoch } from '../src/storage/epoch-recovery.ts';
 import { WorkspaceOwner } from '../src/host/dispatch.ts';
+import { currentGoalFormat } from '../src/storage/control-db.ts';
 import { openWorkspaceStore } from '../src/storage/workspace-store.ts';
 
 const live = test.skipIf(process.platform !== 'win32' || process.arch !== 'x64' || process.env.OMP_CONDUCTOR_LIVE !== '1');
@@ -34,7 +35,7 @@ live.each(['local', 'isolated'] as const)('stopped %s mount requires exact appro
       store.setBaseline(base, lease);
       store.mutate(board => { board.groups = [{ groupId: 'team', name: 'Team', head: base.tree, workRev: 0,
         mountGeneration: 1, charterRev: 1, planRev: 1, source: { branch: 'main', head: base.tree }, syncedRev: base.tree,
-        state: 'active', members: [], lastScheduled: 0 }]; }, lease);
+        state: 'active', members: [] }]; }, lease);
       const owner = new WorkspaceOwner(store, root, lease, 'DraftLead', 'Main');
       const provider = await owner.ensureProvider();
       try {
@@ -55,6 +56,7 @@ live.each(['local', 'isolated'] as const)('stopped %s mount requires exact appro
       expect(before.discardApproval).toMatch(/^[a-f0-9]{64}$/);
       await expect(reconcileEpoch(recovery, async () => null, 'wrong-approval')).rejects.toThrow(/exact discard digest/);
       expect(recovery.view().workspace?.runEpoch).toBe(before.runEpoch);
+      expect(recovery.read((_board, db) => db.query('SELECT format FROM goals').get())).toEqual({ format: currentGoalFormat });
       await expect(reconcileEpoch(recovery, async () => null, before.discardApproval)).resolves.toMatchObject({ state: 'rotated' });
       const next = recovery.claimCoordinator('successor');
       owner = new WorkspaceOwner(recovery, root, next, 'RecoveryLead', 'Main');
