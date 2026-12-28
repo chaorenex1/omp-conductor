@@ -236,6 +236,9 @@ function inspect(board: Board, db: Database, format: number, includeNative = tru
   const restorationBlockers: string[] = [];
   const lineage = format < firstExecutionFormat ? board.tickets as Ticket[] : executions(board);
   const attempts = lineage.flatMap(execution => execution.active ? [{ executionId: execution.id, ...execution.active }] : []);
+  if (!coordinator && attempts.length) {
+    blockers.push('An active attempt has no verified coordinator. Verify the original run before resuming.');
+  }
   const choices = (board.groups ?? []).map(group => {
     const tx = readLedger(board, db, group.groupId);
     const state = tx?.state;
@@ -299,6 +302,11 @@ export function epochRecoveryStatus(store: WorkspaceStore) {
     const format = latestControlGoal(db).get()!.format;
     const legacyBlocker = legacyRecoveryBlocker(current, db, format);
     if (legacyBlocker) blockers.push(legacyBlocker);
+    if (!coordinator && format === currentGoalFormat && (current.publicationPending || current.delivery?.state === 'pending' ||
+        db.query(`SELECT 1 FROM workspace_receipts WHERE goal_id=?
+          AND COALESCE(json_extract(payload,'$.state'),'') NOT IN ('succeeded','aborted') LIMIT 1`).get(current.workspace!.goalId))) {
+      blockers.push('Pending work has no verified previous owner.');
+    }
     const status = inspect(current, db, format, blockers.length === 0);
     if (blockers.length) status.blockers.unshift(...blockers);
     return status;
@@ -315,7 +323,10 @@ export async function reconcileEpoch(store: WorkspaceStore, resolve: (lease: Wor
     const status = inspect(board, db, format, false);
     if (status.blockers.length) throw new ContributionError('RECOVERY_REQUIRED', status.blockers.join(' '), status);
   });
-  if (!lease) return { state: 'no_stopped_owner', epoch: epochRecoveryStatus(store) };
+  if (!lease) {
+    const epoch = epochRecoveryStatus(store);
+    return { state: epoch?.blockers.length || epoch?.restorationBlockers.length ? 'recovery_required' : 'not_needed', epoch };
+  }
   let rotated = false;
   try {
     const result = await resolve(lease);

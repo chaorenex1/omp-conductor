@@ -57,11 +57,11 @@ plugin({
         const root = args.cwd ?? process.cwd();
         const { settings, isolated, close } = await globalSession(root, args.mode);
         try {
-          const mode = process.env.OMP_CONDUCTOR_MODE = isolated ? 'isolated' : 'local';
+          process.env.OMP_CONDUCTOR_MODE = isolated ? 'isolated' : 'local';
           if (args.addDir?.length || args.mode === 'acp' || args.fork || args.restore) {
             throw new Error('Unsupported shared-workspace session entry or additional directory.');
           }
-          assertWorkspaceProtocol(root, mode);
+          assertWorkspaceProtocol(root);
           await assertWorkspaceAvailable();
           const { issue, volume } = worktreeCapabilities(root);
           const required = process.platform === 'win32' ? 'NTFS' : process.platform === 'darwin' ? 'apfs' : undefined;

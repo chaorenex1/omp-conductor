@@ -49,7 +49,16 @@ function goalConditions(plan: GoalPlan, previous?: GoalPlan) {
   }
 }
 
-function roleProvenance(attempt: Assignment, executionId: string) {
+type HistoricalAssignment = Omit<Assignment, 'roleSource'> & {
+  roleSource?: Assignment['roleSource'] | 'catalog' | 'temporary';
+};
+
+function roleProvenance(attempt: HistoricalAssignment, executionId: string) {
+  // The early ticket format distinguished a catalog entry (even one named
+  // "task") from a temporary task, but did not pin a definition or digest.
+  if (attempt.roleSource === 'catalog' || attempt.roleSource === 'temporary') {
+    attempt.roleSource = { kind: attempt.roleSource === 'catalog' ? 'agent' : 'task', name: attempt.role };
+  }
   const stored = attempt.roleSource;
   if (!label(attempt.role) || (stored !== undefined && (!stored || stored.name !== attempt.role ||
       (stored.kind !== 'task' && stored.kind !== 'agent') || (stored.kind === 'task' && stored.name !== 'task') ||

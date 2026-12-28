@@ -54,6 +54,9 @@ function recoverySummary(status: ReturnType<typeof epochRecoveryStatus>) {
   const gaps = status.branches.filter(branch => branch.gap);
   return [
     `格式 ${status.format} · 第 ${status.runEpoch} 轮 · ${status.closed ? '已关闭' : status.recovering ? '恢复中' : '未关闭'} · ${status.branches.length} 组 · ${status.attempts.length} 个活动尝试`,
+    !status.coordinator && !status.blockers.length && !status.restorationBlockers.length && !gaps.length &&
+      (status.closed ? '目标已关闭，无需恢复。' :
+        `没有需要接管的协调者。请告诉主会话“继续上次未完成的目标”。${status.format < currentGoalFormat ? '新协调者接手时会升级旧数据。' : ''}`),
     ...[...status.blockers, ...status.restorationBlockers].map(reason => `阻塞：${clean(reason)}`),
     ...(gaps.length ? [`待核实分组：${gaps.map(branch => clean(branch.groupId)).join('、')}`] : []),
     status.initialization && `初始化：${status.initialization.state}`,
@@ -70,7 +73,7 @@ function recoveryOutcome(value: unknown) {
     result?: { state?: string; reason?: string; batchId?: string; approval?: string; commit?: string };
   };
   return [
-    `恢复：${state}${runEpoch ? ` · 第 ${runEpoch} 轮` : ''}`,
+    state !== 'not_needed' && `恢复：${state}${runEpoch ? ` · 第 ${runEpoch} 轮` : ''}`,
     result && [result.state, result.batchId, result.commit, result.reason && clean(result.reason)].filter(Boolean).join(' · '),
     result?.approval && `终止批次前需核对范围：/reconcile abort ${result.approval}`,
     recoverySummary(epoch),
@@ -108,9 +111,8 @@ export function registerRecoveryCommands(pi: ExtensionAPI, main: (ctx: Extension
         const command = args.trim();
         const choice = /^(abort|discard) ([a-f0-9]{64})$/.exec(command);
         if (command && command !== 'status' && !choice) throw new Error(guidance.reconcileUsage);
-        const status = epochRecoveryStatus(store);
         if (command === 'status') {
-          ctx.ui.notify(`Workspace recovery status\n${recoverySummary(status)}`, 'info');
+          ctx.ui.notify(`Workspace recovery status\n${recoverySummary(epochRecoveryStatus(store))}`, 'info');
           return;
         }
         const kind = choice?.[1];
@@ -118,6 +120,7 @@ export function registerRecoveryCommands(pi: ExtensionAPI, main: (ctx: Extension
         let decision: Decision | undefined;
         if ((kind === 'abort' || kind === 'discard') && digest) {
           const title = kind === 'abort' ? guidance.terminateBatch : guidance.discardTail;
+          const status = kind === 'discard' ? epochRecoveryStatus(store) : undefined;
           const scope = kind === 'abort' ? proposal : status;
           if (kind === 'abort' ? proposal?.approval !== digest || proposal.batchId !== board.publicationPending?.batchId :
               status?.discardApproval !== digest) throw new Error(guidance.inspectScope);

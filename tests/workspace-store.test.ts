@@ -89,7 +89,7 @@ function expertAttempt(store: WorkspaceStore, lease: WorkspaceLease, ordinal = 1
 test('startup preflight creates no control state and rejects unknown and malformed state before writes', () => {
   const root = temporaryRoot();
   const file = join(root, '.omp', 'conductor', 'state.db');
-  assertWorkspaceProtocol(root, 'isolated');
+  assertWorkspaceProtocol(root);
   expect(existsSync(join(root, '.omp'))).toBe(false);
 
   mkdirSync(dirname(file), { recursive: true });
@@ -103,7 +103,7 @@ test('startup preflight creates no control state and rejects unknown and malform
     db.run('INSERT INTO goals (format,snapshot) VALUES (?,?)', [format, snapshot]);
     const before = readFileSync(file);
     const message = format === 8 ? 'Unsupported conductor state format: 8' : undefined;
-    expect(() => assertWorkspaceProtocol(root, 'isolated')).toThrow(message);
+    expect(() => assertWorkspaceProtocol(root)).toThrow(message);
     expect(() => connect(root)).toThrow(message);
     expect(readFileSync(file)).toEqual(before);
     expect(existsSync(`${file}-wal`)).toBe(false);
@@ -122,7 +122,7 @@ test('the shared database rejects an active legacy goal without writing to it', 
   using db = openControlDb(root, () => {}).db;
   const snapshot = insertHistoricalGoal(db, 'Legacy', false);
   const diagnostic = 'Close the existing legacy goal with its original protocol first.';
-  expect(() => assertWorkspaceProtocol(root, 'isolated')).toThrow(diagnostic);
+  expect(() => assertWorkspaceProtocol(root)).toThrow(diagnostic);
   expect(() => connect(root)).toThrow(diagnostic);
   expect(db.query('SELECT format,snapshot FROM goals').all()).toEqual([{ format: 1, snapshot }]);
 });
@@ -134,7 +134,7 @@ test.each(['preview', 'verification'] as const)('an unfinished %s goal cannot op
     phase: protocol === 'verification' ? 'P1' : undefined, goalId: 'retired', runEpoch: 1, goalRev: 1,
     root, rootIdentity: directoryIdentity(root) });
   const diagnostic = 'The existing workspace goal uses a retired preview or verification protocol. Complete it with its original launcher before starting a new goal.';
-  expect(() => assertWorkspaceProtocol(root, 'isolated')).toThrow(diagnostic);
+  expect(() => assertWorkspaceProtocol(root)).toThrow(diagnostic);
   expect(() => connect(root)).toThrow(diagnostic);
   expect(db.query('SELECT format,snapshot FROM goals').all()).toEqual([{ format: 2, snapshot }]);
 });
@@ -152,7 +152,7 @@ test('settled historical goals remain listed after starting a new workspace', ()
     { id: 1, format: 1, goal: 'Legacy', commitId: null },
   ];
   expect(archivedGoals(root)).toEqual(archives);
-  assertWorkspaceProtocol(root, 'isolated');
+  assertWorkspaceProtocol(root);
   const store = connect(root);
   expect(store.view().workspace).toBeUndefined();
   store.start('Current');
@@ -223,10 +223,32 @@ test.each(['private draft', 'unapplied direction', 'outdated completion'] as con
   },
 );
 
-test('a shared goal rejects the other mode and a replaced project root', () => {
+test('only a successful coordinator claim changes the reported mode, without replacing the goal', async () => {
+  const { root, store } = workspace();
+  const first = store.claimCoordinator('first');
+  const local = openWorkspaceStore(root, 'local');
+  handles.add(local);
+  expect(local.view()).toEqual(store.view());
+  expect(() => local.claimCoordinator('contender')).toThrow(/already has a coordinator/);
+  await expect(reconcileWorkspace(local)).rejects.toThrow(/still be active/);
+  store.releaseCoordinator(first);
+  const before = store.view();
+  expect(() => local.claimCoordinator('failed', () => { throw new Error('binding failed'); })).toThrow('binding failed');
+  expect(store.view()).toEqual(before);
+  expect(before.workspace!.mode).toBe('isolated');
+  const second = local.claimCoordinator('second');
+  expect(second).toMatchObject({ goalId: first.goalId, runEpoch: first.runEpoch + 1 });
+  expect(store.view().workspace!.mode).toBe('local');
+  expect(() => store.releaseCoordinator(first)).toThrow(/epoch changed/);
+  local.releaseCoordinator(second);
+  const isolated = connect(root);
+  const third = isolated.claimCoordinator('third');
+  expect(third.goalId).toBe(first.goalId);
+  expect(local.view().workspace!.mode).toBe('isolated');
+});
+
+test('a shared goal rejects a replaced project root', () => {
   const { root } = workspace();
-  expect(() => openWorkspaceStore(root, 'local')).toThrow(/mode mismatch/);
-  expect(connect(root).view().goal).toBe('Workspace goal');
 
   for (const handle of handles) handle.close();
   handles.clear();
@@ -234,7 +256,7 @@ test('a shared goal rejects the other mode and a replaced project root', () => {
   renameSync(root, original);
   mkdirSync(root);
   cpSync(join(original, '.omp'), join(root, '.omp'), { recursive: true });
-  expect(() => assertWorkspaceProtocol(root, 'isolated')).toThrow(/root identity mismatch/);
+  expect(() => assertWorkspaceProtocol(root)).toThrow(/root identity mismatch/);
   expect(() => connect(root)).toThrow(/root identity mismatch/);
 });
 
@@ -273,7 +295,7 @@ test('a fixed baseline survives reopen and cannot be replaced by a different wor
   const gitDir = join(root, '.git');
   renameSync(gitDir, join(dirname(root), 'original-git'));
   mkdirSync(gitDir);
-  expect(() => assertWorkspaceProtocol(root, 'isolated')).toThrow(/repository identity mismatch/);
+  expect(() => assertWorkspaceProtocol(root)).toThrow(/repository identity mismatch/);
   expect(() => reopened.baseline()).toThrow(/repository identity mismatch/);
 });
 
@@ -288,7 +310,7 @@ test('dispatch rejects redirected Git metadata without blocking startup inspecti
   const base = prepareBaseline(root);
   const lease = store.claimCoordinator('coordinator');
   store.setBaseline(base, lease);
-  assertWorkspaceProtocol(root, 'isolated');
+  assertWorkspaceProtocol(root);
   store.assertTarget(lease);
 
   const redirected = join(dirname(root), 'redirected-git');
@@ -298,7 +320,7 @@ test('dispatch rejects redirected Git metadata without blocking startup inspecti
   expect(actual.repository?.gitDir).not.toBe(base.repository.gitDir);
   expect(actual.targetRef).toBe(base.targetRef);
   expect(existsSync(metadata)).toBe(true);
-  assertWorkspaceProtocol(root, 'isolated');
+  assertWorkspaceProtocol(root);
   expect(connect(root).baseline()).toEqual(base);
   expect(() => store.assertTarget(lease)).toThrow(/repository mapping changed/);
 });
@@ -316,11 +338,11 @@ test('dispatch rejects a changed symbolic branch even at the same commit', () =>
 
   git('branch', 'other');
   git('symbolic-ref', 'HEAD', 'refs/heads/other');
-  assertWorkspaceProtocol(root, 'isolated');
+  assertWorkspaceProtocol(root);
   expect(() => store.assertTarget(lease)).toThrow(/target branch changed/);
   expect(store.view().workspace?.targetRef).toBe(base.targetRef);
   git('symbolic-ref', 'HEAD', base.targetRef);
-  assertWorkspaceProtocol(root, 'isolated');
+  assertWorkspaceProtocol(root);
   store.assertTarget(lease);
 });
 
@@ -459,7 +481,8 @@ test('pre-spawn admission preserves interrupted attempts until epoch reconciliat
   const priorState = store.view().workspace!;
   const { ticket } = ticketFixture({ ...priorState, session: 'first' }, 'produce', 'work');
   const prior = exitedCoordinator(root, { ticket });
-  const claimant = connect(root);
+  const claimant = openWorkspaceStore(root, 'local');
+  handles.add(claimant);
   const beforeAdmission = claimant.view();
   expect(() => claimant.assertCoordinatorAdmission(prior)).toThrow(/Reconcile the previous coordinator run/);
   expect(() => claimant.claimCoordinator('second')).toThrow(/already has a coordinator/);
@@ -467,6 +490,10 @@ test('pre-spawn admission preserves interrupted attempts until epoch reconciliat
   await expect(reconcileEpoch(claimant, async () => null)).resolves.toMatchObject({ state: 'rotated', runEpoch: prior.runEpoch + 1 });
   expect(planExecution(claimant.view(), ticket.id).active).toBeUndefined();
   expect(planExecution(claimant.view(), ticket.id).history[0]).toMatchObject({ attemptId: ticket.active!.attemptId, state: 'interrupted' });
+  expect(claimant.view().workspace!.mode).toBe('isolated');
+  const successor = claimant.claimCoordinator('successor');
+  expect(successor.runEpoch).toBe(prior.runEpoch + 1);
+  expect(claimant.view().workspace!.mode).toBe('local');
 });
 
 function oldWorkspace(root: string, fields: Partial<Board> = {}): Board {
@@ -535,7 +562,7 @@ test('format 6 atomically fills goal condition and host role provenance without 
   const savedReceipt = () => db.query("SELECT payload FROM workspace_receipts WHERE key='prior-report'").get();
   const priorReceipt = savedReceipt();
   const reopened = connect(root);
-  assertWorkspaceProtocol(root, 'isolated');
+  assertWorkspaceProtocol(root);
   expect(reopened.receipt(expert, attempt.attemptId, 'prior-report')).toEqual(receipt);
   expect(() => reopened.claimCoordinator('interrupted')).toThrow('format seven stopped before commit');
   expect(storedGoal(db)).toEqual(before);
@@ -625,6 +652,89 @@ test.each([6, 7] as const)('a closed format-%d Git report is historical, not a v
   expect(db.query('SELECT format,snapshot FROM goals WHERE id=1').get()).toEqual(before);
 });
 
+test.each([
+  ['catalog', 'explorer', 'agent'],
+  ['catalog', 'task', 'agent'],
+  ['temporary', 'task', 'task'],
+  ['temporary', 'explorer', null],
+  ['unknown', 'task', null],
+] as const)('format 2 migrates only known historical role pairs: %s / %s', async (source, role, kind) => {
+  const root = temporaryRoot();
+  const original = oldWorkspace(root);
+  const ws = original.workspace!;
+  const { ticket, attempt } = ticketFixture({ ...ws, session: 'former' }, 'inspect', 'work');
+  const { name, active, ...legacy } = ticket;
+  const saved = { ...attempt, role, roleSource: source, state: 'sealed' as const,
+    report: { outcome: 'submit' as const, summary: 'Original report', evidence: ['source.txt'] } };
+  const record = { ...legacy, taskSummary: name, status: 'submitted', history: [saved] };
+  original.groups = [{ groupId: attempt.group, name: attempt.group, head: 'base', workRev: 0, mountGeneration: 3,
+    charterRev: 1, planRev: 1, source: { branch: 'main', head: 'base' }, syncedRev: 'base', state: 'active',
+    members: [{ dutyId: 'T1/work', ticketId: ticket.id, attemptId: attempt.attemptId, member: attempt.member,
+      phase: attempt.phase, joinedSeq: 1, leftSeq: 2 }] }];
+  insertHistoricalWorkspace(root, { ...original, tickets: [record as unknown as Ticket] });
+  const store = openWorkspaceStore(root, 'local');
+  handles.add(store);
+  using db = controlDb(root);
+  const before = storedGoal(db);
+  await expect(reconcileWorkspace(store)).resolves.toMatchObject({ state: 'not_needed' });
+  expect(storedGoal(db)).toEqual(before);
+  if (!kind) {
+    expect(() => store.claimCoordinator('replacement')).toThrow(/invalid host role provenance/);
+    expect(storedGoal(db)).toEqual(before);
+    return;
+  }
+  store.claimCoordinator('replacement');
+  const board = store.view();
+  expect(board.workspace).toMatchObject({ mode: 'local', goalId: ws.goalId, runEpoch: ws.runEpoch + 1 });
+  expect(board.tickets[0].name).toBe(name);
+  expect(board.executions![0].name).toBe(name);
+  expect(board.executions![0].active).toBeUndefined();
+  expect(board.executions![0].history).toEqual([{ ...saved, roleSource: { kind, name: role } }]);
+  expect(db.query('SELECT format,snapshot FROM workspace_goal_migrations').get()).toEqual(before);
+});
+
+test('reconciliation cannot retire an active attempt with no coordinator identity', async () => {
+  const root = temporaryRoot();
+  const board = oldWorkspace(root);
+  const { ticket } = ticketFixture({ ...board.workspace!, session: 'former' }, 'inspect', 'work');
+  insertHistoricalWorkspace(root, { ...board, tickets: [ticket] });
+  const store = connect(root);
+  await expect(reconcileWorkspace(store)).rejects.toThrow(/active attempt has no verified coordinator/);
+  expect(store.view().tickets[0]).toEqual(ticket);
+});
+
+test('an unowned pending operation is not a clean release', async () => {
+  const { root, store } = workspace();
+  const first = store.claimCoordinator('first');
+  store.beginIntent(coordinatorIntent(store, first, 'pending'), { digest: 'a'.repeat(64) });
+  using db = controlDb(root);
+  db.exec(`UPDATE goals SET snapshot=json_remove(snapshot,'$.board.workspace.coordinator')`);
+  const before = storedGoal(db);
+  expect(epochRecoveryStatus(store)?.blockers).toContain('Pending work has no verified previous owner.');
+  await expect(reconcileWorkspace(store)).rejects.toThrow(/no verified previous owner/);
+  expect(storedGoal(db)).toEqual(before);
+});
+
+test('reconcile explains a released run and does not rotate or upgrade it', async () => {
+  const root = temporaryRoot();
+  insertHistoricalWorkspace(root, oldWorkspace(root));
+  const store = connect(root);
+  using db = controlDb(root);
+  const before = storedGoal(db);
+  type Handler = Parameters<ExtensionAPI['registerCommand']>[1]['handler'];
+  let reconcile!: Handler;
+  registerRecoveryCommands({ registerCommand(name, command) {
+    if (name === 'reconcile') reconcile = command.handler;
+  } } as Pick<ExtensionAPI, 'registerCommand'> as ExtensionAPI, () => store);
+  const messages: string[] = [];
+  const ctx = { ui: { notify: (text: string) => messages.push(text) } } as unknown as Parameters<Handler>[1];
+  for (const command of ['status', '', '']) {
+    await reconcile(command, ctx);
+    expect(messages.pop()).toMatch(/没有需要接管的协调者.*继续上次未完成的目标.*升级旧数据/);
+  }
+  expect(storedGoal(db)).toEqual(before);
+});
+
 test('format 2 is read as-is and then upgraded atomically on coordinator claim', () => {
   const root = temporaryRoot();
   const original = oldWorkspace(root);
@@ -653,7 +763,7 @@ test('format 2 is read as-is and then upgraded atomically on coordinator claim',
   const receiptBytes = JSON.stringify(receipt);
   db.run('INSERT INTO workspace_receipts VALUES (?,?,?,?)', [ws.goalId, receipt.attemptId, receipt.opKey, receiptBytes]);
   const before = storedGoal(db);
-  assertWorkspaceProtocol(root, 'isolated');
+  assertWorkspaceProtocol(root);
   expect(store.view()).toEqual(original);
   store.assertCoordinatorAdmission();
   expect(storedGoal(db)).toEqual(before);
@@ -1260,7 +1370,7 @@ test.each([2, 3, 4, 5] as const)('closed format-%d delivery exports its original
   insertHistoricalWorkspace(root, original, format);
   using db = controlDb(root);
   const before = storedGoal(db);
-  assertWorkspaceProtocol(root, 'isolated');
+  assertWorkspaceProtocol(root);
   const store = connect(root);
   expect(store.view().delivery).toEqual(original.delivery);
   expect(() => store.claimCoordinator('not-open')).toThrow(/archived/);
@@ -1297,7 +1407,7 @@ test.each([2, 5] as const)('format-%d pre-journal initialization without a start
   expect(JSON.parse(pending!.payload)).toMatchObject({ state: 'pending', payload: { digest: approval } });
   expect(store.view().startupInitialization).toBeUndefined();
   expect(existsSync(join(root, '.omp', 'conductor', 'initialization.json'))).toBe(false);
-  assertWorkspaceProtocol(root, 'isolated');
+  assertWorkspaceProtocol(root);
   const expected = new RegExp(`pre-journal intent.*\\/reconcile.*original format ${format}`);
   expect(() => store.claimCoordinator('not-yet')).toThrow(expected);
   await expect(reconcileWorkspace(store)).rejects.toThrow(expected);
@@ -1317,7 +1427,7 @@ test.each([2, 3, 4, 5] as const)('a still-live format-%d coordinator cannot be t
   const store = connect(root);
   using db = controlDb(root);
   const before = storedGoal(db);
-  assertWorkspaceProtocol(root, 'isolated');
+  assertWorkspaceProtocol(root);
   expect(() => store.claimCoordinator('successor')).toThrow(/already has a coordinator/);
   const actor = { goalId: original.workspace!.goalId, runEpoch: original.workspace!.runEpoch, actorSid: 'old-coordinator' };
   expect(() => store.applyTodo(actor, 'no-upgrade', initTodo, board => todoOwner(board, actor))).toThrow(/open coordinator run/);
@@ -1430,7 +1540,7 @@ test.each(['before', 'after'] as const)('format-2 aborts an unprepared contribut
   } else {
     expect(store.beginEpochRecovery(() => {})).toEqual(old);
     expect(store.finishEpochRecovery(old, retireLegacyFixture)).toBe(true);
-    await expect(reconcileWorkspace(store)).resolves.toMatchObject({ state: 'no_stopped_owner' });
+    await expect(reconcileWorkspace(store)).resolves.toMatchObject({ state: 'not_needed' });
     const snapshot = storedGoal(db);
     const rawReceipt = () => db.query('SELECT payload FROM workspace_receipts').get();
     const unsettled = rawReceipt();

@@ -59,7 +59,7 @@ windows('released-owner resume reopens the same full-workflow goal without recov
   const { root, store } = fixture();
   const first = store.claimCoordinator('live');
   store.releaseCoordinator(first);
-  assertWorkspaceProtocol(root, 'local');
+  assertWorkspaceProtocol(root);
   const next = open(root).claimCoordinator('fresh');
   expect(next).toEqual({ goalId: first.goalId, runEpoch: first.runEpoch + 1, session: 'fresh' });
 });

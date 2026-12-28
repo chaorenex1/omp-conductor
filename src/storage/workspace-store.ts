@@ -34,6 +34,7 @@ type Mutation = { publicationRecovery?: true };
 export interface WorkspaceState {
   goalId: string;
   protocol: number;
+  /** Run metadata, not part of the workspace identity. */
   mode: Mode;
   runEpoch: number;
   goalRev: number;
@@ -169,7 +170,7 @@ function checkProvider(workspace: WorkspaceState): void {
   }
 }
 
-function boardAt(row: ControlGoal | null, mode: Mode, root: string, rootIdentity: string): Board | undefined {
+function boardAt(row: ControlGoal | null, root: string, rootIdentity: string): Board | undefined {
   if (!row) return undefined;
   if (row.format !== 1 && !isWorkspaceFormat(row.format)) throw new Error(`Unsupported conductor state format: ${row.format}`);
   const board = readControlBoard(row);
@@ -206,7 +207,7 @@ function boardAt(row: ControlGoal | null, mode: Mode, root: string, rootIdentity
     throw new Error('Invalid or unsupported conductor workspace protocol.');
   }
   checkProvider(workspace);
-  if (workspace.mode !== mode) throw new Error(`Workspace mode mismatch: expected ${workspace.mode}.`);
+  if (workspace.mode !== 'local' && workspace.mode !== 'isolated') throw new Error('Invalid saved workspace mode.');
   if (workspace.root !== root || workspace.rootIdentity !== rootIdentity) throw new Error('Workspace root identity mismatch.');
   if (!!workspace.baselineId !== !!workspace.repository || (!!workspace.baselineId &&
     (typeof workspace.targetRef !== 'string' || !workspace.targetRef.startsWith('refs/heads/')))) {
@@ -216,11 +217,11 @@ function boardAt(row: ControlGoal | null, mode: Mode, root: string, rootIdentity
   return board;
 }
 
-export function assertWorkspaceProtocol(cwd: string, mode: Mode): void {
+export function assertWorkspaceProtocol(cwd: string): void {
   const { root, file } = controlLocation(cwd);
   const rootIdentity = directoryIdentity(root);
   let hasWorkspace = false;
-  inspectControlFile(file, row => { hasWorkspace = boardAt(row, mode, root, rootIdentity) !== undefined; });
+  inspectControlFile(file, row => { hasWorkspace = boardAt(row, root, rootIdentity) !== undefined; });
   // A recorded run must remain inspectable even when Git target verification
   // fails. Resume, dispatch and every protected Git operation check separately.
   if (!hasWorkspace) inspectRepository(root);
@@ -360,10 +361,10 @@ const goalUpgrades: Partial<Record<number, (board: Board, db: Database, original
   },
 };
 
-export function openWorkspaceStore(cwd: string, mode: Mode): WorkspaceStore {
+export function openWorkspaceStore(cwd: string, launchMode: Mode): WorkspaceStore {
   const { root } = controlLocation(cwd);
   const rootIdentity = directoryIdentity(root);
-  const decode = (row: ControlGoal | null) => boardAt(row, mode, root, rootIdentity);
+  const decode = (row: ControlGoal | null) => boardAt(row, root, rootIdentity);
   const { db, file } = openControlDb(root, decode);
   try {
     const databaseIdentity = controlIdentity(file);
@@ -564,7 +565,7 @@ export function openWorkspaceStore(cwd: string, mode: Mode): WorkspaceStore {
         }
         if (!leaseChange && workspace.runEpoch && !workspace.coordinator) throw new Error('Coordinator lease has been released.');
         if (!leaseChange && workspace.recovery && !ownsRecovery(workspace)) throw new Error('Coordinator lease is restricted to the recovering process.');
-        const { goalId, runEpoch, root, rootIdentity, protocol, mode, coordinator, goalRev } = workspace;
+        const { goalId, runEpoch, root, rootIdentity, protocol, coordinator, goalRev } = workspace;
         const provider = workspace.recovery && JSON.stringify(workspace.provider);
         const session = coordinator?.session;
         const pid = coordinator?.pid;
@@ -588,8 +589,10 @@ export function openWorkspaceStore(cwd: string, mode: Mode): WorkspaceStore {
               format++;
             }
           }
+          // Inspection and recovery must not relabel the previous run.
+          workspace.mode = launchMode;
         }
-        const receiptBoundary = workspace.preUpgradeReceiptRevision;
+        const { mode, preUpgradeReceiptRevision: receiptBoundary } = workspace;
         const result = change(board, workspace, row.format);
         requireSynchronous(result);
         if (workspace !== board.workspace || workspace.goalId !== goalId || workspace.protocol !== protocol
@@ -729,7 +732,7 @@ export function openWorkspaceStore(cwd: string, mode: Mode): WorkspaceStore {
       start(goal) {
         if (!goal.trim()) throw new Error('A workspace goal is required.');
         const workspace: WorkspaceState = {
-          goalId: crypto.randomUUID(), protocol: PROTOCOL, mode, root, rootIdentity, runEpoch: 0, goalRev: 0,
+          goalId: crypto.randomUUID(), protocol: PROTOCOL, mode: launchMode, root, rootIdentity, runEpoch: 0, goalRev: 0,
         };
         db.transaction(() => {
           assertIdentity();

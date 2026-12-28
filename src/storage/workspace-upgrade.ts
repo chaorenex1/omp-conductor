@@ -389,7 +389,7 @@ export function migrateRecordExecutions(board: Board, db: Database, original: Co
     if (duties.has(duty.attemptId)) duplicateDuties.add(duty.attemptId);
     else duties.set(duty.attemptId, { groupId, duty });
   }
-  const tickets = board.tickets as Ticket[];
+  const tickets = board.tickets as (Ticket & { taskSummary?: string })[];
   const attemptCounts = new Map<string, number>();
   const sessionCounts = new Map<string, number>();
   for (const ticket of tickets) for (const { attemptId, sid } of ticket.history) {
@@ -417,14 +417,16 @@ export function migrateRecordExecutions(board: Board, db: Database, original: Co
     });
     const latest = history.at(-1);
     const executionId = latest ? ticket.id : undefined;
+    // Before named dispatch, taskSummary was the ticket's short name.
+    const name = ticket.name ?? ticket.taskSummary ?? ticket.id;
     if (latest && executionId) {
-      migrated.push({ id: executionId, name: ticket.name, groupId: latest.group!, version: latest.version,
+      migrated.push({ id: executionId, name, groupId: latest.group!, version: latest.version,
         status: latest.state === 'sealed' && latest.report?.outcome === 'submit' ? 'done' : 'blocked', history });
     }
     const attemptIds = new Set(history.map(attempt => attempt.attemptId!));
     const handoffIds = board.sealedBatches?.filter(batch => batch.ticketId === executionId && attemptIds.has(batch.producerAttemptId))
       .map(batch => batch.batchId);
-    const { id, name, title, brief, groupId, group, depends, recordStatus, recordRev, recordBy, reason } = ticket;
+    const { id, title, brief, groupId, group, depends, recordStatus, recordRev, recordBy, reason } = ticket;
     return { id, name, title, brief, groupId: groupId ?? group, depends, recordStatus: recordStatus ?? historicalRecordStatus[ticket.status],
       recordRev, recordBy, reason, ...(executionId && { executionIds: [executionId], attemptIds: [...attemptIds] }),
       ...(handoffIds?.length && { handoffIds }) };
