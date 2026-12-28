@@ -11,8 +11,9 @@ import type { AgentRef } from '@oh-my-pi/pi-coding-agent/registry/agent-registry
 type Execute = OmitThisParameter<AgentTool['execute']>;
 export type ToolGate = (name: string, cwd: string, execute: Execute, args: Parameters<Execute>, editMode?: EditMode,
   enclosingCall?: string, opaque?: boolean) => Promise<AgentToolResult>;
-interface NativeOperation { sid: string; member: string; callId: string; evalCallId?: string }
+interface NativeOperation { sid: string; member: string; callId: string; evalCallId?: string; skillReadPath?: string }
 interface NativeBoundaryState {
+  localSkillReads?: true;
   gates: Map<string, { actor: ExtensionAgentIdentity; gate: ToolGate; modelContext?: (cwd: string) => string | undefined }>;
   active: AsyncLocalStorage<NativeOperation>;
   evalCells: Map<string, Map<string, NativeOperation>>;
@@ -25,10 +26,26 @@ interface NativeBoundaryState {
 // and active extension must share the same authority table in this VM only.
 const boundaryKey = Symbol.for('omp-conductor.shared.native-boundary');
 const host = globalThis as typeof globalThis & { [boundaryKey]?: NativeBoundaryState };
-const { gates, active, evalCells, sources, teamRunners, irc } = (host[boundaryKey] ??= {
+const boundary: NativeBoundaryState = (host[boundaryKey] ??= {
   gates: new Map(), active: new AsyncLocalStorage<NativeOperation>(), evalCells: new Map(), sources: new Map(),
   teamRunners: new WeakSet(), irc: new AsyncLocalStorage(),
 });
+
+const { gates, active, evalCells, sources, teamRunners, irc } = boundary;
+
+export function bindNativeSkillProtocol() {
+  boundary.localSkillReads = true;
+}
+
+export function nativeSkillReadPath() {
+  return active.getStore()?.skillReadPath;
+}
+
+export function withNativeSkillRead<T>(path: string, execute: () => Promise<T>) {
+  const call = active.getStore();
+  if (!call || !boundary.localSkillReads) throw new Error('OMP local skill read authorization is unavailable.');
+  return active.run({ ...call, skillReadPath: path }, execute);
+}
 
 // Native write still resolves the address, applies messaging policy and
 // formats the receipt. Carry only the admitted ref generation to its bus send.

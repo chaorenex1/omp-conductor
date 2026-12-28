@@ -2,8 +2,8 @@ import { plugin } from 'bun';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { withSharedApproval } from '../src/host/approval.ts';
-import { appendNativeModelContext, bindNativeJob, bindNativeJobRun, guardTool, nativeExtensionAgentOperation, nativeIrcGeneration, nativeShellCall,
-  openNativeEvalCell, registerNativeJobs, withNativeEvalCell } from '../src/host/boundary.ts';
+import { appendNativeModelContext, bindNativeJob, bindNativeJobRun, bindNativeSkillProtocol, guardTool, nativeExtensionAgentOperation,
+  nativeIrcGeneration, nativeShellCall, nativeSkillReadPath, openNativeEvalCell, registerNativeJobs, withNativeEvalCell } from '../src/host/boundary.ts';
 import { bindNativePoolDrain, bindNativeRolePolicy, bindRouteReviver, captureNativeInput, guardRouteStartup, identifyNativeTask, managedNativeTask,
   nativeSkillInput, nativeTaskJobCall, pinNativeRoles, rememberNativeRoleSession, routedPrompt, routeSubprocess, routeWorker,
   validateNativePoolWorker } from '../src/host/route.ts';
@@ -48,6 +48,7 @@ const asyncJobsRemote = nativeSource('thread/services/async-jobs-remote');
 const shellJobController = nativeSource('exec/shell-job-controller');
 const agentSession = nativeSource('session/agent-session');
 const skills = nativeSource('extensibility/skills');
+const skillProtocol = nativeSource('internal-urls/skill-protocol');
 const agentThreadsModule = import.meta.resolveSync('@oh-my-pi/pi-coding-agent/thread/services/agents');
 const agentThreads = agentThreadsModule.startsWith('file:') ? fileURLToPath(agentThreadsModule) : agentThreadsModule;
 const agentLifecycleModule = import.meta.resolveSync('@oh-my-pi/pi-coding-agent/registry/agent-lifecycle');
@@ -82,7 +83,26 @@ plugin({
       exports: { appendNativeModelContext, bindNativeJob, bindNativeJobRun, bindNativePoolDrain, bindNativeRolePolicy, bindRouteReviver,
         captureNativeInput, guardRouteStartup, guardTool, identifyNativeTask, managedNativeTask, nativeExtensionAgentOperation,
         nativeIrcGeneration, nativeShellCall, nativeSkillInput, nativeTaskJobCall, openNativeEvalCell, pinNativeRoles, registerNativeJobs,
-        rememberNativeRoleSession, routedPrompt, routeSubprocess, routeWorker, validateNativePoolWorker, withNativeEvalCell, withSharedApproval } }));
+        rememberNativeRoleSession, routedPrompt, routeSubprocess, routeWorker, validateNativePoolWorker, withNativeEvalCell, withSharedApproval,
+        bindNativeSkillProtocol, nativeSkillReadPath } }));
+    build.onLoad({ filter: nativePathFilter(skillProtocol) }, ({ path }) => {
+      // OMP normally rediscovers unknown names and can fall back to exact
+      // MCP resources. A Conductor request must name a loaded, local file.
+      const contents = replaceNative(readFileSync(path, 'utf8'), [
+        ['const skills = context?.skills ?? getActiveSkills();', `const requested = nativeSkillReadPath();
+          if (requested !== undefined) {
+            const skill = requested === url.rawHref && context?.skills?.find(skill => skill.name === url.rawHost);
+            if (!skill || directory || create) throw new Error('Read an exact skill loaded by this OMP session.');
+            // Both admitted spellings address the registered instruction file, never a relative path.
+            const target = await skillTargetPath(url, { skill, urlPath: "" }, false, false, true);
+            const stats = await statIfExists(target.path);
+            if (!stats?.isFile()) throw new Error('The loaded OMP skill does not have a readable instruction file.');
+            return { ...target, stats };
+          }
+          const skills = context?.skills ?? getActiveSkills();`],
+      ], 'local skill instructions');
+      return { loader: 'ts', contents: `${contents}\nimport { bindNativeSkillProtocol, nativeSkillReadPath } from 'conductor-shared-boundaries';\nbindNativeSkillProtocol();` };
+    });
     build.onLoad({ filter: nativePathFilter(structuredSubagent) }, ({ path }) => {
       const contents = replaceNative(readFileSync(path, 'utf8'), [
         ['export interface StructuredSubagentRequest {', 'export interface StructuredSubagentRequest {\nconductorPreflight?: EffectiveSubagentPolicy;\nconductorPoolWorker?: boolean;'],

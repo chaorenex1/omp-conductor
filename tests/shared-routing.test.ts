@@ -603,6 +603,8 @@ if (!Bun.isMainThread) {
       }, root, 'apply_patch');
       await expect(move('private.txt')).resolves.toEqual({ kind: 'write', paths: expect.arrayContaining(['src/x.txt', 'private.txt']) });
       await expect(move('../outside.txt')).rejects.toThrow('outside the assigned');
+      await expect(nativeIntent('read', { path: 'skill://verification-before-completion' }, root, undefined, true))
+        .resolves.toEqual({ kind: 'write', paths: null });
       await expect(nativeIntent('read', { path: '../x.txt' }, root)).rejects.toThrow('outside the assigned');
       await expect(nativeIntent('read', { path: 'src/x.txt;../outside.txt' }, root)).rejects.toThrow('outside the assigned');
       await expect(nativeIntent('grep', { pattern: 'x', path: '["src","../outside"]' }, root)).rejects.toThrow('outside the assigned');

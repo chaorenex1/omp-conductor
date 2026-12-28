@@ -3,5 +3,5 @@ Use `ready` for an intermediate file batch, `submit` for final work or a report 
 For file results, choose `paths` or `changeIds`, not both. Omit both to select eligible edits. Submit only your own, independently replayable changes; a report cannot bypass outstanding unsubmitted edits or writers. Required checks run on the selected immutable snapshot. A successful three-way merge persists and verifies the selected changes on the real worktree and synchronizes them to other views, without changing Git's index or refs. Read `worktreeApplied` and `paths` for verified physical writes, `disposition` for overall settlement, and `batchId`, `mainRev` and `checks` for evidence. Partial application is not a successful handoff. A blocked report or a report without files does not write anything; a conflict is not a success.
 
 If no file changes can be handed off with `ready`, it returns `NO_CHANGES` and does not seal the attempt. To finish by referencing your own physically landed `ready` batch, use `submit` with `batchId` and no file selectors after resolving remaining unsubmitted edits. The final receipt has its own `batchId` and records the earlier batch as `referencedBatchId`; it does not write those files again.
-+
-+Replaying the same `opKey` and payload reads the recorded receipt, not a fresh attempt. Read it with `board_query({action:"receipt",attemptId,key})`.
+
+Replaying the same `opKey` and payload reads the recorded receipt, not a fresh attempt. Read it with `board_query({action:"receipt",attemptId,key})`.

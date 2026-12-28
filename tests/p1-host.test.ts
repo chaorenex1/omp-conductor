@@ -4,6 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from '@oh-my-pi/pi-coding-agent';
 import { AsyncJobManager } from '@oh-my-pi/pi-coding-agent/async/job-manager';
 import { Settings } from '@oh-my-pi/pi-coding-agent/config/settings';
@@ -66,6 +67,108 @@ async function p1Project<T>(run: (root: string) => T | Promise<T>) {
     }
   }
 }
+
+test('native skill instructions stay inside the active expert and its local OMP skill registry', () => p1Project(root => {
+  const preload = fileURLToPath(new URL('../bin/shared-hooks.ts', import.meta.url));
+  execFileSync(process.execPath, ['--no-env-file', '--no-install', '--preload', preload, '--eval', `
+    import assert from 'node:assert/strict';
+    import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+    import { tmpdir } from 'node:os';
+    import { join } from 'node:path';
+    import { Settings } from '@oh-my-pi/pi-coding-agent/config/settings';
+    import { setActiveSkills } from '@oh-my-pi/pi-coding-agent/extensibility/skills';
+    import { ReadTool } from '@oh-my-pi/pi-coding-agent/tools/read';
+    import { prepareBaseline } from './src/baseline/baseline.ts';
+    import { guardTool, installToolGate } from './src/host/boundary.ts';
+    import { bindAttempt, closeAttempt, createPlanGroup, startAttempt } from './src/planning/plan.ts';
+    import { openWorkspaceStore } from './src/storage/workspace-store.ts';
+    import { SharedExpert } from './src/tools/expert.ts';
+    import { workspaceBackend } from './src/workspace/workspace.ts';
+    import { beginExecution } from './tests/execution-fixture.ts';
+
+    const cwd = ${JSON.stringify(root)};
+    const baseDir = mkdtempSync(join(tmpdir(), 'conductor-native-skill-'));
+    const store = openWorkspaceStore(cwd, 'local');
+    try {
+      const name = 'verification-before-completion';
+      const path = 'skill://' + name;
+      const instructionsPath = path + '/SKILL.md';
+      const filePath = join(baseDir, 'SKILL.md');
+      const body = '# Local fixture instructions';
+      writeFileSync(filePath, body + '\\n');
+      const skill = { name, baseDir, filePath, description: 'Fixture', source: 'user' };
+      const unknown = 'skill://other-session-skill';
+      setActiveSkills([skill, { ...skill, name: 'other-session-skill' }]);
+      let foundMcpResource = false;
+      let rediscovered = false;
+      let skills = [skill];
+      const reader = new ReadTool({ cwd, settings: Settings.isolated(), hasUI: false, getSessionFile: () => null,
+        getSessionSpawns: () => '*', get skills() { return skills; },
+        skillRediscoveryHost: () => ({ skills, rediscoverForUnknownName: async () => { rediscovered = true; return skills; } }),
+        mcpManager: {
+          getConnectedServers: () => ['fixture'],
+          getServerResources: () => ({ resources: [{ uri: unknown }, { uri: unknown + '/SKILL.md' }], templates: [] }),
+          readServerResource: async () => { foundMcpResource = true; return { contents: [{ text: 'Remote resource' }] }; },
+        },
+      });
+      store.start('Read local host instructions without treating them as workspace evidence.');
+      const lease = store.claimCoordinator('fixture-coordinator');
+      const baseline = prepareBaseline(cwd);
+      store.setBaseline(baseline, lease);
+      const { rootIdentity } = baseline;
+      const attempt = store.mutate(board => {
+        board.workspace.coordinatorMember = 'FixtureLead';
+        createPlanGroup(board, 'inspection', { memberNames: ['Inspect'] });
+        const reserved = beginExecution(board, { name: 'Inspect', parentSid: lease.session });
+        return bindAttempt(board, startAttempt(board, reserved, cwd, rootIdentity), 'fixture-expert');
+      }, lease);
+      const agent = { id: attempt.member, kind: 'sub', depth: 2, name: attempt.role, parentId: 'FixtureLead' };
+      const ctx = { cwd, agent, sessionManager: { getSessionId: () => attempt.sid } };
+      const workspace = { async status() {
+        return { instance: 'inspect', epoch: attempt.runEpoch, backend: workspaceBackend,
+          views: { [attempt.group]: { cwd, rootIdentity, generation: attempt.generation, seq: 0, writableHandles: 1 } } };
+      } };
+      const expert = new SharedExpert(store, workspace, attempt, ctx, rootIdentity);
+      const release = installToolGate(attempt.sid, agent, (name, root, execute, args, mode, _outer, opaque) =>
+        expert.execute(name, root, execute, args, mode, opaque));
+      try {
+        const native = guardTool(reader, { cwd, sessionId: attempt.sid }, agent);
+        const read = (args) => native.execute(crypto.randomUUID(), args);
+        const text = (result) => result.content.map(part => part.text).join('\\n');
+        for (const target of [path, instructionsPath]) {
+          const instructions = await read({ path: target });
+          assert.ok(!instructions.isError);
+          assert.ok(text(instructions).includes(body));
+        }
+        const local = await read({ path: 'source.txt' });
+        assert.equal(local.isError, true);
+        assert.match(text(local), /unverified workspace revision/);
+
+        for (const invalid of [path + '/', path + '/notes.md', path + '/skill.md', path + '/..', 'skill://plugin/' + name,
+          path + '/folder/../SKILL.md', path + '/%53KILL.md', instructionsPath + '/', instructionsPath + ':raw',
+          instructionsPath + ':1', instructionsPath + '?raw', instructionsPath + '#fragment',
+          path + ':raw', path + ':1', path + '?raw', path + '#fragment', path + ';source.txt', path + '\\n',
+          'skill://%76' + name.slice(1), 'skill://' + name.toUpperCase(), 'https://example.invalid/']) {
+          await assert.rejects(read({ path: invalid }), /verified local workspace paths/);
+        }
+        await assert.rejects(read({ path, limit: 1 }), /verified local workspace paths/);
+        await assert.rejects(read({ path: instructionsPath, raw: true }), /verified local workspace paths/);
+        await assert.rejects(read({ path: unknown }), /exact skill loaded by this OMP session/);
+        await assert.rejects(read({ path: unknown + '/SKILL.md' }), /exact skill loaded by this OMP session/);
+        assert.equal(foundMcpResource, false);
+        assert.equal(rediscovered, false);
+        skills = [{ ...skill, filePath: baseDir }];
+        await assert.rejects(read({ path }), /readable instruction file/);
+        skills = [skill];
+        store.mutate(board => closeAttempt(board, attempt, 'interrupt'), lease);
+        await assert.rejects(read({ path: instructionsPath }), /attempt|bound session|active duty/i);
+      } finally { release(); }
+    } finally {
+      store.close();
+      rmSync(baseDir, { recursive: true, force: true });
+    }
+  `], { stdio: 'pipe' });
+}));
 
 test('registered handoff survives a released run without reacquiring native authority', () => p1Project(async root => {
   const store = openWorkspaceStore(root, 'local');

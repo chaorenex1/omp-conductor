@@ -15,7 +15,7 @@ import { closeAttempt, planExecution, requireActiveAttempt, type SharedAssignmen
 import { prompt } from '../resources/prompts.ts';
 import { toolDisplay } from '../ui/tool-renderer.ts';
 import { publishContribution, resumePublicationSync } from '../publication/publication.ts';
-import type { ToolGate } from '../host/boundary.ts';
+import { withNativeSkillRead, type ToolGate } from '../host/boundary.ts';
 import { operationJobResult, reconcileNativeJobs, type NativeJobAudit } from '../host/jobs.ts';
 import { nativeIntent } from '../host/policy.ts';
 import { currentExpertAttempt } from '../host/peer.ts';
@@ -135,6 +135,7 @@ export class SharedExpert {
       return result;
     }
     if (intent.kind === 'read') return this.executeRead(name, cwd, execute, args, intent.paths);
+    if (intent.kind === 'skill') return this.executeSkillRead(cwd, execute, args, intent.path);
     const active = () => {
       const current = planExecution(this.store.view(), this.attempt.id).active;
       return current?.attemptId === this.attempt.attemptId && current.sid === this.sid;
@@ -163,6 +164,7 @@ export class SharedExpert {
     const window = { callId: outerCall, sid: this.sid };
     assertDelegatedOperation(this.store, this.attempt, outerCall, writing);
     if (intent.kind === 'read') return this.executeRead(name, cwd, execute, args, intent.paths, window);
+    if (intent.kind === 'skill') return this.executeSkillRead(cwd, execute, args, intent.path, outerCall);
     await this.health(cwd);
     if (intent.kind === 'write') {
       await assertWriteObservation(this.store, this.workspace, this.attempt, opaque ? undefined : name, input, intent.paths, editMode, window);
@@ -182,6 +184,21 @@ export class SharedExpert {
       }
     }
     await this.health(cwd);
+    return result;
+  }
+
+  private async executeSkillRead(cwd: string, execute: Parameters<ToolGate>[2], args: Parameters<ToolGate>[3],
+    path: string, outerCall?: string) {
+    // Host skill instructions are not workspace observations, but their native
+    // execution still belongs to the current expert or delegated operation.
+    const requireActive = () => outerCall === undefined ? requireActiveAttempt(this.store.view(), this.attempt, this.sid)
+      : assertDelegatedOperation(this.store, this.attempt, outerCall);
+    await this.health(cwd);
+    requireActive();
+    const [call, , signal, onUpdate, context] = args;
+    signal?.throwIfAborted();
+    const result = await withNativeSkillRead(path, () => execute(call, { path }, signal, onUpdate, context));
+    requireActive();
     return result;
   }
 

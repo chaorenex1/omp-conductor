@@ -10,7 +10,7 @@ import type { EditMode } from '@oh-my-pi/pi-coding-agent/tools/details/edit';
 import { checkPath, isControl } from '../baseline/baseline-git.ts';
 
 export type ToolIntent = { kind: 'read' | 'write'; paths: string[] | null } |
-  { kind: 'message'; member: string } | { kind: 'host' };
+  { kind: 'skill'; path: string } | { kind: 'message'; member: string } | { kind: 'host' };
 const lspRead = { diagnostics: true, definition: true, references: true, hover: true, symbols: true,
   type_definition: true, implementation: true, status: true, capabilities: true, reload: true };
 const search = { glob: true, grep: true, find: true, ast_grep: true };
@@ -100,6 +100,15 @@ export async function nativeIntent(name: string, input: Record<string, unknown>,
   }
   if (name === 'read') {
     const path = input.path;
+    if (typeof path === 'string' && path.startsWith('skill://')) {
+      // Only the bare name and its SKILL.md alias name skill instructions.
+      // OMP translates extra read arguments into selectors, so accept only path.
+      const match = /^skill:\/\/(?=[^/]{1,64}(?:\/|$))([\p{L}\p{N}]+(?:-[\p{L}\p{N}]+)*)(?:\/SKILL\.md)?$/u.exec(path);
+      const skill = match?.[1];
+      if (match?.[0] === path && skill && skill === skill.toLowerCase() && skill === skill.normalize('NFKC') &&
+          Object.hasOwn(input, 'path') && Object.keys(input).length === 1) return { kind: 'skill', path };
+      throw new Error(guidance.verifiedPath);
+    }
     if (typeof path !== 'string' || /:\/\/|[?]|^www\./i.test(path)) throw new Error(guidance.verifiedPath);
     const parts = await splitDelimitedPathEntry(path, root) ?? [path];
     return { kind: 'read', paths: parts.map(part => rootRelative(root, splitPathAndSel(part).path)) };

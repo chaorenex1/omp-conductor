@@ -12,7 +12,7 @@ Read `board.supervision.current` and `.history` as needed. Use `supervise({actio
 
 ## Shared workspace
 
-Experts develop in mounted views in both execution modes. Main does not edit the real checkout or take over the coordinator's Git work.
+Main does not take over the coordinator's Git work.
 
 If the user requires a check, relay what it must verify and on which input. Only the launcher operator provides trusted definitions for bound named checks; a definition alone does not run or require a check.
 
