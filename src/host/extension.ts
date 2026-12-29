@@ -52,12 +52,13 @@ declare module '../storage/workspace-store.ts' {
 }
 
 type Session = { store: WorkspaceStore; sid: string; cwd: string; member: string; actor: ExtensionContext['agent'] } & (
-  { kind: 'main'; jobs?: AsyncJobManagerApi } |
+  { kind: 'main'; manager: ExtensionContext['sessionManager']; jobs?: AsyncJobManagerApi } |
   { kind: 'coordinator'; owner: WorkspaceOwner; jobs?: NativeJobAudit } |
   { kind: 'expert'; expert: SharedExpert } |
   { kind: 'delegated'; workspace: Workspace }
 );
 interface Startup {
+  parentSid: string;
   member: string;
   name: string;
   callId: string;
@@ -116,10 +117,15 @@ export default function registerSharedHost(pi: ExtensionAPI) {
   const teams = new Map<string, { store: WorkspaceStore; epoch: number }>();
   const launches = new Map<string, Startup>();
 
+  function sameHost(item: Session, ctx: ExtensionContext) {
+    return ctx.cwd === item.cwd && ctx.agent.id === item.member && ctx.agent.kind === item.actor.kind &&
+      ctx.agent.depth === item.actor.depth && ctx.agent.parentId === item.actor.parentId &&
+      (item.kind !== 'main' || ctx.sessionManager === item.manager);
+  }
+
   function current(ctx?: ExtensionContext) {
     const item = session;
-    if (!item || (ctx && (ctx.sessionManager.getSessionId() !== item.sid || ctx.cwd !== item.cwd || ctx.agent.id !== item.member ||
-        ctx.agent.kind !== item.actor.kind || ctx.agent.depth !== item.actor.depth || ctx.agent.parentId !== item.actor.parentId))) {
+    if (!item || (ctx && (!sameHost(item, ctx) || ctx.sessionManager.getSessionId() !== item.sid))) {
       throw new Error('Conductor session is not authorized.');
     }
     return item;
@@ -186,7 +192,9 @@ export default function registerSharedHost(pi: ExtensionAPI) {
     recoveryStore: mainStore,
     teams(ctx: ExtensionContext) { mainStore(ctx); return listTeams(projectRoot); },
     mainStarting(teamId?: string) {
-      for (const launch of launches.values()) if (!launch.ready && !launch.done && (teamId === undefined || launch.teamId === teamId)) return true;
+      for (const launch of launches.values()) {
+        if (launch.parentSid === session?.sid && !launch.ready && !launch.done && (teamId === undefined || launch.teamId === teamId)) return true;
+      }
       return false;
     },
     authorize,
@@ -220,7 +228,7 @@ export default function registerSharedHost(pi: ExtensionAPI) {
 
   function requestCoordinator(task: NativeTask) {
     const id = crypto.randomUUID();
-    launches.set(id, { member: task.member, name: task.name, callId: task.callId, itemIndex: task.itemIndex });
+    launches.set(id, { parentSid: current().sid, member: task.member, name: task.name, callId: task.callId, itemIndex: task.itemIndex });
     return id;
   }
 
@@ -229,7 +237,7 @@ export default function registerSharedHost(pi: ExtensionAPI) {
     if (main.kind !== 'main') throw new Error('Only Main may start a coordinator.');
     const id = task.requestId ?? requestCoordinator(task);
     const launch = launches.get(id);
-    if (!launch || launch.member !== task.member || launch.name !== task.name || launch.callId !== task.callId ||
+    if (!launch || launch.parentSid !== main.sid || launch.member !== task.member || launch.name !== task.name || launch.callId !== task.callId ||
         launch.itemIndex !== task.itemIndex) throw new Error('The native coordinator request is no longer registered.');
     const signal = task.signal ? AbortSignal.any([task.signal, lifetime.signal]) : lifetime.signal;
     let store: WorkspaceStore | undefined;
@@ -348,6 +356,42 @@ export default function registerSharedHost(pi: ExtensionAPI) {
     });
   }
 
+  function registerMainParent(ctx: ExtensionContext) {
+    return registerNativeParent(ctx, task => prepareCoordinator(task, ctx), captureProjectGoal,
+      requestCoordinator, (id, job) => {
+        const launch = launches.get(id);
+        if (launch && job?.type === 'task' && job.ownerId === ctx.agent.id && job.agentId === launch.member) {
+          launch.job = { id: job.id, generation: job.generation };
+        }
+      });
+  }
+
+  // OMP keeps the runner and its tools when it switches transcripts. Only a
+  // lifecycle event from that runner may replace Main's session binding.
+  function switchMain(_event: unknown, ctx: ExtensionContext) {
+    const previous = session;
+    if (previous?.kind !== 'main') return;
+    if (!sameHost(previous, ctx)) throw new Error('Conductor session is not authorized.');
+    const sid = ctx.sessionManager.getSessionId();
+    if (sid !== previous.sid) {
+      const release = registerMainParent(ctx);
+      let stopApproval;
+      try { stopApproval = registerSharedApproval(ctx); }
+      catch (error) { release(); throw error; }
+      unregisterParent?.();
+      unregisterApproval?.();
+      unregisterParent = release;
+      unregisterApproval = stopApproval;
+      // In-flight cleanup must still settle under the original Main SID.
+      session = { ...previous, sid };
+      projectGoal = undefined;
+    }
+    ctx.ui.setStatus('conductor', 'Conductor · Main');
+  }
+
+  pi.on('session_switch', switchMain);
+  pi.on('session_branch', switchMain);
+
   pi.on('session_start', async (_event, ctx) => {
     const sid = ctx.sessionManager.getSessionId();
     const { cwd } = ctx;
@@ -373,7 +417,7 @@ export default function registerSharedHost(pi: ExtensionAPI) {
       store = openWorkspaceStore(projectRoot, teamId);
       const binding = { store, sid, cwd, member, actor: ctx.agent };
       const jobs = takeNativeJobs(sid);
-      if (!route) admitted = { kind: 'main', ...binding, jobs };
+      if (!route) admitted = { kind: 'main', ...binding, manager: ctx.sessionManager, jobs };
       else if (route.kind === 'coordinator') {
         const pending = (board: Board) => {
           const ws = board.workspace;
@@ -474,16 +518,10 @@ export default function registerSharedHost(pi: ExtensionAPI) {
       }
       lifetime.signal.throwIfAborted();
       if (admitted.kind === 'main') {
-        unregisterParent = registerNativeParent(ctx, task => prepareCoordinator(task, ctx), captureProjectGoal,
-          requestCoordinator, (id, job) => {
-            const launch = launches.get(id);
-            if (launch && job?.type === 'task' && job.ownerId === member && job.agentId === launch.member) {
-              launch.job = { id: job.id, generation: job.generation };
-            }
-          });
+        unregisterParent = registerMainParent(ctx);
         registerSharedPanel(pi, mainStore, {
           teams: planAuthority.teams,
-          directoryTeam: board => directoryTeam(board, sid),
+          directoryTeam: board => directoryTeam(board, current().sid),
           tasks(context, board) {
             const jobs = planAuthority.nativeTasks(context, board);
             return jobs && publicOmpTasks(board, jobs);

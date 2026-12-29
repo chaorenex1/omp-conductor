@@ -32,8 +32,8 @@ function host(root: string, sid: string, agent: ExtensionContext['agent'], tools
     ui: { setStatus() {}, notify() {} }, getAsyncJobSnapshot: () => null,
   } as unknown as ExtensionContext;
   registerSharedHost(pi);
-  return { ctx, pi, active: () => tools,
-    event: async (name: string, event: object = {}) => { await events.get(name)?.(event as never, ctx); },
+  return { ctx, pi, active: () => tools, setSessionId: (next: string) => { sid = next; },
+    event: async (name: string, event: object = {}, context = ctx) => { await events.get(name)?.(event as never, context); },
     execute: async (name: string, args: unknown) => registered.get(name)!.execute('test-call', args, undefined, undefined, ctx),
     command: (name: string, args: string) => commands.get(name)!.handler(args, ctx) };
 }
@@ -129,6 +129,51 @@ test('Main retains host tools and explicit feedback only affects the selected te
     expect(right.view().paused).toBe(false);
     expect(main.ctx.cwd).toBe(root);
   } finally { left.close(); right.close(); await main.event('session_shutdown'); }
+}));
+
+test('Main rebinds commands and native launches only on its own session transitions', () => project(async root => {
+  const main = host(root, 'original', mainActor, ['task']);
+  await main.event('session_start');
+  const store = openWorkspaceStore(root);
+  try {
+    store.start('Previous team', 'Previous goal');
+    const lease = store.claimCoordinator('lead', board => { board.hostMainSid = 'original'; });
+    const feedback = `${lease.goalId} pause Please pause`;
+    await main.event('input', { source: 'interactive', text: 'Previous goal' });
+    const stale = { name: 'Previous', task: 'Old assignment' };
+    stageNativeTaskItems('original', 'old-call', [stale], [{ agent: getBundledAgent('task')! }], item => item.task!);
+
+    main.setSessionId('next');
+    await expect(main.execute('board', {})).rejects.toThrow(/not authorized/);
+    for (const context of [
+      { ...main.ctx, cwd: join(root, 'elsewhere') },
+      { ...main.ctx, agent: { ...mainActor, id: 'Other' } },
+      { ...main.ctx, sessionManager: { ...main.ctx.sessionManager } },
+    ]) {
+      await expect(main.event('session_switch', { reason: 'new' }, context)).rejects.toThrow(/not authorized/);
+    }
+    await main.event('session_switch', { reason: 'new' });
+    expect(() => prepareNativeTaskJob(stale, 'Main.Previous')).toThrow(/current unused task/);
+    await expect(main.command('feedback', feedback)).rejects.toThrow(/current Main/);
+    await main.event('input', { source: 'interactive', text: 'Next goal' });
+    await main.event('session_switch', { reason: 'resume' });
+    const [launch] = dispatch(root, main.ctx, [{ name: 'NewTeam', task: 'New assignment' }], async () => {
+      throw new Error('A project without Git must not admit a coordinator.');
+    });
+    await expect(launch!).rejects.toThrow(/Git|baseline/i);
+    expect(listTeams(root).find(board => board.workspace?.teamName === 'NewTeam')).toMatchObject({
+      hostMainSid: 'next', projectGoal: 'Next goal',
+    });
+
+    main.setSessionId('original');
+    await main.event('session_switch', { reason: 'resume' });
+    await main.command('feedback', feedback);
+    expect(store.view().paused).toBe(true);
+    main.setSessionId('branch');
+    await main.event('session_branch', { reason: 'fork' });
+    await expect(main.command('feedback', feedback)).rejects.toThrow(/current Main/);
+    expect((await main.execute('board', {})).details).toMatchObject({ state: 'project' });
+  } finally { store.close(); await main.event('session_shutdown'); }
 }));
 
 test('an unmanaged native child retains its host tools without gaining project authority', () => project(async root => {
