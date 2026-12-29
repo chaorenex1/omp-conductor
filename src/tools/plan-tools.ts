@@ -22,6 +22,7 @@ import { toolDisplay } from '../ui/tool-renderer.ts';
 import { recordedBranchDraft, type BranchConflictInput } from '../workspace/branch-engine.ts';
 import { ContributionError } from '../workspace/checkpoints.ts';
 import { boardReportDetail, boardReportResponse, boardResponse } from './board-response.ts';
+import type { DirectoryTeam } from './directory.ts';
 import { diagnosticReportState, localDiagnostics, mainStartup } from './recovery.ts';
 import { workspaceReceiptDetails } from './receipt.ts';
 import { response } from './response.ts';
@@ -31,6 +32,7 @@ interface PlanTools {
   store(ctx: ExtensionContext, teamId?: string): WorkspaceStore;
   recoveryStore?(ctx: ExtensionContext, teamId?: string): WorkspaceStore;
   teams?(ctx: ExtensionContext): Board[];
+  directory?(ctx: ExtensionContext, teamId?: string): DirectoryTeam[];
   mainStarting?(teamId?: string): boolean;
   reportIssueAvailable?(ctx: ExtensionContext, board?: Board): boolean;
   authorize(ctx: ExtensionContext, access: 'read' | 'write', board: Board): PlanActor;
@@ -237,12 +239,12 @@ export function registerPlanTools(pi: ExtensionAPI, options: PlanTools, role: 'm
   const selectors = { id: text.optional(), groupId, executionId: text.optional() };
   const planSelectors = { ...selectors, member: text.optional(), all: z.boolean().optional() };
   // Keep continuation fields off the startup board schema.
-  const board = z.object({ action: z.literal('view').optional(), ...team, ...selectors }).strict();
+  const board = z.object({ action: z.enum(['view', 'directory']).optional(), ...team, ...selectors }).strict();
   const detailFields = { detailPath: z.array(z.union([z.string(), cursor])).optional(), detailOffset: cursor.optional(),
     detailVersion: z.string().regex(/^[0-9a-f]{64}$/).optional() };
   const pageFields = { cursor: cursor.optional(), limit: revision.max(50).optional() };
   const teamView = z.enum(['changes', 'inputs', 'conflicts']);
-  const boardActions = ['view', 'receipt', 'changes', 'inputs', 'conflicts', 'plan', 'plans', 'history', 'report', 'diagnostics'] as const;
+  const boardActions = ['view', 'directory', 'receipt', 'changes', 'inputs', 'conflicts', 'plan', 'plans', 'history', 'report', 'diagnostics'] as const;
   const query = z.object({ action: z.enum(role === 'main' ? [...boardActions, 'delivery', 'recovery'] as const
     : role === 'coordinator' ? [...boardActions, 'delivery', 'roles'] as const : boardActions).optional(),
     ...team, ...planSelectors, attemptId: text.optional(), batchId: text.optional(), key: text.optional(),
@@ -250,6 +252,7 @@ export function registerPlanTools(pi: ExtensionAPI, options: PlanTools, role: 'm
   const scopedDetail = { ...team, ...detailFields };
   const reportFields = { action: z.literal('report'), ...scopedDetail, detailPath: z.array(z.literal('report')).min(1).max(1).optional() };
   const boardAction = z.union([
+    z.object({ action: z.literal('directory'), ...scopedDetail }).strict(),
     z.object({ action: z.literal('view').optional(), ...selectors, view: teamView.optional(), ...pageFields, ...scopedDetail }).strict(),
     z.object({ action: z.enum(['changes', 'inputs']), groupId, ...pageFields, ...scopedDetail }).strict(),
     z.object({ action: z.literal('conflicts'), groupId, key: text.optional(), ...pageFields, ...scopedDetail }).strict(),
@@ -379,6 +382,11 @@ export function registerPlanTools(pi: ExtensionAPI, options: PlanTools, role: 'm
     const { teamId } = input;
     const isMain = role === 'main' && ctx.agent.kind === 'main' && ctx.agent.depth === 0;
     if (role === 'main' && !isMain) throw new Error('Only Main may query the project board across teams.');
+    if (input.action === 'directory') {
+      signal?.throwIfAborted();
+      if (!options.directory) throw new Error('Project member discovery is unavailable.');
+      return boardResponse({ state: 'directory', teams: options.directory(ctx, teamId) }, detail, input);
+    }
     if (isMain && teamId === undefined && options.teams) {
       if (Object.entries(input).some(([key, value]) => key === 'action' ? value !== undefined && value !== 'view' : value !== undefined)) {
         throw new Error('Select a teamId for team board queries.');

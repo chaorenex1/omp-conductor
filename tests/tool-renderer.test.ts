@@ -2,12 +2,14 @@ import { expect, test } from 'bun:test';
 import { stripVTControlCharacters } from 'node:util';
 import '@oh-my-pi/pi-coding-agent/ui/tools/index';
 import { toolPresenter } from '@oh-my-pi/pi-coding-agent/ui/tools/registry';
+import { legacyParts } from '@oh-my-pi/pi-coding-agent/ui/tools/legacy';
 import { currentTheme } from '@oh-my-pi/pi-tui/theme/runtime';
 import { ThemeSymbols } from '@oh-my-pi/pi-tui/theme/symbols';
 import { visibleWidth } from '@oh-my-pi/pi-tui/text/width';
 import { isUiNode } from '@oh-my-pi/pi-tui/node';
 import { toolDisplay } from '../src/ui/tool-renderer.ts';
 import { boardResponse } from '../src/tools/board-response.ts';
+import type { DirectoryTeam } from '../src/tools/directory.ts';
 import { response } from '../src/tools/response.ts';
 import '../src/ui/tool-presenters.ts';
 
@@ -30,9 +32,9 @@ test('a narrow board separates ticket records, executions and native jobs, safel
     const view = display.renderResult(result, compact, palette);
     const detail = display.renderResult(result, expanded, palette);
     const short = plain(view.render(48));
-    expect(plain(call.render(48))).toContain('团队看板  api');
+    expect(plain(call.render(48))).toMatch(/团队看板.*按组查看.*api/);
     expect(short).toMatch(/T1.*完成.*验证接口/);
-    expect(short).toMatch(/Api[\s\S]*执行状态.*尚未确认启动/);
+    expect(short).toMatch(/成员.*执行状态[\s\S]*Api.*尚未确认启动/);
     expect(short).toMatch(/OMP 作业.*Review.*执行中/);
     expect(short).toContain('另有 1 条');
     expect(short).not.toContain('final-proof');
@@ -44,6 +46,29 @@ test('a narrow board separates ticket records, executions and native jobs, safel
     }
   }
   expect(result).toEqual(before);
+});
+
+test('live and replayed cards use one header, keep the body above details, and never append wire or call records', () => {
+  const args = { action: 'report', summary: '已验证清空搜索', evidence: ['已检查空列表'], opKey: 'private-call-key' };
+  const report = { id: 4, coordinator: 'SearchLead', summary: args.summary, next: '补测迟到响应', evidence: args.evidence };
+  const result = response({ report, internal: { token: 'hidden-value' } });
+  for (const options of [compact, expanded]) {
+    const state = { ...options, argsComplete: true, executionStarted: true };
+    const live = legacyParts(toolDisplay('supervise'), args, state, result);
+    const replay = toolPresenter('supervise')!.result!(result, state, args)!;
+    for (const parts of [live.parts, replay.term?.parts] as const) {
+      for (const width of [112, 35]) {
+        const rows = (parts as readonly { render(width: number): string[] }[]).flatMap(part => part.render(width));
+        const output = plain(rows);
+        expect(output.match(/进度汇报/g)).toHaveLength(1);
+        if (width === 112) expect(plain([rows[0]!])).toMatch(/进度汇报.*发布报告.*SearchLead.*报告 #4/);
+        expect(output).toContain('已验证清空搜索');
+        expect(output).toContain('补测迟到响应');
+        expect(output).not.toMatch(/记录详情|private-call-key|hidden-value|coordinator:|summary:/);
+        expect(rows.every(row => visibleWidth(row) <= width)).toBeTrue();
+      }
+    }
+  }
 });
 
 test('cards distinguish project teams, branch saves and merges, partial worktree delivery and reported Git', () => {
@@ -67,7 +92,7 @@ test('cards distinguish project teams, branch saves and merges, partial worktree
   expect(conflicted).toMatch(/分支合入冲突[\s\S]*collision\.txt[\s\S]*Different edits/);
   const query = render('board_query', { teamId: 'team-1',
     conflicts: [{ groupId: 'x-a', conflicts: [{ kind: 'overlap', scope: 'draft', paths: ['draft.txt'] }] }] }, { action: 'conflicts' });
-  expect(query).toMatch(/虚拟分支冲突[\s\S]*draft\.txt[\s\S]*draft/);
+  expect(query).toMatch(/虚拟分支冲突[\s\S]*draft\.txt.*内容冲突.*分支草稿.*内容重叠/);
 
   for (const action of ['deliver', 'delivery']) {
     const partial = render(action === 'deliver' ? 'project' : 'board_query',
@@ -226,21 +251,22 @@ test('plan receipts show their own revision and preserve paging and execution id
   const call = display.renderCall({ op: 'abandon', revision: 3, itemId: 'first' }, compact, theme);
   expect(plain(call.render(52))).toMatch(/团队待办.*撤销.*r3/);
   const summary = plain(display.renderResult(result, compact, theme).render(68));
-  expect(summary).toMatch(/计划 r4[\s\S]*当前.*PageLead.*real-execution/);
+  expect(summary).toMatch(/团队待办.*PageLead.*计划 r4/);
+  expect(summary).not.toContain('real-execution');
   expect(summary).toMatch(/Check result.*0\/1[\s\S]*已撤销.*Inspect proof/);
   expect(summary).not.toContain('已登记目标完成');
   expect(plain(display.renderResult(result, expanded, theme).render(42))).toContain('Inspect proof');
   const paged = response({ plans: [{ member: 'PageLead', revision: 4, historical: true, runEpoch: 0 }],
     continuation: { fields: ['plans'], next: { action: 'plans', detailPath: [], detailVersion: 'plan-snapshot-version' } } });
   const query = toolDisplay('board_query');
-  expect(plain(query.renderResult(paged, compact, theme).render(52))).toMatch(/详情需分页读取[\s\S]*历史.*r4.*轮次未知/);
+  expect(plain(query.renderResult(paged, compact, theme).render(52))).toMatch(/计划 r4.*详情需分页读取[\s\S]*历史.*PageLead.*轮次未知/);
   expect(plain(query.renderResult(paged, expanded, theme).render(57))).toContain('plan-snapshot-version');
 });
 
 test('a completed ticket and compact admission state are not execution completion', () => {
   const ticket = { id: 'T7', title: 'Verify files', recordStatus: 'completed', recordRev: 2 };
   const card = plain(toolDisplay('ticket').renderResult(response({ state: 'accepted', ticket }), compact, theme).render(64));
-  expect(card).toMatch(/工单记录.*T7.*完成.*r2/);
+  expect(card).toMatch(/工单.*T7.*完成.*r2/);
   expect(card).not.toMatch(/执行中|已启动|已提交/);
   const paged = response({ tickets: [ticket], executions: [{ executionId: 'real', name: 'Expert', status: 'accepted' }],
     continuation: { fields: ['tickets', 'executions'] } });
@@ -278,7 +304,7 @@ test('historical report references and unavailable originals render as reads, no
   const result = response({ reportDetail });
   const available = plain(display.renderResult({ content: result.content }, compact, theme).render(64));
   expect(available).toContain('可读取原报告');
-  expect(available).toContain('展开查看 reportDetail');
+  expect(available).toContain('展开原报告读取位置');
   expect(available).not.toContain('0 条记录');
   expect(plain(display.renderResult(result, expanded, theme).render(64))).toContain('old-version');
   const unavailable = plain(display.renderResult(response({ reportAvailable: false }), compact, theme).render(64));
@@ -389,15 +415,16 @@ test('checklists count actual completion and remain legible when ASCII symbols a
   expect(call).not.toMatch(/\[(?:\+|~|\/|=| )\]|->/);
   const selected = display.renderResult(response({ plan }), compact, palette, { op: 'start', itemId: 'e' });
   const selectedText = plain(selected.render(60));
-  expect(selectedText).toStartWith('计划 r2');
-  expect(selectedText).toMatch(/1\/5.*计划进度[\s\S]*修复.*1\/5[\s\S]*完成.*旧结果清理[\s\S]*执行中.*中断覆盖/);
-  expect(selectedText).toContain('指定步骤');
-  expect(selectedText).not.toContain('连续输入');
+  expect(selectedText).toMatch(/^团队待办.*开始.*Reporter.*计划 r2.*1\/5/);
+  expect(selectedText).toMatch(/修复.*剩余 3 步[\s\S]*指定步骤/);
+  expect(selectedText).not.toMatch(/连续输入|旧结果清理|中断覆盖/);
+  const checklist = plain(display.renderResult(response({ plan }), expanded, palette, { op: 'start', itemId: 'e' }).render(60));
+  expect(checklist).toMatch(/修复.*1\/5[\s\S]*完成.*旧结果清理[\s\S]*执行中.*中断覆盖[\s\S]*连续输入/);
   expect(selectedText).not.toMatch(/\[(?:\+|~|\/|=| )\]/);
   const all = display.renderResult(response({ plans: [plan, { member: 'Outline', historical: true, revision: 1 }] }),
     compact, palette, { op: 'view', all: true });
-  expect(plain(all.render(60))).toMatch(/Reporter.*r2.*1\/5[\s\S]*Outline.*r1.*历史.*未提供/);
-  expect(plain(all.render(27))).toMatch(/Reporter[\s\S]*完成步骤 1\/5/);
+  expect(plain(all.render(60))).toMatch(/Reporter.*r2.*1 \/ 5[\s\S]*Outline.*r1.*历史.*未提供/);
+  expect(plain(all.render(27))).toMatch(/Reporter[\s\S]*完成步骤 1 \/ 5/);
 });
 
 test('board tables join only the current attempt to its observed current tool', () => {
@@ -424,7 +451,9 @@ test('change pages, recovery receipts and original report fragments keep distinc
   const args = { action: 'changes', groupId: 'g' };
   const card = plain(query.renderResult(result, compact, theme, args).render(90));
   expect(card).toMatch(/文件变更.*2 个路径.*游标 2[\s\S]*src\/two  spaces\.ts.*草稿[\s\S]*src\/失败\.ts.*内容冲突.*Overlapping/);
-  expect(plain(query.renderResult(result, expanded, theme, args).render(48))).toMatch(/spans:[\s\S]*start: 7/);
+  const details = plain(query.renderResult(result, expanded, theme, args).render(48));
+  expect(details).toMatch(/7.*12/);
+  expect(details).not.toMatch(/spans:|start:|end:/);
   const continued = boardResponse(page, { detailPath: ['items'] }, args);
   const next = plain(query.renderResult({ content: continued.content }, compact, theme, { ...args, detailPath: ['items'] }).render(90));
   expect(next).toMatch(/文件变更.*2 个路径[\s\S]*src\/失败\.ts.*内容冲突/);
@@ -437,7 +466,9 @@ test('change pages, recovery receipts and original report fragments keep distinc
   expect(receipt).not.toContain('文件已写入真实工作树');
   const report = response({ format: 'json', offset: 300, chunk: 'partial\\n\x1b]52;c;HIDE\x07fragment', next: { detailOffset: 377 } });
   const original = plain(query.renderResult(report, expanded, theme, { action: 'report' }).render(70));
-  expect(original).toMatch(/原报告分块.*下一偏移 377[\s\S]*fragment/);
+  expect(original).toContain('原报告分块');
+  expect(original).toContain('下页偏移：377');
+  expect(original).toContain('fragment');
   expect(original).not.toMatch(/HIDE|发布报告/);
 });
 
@@ -453,10 +484,15 @@ test('record, group, project and supervision cards distinguish changed records a
   const project = render('project', { state: 'accepted', goalPlan: { revision: 4, text: '新目标', constraints: ['仅修改搜索'] },
     source: { kind: 'feedback', feedbackId: 5 } }, { action: 'update', revision: 3, removeConditions: ['old-scope'] });
   expect(project).toMatch(/目标已更新.*r4[\s\S]*新目标[\s\S]*#5[\s\S]*r3 至 r4[\s\S]*全局约束：仅修改搜索[\s\S]*移除条件：old-scope/);
-  const supervise = render('supervise', { changedSinceReport: true, report: { id: 5, revision: 2, summary: '旧快照',
+  const report = { changedSinceReport: true, report: { id: 5, revision: 2, summary: '旧快照',
     evidence: ['B07'], next: '补测试', feedback: [{ decision: 'adjust', summary: '查看失败日志', evidence: ['CHROME_MISSING'] }] },
-    ompTasks: [{ member: 'Ada', currentTool: 'read', status: 'running' }] }, { action: 'inspect', reportId: 5 });
-  expect(supervise).toMatch(/报告后有变更[\s\S]*Main 建议（不阻塞）[\s\S]*报告时的下一步：补测试[\s\S]*B07[\s\S]*CHROME_MISSING[\s\S]*Ada.*read/);
+    ompTasks: [{ member: 'Ada', currentTool: 'read', status: 'running' }] };
+  const args = { action: 'inspect', reportId: 5 };
+  const supervise = render('supervise', report, args);
+  expect(supervise).toMatch(/报告后有变更[\s\S]*Main 建议（不阻塞）[\s\S]*报告时的下一步：补测试[\s\S]*Ada.*read/);
+  expect(supervise).not.toMatch(/B07|CHROME_MISSING/);
+  const expandedReport = plain(toolDisplay('supervise').renderResult(response(report), expanded, theme, args).render(90));
+  expect(expandedReport).toMatch(/报告证据[\s\S]*B07[\s\S]*主会话建议依据[\s\S]*CHROME_MISSING/);
   const handoff = render('handoff', { state: 'succeeded', disposition: 'blocked', outcome: 'blocked' },
     { outcome: 'blocked', summary: '无法启动浏览器', evidence: ['Chromium 不存在'] });
   expect(handoff).toMatch(/阻塞报告已记录 · 未写入工作树[\s\S]*无法启动浏览器[\s\S]*Chromium 不存在/);
@@ -478,4 +514,95 @@ test('detached boxes apply call selectors to wire-only results and keep text dia
   const partial = display.renderResult({ content: [{ type: 'text', text: '{"receipt":"unfinished' }] },
     { ...compact, isPartial: true }, theme);
   expect(plain(partial.render(60))).not.toContain('unfinished');
+});
+
+test('directory cards separate teams and do not invent addresses for recorded members', () => {
+  const data = { state: 'directory', teams: [
+    { teamId: 'search', teamName: '搜索', goal: '重建搜索索引', status: 'active',
+      coordinator: { member: 'Lead', role: 'coordinator', status: 'running', address: 'agent://Lead' },
+      experts: [
+        { member: 'Reviewer', role: 'audit', task: '校验\x1b]52;c;HIDE\x07数据', status: 'completed' },
+        { member: 'Writer', role: 'implementer', status: 'running', address: 'agent://Lead.Writer' },
+        { member: 'Support', role: 'support', status: 'running' },
+        { member: 'Last', role: 'audit', status: 'starting', address: 'agent://Lead.Last' },
+      ] },
+    { teamId: 'docs', goal: '更新文档', status: 'stopped', experts: [
+      { member: 'Reviewer', role: 'docs', task: '检查说明', status: 'stopped' },
+    ] },
+  ] } satisfies { state: 'directory'; teams: DirectoryTeam[] };
+  const result = response(data);
+  const args = { action: 'directory' };
+  for (const [name, reply] of [['board', result], ['board_query', { content: result.content }]] as const) {
+    const display = toolDisplay(name);
+    const call = plain(display.renderCall(args, compact, theme).render(80));
+    expect(call).toContain('成员目录');
+    const view = display.renderResult(reply, compact, theme, args);
+    const short = plain(view.render(90));
+    expect(short).toMatch(/2 个团队[\s\S]*可联系 3 人[\s\S]*搜索[\s\S]*重建搜索索引/);
+    expect(short).toMatch(/Lead[\s\S]*agent:\/\/Lead[\s\S]*Reviewer[\s\S]*查询时不可联系/);
+    expect(short).not.toMatch(/团队 ID|校验数据/);
+    expect(short).toMatch(/另有 1 名专家[\s\S]*docs[\s\S]*更新文档[\s\S]*Reviewer/);
+    expect(short).not.toMatch(/HIDE|agent:\/\/.*Reviewer|agent:\/\/Lead\.Last/);
+    const detail = display.renderResult(reply, expanded, theme, args);
+    const full = plain(detail.render(80));
+    expect(full).toMatch(/团队 ID：search[\s\S]*校验数据[\s\S]*agent:\/\/Lead\.Last/);
+    expect(full).not.toMatch(/HIDE|记录详情|teamId:/);
+    expect(detail.render(18).every(row => visibleWidth(row) <= 18)).toBe(true);
+  }
+  const empty = toolDisplay('board_query').renderResult(response({ state: 'directory', teams: [] }), compact, theme);
+  expect(plain(empty.render(80))).toMatch(/成员目录[\s\S]*0 个团队[\s\S]*可联系 0 人/);
+});
+
+test('a paginated directory preview does not mistake omitted members for unavailable ones', () => {
+  const args = { action: 'directory' };
+  const team: DirectoryTeam = { teamId: 'search', goal: 'Search', status: 'running',
+    coordinator: { member: 'Lead', role: 'coordinator', status: 'running', address: 'agent://Lead' },
+    experts: [{ member: 'Writer', role: 'expert', status: 'running', task: 'x'.repeat(25_000), address: 'agent://Lead.Writer' }],
+  };
+  const display = toolDisplay('board_query');
+  const outline = boardResponse({ state: 'directory', teams: [team] }, {}, args);
+  const short = plain(display.renderResult({ content: outline.content }, compact, theme, args).render(90));
+  expect(short).toMatch(/成员目录.*详情需分页读取[\s\S]*search[\s\S]*board_query/);
+  expect(short).not.toMatch(/不可联系|可联系 0 人|专家 0 人/);
+
+  const nextArgs = { ...args, detailPath: ['teams'] };
+  const next = boardResponse({ state: 'directory', teams: [{ ...team, experts: [] }] }, nextArgs, args);
+  expect(plain(display.renderResult({ content: next.content }, compact, theme, nextArgs).render(90)))
+    .toMatch(/成员目录[\s\S]*可联系 1 人[\s\S]*agent:\/\/Lead/);
+});
+
+test('detached broadcast cards prioritize failures without exposing the message body', () => {
+  const args = { scope: 'experts', message: 'PRIVATE BROADCAST\nDO NOT PRINT' };
+  const receipt = { state: 'partial', scope: 'experts', delivered: 4, failed: 1, recipients: [
+    ...[1, 2, 3, 4].map(i => ({ address: `agent://Team.Expert${i}`, outcome: 'injected' })),
+    { address: 'agent://Team.Offline', outcome: 'failed', error: `收件人已离线：${args.message}` },
+  ] };
+  const result = { content: [...response(receipt).content, { type: 'text' as const, text: args.message }], isError: true };
+  const before = structuredClone(result);
+  const presenter = toolPresenter('team_broadcast')!;
+  for (const options of [compact, expanded]) {
+    const view = presenter.result!(result, { ...options, argsComplete: true, executionStarted: true }, args)!;
+    const parts = view.term?.parts as { render(width: number): string[] }[];
+    const output = plain(parts.flatMap(part => part.render(90)));
+    expect(output).toMatch(/团队广播.*专家.*部分送达[\s\S]*送达 4.*失败 1/);
+    expect(output).toMatch(/agent:\/\/Team\.Offline.*失败[\s\S]*收件人已离线/);
+    expect(output).not.toMatch(/PRIVATE BROADCAST|DO NOT PRINT/);
+    if (options.expanded) expect(output).toContain('agent://Team.Expert4');
+  }
+  expect(result).toEqual(before);
+  expect(args.message).toBe('PRIVATE BROADCAST\nDO NOT PRINT');
+});
+
+test('broadcast cards distinguish an empty scope from a failed send and a successful send', () => {
+  const display = toolDisplay('team_broadcast');
+  const render = (data: object, isError = false) =>
+    plain(display.renderResult({ ...response(data), isError }, compact, theme).render(90));
+  expect(render({ state: 'empty', scope: 'coordinators', delivered: 0, failed: 0, recipients: [] }))
+    .toMatch(/团队广播.*协调者.*没有可联系的收件人[\s\S]*送达 0.*失败 0/);
+  expect(render({ state: 'failed', scope: 'all', delivered: 0, failed: 1, recipients: [
+    { address: 'agent://Lead', outcome: 'failed' },
+  ] }, true)).toMatch(/团队广播.*全体成员.*广播失败[\s\S]*送达 0.*失败 1[\s\S]*agent:\/\/Lead.*失败/);
+  expect(render({ state: 'sent', scope: 'all', delivered: 1, failed: 0, recipients: [
+    { address: 'agent://Lead', outcome: 'revived' },
+  ] })).toMatch(/广播已送达[\s\S]*送达 1.*失败 0[\s\S]*agent:\/\/Lead.*送达.*恢复/);
 });

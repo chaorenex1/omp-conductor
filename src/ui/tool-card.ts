@@ -26,7 +26,17 @@ export const glyphText = (glyph: string, value: string) => glyph && value ? `${g
 export const line = (cell: Cell, inset?: number): CardBlock => ({ kind: 'line', cell, inset });
 export const heading = (value: string): CardBlock => line({ text: value, style: 'strong accent' });
 
-export function paintBlocks(blocks: readonly CardBlock[], rows: string[], theme: CardTheme, width: number, expanded: boolean) {
+export function progressMeter(theme: CardTheme, done: number, total: number, width: number) {
+  const count = `${done}/${total}`;
+  const filled = theme.symbols.symbol('progress.filled'), empty = theme.symbols.symbol('progress.empty');
+  const cells = Math.max(visibleWidth(filled), visibleWidth(empty));
+  const slots = cells && filled && empty ? Math.min(total, 12, Math.floor((width - count.length - 2) / cells)) : 0;
+  if (slots < Math.min(total, 3) || !slots) return count;
+  const n = Math.floor(slots * done / total);
+  return `${theme.style('success', filled.repeat(n))}${theme.style('dim', empty.repeat(slots - n))}  ${count}`;
+}
+
+export function paintBlocks(blocks: readonly CardBlock[], rows: string[], theme: CardTheme, width: number, expanded: boolean, start = 0) {
   if (width <= 0) return;
   const clip = (value: string, size = width, pad = false) => truncate(value, size, theme.symbols.ellipsis, pad);
   const paint = (cell: Cell) => {
@@ -34,31 +44,31 @@ export function paintBlocks(blocks: readonly CardBlock[], rows: string[], theme:
     const value = cell.icon ? glyphText(theme.symbols.symbol(cell.icon), cell.text) : cell.text;
     return cell.style ? theme.style(cell.style, value) : value;
   };
-  for (const block of blocks) {
+  for (let index = start; index < blocks.length; index++) {
+    const block = blocks[index]!;
     if (block.kind === 'line') {
       const inset = Math.min(block.inset ?? 0, Math.floor(width / 4));
       const branch = block.branch && theme.symbols.symbol(block.branch);
-      const prefix = branch ? theme.style('dim', branch + ' ') : ' '.repeat(inset);
+      const prefix = ' '.repeat(inset) + (branch ? theme.style('dim', branch + ' ') : '');
       const value = paint(block.cell);
-      if (expanded && block.wrap) {
+      if ((expanded || block.wrap) && visibleWidth(prefix + value) > width) {
         const indent = visibleWidth(prefix);
         const parts = wrap(value, Math.max(2, width - indent));
         for (const [i, part] of parts.entries()) rows.push(clip((i ? ' '.repeat(indent) : prefix) + part));
       } else rows.push(clip(prefix + value));
     } else if (block.kind === 'progress') {
-      const title = theme.style('strong accent', `${block.done}/${block.total}${block.title ? `  ${block.title}` : ''}`);
-      const filled = theme.symbols.symbol('progress.filled'), empty = theme.symbols.symbol('progress.empty');
-      const cellWidth = Math.max(visibleWidth(filled), visibleWidth(empty));
-      const slots = cellWidth ? Math.min(block.total, 12, Math.floor((width - visibleWidth(title) - 2) / cellWidth)) : 0;
-      const done = slots > 0 ? Math.floor(slots * block.done / block.total) : 0;
-      rows.push(clip(slots > 0 ? `${title}  ${theme.style('success', filled.repeat(done))}${theme.style('dim', empty.repeat(slots - done))}` : title));
+      const title = theme.style('strong accent', block.title);
+      const meter = progressMeter(theme, block.done, block.total, width - visibleWidth(title) - 2);
+      rows.push(clip(`${title}  ${meter}`));
     } else if (block.rows.length) {
       const gap = '  ';
       const minimum = block.columns.reduce((sum, [name, size]) => sum + Math.max(visibleWidth(name), size), 0) + gap.length * (block.columns.length - 1);
       if (width < minimum) {
         // On a narrow terminal, label and stack instead of dropping a column.
         for (const cells of block.rows) {
-          rows.push(clip(paint(cells[0] ?? '')));
+          const first = paint(cells[0] ?? '');
+          if (expanded && width > 1) rows.push(...wrap(first, width));
+          else rows.push(clip(first));
           for (let i = 1; i < block.columns.length; i++) {
             const cell = cells[i];
             if (!cell || typeof cell !== 'string' && !cell.text) continue;
@@ -84,27 +94,22 @@ export function paintBlocks(blocks: readonly CardBlock[], rows: string[], theme:
           extra -= added;
         }
         widths[0]! += extra;
-        const row = (cells: readonly Cell[]) => widths.map((size, i) => clip(paint(cells[i] ?? ''), size, i < widths.length - 1)).join(gap);
-        rows.push(row(block.columns.map(([name]) => ({ text: name, style: 'muted' }))));
-        for (const cells of block.rows) rows.push(row(cells));
+        const row = (cells: readonly string[]) => widths.map((size, i) => clip(cells[i] ?? '', size, i < widths.length - 1)).join(gap);
+        rows.push(theme.style('muted', row(block.columns.map(([name]) => name))));
+        const rule = theme.symbols.box.horizontal;
+        if (visibleWidth(rule) === 1) rows.push(theme.style('dim', rule.repeat(width)));
+        for (const cells of block.rows) {
+          const values = cells.map(paint);
+          if (!expanded || values.every((cell, i) => visibleWidth(cell) <= widths[i]!)) {
+            rows.push(row(values));
+            continue;
+          }
+          const columns = widths.map((size, i) => wrap(values[i] ?? '', size));
+          const height = Math.max(...columns.map(column => column.length));
+          for (let i = 0; i < height; i++) rows.push(row(columns.map(column => column[i] ?? '')));
+        }
       }
     }
   }
 }
 
-export function detailRows(value: unknown, theme: CardTheme, width: number, rows: string[], depth = 0) {
-  if (width <= 0) return;
-  const indent = ' '.repeat(Math.min(depth * 2 + 2, Math.floor(width / 3)));
-  const available = Math.max(2, width - indent.length);
-  for (const [key, item] of Object.entries(Array.isArray(value) ? value : fields(value))) {
-    if (item === undefined) continue;
-    const prefix = theme.style('muted', `${clean(key)}: `);
-    const array = Array.isArray(item);
-    const nested = item !== null && typeof item === 'object';
-    const inline = array && item.every(v => typeof v === 'string' || typeof v === 'number');
-    const body = inline ? item.map(v => safeText(String(v))).join(', ') || '[]'
-      : nested ? array ? `[${item.length}]` : Object.keys(item).length ? '' : '{}' : safeText(String(item));
-    for (const part of wrap(prefix + body, available)) rows.push(truncate(indent + part, width, theme.symbols.ellipsis));
-    if (nested && !inline) detailRows(item, theme, width, rows, depth + 1);
-  }
-}

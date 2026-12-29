@@ -141,13 +141,27 @@ try {
   await painted(['Conductor · Main', 'Panel Offline'], 12000);
   negotiating = false;
   send('/team\r');
+  await painted(['成员', '任务', '变更', '交付', '记录', '切换团队', '筛选成员']);
+  send('t');
   await painted(['团队总览', 'KeepTeam', 'RemoveTeam']);
   send('/RemoveTeam\r');
   await painted(['筛选：RemoveTeam']);
   send('\r');
   await painted(['RemoveTeam · Review before removing', '成员']);
+  from = output.length;
+  pty.resize(56, 22);
+  await painted(['筛选成员', '切换团队']);
+  send('\r');
+  await painted(['收起详情']);
   send('\x1b');
+  await painted(['筛选成员']);
+  from = output.length;
+  pty.resize(118, 37);
+  await painted(['筛选成员', '切换团队']);
+  send('t');
   await painted(['团队总览', 'KeepTeam']);
+  send('\x1b');
+  await painted(['RemoveTeam · Review before removing']);
   send('\x1b');
   await painted(['Panel Offline']);
   send('/workspace\r');
@@ -173,7 +187,7 @@ try {
   const result = await running;
   assert.equal(result.exitCode, 0);
   assert(!result.timedOut && !result.cancelled);
-  console.log('PTY: project overview, selected team, cleanup preview, cancellation and confirmation; other team, worktree, index and HEAD preserved.');
+  console.log('PTY: member-first team view at 118 and 56 columns, expansion, team switching, cleanup preview, cancellation and confirmation; other team, worktree, index and HEAD preserved.');
 } catch (error) {
   failure = error;
   throw error;

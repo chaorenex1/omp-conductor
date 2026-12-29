@@ -77,19 +77,21 @@ test('tickets link only to recorded references, and a ticket cannot claim native
     const tasks = () => reader.read((board, db) => createSharedPanelData(board, db)(1)!.rows);
     const [ticket, execution, group] = tasks();
     expect([ticket!.group, execution!.group, group!.group]).toEqual(['工单', '实际执行', '小组']);
-    expect(ticket!.ref).toBe(execution!.ref);
+    expect(execution!.detail()).toContain(`执行编号：${attempt.id}`);
+    expect(execution!.ref).toBeUndefined();
     expect(ticket!.key).not.toBe(execution!.key);
     expect(ticket!.links?.()).not.toContainEqual(expect.objectContaining({ key: execution!.key }));
     term.key('2');
     term.key('\r');
-    expect(term.screen()).toContain('Record status: completed');
-    expect(term.screen()).toContain('Execution references: None recorded');
-    expect(term.screen()).not.toContain('OMP activity: running');
-    expect(execution!.detail()).toContain('Native task accepted · Admission not confirmed');
+    expect(term.screen()).toContain('已完成');
+    expect(ticket!.detail()).toContain('工单状态：已完成 · r2');
+    expect(ticket!.detail()).toContain('执行引用：未记录');
+    expect(term.screen()).not.toContain('原生活动');
+    expect(execution!.detail()).toContain('原生任务已接收，尚未确认专家接入。');
     expect(execution!.status).toBe('原生任务已接收');
     expect(reader.view()).toEqual(before);
     writer.mutate(board => bindAttempt(board, attempt, 'private-expert-session'));
-    expect(tasks().find(row => row.key === execution!.key)?.detail()).toContain('Expert admission confirmed');
+    expect(tasks().find(row => row.key === execution!.key)?.detail()).toContain('专家已接入。');
     writer.mutate(board => { board.tickets[0]!.executionIds = [attempt.id]; });
     expect(tasks().find(row => row.key === ticket!.key)?.links?.()).toContainEqual(expect.objectContaining({ tab: 1, key: execution!.key }));
     const members = sharedPanelSource(reader, board => publicOmpTasks(board, [native])).sample()!.data(0)!.rows;
@@ -125,11 +127,25 @@ test('narrow Members show the real attempt plan and leave a same-name historical
       latestDetails: { progress: [{ id: attempt.member, status: 'running', currentTool, toolCount: 1 }] } }]);
   try {
     Object.assign(term.size, { columns: 64, rows: 27 });
-    const rows = sharedPanelSource(reader).sample()!.data(0)!.rows;
-    const [lead, live, past] = rows;
-    expect(lead!.title).toBe('TerminalLead');
-    expect(live!.group).toBe(past!.group!);
+    const rows = reader.read((board, db) => createSharedPanelData(board, db, undefined, undefined, undefined, undefined,
+      undefined, undefined, {
+        teamId: goalId, goal: board.goal, status: 'running',
+        coordinator: { member: 'TerminalLead', role: '结果核验负责人', task: '审查实际结果', status: 'running', address: 'agent://TerminalLead' },
+        experts: [
+          { member: 'ResultExpert', role: '结果核验员', task: '核对新结果', status: 'running', address: 'agent://TerminalLead.ResultExpert' },
+          { member: 'Fallback', role: '备用评审员', task: '准备后续验证', status: 'idle' },
+        ],
+      })(0)!.rows);
+    const [lead, live, fallback, past] = rows;
+    expect(rows.map(row => row.title)).toEqual(['TerminalLead', 'ResultExpert', 'Fallback', 'ResultExpert']);
+    expect(lead!.detail()).toContain('角色：结果核验负责人');
+    expect(live!.group).not.toContain('执行历史');
+    expect(past!.group).toContain('执行历史');
     expect(live!.preferred).toBe(true);
+    expect(live!.subtitle).toBe('核对新结果');
+    expect(live!.detail()).toEqual(expect.arrayContaining(['任务：核对新结果', '角色：结果核验员', '地址：agent://TerminalLead.ResultExpert']));
+    expect(fallback!.detail()).toEqual(expect.arrayContaining(['角色：备用评审员', '联系：未确认可联系']));
+    expect(past!.detail().join('\n')).not.toMatch(/agent:\/\/|核对新结果/);
     expect(past!.preview?.()).toContainEqual(expect.objectContaining({ kind: 'completed', text: 'Only the earlier attempt' }));
     expect(live!.preview?.()).toContainEqual(expect.objectContaining({ progress: { done: 0, total: 1 } }));
     term.key('\r');
@@ -160,10 +176,10 @@ test('explicit filtering finds evidence in an oversized historical handoff befor
     return attempt.attemptId;
   });
   const evidenceRows = sharedPanelSource(reader).sample()!.data(4)!.rows;
-  const historical = evidenceRows.find(row => row.detail().some(line => line.includes(`Attempt: ${historicalId}`)))!;
-  expect(historical.detail()).toContain('Handoff report preview; open details for full evidence.');
+  const historical = evidenceRows.find(row => row.detail().some(line => line.includes(`尝试编号：${historicalId}`)))!;
+  expect(historical.detail()).toContain('以下为交件报告摘要，展开详情查看完整证据。');
   expect(historical.detail()).not.toContain(lastLine);
-  expect(historical.expandedDetail?.().slice(1)).toEqual([summary, ...evidence]);
+  expect(historical.expandedDetail?.().slice(1, -1)).toEqual([summary, ...evidence]);
 
   const term = terminal(reader);
   try {
@@ -184,7 +200,7 @@ test('explicit filtering finds evidence in an oversized historical handoff befor
     term.key('\r');
     term.key('\x1b[F');
     expect(term.screen()).toContain(lastLine);
-    expect(term.screen()).not.toContain('Handoff report preview');
+    expect(term.screen()).not.toContain('以下为交件报告摘要');
   } finally { term.dispose(); }
 
   const retiring = openWorkspaceStore(writer.view().workspace!.root, writer.view().workspace!.goalId);
@@ -192,10 +208,10 @@ test('explicit filtering finds evidence in an oversized historical handoff befor
     try { return sharedPanelSource(retiring).sample()!.data(4)!.rows; }
     finally { retiring.close(); }
   })();
-  const retained = retiredRows.find(row => row.detail().some(line => line.includes(`Attempt: ${historicalId}`)))!;
+  const retained = retiredRows.find(row => row.detail().some(line => line.includes(`尝试编号：${historicalId}`)))!;
   expect(retained.expandedDetail?.()).toEqual(expect.arrayContaining([
-    'Full handoff report unavailable; showing preview.',
-    'To retrieve an available original, copy the matching reportDetail from board into board_query.',
+    '交件报告原文不可用，以下为保留的摘要。',
+    '可在 board 找到对应的 reportDetail，再交给 board_query 读取保留的原文。',
   ]));
 }));
 
@@ -225,17 +241,17 @@ test('a scoped goal revision distinguishes a stale named expert from an unaffect
   const data = sharedPanelSource(reader).sample()!.data;
   const goal = data(4)!.rows.find(row => row.title === '当前目标');
   expect(goal?.preview?.()).toContainEqual(expect.objectContaining({ text: 'Alice：Review the new edge case' }));
-  expect(goal?.detail()).toEqual(expect.arrayContaining(['Goal source: feedback #2',
-    'Condition cases r3 · Alice: Review the new edge case', 'Condition source r1 · All members: Read the fixture']));
-  expect(goal?.detail().join('\n')).toContain('Historical startup goal:');
+  expect(goal?.detail()).toEqual(expect.arrayContaining(['目标来源：用户反馈 #2',
+    '条件 cases r3 · Alice：Review the new edge case', '条件 source r1 · 全体成员：Read the fixture']));
+  expect(goal?.detail().join('\n')).toContain('历史启动目标：');
   const actual = data(1)!.rows.filter(row => row.group === '实际执行');
   const alice = actual.find(row => row.title === 'Alice');
   const bob = actual.find(row => row.title === 'Bob');
   expect(alice?.status).toBe('已过期');
-  expect(alice?.detail()).toEqual(expect.arrayContaining(['Expert source: OMP Agent · Reviewer · user',
-    'Attempt goal: r2', 'Condition revisions: source r1, cases r2', 'Superseded: not evidence for the current requirements.']));
-  expect(bob?.detail()).toEqual(expect.arrayContaining(['Expert source: Temporary task', 'Condition revisions: source r1']));
-  expect(bob?.detail().join('\n')).not.toMatch(/Superseded|Reviewer|cases r2/);
+  expect(alice?.detail()).toEqual(expect.arrayContaining(['来源：OMP 角色 · Reviewer · 用户配置',
+    '执行目标：r2', '条件版本：source r1、cases r2', '此记录不适用于当前目标条件。']));
+  expect(bob?.detail()).toEqual(expect.arrayContaining(['来源：临时专家', '条件版本：source r1']));
+  expect(bob?.detail().join('\n')).not.toMatch(/不适用于当前目标条件|Reviewer|cases r2/);
 }));
 
 test('goal completion, pending disk work and a reported Git blocker can coexist without Git verification', () => fixture(({ writer, reader, start }) => {
@@ -245,7 +261,7 @@ test('goal completion, pending disk work and a reported Git blocker can coexist 
     board.goalCompletions = [{ revision: 2, completedAt: 1 }];
   });
   const read = () => reader.read((board, db) => createSharedPanelData(board, db, start));
-  expect(read()(4)!.rows.find(row => row.title === '当前目标')?.detail()).toContain('Goal status: Complete');
+  expect(read()(4)!.rows.find(row => row.title === '当前目标')?.detail()).toContain('目标状态：已完成');
   expect(read()(3)!.rows.find(row => row.title === 'Git 交付')?.status).toBe('未报告');
   writer.mutate((board, db) => {
     const ws = board.workspace!;
@@ -265,16 +281,16 @@ test('goal completion, pending disk work and a reported Git blocker can coexist 
   expect(view(4)!.rows.find(row => row.title === '当前目标')?.status).toBe('已完成');
   const delivery = view(3)!.rows;
   const gitReport = delivery.find(row => row.title === 'Git 交付');
-  const pending = delivery.find(row => row.ref === 'in-flight');
+  const pending = delivery.find(row => row.title === '未结算的工作树操作');
   expect(gitReport?.status).toBe('报告受阻');
   expect(gitReport?.detail()).toContain('Host did not enable bash');
-  expect(gitReport?.detail().join('\n')).toContain('does not independently verify');
-  expect(pending?.detail()).toContain('result.txt · replace · unknown');
+  expect(gitReport?.detail().join('\n')).toContain('Conductor 未独立核验 Git');
+  expect(pending?.detail()).toContain('result.txt · 替换 · 结果未知');
   expect(pending?.detail().join('\n')).not.toMatch(/parent-identity|not-displayed|private-proof/);
   writer.mutate(board => { board.goalPlan = { text: 'New directions', revision: 3, conditions: [] }; });
   const revised = read();
   expect(revised(4)!.rows.find(row => row.title === '当前目标')?.status).toBe('未标记完成');
-  expect(revised(3)!.rows.find(row => row.title === 'Git 交付')?.detail()).toContain('This report is for an earlier goal version.');
+  expect(revised(3)!.rows.find(row => row.title === 'Git 交付')?.detail()).toContain('这份报告对应较早的目标版本。');
 }));
 
 test('disk receipt proof is shown separately from snapshot checks and an external move', () => fixture(({ writer, reader }) => {
@@ -320,20 +336,21 @@ test('disk receipt proof is shown separately from snapshot checks and an externa
   const data = source.sample()!.data;
   const changes = data(2)!.rows;
   const external = (rows: typeof changes) => rows.filter(item => item.status === '外部变更').map(item => item.detail());
-  const moved = ['Paths: from.txt, to.txt', 'Real worktree: landed-tree → external-tree'];
+  const moved = ['路径：from.txt、to.txt', '真实工作树版本：landed-tree → external-tree'];
   const delivery = data(3)!.rows;
-  const batch = delivery.find(item => item.title === 'landed' && item.group === '交件批次');
+  const batch = delivery.find(item => item.title === '交件批次 · result.txt' && item.group === '交件批次');
   const fileChange = changes.find(item => item.title === 'result.txt');
   expect(fileChange?.preview?.()).toContainEqual(expect.objectContaining({ text: 'result.txt', kind: 'file', meta: '已落盘' }));
   expect(fileChange?.links?.()).toContainEqual(expect.objectContaining({ tab: 3, key: batch?.key }));
-  expect(batch?.detail()).toContain('Verified disk receipts: 1');
+  expect(batch?.detail()).toContain('已核实落盘回执：1 份');
   const [live, historical] = data(0)!.rows.filter(item => item.title === 'Author');
   expect(live?.preview?.().filter(item => item.kind === 'file')).toEqual([]);
   expect(historical?.preview?.().filter(item => item.kind === 'file')).toEqual([
     expect.objectContaining({ text: 'result.txt', meta: '已落盘' }),
   ]);
   expect(external(changes)).toEqual([moved]);
-  expect(delivery.find(item => item.title === '批次检查 · landed')?.detail()).toContain('suite: passed · Checked tree checked-tree');
+  expect(delivery.find(item => item.group === '检查证据' && item.links?.().some(link => link.key === batch?.key))?.detail())
+    .toContain('suite：已通过 · 已检查快照 checked-tree');
   expect(delivery.find(item => item.title === 'Git 交付')?.status).toBe('未报告');
 
   writer.mutate((board, db) => {
@@ -343,7 +360,7 @@ test('disk receipt proof is shown separately from snapshot checks and an externa
     board.workspace!.realRev = 'next-external-tree';
   });
   const updated = source.sample()!.data;
-  expect(external(updated(2)!.rows)).toEqual([['Paths: to.txt', 'Real worktree: external-tree → next-external-tree'], moved]);
+  expect(external(updated(2)!.rows)).toEqual([['路径：to.txt', '真实工作树版本：external-tree → next-external-tree'], moved]);
   expect(external(changes)).toEqual([moved]);
 }));
 
@@ -361,17 +378,28 @@ test('selected team shows saved but unmerged branch revisions and their own conf
       base: null, ours: null, theirs: null,
     }] };
     writeState(branch);
+    db.exec(`CREATE TABLE workspace_branch_operations (
+      goal_id TEXT NOT NULL, group_id TEXT NOT NULL, kind TEXT NOT NULL, op_key TEXT NOT NULL,
+      input TEXT NOT NULL, result TEXT NOT NULL, accepted_range TEXT,
+      PRIMARY KEY(goal_id,group_id,kind,op_key)
+    ) WITHOUT ROWID`);
+    db.run('INSERT INTO workspace_branch_operations VALUES (?,?,?,?,?,?,?)', [
+      ws.goalId, attempt.group, 'save', 'save-result', '{}',
+      JSON.stringify({ state: 'saved', head: branch.group.head, commitId: branch.group.head, paths: ['result.txt'] }), null,
+    ]);
   });
   const pages = sharedPanelSource(reader).sample()!.data;
   const branch = pages(2)!.rows.find(row => row.title === '专家分支 · RetryWork');
   expect(branch?.detail()).toEqual(expect.arrayContaining([
-    'Saved branch revision: saved-branch-tip', 'Branch revision merged to mainline: previously-merged-tip',
+    '已保存分支版本：saved-branch-tip', '已合入主线的分支版本：previously-merged-tip',
   ]));
   expect(branch?.detail().join('\n')).not.toContain('已同步');
   const conflict = pages(2)!.rows.find(row => row.title === '分支冲突 · result.txt');
-  expect(conflict?.detail()).toEqual(expect.arrayContaining(['Retained edits disagree', 'Scope: Retained draft']));
+  expect(conflict?.detail()).toEqual(expect.arrayContaining(['Retained edits disagree', '涉及范围：保留的草稿']));
   expect(conflict?.links?.()).toContainEqual(expect.objectContaining({ key: branch?.key }));
-  expect(pages(0)!.rows.some(row => row.title === 'RetryWork')).toBe(true);
+  const expert = pages(0)!.rows.find(row => row.title === 'RetryWork');
+  expect(expert?.preview?.()).toContainEqual(expect.objectContaining({ text: 'result.txt', kind: 'file', meta: '已保存（虚拟）' }));
+  expect(expert?.links?.()).toContainEqual(expect.objectContaining({ key: branch?.key }));
   expect(pages(0)!.rows.some(row => row.title === 'RetryWork-98')).toBe(false);
 }));
 
@@ -391,17 +419,17 @@ test('historical virtual sharing and check evidence remain distinct from physica
   });
   const data = reader.read((board, db) => createSharedPanelData(board, db));
   const evidence = data(3)!.rows;
-  const share = evidence.find(item => item.title === 'historical-share');
+  const share = evidence.find(item => item.title === '交件批次 · virtual.txt');
   const onlyVirtual = data(2)!.rows.find(item => item.title === 'virtual.txt');
   expect(onlyVirtual?.preview?.()).toContainEqual(expect.objectContaining({ kind: 'file', meta: '历史虚拟共享' }));
-  expect(share?.detail()).toContain('Virtual revision: virtual-tree');
-  expect(share?.detail().join('\n')).not.toContain('Verified disk receipts');
+  expect(share?.detail()).toContain('虚拟版本：virtual-tree');
+  expect(share?.detail().join('\n')).not.toContain('已核实落盘回执');
   expect(share?.preview?.()[0]?.text).toBe('最终交件');
   expect(evidence.find(item => item.title === 'old-suite')?.status).toBe('仅有历史证据');
   expect(evidence.find(item => item.title === 'new-suite')?.status).toBe('未记录证据');
   const shipcheck = evidence.find(item => item.title === 'shipcheck');
   expect(shipcheck?.status).toBe('缺少检查定义');
-  expect(shipcheck?.detail()).toContain('Scope: Final delivery input');
+  expect(shipcheck?.detail()).toContain('检查范围：最终交付输入');
 }));
 
 test('a historical conflict is visible without implying a decision or completed synchronization', () => fixture(({ writer, reader }) => {
@@ -436,9 +464,9 @@ test('a historical conflict is visible without implying a decision or completed 
   const data = reader.read((board, db) => createSharedPanelData(board, db));
   const change = data(2)!.rows.find(item => item.status === '冲突');
   expect(change?.title).toBe('.env');
-  expect(change?.detail()).toContain('Paths: .env');
-  expect(change?.detail()).toContain('Local bytes: [1, 3) → [1, 4)');
-  expect(change?.detail().join('\n')).toContain('Conflict sync/overlap: Two edits touch the same bytes');
+  expect(change?.detail()).toContain('路径：.env');
+  expect(change?.detail()).toContain('本地字节范围：[1, 3) → [1, 4)');
+  expect(change?.detail().join('\n')).toContain('同步冲突 · 编辑范围重叠：Two edits touch the same bytes');
   const group = data(1)!.rows.find(row => row.group === '小组');
   expect(group?.status).toBe('待同步');
   expect(group?.detail()).toContain('Waiting for the write window');
@@ -482,9 +510,9 @@ test('archived advice remains readable without becoming a current Git report', (
   const data = reader.read((board, db) => createSharedPanelData(board, db));
   const report = data(4)!.rows.find(row => row.title === '报告 #4');
   expect(report?.status).toBe('历史记录');
-  expect(report?.detail().join('\n')).toContain('Main advice (nonblocking)');
+  expect(report?.detail().join('\n')).toContain('主会话建议（不阻塞）');
   expect(report?.detail()).toContain('Review old inputs');
-  expect(report?.detail()).toContain('Pre-upgrade report status: adjust');
+  expect(report?.detail()).toContain('旧版报告状态：主会话建议（不阻塞）');
   expect(data(3)!.rows.find(row => row.title === 'Git 交付')?.status).toBe('未报告');
 }));
 
@@ -496,14 +524,16 @@ test('the open panel shows startup guidance until this exact Main is bound and h
   const original = sharedPanelSource(reader, undefined, { mainSid: 'original-main', reportIssueAvailable: false });
   const successor = sharedPanelSource(reader, undefined, { mainSid: 'successor-main', reportIssueAvailable: false });
   expect(original.sample()!.data(1)!.rows[0]!.title).toContain('Original Main evidence');
-  expect(successor.sample()!.data(0)!.rows[0]!.detail().join(' ')).toContain('Do not take over an active team.');
+  const startup = successor.sample()!.data(0)!.rows[0]!;
+  expect(startup.title).toBe('主会话尚未绑定');
+  expect(startup.detail().join(' ')).toContain('不要接管正在运行的团队');
   expect(successor.sample()).toBeUndefined();
 
   writer.mutate(board => { board.hostMainSid = 'successor-main'; });
   expect(original.sample()!.data(1)!.rows).toEqual([]);
   const bound = successor.sample()!;
   expect(bound.data(1)!.rows[0]!.title).toContain('Original Main evidence');
-  expect(bound.data(4)!.rows.find(row => row.title === '本地诊断')?.detail()).toContain('Local evidence: .omp/conductor/state.db');
+  expect(bound.data(4)!.rows.find(row => row.title === '本地诊断')?.detail()).toContain('本地证据：.omp/conductor/state.db');
 }));
 
 test('routed experts and non-interactive Main cannot even read the panel store', async () => {

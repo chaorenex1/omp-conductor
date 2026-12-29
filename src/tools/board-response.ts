@@ -262,7 +262,11 @@ export function boardResponse(projection: Record<string, unknown>, query: BoardD
     if (typeof value === 'string') add(key, value.slice(0, 500).toWellFormed());
   }
   if (Array.isArray(projection.teams)) {
-    const teams = projection.teams.slice(0, previewRows).map(team => ({
+    const teams = projection.teams.slice(0, previewRows).map(team => selectors?.action === 'directory' ? {
+      ...outlineRow(team, ['teamId', 'teamName', 'status']),
+      coordinator: outlineRow(team.coordinator, ['member', 'status', 'address']),
+      experts: outlineRows(team.experts, ['member', 'role', 'status', 'address']),
+    } : {
       ...outlineRow(team, ['teamId', 'teamName', 'coordinator', 'runEpoch', 'controlMode', 'closed', 'updatedAt', 'totalExecutions']),
       coordinatorLaunch: team.coordinatorLaunch && { phase: team.coordinatorLaunch.phase,
         failure: typeof team.coordinatorLaunch.failure === 'string' ? team.coordinatorLaunch.failure.slice(0, 240).toWellFormed() : undefined },
@@ -271,7 +275,7 @@ export function boardResponse(projection: Record<string, unknown>, query: BoardD
       branchConflicts: outlineRows(team.branchConflicts, ['groupId', 'scope', 'kind', 'path']),
       delivery: outlineRow(team.delivery, ['id', 'state', 'written', 'accepted', 'remaining', 'conflicts']),
       reportedGit: outlineRow(team.reportedGit, ['state', 'commit', 'reportId', 'source']),
-    }));
+    });
     for (const count of [teams.length, 20, 5]) if (add('teams', teams.slice(0, count))) break;
   }
   add('delivery', outlineRow(projection.delivery, ['id', 'opKey', 'state', 'written', 'accepted', 'remaining', 'conflicts']));

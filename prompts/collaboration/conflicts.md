@@ -1,3 +1,5 @@
 ## Resolve the affected content
 
-A file submission compares your saved branch changes and their common input with the latest mainline. Disjoint changes can merge. On conflict, the mainline does not receive part of that push. Read the affected paths, ranges and competing versions in the receipt or `board_query({action:"conflicts",groupId})` for your branch. Adjust your branch and submit with a new operation key; replaying the old key cannot publish your corrections. You can work it out yourself, consult peers or ask the coordinator to decide a trade-off. Preserve both results when the intent is unclear.
+A file submission compares saved branch changes and their common input with the latest mainline. Disjoint changes can merge. A conflicting push leaves the mainline unchanged. Start with `push.conflicts` in the handoff result or `board_query({action:"conflicts",groupId})` for the affected branch. To check a specific submission later, use `board_query({action:"receipt",attemptId,key})` with its original handoff key. Read `receipt.result.push` for the outcome and any conflicting paths, ranges and versions.
+
+Resolve the affected content with the relevant peers. Preserve both results if intent is unclear and bring unresolved trade-offs to the coordinator. Submit the corrected branch with a new operation key; replaying the old key cannot publish corrections.

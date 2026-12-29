@@ -771,6 +771,7 @@ export class WorkspaceOwner {
           board.control?.mode === 'stopping' || attemptSuperseded(board, { id: attempt.id, name }, attempt)) {
         throw new Error('The original workspace request or its verified mount changed.');
       }
+      attempt.task = task.assignment;
       attempt.generation = view.generation;
       attempt.cwd = view.cwd;
       attempt.rootIdentity = view.rootIdentity;

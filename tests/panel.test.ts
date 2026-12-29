@@ -61,8 +61,11 @@ test('narrow layout filters, expands, scrolls evidence, and reflows without term
   expect(term.screen()).toContain('详情');
   expect(term.screen()).toContain('关键任务🚀');
   expect(term.screen()).not.toMatch(/EXFIL|[\x1b\x07\u202e]/);
+  const beforeScroll = term.screen();
   term.key('\x1b[6~');
-  expect(term.screen()).not.toContain('关键任务🚀');
+  expect(term.screen()).toContain('TK99 关键任务🚀');
+  expect(term.screen()).not.toBe(beforeScroll);
+  expect(term.screen()).not.toContain('详情 1–');
   term.key('\x1b[F');
   expect(term.screen()).toContain('最终内容标记');
 
@@ -192,7 +195,7 @@ test('a committed signal refreshes the open panel and session abort stops later 
   }
 });
 
-test('Main opens a retained team by stable ID and returns to the project overview', async () => {
+test('Main lands on an open team, switches to a retained team, cancels the picker and can open by ID', async () => {
   const root = mkdtempSync(join(tmpdir(), 'conductor-panel-project-'));
   const alpha = openNamedTeam(root, 'Build', 'Implement search', 'Make browsing faster');
   const beta = openNamedTeam(root, 'Review', 'Verify the results', 'Make browsing faster');
@@ -222,30 +225,146 @@ test('Main opens a retained team by stable ID and returns to the project overvie
     } as unknown as ExtensionCommandContext;
     const handler = commands.get('team')!.handler;
     const opened = handler('', ctx);
-    const overview = panels[0]!;
     const screen = (view: ExtensionRows) => view.render(104).join('\n');
+    const first = panels[0]!;
+    expect(screen(first)).toContain('Build · Implement search');
+    expect(screen(first)).toMatch(/成员.*任务.*变更.*交付.*记录.*切换团队/);
+    first.handleInput!('t');
+    await Promise.resolve();
+    const overview = panels[1]!;
     expect(screen(overview)).toContain('Make browsing faster');
     expect(screen(overview)).toContain('Implement search');
     expect(screen(overview)).toContain('Verify the results');
     overview.handleInput!('/Review\r');
     overview.handleInput!('\r');
     await Promise.resolve();
-    const detail = panels[1]!;
+    const detail = panels[2]!;
     expect(screen(detail)).toContain('Review · Verify the results');
     expect(screen(detail)).toContain('Mount could not open');
     expect(screen(detail)).not.toMatch(/temporary-lease-marker|Review-29|Implement search/);
-    detail.handleInput!('\x1b');
+    detail.handleInput!('t');
     await Promise.resolve();
+    expect(screen(panels[3]!)).toContain('团队总览');
+    panels[3]!.handleInput!('\x1b');
     await Promise.resolve();
-    expect(screen(panels[2]!)).toContain('团队总览');
-    panels[2]!.handleInput!('\x1b');
+    expect(screen(panels[4]!)).toContain('Review · Verify the results');
+    panels[4]!.handleInput!('\x1b');
     await opened;
     const direct = handler(alphaId, ctx);
-    expect(screen(panels[3]!)).toContain('Build · Implement search');
-    panels[3]!.handleInput!('\x1b');
+    expect(screen(panels[5]!)).toContain('Build · Implement search');
+    panels[5]!.handleInput!('\x1b');
     await direct;
   } finally {
     beta.close(); alpha.close(); project.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Main opens per-team rosters and sees contactability change without leaving the roster', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'conductor-panel-directory-'));
+  const build = openNamedTeam(root, 'Build', 'Implement search', 'Make browsing faster');
+  const review = openNamedTeam(root, 'Review', 'Verify the results', 'Make browsing faster');
+  const project = openWorkspaceStore(root);
+  const lifetime = new AbortController();
+  try {
+    const buildId = build.view().workspace!.goalId;
+    const reviewId = review.view().workspace!.goalId;
+    let jobChanged: (() => void) | undefined;
+    let reachable = true;
+    let handler!: Parameters<ExtensionAPI['registerCommand']>[1]['handler'];
+    registerSharedPanel({ registerCommand: (_name, command) => { handler = command.handler; } },
+      (_ctx, id) => id === buildId ? build : id === reviewId ? review : project, {
+        teams: () => listTeams(root),
+        lifetime: lifetime.signal,
+        watchJobs(refresh) {
+          jobChanged = refresh;
+          return () => { jobChanged = undefined; };
+        },
+        directoryTeam(board) {
+          const teamId = board.workspace!.goalId;
+          return teamId === buildId ? {
+            teamId, goal: board.goal, status: 'running',
+            coordinator: { member: 'BuildLead', role: '搜索架构师', task: '协调索引交付', status: 'running', address: 'agent://BuildLead' },
+            experts: [
+              { member: 'Backend', role: 'API 工程师', task: board.paused ? '等待新的验收条件' : '保留 ExactID\n保持原有大小写',
+                status: reachable ? 'idle' : 'parked', address: reachable ? 'agent://BuildLead.Backend' : undefined },
+              { member: 'Data', role: '数据工程师', status: 'done' },
+            ],
+          } : {
+            teamId, goal: board.goal, status: 'offline',
+            experts: [{ member: 'QA', role: '质量评审员', task: '校验索引', status: 'blocked' }],
+          };
+        },
+      });
+    const panels: ExtensionRows[] = [];
+    let repaint = () => {};
+    const ctx = { cwd: root, agent: { kind: 'main', depth: 0 }, hasUI: true, mode: 'tui',
+      sessionManager: { getSessionId: () => 'panel-main' }, getAsyncJobSnapshot: () => null, ui: {
+        theme: plain(),
+        notify: (message: string) => { throw new Error(message); },
+        custom: (create: (host: unknown, theme: unknown, bindings: unknown, done: (result: unknown) => void) => ExtensionRows) => {
+          const { promise, resolve } = Promise.withResolvers<unknown>();
+          panels.push(create({ size: () => ({ columns: 54, rows: 28 }), requestRender: () => repaint() }, null, null, resolve));
+          return promise;
+        },
+      },
+    } as unknown as ExtensionCommandContext;
+
+    const opened = handler(buildId, ctx);
+    const detail = panels[0]!;
+    const screen = (view: ExtensionRows) => view.render(54).join('\n');
+    expect(screen(detail)).toMatch(/BuildLead[\s\S]*Backend[\s\S]*Data/);
+    detail.handleInput!('\r');
+    expect(screen(detail)).toContain('角色：搜索架构师');
+    expect(screen(detail)).toContain('任务：协调索引交付');
+    expect(screen(detail)).toContain('地址：agent://BuildLead\n');
+    detail.handleInput!('\x1b');
+    detail.handleInput!('\x1b[B\r');
+    const roster = screen(detail);
+    expect(roster).toContain('角色：API 工程师');
+    expect(roster).toContain('任务：保留 ExactID\n保持原有大小写');
+    expect(roster).toContain('状态：空闲');
+    expect(roster).toContain('地址：agent://BuildLead.Backend');
+    expect(roster).not.toContain('质量评审员');
+
+    reachable = false;
+    jobChanged!();
+    await Promise.resolve();
+    expect(screen(detail)).toContain('状态：暂驻');
+    expect(screen(detail)).toContain('联系：未确认可联系');
+    expect(screen(detail)).not.toContain('BuildLead.Backend');
+
+    const updated = Promise.withResolvers<void>();
+    repaint = updated.resolve;
+    build.mutate(board => { board.paused = true; });
+    await updated.promise;
+    expect(screen(detail)).toContain('任务：等待新的验收条件');
+    expect(screen(detail)).not.toContain('保留 ExactID');
+
+    detail.handleInput!('\x1b');
+    detail.handleInput!('\x1b[B\r');
+    expect(screen(detail)).toContain('角色：数据工程师');
+    expect(screen(detail)).toContain('状态：已完成');
+    expect(screen(detail)).not.toContain('地址：');
+    detail.handleInput!('t');
+    await Promise.resolve();
+    panels[1]!.handleInput!('/Review\r');
+    panels[1]!.handleInput!('\r');
+    await Promise.resolve();
+    const other = panels[2]!;
+    other.handleInput!('/QA\r');
+    other.handleInput!('\r');
+    expect(screen(other)).toContain('角色：质量评审员');
+    expect(screen(other)).toContain('状态：受阻');
+    expect(screen(other)).toContain('联系：未确认可联系');
+    expect(screen(other)).not.toMatch(/BuildLead|地址：/);
+    other.handleInput!('\x1b');
+    other.handleInput!('\x1b');
+    other.handleInput!('\x1b');
+    await opened;
+  } finally {
+    lifetime.abort();
+    review.close(); build.close(); project.close();
     rmSync(root, { recursive: true, force: true });
   }
 });
@@ -280,14 +399,14 @@ test('an open narrow team panel shows preparation, cancellation, pending cleanup
       expect(screen()).toContain('Peer');
       key('/Peer\r');
       key('\r');
-      expect(screen()).toContain('Preparing · Not admitted');
-      expect(screen()).toContain('Reason: No restore progress observed.');
-      expect(screen()).toContain('Next: Inspect the original job.');
-      expect(screen()).toContain('Recorded wait: 5 s');
-      expect(screen()).not.toContain('Execution:');
+      expect(screen()).toContain('准备中，尚未接入');
+      expect(screen()).toContain('原因：No restore progress observed.');
+      expect(screen()).toContain('下一步：Inspect the original job.');
+      expect(screen()).toContain('已记录等待：5 秒');
+      expect(screen()).not.toContain('执行编号：');
       const unverified = store.read((board, db) => createSharedPanelData(board, db, undefined, undefined, 'stopped')(4)!);
-      expect(unverified.rows.find(row => row.title === '原生任务')?.detail().join(' ')).toContain('0 preparing · 0 admitted');
-      expect(unverified.rows.find(row => row.title === 'Peer')?.detail()).toContain('State: Verification needed');
+      expect(unverified.rows.find(row => row.title === '原生任务')?.detail().join(' ')).toContain('准备 0 · 接入 0');
+      expect(unverified.rows.find(row => row.title === 'Peer')?.detail()).toContain('状态：待核实');
       store.editPreparations(lease, ([job]) => {
         job!.cancelRequestedAt = now;
         job!.waitEndedAt = now;
@@ -296,17 +415,17 @@ test('an open narrow team panel shows preparation, cancellation, pending cleanup
         job!.outstanding = ['native-job', 'group-restore'];
       });
       refresh(now + 1);
-      expect(screen()).toContain('Cancellation requested · Pending confirmation');
-      expect(screen()).not.toContain('Next: Inspect the original job.');
+      expect(screen()).toContain('已请求取消，等待确认');
+      expect(screen()).not.toContain('下一步：Inspect the original job.');
       store.editPreparations(lease, ([job]) => {
         job!.native = { ...job!.native!, status: 'cancelled', endTime: now + 2 };
         job!.outstanding = ['group-restore'];
       });
       refresh(now + 2);
-      expect(screen()).toContain('Cleaning · Resource release not established');
-      expect(screen()).toContain('Observed status: cancelled');
-      expect(screen()).toContain('Outstanding: group-restore');
-      expect(screen()).not.toContain('Next: Inspect the original job.');
+      expect(screen()).toContain('清理中，尚未确认资源释放');
+      expect(screen()).toContain('观测状态：已取消');
+      expect(screen()).toContain('未结资源：小组恢复');
+      expect(screen()).not.toContain('下一步：Inspect the original job.');
       store.editPreparations(lease, ([job]) => {
         job!.phase = 'settled';
         job!.stage = 'settled';
@@ -314,8 +433,8 @@ test('an open narrow team panel shows preparation, cancellation, pending cleanup
         job!.outstanding = [];
       });
       refresh(now + 3);
-      expect(screen()).toContain('Settled · Not admitted');
-      expect(screen()).not.toContain('Outstanding:');
+      expect(screen()).toContain('已结束，未接入');
+      expect(screen()).not.toContain('未结资源：');
       key('1');
       expect(screen()).toContain('SearchLead');
       expect(screen()).not.toContain('Peer');
@@ -332,12 +451,12 @@ test('an open narrow team panel shows preparation, cancellation, pending cleanup
       });
       const wakeRow = () => store.read((board, db) => createSharedPanelData(board, db)(4)!.rows.find(row => row.title === 'Woken')!);
       const running = wakeRow();
-      expect(running.detail()).toContain('State: Cancellation requested · Pending confirmation');
+      expect(running.detail()).toContain('状态：已请求取消，等待确认');
       expect(running.detail()).toEqual(expect.arrayContaining([
-        'Cancellation target: wake-turn · Generation 7 · Owner SearchLead',
-        'Cancellation target status: running',
-        'Original native job: initial-spawn · Generation 2 · Owner SearchLead',
-        'Original status: completed',
+        '取消对象：wake-turn · 第 7 代 · 所有者 SearchLead',
+        '取消对象状态：执行中',
+        '原始原生作业：initial-spawn · 第 2 代 · 所有者 SearchLead',
+        '原作业状态：已完成',
       ]));
       store.editPreparations(lease, rows => {
         const job = rows[1]!;
@@ -345,9 +464,9 @@ test('an open narrow team panel shows preparation, cancellation, pending cleanup
         job.outstanding = ['child'];
       });
       const cleaning = wakeRow();
-      expect(cleaning.detail()).toContain('State: Cleaning · Resource release not established');
-      expect(cleaning.detail()).toContain('Cancellation target status: cancelled');
-      expect(cleaning.detail()).toContain('Outstanding: child');
+      expect(cleaning.detail()).toContain('状态：清理中，尚未确认资源释放');
+      expect(cleaning.detail()).toContain('取消对象状态：已取消');
+      expect(cleaning.detail()).toContain('未结资源：子会话');
     } finally { panel.dispose!(); }
   } finally { store.close(); rmSync(root, { recursive: true, force: true }); }
 });

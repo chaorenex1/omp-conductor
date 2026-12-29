@@ -1,1 +1,1 @@
-Inspect project teams or open /team <team-id> directly
+Open team members and progress; press T to switch teams or use /team <team-id>

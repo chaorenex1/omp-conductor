@@ -41,6 +41,7 @@ export interface Assignment {
   id: string;
   member: string;
   role: string;
+  task?: string;
   session: string;
   phase: 'work';
   group?: string;

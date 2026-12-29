@@ -13,7 +13,8 @@ export interface ModelToolRequest {
 }
 type Pending = { id: string; occurrence: number; index: number; name: string; arguments?: string; assistantText: string };
 type Issue = { name: string; args: Json; order: number };
-const structuredTools = { board: true, board_query: true, team_todo: true, group: true, project: true, ticket: true, handoff: true, supervise: true };
+const structuredTools = { board: true, board_query: true, team_todo: true, team_broadcast: true, group: true, project: true, ticket: true,
+  handoff: true, supervise: true };
 const failureStates = { blocked: true, aborted: true, aborted_partial: true, failed: true, error: true, recovery_required: true, refused: true };
 const occurrenceKey = (id: string, occurrence: number) => JSON.stringify([id, occurrence]);
 

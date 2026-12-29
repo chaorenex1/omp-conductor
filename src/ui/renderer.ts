@@ -28,12 +28,13 @@ function elapsed(seconds: number): string {
 
 function layout(width: number, height: number, filterMode: boolean) {
   const split = width >= 90;
-  const left = split ? Math.min(44, Math.floor(width * 0.34)) : width;
-  const right = split ? width - left - 3 : width;
-  const extraHelp = !filterMode && width < 65 && height >= 11;
+  const left = split ? Math.max(29, Math.floor(width * 0.31)) - 2 : width;
+  const right = split ? width - left - 6 : width;
+  const extraHelp = !filterMode && width < 80 && height >= 11;
   const liveFooter = height >= 10;
-  const chrome = (height >= 7 ? 4 : 3) + Number(extraHelp) + Number(liveFooter);
-  return { split, left, right, extraHelp, liveFooter, viewport: Math.max(0, height - chrome) };
+  const rule = height >= 16;
+  const chrome = (height >= 7 ? 4 : 3) + Number(extraHelp) + Number(liveFooter) + Number(rule);
+  return { split, left, right, extraHelp, liveFooter, rule, viewport: Math.max(0, height - chrome) };
 }
 
 type Snapshot = {
@@ -47,6 +48,7 @@ type PanelSource = {
   tabs: readonly string[];
   drillDown?: boolean;
   backLabel?: string;
+  switchTeam?(): void;
   sample(nativeOnly?: boolean): Snapshot | undefined;
 };
 
@@ -192,10 +194,11 @@ export function createPanelRenderer(
     if (wrappedCache?.row === row && wrappedCache.width === width && wrappedCache.theme === theme &&
       wrappedCache.focused === focused) return wrappedCache.lines;
     const lines = row.preview ? previewLines(theme, row.preview(), width) : [];
-    if (focused) lines.unshift(detailHeading(theme, row, width));
     if (row.preview || row.expandedDetail) {
       const icon = theme.symbols.symbol(focused ? 'nav.collapse' : 'nav.expand');
-      lines.push(theme.style('muted', `${icon} ${focused ? '详细记录' : 'Enter 展开详情'}`));
+      const label = tab === 0 && drillDown ? '执行与交件详情' : '关联记录';
+      if (lines.length) lines.push('');
+      lines.push(theme.style(focused ? 'accent strong' : 'muted', `${icon} ${focused ? '收起' : '展开'}${label}`));
     }
     if (focused || !row.preview) {
       const full = focused && row.expandedDetail;
@@ -205,7 +208,10 @@ export function createPanelRenderer(
       const text = prior && prior.fields.length === fields.length && fields.every((field, i) => field === prior.fields[i])
         ? prior.lines : fields.flatMap(field => safeText(field).split('\n').flatMap(line => wrap(line, Math.max(2, width))));
       if (full) reportCache = { fields, width, lines: text };
-      for (const line of text) lines.push(line);
+      for (const line of text) {
+        const colon = line.indexOf('：');
+        lines.push(colon > 0 && colon <= 12 ? theme.style('muted', line.slice(0, colon + 1)) + line.slice(colon + 1) : line);
+      }
     }
     wrappedCache = { row, width, theme, focused, lines };
     return lines;
@@ -221,8 +227,8 @@ export function createPanelRenderer(
     const rows = list();
     const selected = rows[nav.index];
     const { state, revision } = snapshot;
-    const status = (revision ? `目标 r${revision}  ` : '') + clean(state.text);
-    const heading = pair(style('strong accent', '/team') + '  ' + clean(snapshot.goal), style(state.tone, status), width);
+    const status = (revision ? style('muted', `目标 r${revision}   `) : '') + style(state.tone, clean(state.text));
+    const heading = pair(style('strong accent', '/team') + '  ' + clean(snapshot.goal), status, width);
     if (height < 4) return [heading, style('muted', truncate(closeKey, width))].slice(0, height);
 
     if (picker) {
@@ -237,21 +243,24 @@ export function createPanelRenderer(
         style('muted', truncate('↑↓ 选择  Enter 打开  Esc 返回', width))];
     }
 
-    const { split, left, right, extraHelp, liveFooter, viewport } = layout(width, height, filterMode);
+    const { split, left, right, extraHelp, liveFooter, rule, viewport } = layout(width, height, filterMode);
     const header = [heading];
-    if (height >= 7) header.push(tabBar(theme, tabs, tab, width));
+    if (height >= 7) {
+      const bar = tabBar(theme, tabs, tab, width);
+      header.push(source.switchTeam && split ? pair(bar, style('muted', 'T 切换团队'), width) : bar);
+    }
+    if (rule) header.push(style('dim', truncate(symbols.box.horizontal.repeat(width), width)));
     const focused = nav.focus === 'detail' && !!selected;
     const full = selected && (split || focused) ? details(selected, right, focused, theme) : [];
     nav.detailTop = focused ? Math.min(nav.detailTop, Math.max(0, full.length - viewport)) : 0;
-    const count = `${rows.length ? nav.index + 1 : 0} / ${rows.length}`;
     const filter = filterMode ? `筛选：${nav.query}▏` : nav.query ? `筛选：${nav.query} / ${rows.length} 条` : `筛选${tabs[tab]}`;
-    const listTitle = pair(`${symbols.icon('icon.search')} ${filter}`, nav.query || filterMode ? '' : count, left);
-    const detailTitle = focused ? pair(`${symbols.symbol('nav.collapse')} 详情`, `${nav.detailTop + 1}–${Math.min(full.length, nav.detailTop + viewport)} / ${full.length}`, right)
-      : selected ? detailHeading(theme, selected, right) : '';
-    const section = (text: string, cells: number, on: boolean) => style(on ? 'accent strong' : 'muted', padTo(text, cells));
-    const divider = split ? style('dim', ` ${symbols.box.vertical} `) : '';
-    header.push(split ? section(listTitle, left, !focused) + divider + (focused ? section(detailTitle, right, true) : detailTitle)
-      : focused ? section(detailTitle, width, true) : section(listTitle, width, true));
+    const listTitle = style(filterMode ? 'accent strong' : 'muted',
+      pair(`${symbols.icon('icon.search')} ${filter}`, nav.query || filterMode ? '' : '/', left));
+    const detailTitle = selected ? detailHeading(theme, selected, right) : '';
+    const divider = split ? style('dim', ` ${symbols.box.vertical}   `) : '';
+    const columns = (item: string, content: string) => split
+      ? ' ' + padTo(item, left) + divider + content : focused ? content : item;
+    header.push(columns(listTitle, detailTitle));
 
     const empty = nav.query ? '没有匹配项。按 / 编辑，Ctrl+U 清空。' : snapshot.data(tab).empty;
     let visible: string[] = [];
@@ -263,18 +272,23 @@ export function createPanelRenderer(
     for (let i = 0; i < viewport; i++) {
       const item = visible[i] ?? '';
       const content = truncate(full[nav.detailTop + i] ?? '', right);
-      header.push(split ? padTo(item, left) + divider + content : focused ? content : item);
+      header.push(columns(item, content));
     }
     if (liveFooter) {
       const warning = readFailed ? '暂时读不到最新状态，保留上次快照' : listCache?.unavailable ? '部分原文不可读' : '';
-      header.push(style(warning ? 'warning' : 'muted', pair(warning || active, '只读', width)));
+      const position = focused && full.length > viewport
+        ? `详情 ${nav.detailTop + 1}–${nav.detailTop + viewport} / ${full.length}` : '';
+      const hint = source.switchTeam && !split ? 'T 切换团队' : '';
+      header.push(style(warning ? 'warning' : 'muted', pair(warning || active, [position, hint, '只读'].filter(Boolean).join('   '), width)));
     }
     const escape = focused || trail.length ? 'Esc 返回' : nav.query ? 'Esc 清除筛选' : closeKey;
-    const help = filterMode ? 'Esc 取消  Enter 搜索原文  Ctrl+U 清空'
-      : `${escape}  ${focused ? '↑↓ 滚动  Enter 列表' : selected?.open ? '↑↓ 选择  Enter 打开  Tab 详情' : '↑↓ 选择  Enter 详情'}`;
-    const more = `←→ 切换视图  / 筛选${drillDown ? '  L 关联项' : ''}`;
-    header.push(style('muted', truncate(!filterMode && !extraHelp ? `${help}  ${more}` : help, width)));
-    if (extraHelp) header.push(style('muted', truncate(more, width)));
+    const help = focused ? '↑↓ 滚动  Enter 收起详情' : selected?.open ? '↑↓ 选择  Enter 打开  Tab 详情' : '↑↓ 选择  Enter 展开详情';
+    const views = tabs.length > 1 ? '←→ 切换视图  ' : '';
+    const more = `/ 筛选${drillDown ? '  L 关联项' : ''}`;
+    const keys = filterMode ? 'Esc 取消  Enter 搜索原文  Ctrl+U 清空'
+      : width < 80 ? `${escape}  ${help}` : `${views}${help}  ${more}  ${escape}`;
+    header.push(style('muted', truncate(keys, width)));
+    if (extraHelp) header.push(style('muted', truncate(views + more, width)));
     return header;
   }
 
@@ -339,6 +353,11 @@ export function createPanelRenderer(
           }
           continue;
         }
+        if ((id === 't' || id === 'shift+t' || id === 'T') && source.switchTeam) {
+          dispose();
+          source.switchTeam();
+          return;
+        }
         if (drillDown && id === 'backspace') {
           const from = trail.pop();
           if (from) { tab = from.tab; pages[tab] = from.nav; listCache = undefined; }
@@ -376,7 +395,9 @@ export function createPanelRenderer(
           const limit = Math.max(0, details(rows[nav.index], right, true, getTheme()).length - viewport);
           nav.detailTop = id === 'home' ? 0 : id === 'end' ? limit : Math.max(0, Math.min(limit, nav.detailTop + step));
         } else if (rows.length) {
-          const index = id === 'home' ? 0 : id === 'end' ? rows.length - 1 : Math.max(0, Math.min(rows.length - 1, nav.index + step));
+          const index = id === 'home' ? 0 : id === 'end' ? rows.length - 1
+            : id === 'up' || id === 'down' ? (nav.index + step + rows.length) % rows.length
+            : Math.max(0, Math.min(rows.length - 1, nav.index + step));
           if (index !== nav.index) { nav.index = index; nav.selected = rows[index].key; nav.detailTop = 0; }
         }
       }

@@ -1,6 +1,7 @@
 import guidance from '../../prompts/guidance.json';
 import type { ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent';
 import type { AsyncJob, AsyncJobManagerApi } from '@oh-my-pi/pi-coding-agent/async/job-manager';
+import { AgentRegistry } from '@oh-my-pi/pi-coding-agent/registry/agent-registry';
 import type { SingleResult } from '@oh-my-pi/pi-coding-agent/task/task-details';
 import { directoryIdentity } from '../baseline/baseline-git.ts';
 import { markFeedbackDelivered } from '../planning/control.ts';
@@ -11,6 +12,8 @@ import { processIdentity } from '../storage/process-identity.ts';
 import { listTeams, openNamedTeam, openWorkspaceStore, type WorkspaceLease, type WorkspaceStore } from '../storage/workspace-store.ts';
 import { coordinatorMonitor } from '../supervision/monitor.ts';
 import { publicOmpTasks } from '../supervision/reports.ts';
+import { registerBroadcast } from '../tools/broadcast.ts';
+import { directoryTeam } from '../tools/directory.ts';
 import { registerHandoff, SharedExpert } from '../tools/expert.ts';
 import { feedbackArguments, submitUserFeedback } from '../tools/feedback.ts';
 import { registerPlanTools } from '../tools/plan-tools.ts';
@@ -33,6 +36,7 @@ interface CoordinatorLaunch {
   runEpoch: number;
   parent: string;
   member: string;
+  role?: string;
   callId: string;
   itemIndex: number;
   controller?: { pid: number; identity: string };
@@ -157,8 +161,28 @@ export default function registerSharedHost(pi: ExtensionAPI) {
     return { actorSid: item.sid };
   }
 
+  function directory(ctx: ExtensionContext, teamId?: string) {
+    const item = current(ctx);
+    let mainSid = item.sid;
+    if (item.kind !== 'main') {
+      if (item.kind === 'delegated') throw new Error('A project member is required.');
+      const own = item.store.view();
+      if (item.kind === 'coordinator') item.store.assertLease(item.owner.lease);
+      else currentExpertAttempt(own, item.expert.attempt, item.sid, item.actor.parentId!);
+      if (!own.hostMainSid) throw new Error('No active Main for this team.');
+      mainSid = own.hostMainSid;
+    }
+    const boards = listTeams(projectRoot);
+    const rows = [];
+    for (const board of boards) {
+      if (board.workspace && (!teamId || board.workspace.goalId === teamId)) rows.push(directoryTeam(board, mainSid));
+    }
+    return rows;
+  }
+
   const planAuthority = {
     store: selected,
+    directory,
     recoveryStore: mainStore,
     teams(ctx: ExtensionContext) { mainStore(ctx); return listTeams(projectRoot); },
     mainStarting(teamId?: string) {
@@ -252,7 +276,7 @@ export default function registerSharedHost(pi: ExtensionAPI) {
         const ws = board.workspace!;
         ws.coordinatorMember = task.member;
         board.hostMainSid = main.sid;
-        ws.coordinatorLaunch = { id, runEpoch: ws.runEpoch, parent: main.member, member: task.member,
+        ws.coordinatorLaunch = { id, runEpoch: ws.runEpoch, parent: main.member, member: task.member, role: task.role,
           callId: task.callId, itemIndex: task.itemIndex, controller, job: launch.job, phase: 'preparing' };
         if (board.supervision) delete board.supervision.final;
       }, { preparation: true });
@@ -328,7 +352,7 @@ export default function registerSharedHost(pi: ExtensionAPI) {
     const sid = ctx.sessionManager.getSessionId();
     const { cwd } = ctx;
     const member = ctx.agent.id;
-    const { resumeSid, routed, approval } = routeSessionAuthority();
+    const { resumeSid, routed, approval, peerMessaging } = routeSessionAuthority();
     if (ctx.agent.kind === 'sub' && !routed) return;
     let admitted: Session | undefined;
     let workspace: Workspace | undefined;
@@ -441,7 +465,12 @@ export default function registerSharedHost(pi: ExtensionAPI) {
             return { root: projectRoot, store: owner.store, lease: owner.lease, workspace: owner.provider!, runTool: owner.runTool.bind(owner) };
           }, role);
         }
-        await pi.setActiveTools([...new Set([...native, ...project])]);
+        const active = new Set([...native, ...project]);
+        if (role !== 'expert' && native.includes('write') && (role === 'main' || peerMessaging)) {
+          registerBroadcast(pi, role, directory);
+          active.add('team_broadcast');
+        }
+        await pi.setActiveTools([...active]);
       }
       lifetime.signal.throwIfAborted();
       if (admitted.kind === 'main') {
@@ -454,11 +483,18 @@ export default function registerSharedHost(pi: ExtensionAPI) {
           });
         registerSharedPanel(pi, mainStore, {
           teams: planAuthority.teams,
+          directoryTeam: board => directoryTeam(board, sid),
           tasks(context, board) {
             const jobs = planAuthority.nativeTasks(context, board);
             return jobs && publicOmpTasks(board, jobs);
           },
-          watchJobs: jobs && (refresh => jobs.onJobsChanged(refresh)),
+          watchJobs(refresh) {
+            const stopJobs = jobs?.onJobsChanged(refresh);
+            const stopMembers = AgentRegistry.global().onChange(event => {
+              if (event.type !== 'metadata_changed') refresh();
+            });
+            return () => { stopMembers(); stopJobs?.(); };
+          },
           lifetime: lifetime.signal,
           reportIssueAvailable: planAuthority.reportIssueAvailable,
           mainStarting: planAuthority.mainStarting,

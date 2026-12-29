@@ -76,7 +76,8 @@ export function listLines(theme: PanelTheme, rows: PanelRow[], index: number, wi
 
 export function detailHeading(theme: PanelTheme, item: PanelRow, width: number) {
   const title = theme.style('accent strong', clean(item.title));
-  const ref = item.ref ? theme.style('muted', '  ' + clean(item.ref)) : '';
+  const context = item.ref || item.group;
+  const ref = context ? theme.style('muted', '  ' + clean(context)) : '';
   const state = item.status ? theme.style(item.tone ?? 'muted', marker(theme, item.tone) + clean(item.status)) : '';
   return pair(title + ref, state, width);
 }
@@ -115,7 +116,7 @@ export function previewLines(theme: PanelTheme, preview: PanelLine[], cells: num
     if (isStep(kind)) {
       const branch = symbols.symbol(isStep(preview[i + 1]?.kind) ? 'tree.branch' : 'tree.last');
       const check = symbols.symbol(kind === 'completed' ? 'checkbox.checked' : kind === 'abandoned' ? 'status.disabled' : 'checkbox.unchecked');
-      prefix = theme.style('dim', branch) + theme.style(style, ` ${check} `);
+      prefix = (cells > 40 ? '  ' : '') + theme.style('dim', branch) + theme.style(style, ` ${check} `);
       if (kind === 'completed' || kind === 'abandoned') style += ' strike';
     } else if (kind === 'file') {
       prefix = theme.style('muted', symbols.icon('icon.file') + ' ');

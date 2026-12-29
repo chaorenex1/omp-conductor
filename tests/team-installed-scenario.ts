@@ -127,6 +127,12 @@ function release(f: InstalledFixture, label: string, names: string[], paths: str
   for (const path of paths) assert.equal(existsSync(path), false, `Released branch remains accessible: ${path}`);
 }
 
+function* broadcast(scope: string, expected: string[], label: string) {
+  const receipt = yield* run(call('team_broadcast', { scope, message: `Notice: ${label}` }, label));
+  assert.equal(receipt.state, 'sent', JSON.stringify(receipt));
+  assert.deepEqual(rows(receipt.recipients).map(row => row.address).sort(), expected.map(id => `agent://${id}`).sort());
+}
+
 export async function installedMultiteam(f: InstalledFixture, e: LiveEvidence) {
   const before = f.gitState('initial real repository');
   const seen: string[] = [];
@@ -149,6 +155,9 @@ export async function installedMultiteam(f: InstalledFixture, e: LiveEvidence) {
         assert.equal(detail.teamId, id(f, name));
         assert.equal(detail.teamName, name);
       }
+      await arrived(d, 'expert-directory');
+      yield* broadcast('coordinators', [alpha, beta], 'main-leads');
+      yield* broadcast('all', [alpha, beta, `${alpha}.${author}`, `${alpha}.${draft}`, `${beta}.${verifier}`], 'main-everyone');
       await arrived(d, 'alpha-first');
       await command(`/feedback ${id(f, alpha)} pause Temporarily pause the request team after its first batch.`);
       const paused = yield* run(board('only-request-paused'));
@@ -167,6 +176,9 @@ export async function installedMultiteam(f: InstalledFixture, e: LiveEvidence) {
       yield* create(f, alpha);
       aStart = head(f, alpha);
       yield* native(nativeTasks([[author, 'Correct the request.'], [draft, 'Try a different request correction.']], 'competing-experts'));
+      await arrived(d, 'main-everyone');
+      yield* broadcast('coordinators', [beta], 'other-lead');
+      yield* broadcast('experts', [`${alpha}.${author}`, `${alpha}.${draft}`], 'my-experts');
       await Promise.all([finished(d, author), finished(d, draft)]);
       yield* native(wait('join-competing-experts'));
       yield* native(marked(write(notes, log), 'coordinator-native-edit'));
@@ -195,6 +207,16 @@ export async function installedMultiteam(f: InstalledFixture, e: LiveEvidence) {
     },
     async *RequestWriter() {
       const branch = yield* mounted(f, alpha, author); seen.push(branch);
+      await Promise.all([arrived(d, `${alpha}-${draft}-cwd`), arrived(d, `${beta}-${verifier}-cwd`)]);
+      const directory = yield* run(call('board', { action: 'directory' }, 'expert-directory'));
+      const foreign = object(rows(directory.teams).find(row => row.teamName === beta));
+      const peer = object(rows(foreign.experts).find(row => row.member === verifier));
+      assert.equal(peer.task, `P0Actor_${verifier}: Correct only the response.`);
+      assert.equal(peer.address, `agent://${beta}.${verifier}`);
+      assert.equal(object(foreign.coordinator).address, `agent://${beta}`);
+      assert.doesNotMatch(JSON.stringify(directory), /\"(?:cwd|rootIdentity|sid|session|parentSid|provider)\":/);
+      await arrived(d, 'my-experts');
+      yield* native(marked(write(string(peer.address), 'Is the response change isolated to the response file?'), 'direct-question'));
       yield* native(marked(read(x), 'author-baseline'));
       yield* native(marked(write(x, a), 'author-edit'));
       await arrived(d, 'alternative-edit');
@@ -215,10 +237,15 @@ export async function installedMultiteam(f: InstalledFixture, e: LiveEvidence) {
     },
     async *ResponseWriter() {
       const branch = yield* mounted(f, beta, verifier); seen.push(branch);
+      await arrived(d, 'direct-question');
       assertFiles(f, 'response starts at own baseline', branch, { [x]: original });
       yield* native(marked(write(y, b), 'beta-private-edit'));
       assertSubmit(yield* run(fileHandoff('response-submit', 'submit')), 'merged', [y]);
     },
+  }, turn => {
+    if ([author, draft, verifier].includes(turn.actor)) {
+      assert(!turn.tools.includes('team_broadcast'), 'Experts must not have the broadcast tool');
+    }
   });
   try {
     await liveRpc(f, e, goal, { deadline: 70_000, onStart: (_steer, send) => { command = send; } });
