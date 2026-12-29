@@ -36,6 +36,7 @@ export interface GoalConditionDefinition {
 }
 export interface GoalPlanDefinition {
   text: string;
+  /** Explicit user requirements, not restrictions proposed in a personal plan or assignment. */
   constraints?: string[];
   exclusions?: string[];
   conditions: (GoalConditionDefinition & { required?: boolean; priority?: number; disputed?: boolean })[];
@@ -48,6 +49,27 @@ export interface GoalPlan extends GoalPlanDefinition {
   conditions: (GoalPlanDefinition['conditions'][number] & { revision: number })[];
 }
 
+export type GoalSource = { kind: 'startup' | 'feedback' | 'legacy'; text: string; feedbackId?: number };
+export type ConditionChange = { id: string; previousRevision?: number; revision?: number };
+export type GoalVersion = { goalPlan: GoalPlan; source: GoalSource; conditionChanges?: ConditionChange[] };
+
+export function goalSource(board: Board, revision = board.goalPlan?.revision): GoalSource | undefined {
+  if (revision === undefined) return { kind: 'startup', text: board.goal };
+  const history = board.goalHistory;
+  if (history?.length) {
+    const latest = history[history.length - 1]!;
+    return (latest.goalPlan.revision === revision ? latest : history.findLast(item => item.goalPlan.revision === revision))?.source;
+  }
+  const plan = board.goalPlan;
+  if (plan && revision === plan.revision) return { kind: 'legacy', text: plan.text };
+}
+
+export function effectiveGoal(board: Board) {
+  const plan = board.goalPlan;
+  return { text: plan?.text ?? board.goal, revision: plan?.revision, source: goalSource(board),
+    userConditions: { constraints: plan?.constraints, exclusions: plan?.exclusions, conditions: plan?.conditions } };
+}
+
 export function currentGoalContext(board: Board): string {
   const goal = board.goalPlan;
   if (goal === undefined) return `Current team goal (startup; no registered revision):\n${board.goal}`;
@@ -58,7 +80,10 @@ export function currentGoalContext(board: Board): string {
   }
   if (!Array.isArray(goal.conditions)) return unavailable('conditions');
   const context = [`Current team goal (revision ${goal.revision}):\n${goal.text}`];
-  for (const [field, label] of [['constraints', 'Constraint'], ['exclusions', 'Exclusion']] as const) {
+  const source = goalSource(board);
+  if (source) context.push(`Goal revision source: ${source.kind === 'feedback' ? `user feedback #${source.feedbackId}`
+    : source.kind === 'startup' ? 'original user request' : 'legacy goal record'}.`);
+  for (const [field, label] of [['constraints', 'User constraint'], ['exclusions', 'User exclusion']] as const) {
     const rules = goal[field];
     if (rules === undefined) continue;
     if (!Array.isArray(rules)) return unavailable(field);
@@ -67,6 +92,7 @@ export function currentGoalContext(board: Board): string {
       context.push(`${label}: ${text}`);
     }
   }
+  if (goal.conditions.length) context.push('Recorded user conditions:');
   for (const condition of goal.conditions) {
     if (!condition || typeof condition.id !== 'string' || !/\S/.test(condition.id) ||
         typeof condition.text !== 'string' || !/\S/.test(condition.text) || !Number.isSafeInteger(condition.revision) ||
@@ -383,6 +409,14 @@ export function requireActiveAttempt(board: Board, claim: Assignment, sid: strin
   checkRoot(group, attempt);
   if (write) checkEntry(board, execution, attempt, group);
   return { ...attempt };
+}
+
+/** Revocation fences new writes without revoking the authority to settle issued work. */
+export function assertWorkNotCancelled(board: Board, attempt: SharedAssignment): void {
+  if (board.preparations?.some(row => row.goalId === board.workspace?.goalId && row.runEpoch === attempt.runEpoch &&
+      row.parentSid === attempt.parentSid && row.attemptId === attempt.attemptId && row.cancelRequestedAt !== undefined)) {
+    throw new PlanError('CANCELLED_WORK: Cancellation was requested for this expert; no new workspace write can start.');
+  }
 }
 
 function releaseAttempt(board: Board, execution: Execution, attempt: SharedAssignment, state: AttemptState, report?: Report, batchId?: string) {

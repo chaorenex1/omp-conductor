@@ -7,18 +7,20 @@ import type { AgentToolResult } from '@oh-my-pi/pi-agent-core';
 import type { EditMode } from '@oh-my-pi/pi-coding-agent/tools/details/edit';
 import type { ReadToolDetails } from '@oh-my-pi/pi-coding-agent/tools/details/read';
 import type { GrepToolDetails } from '@oh-my-pi/pi-coding-agent/tools/details/grep';
-import { directoryMode, objectWriter } from '../baseline/baseline-files.ts';
+import { directoryMode } from '../baseline/baseline-files.ts';
 import { checkPath, isControl } from '../baseline/baseline-git.ts';
 import { ContributionError, fragmentHistory, getCall, ledger, readLedger, unfinished, type LedgerTransaction } from './checkpoints.ts';
-import { contributionObjects, describeDelta, pathKey as key, relatedPaths, treeDeltas,
+import { contributionObjects, describeDelta, pathKey as key, relatedPaths,
   type FileDelta, type Fragment, type Span, type Tree } from '../collaboration/contribution-replay.ts';
-import { currentSyncConflicts } from '../collaboration/sync.ts';
-import { revisionTree } from './branch-state.ts';
+import { currentSyncConflicts, installedPathInputs } from '../collaboration/sync.ts';
+import { revisionChanges } from './branch-state.ts';
 import { mainlineSteps } from '../publication/external-input.ts';
 import { externalLineage } from '../publication/external-lineage.ts';
-import { mergeTrees, type MergeConflict, type MergeContributor } from '../collaboration/merge.ts';
+import { incomingFileContributors, mergeTrees, type MergeConflict } from '../collaboration/merge.ts';
 import type { Assignment } from '../planning/model.ts';
 import { requireActiveAttempt } from '../planning/plan.ts';
+import { readContentAsync, writeContent } from '../storage/content-objects.ts';
+import { externalInputAt } from '../storage/input-history.ts';
 import { workspaceBackend, WorkspaceError, type Workspace, type WorkspaceFileObservation } from './workspace.ts';
 import type { WorkspaceStore } from '../storage/workspace-store.ts';
 
@@ -274,7 +276,7 @@ async function directEvidence(store: WorkspaceStore, observation: ReadObservatio
       const text = decode(bytes)?.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\n$/, '');
       const shown = display?.text.replace(/\r\n/g, '\n').replace(/\r$/, '') ?? '';
       if (text === shown) {
-        rows.push({ path, file, parents, call: observation.call, strength: 'full', ranges, object: objectWriter(root)(bytes) });
+        rows.push({ path, file, parents, call: observation.call, strength: 'full', ranges, object: writeContent(root, bytes) });
         continue;
       }
     }
@@ -510,17 +512,37 @@ function staleHistory(tx: LedgerTransaction, seen: PresentEvidence, current: Fil
     fragments.push(fragment);
     if (!local || afterRead(fragment)) authoredAfterRead.add(fragment.id);
   };
-  // Foreign provider revisions do not compare to this mount's sequence.
+  // Foreign provider revisions do not compare to this mount's sequence. An
+  // installed private root is not a mainline position; only its durable path
+  // receipts can prove that a later shared step reached the file.
   if (seen.head && seen.head !== tx.group.head) {
     try {
       const mainline = seen.mainline ?? seen.head;
-      const appliedReal = seen.realThrough ? new Set(mainlineSteps(tx.board, mainline, seen.realThrough)) : undefined;
-      for (const step of mainlineSteps(tx.board, mainline, tx.state.realThrough ?? tx.group.head)) {
-        if ('batchId' in step) {
-          if (!tx.state.realThrough) for (const fragment of step.fragments) add(fragment, step.sourceGroup === tx.key.groupId);
-        } else if (!appliedReal?.has(step) && (!tx.state.realThrough || step.realRevision && !step.writeback)) {
-          for (const fragment of externalLineage(step)) add(fragment, !!fragment.attemptId && step.observedByGroup === tx.key.groupId);
+      const observed = installedPathInputs(tx, seen.head, seen.path);
+      const installed = installedPathInputs(tx, tx.group.head, seen.path);
+      const { syncedRev } = tx.group;
+      const { realThrough } = tx.state;
+      // The shared tip only orders proved partial receipts; reaching it is
+      // not evidence that all its inputs were installed.
+      const through = installed.size ? tx.board.workspace!.head! : realThrough ?? syncedRev;
+      let syncedPrefix = mainline !== syncedRev;
+      let realPrefix = !!realThrough && mainline !== realThrough;
+      let seenRealPrefix = !!seen.realThrough && mainline !== seen.realThrough;
+      for (const step of mainlineSteps(tx.db, tx.board, mainline, through)) {
+        const publication = 'batchId' in step;
+        const revision = publication ? step.publishedRev : step.revision;
+        const physical = !publication && step.realRevision && !step.writeback;
+        if ((syncedPrefix || installed.has(revision) || realPrefix && physical) &&
+            !observed.has(revision) && !(seenRealPrefix && physical)) {
+          if (publication) {
+            for (const fragment of step.fragments) add(fragment, step.sourceGroup === tx.key.groupId);
+          } else {
+            for (const fragment of externalLineage(step)) add(fragment, !!fragment.attemptId && step.observedByGroup === tx.key.groupId);
+          }
         }
+        if (revision === syncedRev) syncedPrefix = false;
+        if (revision === realThrough) realPrefix = false;
+        if (revision === seen.realThrough) seenRealPrefix = false;
       }
     } catch (error) {
       if (!(error instanceof ContributionError && error.code === 'SYNC_GAP')) throw error;
@@ -567,11 +589,8 @@ async function overwriteConflicts(store: WorkspaceStore, scope: Scope, root: str
   // A whole-file replacement also discards concurrent changes when its bytes
   // equal the old read, which is a no-op only in a three-way patch merge.
   const change = describeDelta({ path, before: proof.entry, after: proof.live }, proof.objects);
-  const contributors: MergeContributor[] = proof.history.fragments.filter(fragment => proof.history.authoredAfterRead.has(fragment.id)).map(fragment => ({
-    id: fragment.id, changeId: fragment.id, attemptId: fragment.attemptId, ticketId: fragment.ticketId, member: fragment.member,
-    specRev: fragment.specRev, revision: fragment.revision, seq: fragment.seq, callId: fragment.callId, side: 'theirs',
-    paths: fragment.files.filter(file => file.after?.fileId === current.fileId).map(file => file.path),
-  }));
+  const contributors = incomingFileContributors(proof.entry, proof.live, proof.history.fragments, proof.objects, change.spans)
+    .filter(author => proof.history.authoredAfterRead.has(author.id));
   return [{ kind: 'overlap', path, paths: [path], fileId: current.fileId,
     reason: 'Replacing the whole file would discard edits made since it was read.',
     base: proof.entry, ours: proof.proposed, theirs: proof.live, contributors, spans: change.spans,
@@ -594,7 +613,7 @@ async function provesEdit(store: WorkspaceStore, scope: Scope, root: string, pat
     if (seen.strength !== 'full' || !seen.object) return false;
     const objects = contributionObjects(root);
     const entry = { ...seen.file, path, object: seen.object };
-    const before = textForAnchors(objects.read(entry));
+    const before = textForAnchors(await readContentAsync(root, seen.object, entry.size));
     if (!before || before.crlf !== source.crlf) return false;
     const oldStart = uniqueAnchor(before.text, anchor);
     if (oldStart < 0) return false;
@@ -678,16 +697,17 @@ function confirmedDeletions(store: WorkspaceStore, scope: Scope, paths: string[]
 
 function assertCurrentBranchInput(store: WorkspaceStore, groupId: string, paths: readonly string[],
   observed: Map<string, Evidence>, live: Map<string, File | null>) {
-  const boardView = store.view();
-  if (boardView.groups?.find(group => group.groupId === groupId)?.head === boardView.workspace?.head) return;
-  const baseline = store.baseline();
   store.read((board, db) => {
+    const workspace = board.workspace!;
+    const group = board.groups?.find(item => item.groupId === groupId);
+    const target = workspace.head!;
+    if (!group || group.head === target) return;
+    const { head } = group;
+    const changes = revisionChanges(db, { tree: workspace.baselineId!, rootIdentity: workspace.rootIdentity },
+      head, target, workspace.goalId, paths);
+    if (!changes.length) return;
     const tx = readLedger(board, db, groupId);
-    const target = board.workspace!.head!;
-    if (!tx || tx.group.head === target) return;
-    const { head } = tx.group;
-    const changes = treeDeltas(revisionTree(db, baseline, head), revisionTree(db, baseline, target));
-    const conflicts = currentSyncConflicts(tx);
+    const conflicts = tx ? currentSyncConflicts(tx) : [];
     for (const path of paths) {
       if (!changes.some(change => relatedPaths(path, change.path))) continue;
       const pathKey = key(path);
@@ -770,8 +790,11 @@ export async function assertWriteObservation(store: WorkspaceStore, workspace: O
   }
   if (blocked) {
     const { path, current, seen, conflicts } = blocked;
-    const verifiedExternal = store.view().externalInputs?.some(input => !input.cutover && conflicts.some(conflict =>
-      conflict.contributors.some(source => source.side === 'theirs' && !source.attemptId && source.changeId === input.revision)));
+    const verifiedExternal = store.read((board, db) => conflicts.some(conflict => conflict.contributors.some(source => {
+      if (source.side !== 'theirs' || source.attemptId) return false;
+      const input = externalInputAt(db, board, source.changeId);
+      return !!input && !input.cutover;
+    })));
     fail('STALE_WRITE', path, current, seen, conflicts, verifiedExternal);
   }
 }

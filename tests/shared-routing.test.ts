@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test';
+import { Database } from 'bun:sqlite';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -18,7 +19,7 @@ import { resolveEffectiveSubagentPolicy, type StructuredSubagentRequest } from '
 import { prompt as nativePrompt } from '@oh-my-pi/pi-utils';
 import type { SingleResult } from '@oh-my-pi/pi-coding-agent/task/task-details';
 import { prepareBaseline } from '../src/baseline/baseline.ts';
-import { ledgerTransaction, putCall } from '../src/workspace/checkpoints.ts';
+import { ledgerTransaction, putCall, writeState } from '../src/workspace/checkpoints.ts';
 import { appendNativeModelContext, bindNativeJob, bindNativeJobRun, guardTool, installToolGate, nativeShellCall, openNativeEvalCell,
   shellJobKey, withNativeEvalCell } from '../src/host/boundary.ts';
 import type * as BoundaryModule from '../src/host/boundary.ts';
@@ -26,7 +27,7 @@ import { bindAttempt, createPlanGroup, executions, startAttempt } from '../src/p
 import { WorkspaceOwner } from '../src/host/dispatch.ts';
 import { beginExecution } from './execution-fixture.ts';
 import { applyExpertReport } from '../src/tools/expert.ts';
-import { NativeJobAudit } from '../src/host/jobs.ts';
+import { NativeJobAudit, operationJobResult } from '../src/host/jobs.ts';
 import { nativeIntent } from '../src/host/policy.ts';
 import { assertHealthyView, connectProvider, serveProvider } from '../src/workspace/provider.ts';
 import { authorizeNativeTask, bindDelegatedPeer, bindNativeRolePolicy, bindRouteReviver, captureNativeInput, completeRouteStartup, consumeRoute,
@@ -34,10 +35,11 @@ import { authorizeNativeTask, bindDelegatedPeer, bindNativeRolePolicy, bindRoute
   routedPrompt, routeSubprocess, routeWorker, validateNativePoolWorker, type CoordinatorRoute, type ExpertRoute, type NativeTask } from '../src/host/route.ts';
 import { delegatedNativeRef } from '../src/host/peer.ts';
 import type { Workspace } from '../src/workspace/workspace.ts';
+import { controlLocation, latestControlGoal } from '../src/storage/control-db.ts';
 import { openWorkspaceStore, type WorkspaceIntent, type WorkspaceStore } from '../src/storage/workspace-store.ts';
 import { nativeColdRevival, nativeGoalRollover } from './p3-package-cases.ts';
-import { call, type Driver, Evidence, Fixture, rpc } from './p0-driver.ts';
-import { native, run, scripted } from './p1-live-driver.ts';
+import { call, type Driver, Evidence, Fixture, type Json, rpc } from './p0-driver.ts';
+import { native, object, run, scripted, string } from './p1-live-driver.ts';
 
 const templateUrl = new URL('../prompts/system/subagent-system-prompt.md', import.meta.resolve('@oh-my-pi/pi-coding-agent/task/executor'));
 
@@ -281,6 +283,14 @@ if (!Bun.isMainThread) {
       `], { stdio: 'pipe' });
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
+
+  test('a real Worker proc write cancels only the matching root job and owner generations', () => {
+    const preload = fileURLToPath(new URL('../bin/shared-hooks.ts', import.meta.url));
+    const script = fileURLToPath(new URL('./native-proc-worker.ts', import.meta.url));
+    const result = execFileSync(process.execPath, ['--no-env-file', '--no-install', '--preload', preload, script],
+      { encoding: 'utf8', timeout: 9_000, stdio: 'pipe' });
+    expect(result).toMatch(/Worker [1-9]\d* cancelled root job \S+ generation \d+ under owner generation \d+/);
+  }, 10_000);
 
   test('the installed task schema distinguishes explicit and omitted roles on managed calls', () => {
     const preload = fileURLToPath(new URL('../bin/shared-hooks.ts', import.meta.url));
@@ -659,6 +669,122 @@ if (!Bun.isMainThread) {
     finally { rmSync(root, { recursive: true, force: true }); }
   }, 30000);
 
+  test.skipIf(process.env.OMP_CONDUCTOR_LIVE !== '1')('unbound Main can query recovery repeatedly without claiming or upgrading an existing goal', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'conductor-unbound-recovery-'));
+    const fixture = new Fixture(new Evidence(root, 'unbound-recovery', 'isolated'), { isolated: true, dirty: false });
+    try {
+      const config = join(fixture.profile, 'config.yml');
+      writeFileSync(config, JSON.stringify({ ...JSON.parse(readFileSync(config, 'utf8')), dev: { autoqa: false } }));
+      const store = openWorkspaceStore(fixture.cwd, 'local');
+      try { store.start('Continue an existing goal without claiming it'); }
+      finally { store.close(); }
+      using db = new Database(controlLocation(fixture.cwd).file, { strict: true });
+      db.exec('UPDATE goals SET format=6');
+      const current = latestControlGoal(db);
+      const before = current.get();
+      const { workspace, hostMainSid } = JSON.parse(before!.snapshot).board;
+      expect(hostMainSid).toBeUndefined();
+      expect(workspace).toMatchObject({ mode: 'local' });
+      expect(workspace.coordinator).toBeUndefined();
+      const query = call('board_query', { action: 'recovery' });
+      const driver = scripted(fixture, {
+        async *Main() {
+          const beforeBinding = yield* run(call('board', {}));
+          expect(beforeBinding).toMatchObject({ state: 'main_unbound', stage: 'awaiting_authorized_resume',
+            runEpoch: workspace.runEpoch, recoveryQuery: { action: 'recovery' },
+            nextStep: expect.stringContaining('If the existing goal is safe to resume') });
+          expect(JSON.stringify(beforeBinding)).not.toContain('Continue an existing goal without claiming it');
+          const historical = yield* run(call('board_query', { action: 'report', executionId: 'any', attemptId: 'any' }));
+          expect(historical).toEqual(beforeBinding);
+          const diagnostics = yield* run(call('board_query', { action: 'diagnostics' }));
+          expect(diagnostics).toMatchObject({ state: 'main_unbound', evidence: { path: '.omp/conductor/state.db' },
+            reportIssue: { available: false, sent: false, message: expect.stringContaining('No report was sent') } });
+          for (let i = 0; i < 2; i++) {
+            const report = yield* run(query);
+            expect(report).toMatchObject({ state: 'ready_to_resume', owner: { state: 'none' },
+              goalId: workspace.goalId, runEpoch: workspace.runEpoch, format: 6,
+              nextStep: expect.stringMatching(/continue the previous goal/i) });
+            expect(current.get()).toEqual(before);
+          }
+        },
+      });
+      try { await rpc(driver, 'P0-fixture-command: Read recovery without launching an agent.'); }
+      finally { driver.stop(); }
+      expect(current.get()).toEqual(before);
+    } finally {
+      fixture.clean();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 12_000);
+
+  test.skipIf(process.env.OMP_CONDUCTOR_LIVE !== '1')('oversized Main recovery details retain their version across samples and never expose a fence token', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'conductor-recovery-pages-'));
+    const fixture = new Fixture(new Evidence(root, 'recovery-pages', 'local'), { isolated: false, dirty: false });
+    const groupIds = Array.from({ length: 85 }, (_, index) =>
+      `RecoveryGroup${String.fromCharCode(65 + Math.floor(index / 26), 65 + index % 26)}`);
+    const fence = crypto.randomUUID();
+    try {
+      const store = openWorkspaceStore(fixture.cwd, 'local');
+      try {
+        store.start('Inspect the retained recovery scope');
+        const lease = store.claimCoordinator('owner-with-recovery-scope');
+        store.setBaseline(prepareBaseline(fixture.cwd), lease);
+        store.mutate((board, db) => {
+          for (const id of groupIds) createPlanGroup(board, id);
+          const tx = ledgerTransaction(board, db, groupIds[0]!);
+          tx.state.fence = { token: fence, kind: 'restore', epoch: lease.runEpoch, generation: 2 };
+          writeState(tx);
+        }, lease);
+      } finally { store.close(); }
+      using db = new Database(controlLocation(fixture.cwd).file, { readonly: true, strict: true });
+      const persisted = latestControlGoal(db);
+      const before = persisted.get();
+      const query = call('board_query', { action: 'recovery' });
+      const driver = scripted(fixture, {
+        async *Main() {
+          const board = yield* run(call('board', {}));
+          expect(board).toMatchObject({ state: 'main_unbound', nextStep: expect.stringContaining('Continue in the original Main') });
+          expect(board).not.toHaveProperty('groups');
+          expect(board).not.toHaveProperty('goal');
+          const compact = yield* run(query);
+          expect(compact).toMatchObject({
+            state: 'owner_active', owner: { state: 'active', retained: true }, nextStep: expect.any(String),
+            branches: expect.arrayContaining([expect.objectContaining({ groupId: groupIds[0], phase: 'protected' })]),
+          });
+          expect(JSON.stringify(compact)).not.toContain(fence);
+          let next: Json | null = object(object(compact.continuation).next);
+          expect(next).toMatchObject({ action: 'recovery', detailPath: [], detailOffset: 0 });
+          const version = string(next.detailVersion);
+          // The RPC child samples its own real clock; follow the old continuation in a later tick.
+          await Bun.sleep(20);
+          const later = yield* run(query);
+          expect(Number(later.sampledAt)).toBeGreaterThan(Number(compact.sampledAt));
+          expect(object(object(later.continuation).next).detailVersion).toBe(version);
+          const chunks: string[] = [];
+          while (next) {
+            const page: Json = yield* run(call('board_query', next));
+            expect(page.version).toBe(version);
+            expect(JSON.stringify(page)).not.toContain(fence);
+            chunks.push(string(page.chunk));
+            next = page.next === null ? null : object(page.next);
+          }
+          const reassembled = chunks.join('');
+          expect(reassembled).not.toContain(fence);
+          const recovered = JSON.parse(reassembled);
+          expect(recovered.branches.map((entry: Json) => entry.groupId)).toEqual(groupIds);
+          expect(recovered.branches[0]).toMatchObject({ phase: 'protected', gap: true,
+            protection: [expect.stringContaining('restore reservation')] });
+          expect(persisted.get()).toEqual(before);
+        },
+      });
+      try { await rpc(driver, 'P0-fixture-command: Inspect the retained recovery scope across pages.'); }
+      finally { driver.stop(); }
+    } finally {
+      fixture.clean();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 15_000);
+
   test.skipIf(process.env.OMP_CONDUCTOR_LIVE !== '1')('native skill and prelaunch directions preserve exact input across coordinator admission and resume', async () => {
     const root = mkdtempSync(join(tmpdir(), 'conductor-input-sources-'));
     const fixture = new Fixture(new Evidence(root, 'input-sources', 'local'), { isolated: false, dirty: false });
@@ -739,8 +865,10 @@ if (!Bun.isMainThread) {
       const before = store.view();
       git('switch', '-qc', 'other');
       const owner = new WorkspaceOwner(store, root, lease, 'DeliveryLead', 'Main');
-      await expect(owner.prepareExpert({ member: 'DeliveryLead.EditSource', name: 'EditSource', role: 'task',
-        callId: 'dispatch', itemIndex: 0 })).rejects.toThrow('Git target branch changed');
+      const rejected = await owner.prepareExpert({ member: 'DeliveryLead.EditSource', name: 'EditSource', role: 'task',
+        callId: 'dispatch', itemIndex: 0 }).catch(error => error);
+      expect(rejected).toBeInstanceOf(Error);
+      expect((rejected as Error).message).toContain('Git target branch changed');
       expect(owner.provider).toBeUndefined();
       expect(store.view().workspace?.provider).toBeUndefined();
       expect(store.view().groups).toEqual(before.groups);
@@ -894,6 +1022,7 @@ if (!Bun.isMainThread) {
     const right = new NativeJobAudit(manager, 'FrontendExpert');
     const coordinator = new NativeJobAudit(manager, 'DeliveryLead');
     const pending = Promise.withResolvers<string>();
+    const lastWriter = Promise.withResolvers<string>();
     const callId = 'same-session-local-id';
     try {
       const root = (ownerId: string) => {
@@ -907,13 +1036,13 @@ if (!Bun.isMainThread) {
       const other = right.operationEvidence(callId, { ids: [b.id], foregroundSuccess: true });
       expect(manager.transferJobs('BackendExpert', 'DeliveryLead').map(job => job.id)).toEqual([a.id]);
       expect(manager.transferJobs('FrontendExpert', 'DeliveryLead').map(job => job.id)).toEqual([b.id]);
-      const fork = (parentJob: typeof a) => {
-        const id = manager.register('bash', `child of ${parentJob.id}`, () => pending.promise,
+      const fork = (parentJob: typeof a, result = pending.promise) => {
+        const id = manager.register('bash', `child of ${parentJob.id}`, () => result,
           bindNativeJob(manager, 'bash', { origin: 'shellChild', parentJob }));
         return { id, generation: manager.getJob(id)!.generation };
       };
       const aa = fork(a);
-      const aaa = fork(aa);
+      const aaa = fork(aa, lastWriter.promise);
       const bb = fork(b);
       const stale = manager.register('bash', 'stale parent generation', () => pending.promise, {
         ownerId: 'DeliveryLead', origin: 'shellChild', toolCallId: shellJobKey(a.id, b.generation),
@@ -924,8 +1053,23 @@ if (!Bun.isMainThread) {
       expect(frontend.ids).toEqual([b.id, bb.id]);
       expect(backend.generations?.[aaa.id]).toBe(aaa.generation);
       expect(backend.ids).not.toContain(stale);
+      pending.resolve('other jobs drained');
+      await Promise.all([a, b, aa, bb].map(job => manager.getJob(job.id)!.promise));
+      const held = coordinator.operationEvidence(callId, backend, { transferred: new Set([a.id]) });
+      expect(operationJobResult(held)).toBeUndefined();
+      expect(held.terminal?.map(job => job.id)).toEqual([a.id, aa.id]);
+      expect(operationJobResult(coordinator.operationEvidence(callId, frontend, { transferred: new Set([b.id]) }))).toBe(true);
+      lastWriter.resolve('last transferred descendant drained');
+      await manager.getJob(aaa.id)!.promise;
+      const released = coordinator.operationEvidence(callId, held, { transferred: new Set([a.id]) });
+      expect(released.generations?.[aaa.id]).toBe(aaa.generation);
+      expect(released.terminal?.find(job => job.id === aaa.id)).toMatchObject({
+        id: aaa.id, owner: 'DeliveryLead', status: 'completed', endTime: expect.any(Number),
+      });
+      expect(operationJobResult(released)).toBe(true);
     } finally {
       pending.resolve('done');
+      lastWriter.resolve('done');
       left.close();
       right.close();
       coordinator.close();
@@ -933,7 +1077,7 @@ if (!Bun.isMainThread) {
     }
   });
 
-  test('an earlier native task completion with the same member cannot settle a later request', async () => {
+  test('an earlier native task completion with the same member and reused job ID cannot settle a later request', async () => {
     const ownerId = 'DispatchLead';
     const agentId = `${ownerId}.BuildDocs`;
     const manager = new AsyncJobManager({});
@@ -941,10 +1085,15 @@ if (!Bun.isMainThread) {
     const finish = Promise.withResolvers<string>();
     try {
       const oldId = manager.register('task', 'Old request', async () => 'done', { ownerId, agentId, toolCallId: 'old-call' });
-      await manager.getJob(oldId)!.promise;
+      const old = manager.getJob(oldId)!;
+      await old.promise;
       expect(audit.taskForCall(agentId, 'new-call')).toBeUndefined();
-      const freshId = manager.register('task', 'Next request', () => finish.promise, { ownerId, agentId, toolCallId: 'new-call' });
+      expect(manager.evictCompletedJobs({ ownerId })).toBe(1);
+      const freshId = manager.register('task', 'Next request', () => finish.promise, { id: oldId, ownerId, agentId, toolCallId: 'new-call' });
       const fresh = manager.getJob(freshId)!;
+      expect(freshId).toBe(oldId);
+      expect(fresh.generation).not.toBe(old.generation);
+      expect(audit.taskForCall(agentId, 'old-call')).toMatchObject({ id: oldId, generation: old.generation, endTime: expect.any(Number) });
       expect(audit.taskForCall(agentId, 'new-call')).toMatchObject({ id: freshId, generation: fresh.generation, endTime: undefined });
       finish.resolve('done');
       await fresh.promise;

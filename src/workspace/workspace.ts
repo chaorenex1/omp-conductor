@@ -1,15 +1,14 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { closeSync, createReadStream, fstatSync, lstatSync, openSync, readSync } from 'node:fs';
-import { lstat } from 'node:fs/promises';
+import { closeSync, fstatSync, lstatSync, openSync, readSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
-import { backend as workspaceBackend, driver, protocol, providerPath, WorkspaceError } from '../../bin/workspace-component.mjs';
+import { backend as workspaceBackend, driver, matchesWorkspaceProbe, protocol, providerPath, WorkspaceError } from '../../bin/workspace-component.mjs';
 export { workspaceBackend, WorkspaceError };
 import type { Readable } from 'node:stream';
 import type { BaseEntry, Baseline } from '../baseline/baseline.ts';
-import { digest, directoryIdentity, fold } from '../baseline/baseline-git.ts';
-import { directoryMode, executableMode, safeControl } from '../baseline/baseline-files.ts';
-import type { FileDelta } from '../collaboration/contribution-replay.ts';
+import { digest, directoryIdentity } from '../baseline/baseline-git.ts';
+import { safeControl } from '../baseline/baseline-files.ts';
 import { processIdentity } from '../storage/process-identity.ts';
 
 const maxFrame = 128 * 1024 * 1024;
@@ -18,14 +17,34 @@ const maxInspectPaths = 256;
 const controlTimeout = 30_000;
 const Command = {
   hello: 1, open: 2, status: 3, checkpoint: 4, snapshot: 5, close: 6, capture: 7, inspect: 8,
-  switchView: 9, snapshotStatus: 10, inspectSnapshot: 11,
+  switchView: 9, snapshotStatus: 10, inspectSnapshot: 11, stats: 12, restoreBaseIds: 13, releaseRestore: 14,
 } as const;
 const faultOperations = ['read', 'write', 'flush', 'delete'] as const;
+const restoreToken = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const digestId = /^[a-f0-9]{64}$/;
+const statsFields = [
+  'cleanBudgetBytes', 'cleanBytes', 'cleanPeakBytes', 'wholeBytes', 'rangeBytes', 'directoryBytes', 'negativeBytes',
+  'cleanHits', 'cleanMisses', 'cleanEvictions', 'directReads', 'indexBytes', 'indexPeakBytes', 'dirtyBytes', 'dirtyPeakBytes',
+  'bufferBytes', 'bufferPeakBytes', 'objectHandles', 'objectHandlesPeak', 'viewHandles', 'viewHandlesPeak',
+  'sqliteBytes', 'sqlitePeakBytes', 'vnodeHandles', 'vnodeHandlesPeak',
+  'validatedObjectBytes', 'validatedObjects', 'mappingAttestationNs', 'sharedObjectWaits', 'retainedObjectLoads',
+] as const;
+
+/** Host-side transport loss, not a native rejection or contradictory response. */
+export class WorkspaceTransportError extends WorkspaceError {
+  constructor(message: string) { super('PROVIDER_LOST', message); }
+}
 
 type MountedRoot = { cwd: string; rootIdentity: string };
+type OpenedRoot = MountedRoot & { proof?: WorkspaceMappingProof };
 type MountRegistration = { instance: string; onSpawn: (process: { pid: number; identity: string }) => void };
 export type WorkspaceTail = { id: string; seq: number; generation: number; dirty: boolean; fingerprint: string };
 export type WorkspaceEntry = BaseEntry & { fileId: string; revision: string; baseFileId?: string };
+type SwitchEntries = readonly (BaseEntry & { fileId?: string })[];
+export type WorkspaceEntryFile = { path: string; bytes: number };
+export function isWorkspaceEntryFile(entries: SwitchEntries | WorkspaceEntryFile): entries is WorkspaceEntryFile {
+  return !Array.isArray(entries);
+}
 export type WorkspaceCheckpoint = {
   id: string;
   seq: number;
@@ -41,6 +60,21 @@ export type WorkspaceIoFault = {
   offset: string;
   length: number;
 };
+export type WorkspaceRestoreRelease = {
+  instance: string;
+  epoch: number;
+  mountRoot: string;
+  mountIdentity: string;
+  group: string;
+  generation: number;
+  seq: number;
+  checkpointId: string;
+  token: string;
+  rootIdentity: string;
+};
+export type WorkspaceMappingProof = WorkspaceRestoreRelease & { mapping: string; allocations: string };
+type MappingBinding = Omit<WorkspaceRestoreRelease, 'checkpointId' | 'token'>;
+type RestoreReservation = { token: string; released?: { seq: number; checkpointId: string } };
 export type WorkspaceStatus = {
   instance: string;
   epoch: number;
@@ -48,11 +82,21 @@ export type WorkspaceStatus = {
   backend: 'winfsp' | 'fuse3' | 'macfuse';
   mountRoot: string;
   rootIdentity: string;
-  views: Record<string, MountedRoot & { generation: number; seq: number; writableHandles: number; ioFault?: WorkspaceIoFault }>;
+  views: Record<string, OpenedRoot & {
+    generation: number; seq: number; writableHandles: number; ioFault?: WorkspaceIoFault; reservation?: RestoreReservation;
+  }>;
 };
+/**
+ * Owner-process native accounting. Peaks are since mount; hits, misses, evictions and direct reads are cumulative.
+ * Clean bytes include cache-node allocation. Directory enumeration and misses retain no separate cache.
+ * Index bytes cover the owned baseline/shared index; SQLite bytes sample the connection's page, schema and statement usage.
+ * Mapping attestation nanoseconds and object hashes, bytes hashed, shared waits and retained load attempts are cumulative.
+ */
+export type WorkspaceStats = Record<(typeof statsFields)[number], number>;
 export interface Workspace {
-  openView(groupId: string, generation: number, restore?: string, discardUnconfirmed?: boolean): Promise<MountedRoot>;
+  openView(groupId: string, generation: number, restore?: string, discardUnconfirmed?: boolean, token?: string): Promise<OpenedRoot>;
   status(): Promise<WorkspaceStatus>;
+  stats?(): Promise<WorkspaceStats>;
   inspect(groupId: string, paths: readonly string[]): Promise<(WorkspaceFileObservation | null)[]>;
   checkpoint(groupId: string): Promise<WorkspaceCheckpoint>;
   capture(groupId: string): Promise<WorkspaceCheckpoint>;
@@ -61,45 +105,16 @@ export interface Workspace {
   snapshotStatus?(id: string): Promise<MountedRoot>;
   inspectSnapshot?(id: string, paths: readonly string[]): Promise<(WorkspaceFileObservation | null)[]>;
   switchView?(groupId: string, generation: number, expectedSeq: number,
-    changes: readonly (BaseEntry & { fileId?: string })[]): Promise<WorkspaceCheckpoint>;
+    changes: SwitchEntries | WorkspaceEntryFile, token?: string): Promise<WorkspaceCheckpoint>;
+  installRestoreView?(groupId: string, generation: number, expectedSeq: number,
+    changes: SwitchEntries | WorkspaceEntryFile, token: string): Promise<WorkspaceMappingProof | undefined>;
+  restoreBaseIds?(proof: WorkspaceMappingProof, paths: readonly string[]): Promise<(string | null)[]>;
+  releaseRestoreView?(binding: WorkspaceRestoreRelease): Promise<void>;
   notifyPublished?(): Promise<void>;
   close(): Promise<void>;
 }
 
-/** Confirm new opens through the mounted directory, not just the native journal. */
-export async function verifyViewFiles(cwd: string, files: readonly FileDelta[], signal?: AbortSignal): Promise<void> {
-  const newNames = process.platform === 'win32' ? new Set(files.flatMap(file => file.after ? [fold(file.path)] : [])) : undefined;
-  for (const { path, after } of files) {
-    signal?.throwIfAborted();
-    // Old case aliases resolve on Windows even when the provider has replaced
-    // the namespace spelling. The checkpoint verifies the exact new name.
-    if (!after && newNames?.has(fold(path))) continue;
-    const target = join(cwd, path);
-    const state = await lstat(target).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error;
-    });
-    let matches = !state && !after || !!state && !!after &&
-      (after.mode === directoryMode ? state.isDirectory() :
-        state.isFile() && state.size === after.size &&
-        (process.platform === 'win32' || Boolean(state.mode & 0o100) === (after.mode === executableMode)));
-    if (matches && after?.object) {
-      const hash = createHash('sha256');
-      const stream = createReadStream(target, { signal });
-      const closed = Promise.withResolvers<void>();
-      stream.once('close', closed.resolve);
-      try {
-        for await (const bytes of stream) hash.update(bytes);
-      } finally {
-        stream.destroy();
-        await closed.promise;
-      }
-      matches = hash.digest('hex') === after.object;
-    }
-    if (!matches) throw new WorkspaceError('AUDIT_UNKNOWN', `The mounted view does not expose the verified working image at ${path}.`);
-  }
-}
-
-/** Read-only prerequisite check; does not launch a mounted workspace or open project data. */
+/** Probe a disposable mount and catalog without opening project data. */
 export async function assertWorkspaceAvailable(): Promise<void> {
   const provider = Bun.spawn([providerPath(), '--probe'], {
     stdout: 'pipe', stderr: 'pipe', windowsHide: true, signal: AbortSignal.timeout(5000),
@@ -110,9 +125,9 @@ export async function assertWorkspaceAvailable(): Promise<void> {
     throw new WorkspaceError(error?.[1] ?? 'WORKSPACE_PROVIDER_UNAVAILABLE',
       error?.[2] ?? `Workspace provider could not start (exit ${exit}); check ${driver}. ${stderr.trim().slice(0, 500)}`);
   }
-  const probe = /^OMP-WORKSPACE (\d+) (\w+) [1-9]\d*$/.exec(stdout.trim());
-  if (Number(probe?.[1]) !== protocol || probe?.[2] !== workspaceBackend) {
-    throw new WorkspaceError('WORKSPACE_PROTOCOL', 'Incompatible workspace provider protocol or backend; install the matching component.');
+  if (!matchesWorkspaceProbe(stdout)) {
+    throw new WorkspaceError('WORKSPACE_PROTOCOL',
+      'Incompatible workspace provider protocol, backend, or collector, discovery and mapping capabilities; install the matching component.');
   }
 }
 
@@ -162,10 +177,19 @@ class Writer {
       this.long(includeRevisions ? metadata.revision ?? 0 : 0);
     }
   }
-  frame() {
-    this.buffer.writeUInt32LE(this.offset - 4, 0);
+  frame(trailer = 0) {
+    const bytes = this.offset - 4 + trailer;
+    if (bytes > maxFrame) throw new WorkspaceError('WORKSPACE_RESOURCE', 'Workspace request exceeds the control frame budget.');
+    this.buffer.writeUInt32LE(bytes, 0);
     return this.buffer.subarray(0, this.offset);
   }
+}
+
+/** Encode the native switch payload on the worker, without cloning an overlay into the owner. */
+export function encodeSwitchEntries(entries: SwitchEntries): Buffer {
+  const writer = new Writer();
+  writer.entries(entries, false);
+  return writer.frame().subarray(4);
 }
 
 class Reader {
@@ -181,7 +205,12 @@ class Reader {
   word() { return this.buffer.readUInt32LE(this.take(4)); }
   long() { return this.buffer.readBigUInt64LE(this.take(8)); }
   integer() { return unsigned(Number(this.long()), 'response integer'); }
-  text() { const bytes = this.word(); const at = this.take(bytes); return this.buffer.toString('utf8', at, at + bytes); }
+  text(limit = maxFrame) {
+    const bytes = this.word();
+    if (bytes > limit) throw new Error('Workspace response text exceeds its limit.');
+    const at = this.take(bytes);
+    return this.buffer.toString('utf8', at, at + bytes);
+  }
   root(): MountedRoot { return { cwd: this.text(), rootIdentity: this.text() }; }
   entries(): WorkspaceEntry[] {
     const length = this.word();
@@ -205,6 +234,9 @@ class Reader {
     for (let i = 0; i < length; i++) rows.push({ path: this.text(), revision: this.long().toString() });
     return rows;
   }
+  checkpoint(): WorkspaceCheckpoint {
+    return { id: this.text(), seq: this.integer(), changes: this.entries(), revisions: this.revisions() };
+  }
   fault(): WorkspaceIoFault | undefined {
     const seq = this.integer();
     if (!seq) return;
@@ -224,8 +256,8 @@ class PipeReader {
 
   constructor(source: Readable) {
     source.on('data', (chunk: Buffer) => this.consume(chunk));
-    source.once('error', (error: Error) => this.fail(error));
-    source.once('close', () => this.fail(new Error('Workspace provider closed its private control stream.')));
+    source.once('error', (error: Error) => this.fail(new WorkspaceTransportError(error.message)));
+    source.once('close', () => this.fail(new WorkspaceTransportError('Workspace provider closed its private control stream.')));
   }
 
   frame(): Promise<Reader> {
@@ -254,7 +286,7 @@ class PipeReader {
       chunk.copy(target, this.received, at, at + count);
       this.received += count;
       at += count;
-      if (this.received !== target.length) return;
+      if (this.received !== target.length) continue;
       this.received = 0;
       if (!this.packet) {
         const bytes = this.header.readUInt32LE();
@@ -281,7 +313,7 @@ class Control implements Workspace {
   private closed = false;
   private lost?: WorkspaceError;
   private closing?: Promise<void>;
-  private opens = new Map<string, Promise<MountedRoot>>();
+  private opens = new Map<string, Promise<OpenedRoot>>();
   private initial?: WorkspaceStatus;
 
   constructor(private readonly provider: ChildProcessWithoutNullStreams, private readonly epoch: number, private readonly instance: string) {
@@ -289,8 +321,8 @@ class Control implements Workspace {
     const exit = Promise.withResolvers<number | null>();
     this.exited = exit.promise;
     provider.once('exit', exit.resolve);
-    provider.once('error', error => { this.reader.fail(error); exit.resolve(null); });
-    provider.stdin.on('error', error => this.reader.fail(error));
+    provider.once('error', error => { this.reader.fail(new WorkspaceTransportError(error.message)); exit.resolve(null); });
+    provider.stdin.on('error', error => this.reader.fail(new WorkspaceTransportError(error.message)));
     provider.stderr.setEncoding('utf8').on('data', text => { this.diagnostic = (this.diagnostic + text).slice(-4096); });
   }
 
@@ -304,7 +336,7 @@ class Control implements Workspace {
     await this.exited;
   }
 
-  private call<T>(command: number, payload: (request: Writer) => void, decode: (response: Reader) => T): Promise<T> {
+  private call<T>(command: number, payload: (request: Writer) => void, decode: (response: Reader) => T, trailer?: Buffer): Promise<T> {
     const result = this.pending.then(async () => {
       if (this.lost) throw this.lost;
       if (this.closed) throw new WorkspaceError('PROVIDER_LOST', 'Workspace provider is closed.');
@@ -315,17 +347,18 @@ class Control implements Workspace {
       request.long(this.epoch);
       request.byte(command);
       payload(request);
-      const frame = request.frame();
+      const frame = request.frame(trailer?.length);
       this.sequence = id;
       const deadline = Promise.withResolvers<never>();
       const timeout = setTimeout(() => {
         const action = Object.entries(Command).find(([, value]) => value === command)?.[0] ?? command;
-        deadline.reject(new Error(`Workspace provider did not answer ${action} in time.`));
+        deadline.reject(new WorkspaceTransportError(`Workspace provider did not answer ${action} in time.`));
       }, controlTimeout);
       try {
         const transmission = (async () => {
           const reply = this.reader.frame();
           this.provider.stdin.write(frame);
+          if (trailer) this.provider.stdin.write(trailer);
           const response = await reply;
           if (response.word() !== protocol || response.word() !== id || response.integer() !== this.epoch) {
             throw new Error('Workspace control response protocol, sequence or epoch does not match.');
@@ -346,8 +379,9 @@ class Control implements Workspace {
         if (error instanceof WorkspaceError && !['PROVIDER_LOST', 'WORKSPACE_PROTOCOL'].includes(error.code)) throw error;
         this.abort();
         const diagnostic = this.diagnostic.trim();
-        this.lost = error instanceof WorkspaceError ? error : new WorkspaceError('PROVIDER_LOST',
-          `Workspace provider control failed: ${error instanceof Error ? error.message : String(error)}${diagnostic ? ` (${diagnostic})` : ''}`);
+        const message = `Workspace provider control failed: ${error instanceof Error ? error.message : String(error)}${diagnostic ? ` (${diagnostic})` : ''}`;
+        this.lost = error instanceof WorkspaceTransportError ? new WorkspaceTransportError(message) :
+          error instanceof WorkspaceError ? error : new WorkspaceError('PROVIDER_LOST', message);
         throw this.lost;
       } finally { clearTimeout(timeout); }
     });
@@ -382,7 +416,17 @@ class Control implements Workspace {
       const seq = response.integer();
       const writableHandles = response.integer();
       const ioFault = response.fault();
-      views[group] = { ...branch, generation, seq, writableHandles, ...(ioFault && { ioFault }) };
+      const proof = this.decodeProof(response, () => {
+        if (writableHandles || ioFault) throw new Error('Workspace status attested an unhealthy or writable view.');
+        return { instance, epoch: this.epoch, mountRoot: root.cwd, mountIdentity: root.rootIdentity, group,
+          rootIdentity: branch.rootIdentity, generation, seq };
+      });
+      const reservation = this.decodeReservation(response, seq);
+      if (proof && (!reservation || reservation.token !== proof.token || reservation.released)) {
+        throw new WorkspaceError('WORKSPACE_PROTOCOL', 'Current mapping proof does not match the held restore reservation.');
+      }
+      views[group] = { ...branch, generation, seq, writableHandles, ...(ioFault && { ioFault }),
+        ...(proof && { proof }), ...(reservation && { reservation }) };
     }
     const pid = this.provider.pid;
     if (!pid) throw new Error('Workspace provider has no process identity.');
@@ -397,13 +441,71 @@ class Control implements Workspace {
     return root;
   }
 
-  openView(groupId: string, generation: number, restore = '', discardUnconfirmed = false) {
-    const key = JSON.stringify([groupId, generation, restore, discardUnconfirmed]);
+  private decodeProof(response: Reader, binding: () => MappingBinding, expected?: { token: string; checkpointId?: string }) {
+    try {
+      const present = response.byte();
+      if (!present) return;
+      if (present !== 1) throw new Error('Invalid workspace mapping attestation status.');
+      const context = binding();
+      const token = response.text(36);
+      const checkpointId = response.text(64);
+      const mapping = response.text(64);
+      const allocations = response.text(64);
+      if (!restoreToken.test(token) || !digestId.test(checkpointId) || !digestId.test(mapping) || !digestId.test(allocations) ||
+          (expected && (token !== expected.token || (expected.checkpointId && checkpointId !== expected.checkpointId)))) {
+        throw new Error('Workspace mapping attestation does not match its restore intent.');
+      }
+      return { ...context, token, checkpointId, mapping, allocations };
+    } catch (error) {
+      throw new WorkspaceError('WORKSPACE_PROTOCOL', error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  private decodeReservation(response: Reader, seq: number): RestoreReservation | undefined {
+    const token = response.text(36);
+    if (!token) return;
+    const released = response.byte();
+    if (!restoreToken.test(token) || released > 1) {
+      throw new WorkspaceError('WORKSPACE_PROTOCOL', 'Invalid workspace restore reservation.');
+    }
+    if (!released) return { token };
+    const point = { seq: response.integer(), checkpointId: response.text(64) };
+    if (point.seq > seq || !digestId.test(point.checkpointId)) {
+      throw new WorkspaceError('WORKSPACE_PROTOCOL', 'Invalid workspace restore release point.');
+    }
+    return { token, released: point };
+  }
+
+  private decodeOpened(response: Reader, expected: {
+    group: string; generation: number; token: string; checkpointId?: string; seq?: number;
+  }): OpenedRoot {
+    const mount = this.initial!;
+    const branch = this.decodeRoot(response, mount.mountRoot);
+    const proof = this.decodeProof(response, () => {
+      const instance = response.text(36);
+      const volume = response.root();
+      const group = response.text(1024);
+      const generation = response.integer();
+      const seq = response.integer();
+      if (instance !== mount.instance || volume.cwd !== mount.mountRoot || volume.rootIdentity !== mount.rootIdentity ||
+          group !== expected.group || generation !== expected.generation || (expected.seq !== undefined && seq !== expected.seq)) {
+        throw new Error('Workspace mapping attestation does not belong to the reserved mount or native sequence.');
+      }
+      return { instance, epoch: this.epoch, mountRoot: volume.cwd, mountIdentity: volume.rootIdentity,
+        group, generation, seq, rootIdentity: branch.rootIdentity };
+    }, expected);
+    return proof ? { ...branch, proof } : branch;
+  }
+
+  openView(groupId: string, generation: number, restore = '', discardUnconfirmed = false, token = '') {
+    const key = JSON.stringify([groupId, generation, restore, discardUnconfirmed, token]);
     const existing = this.opens.get(key);
     if (existing) return existing;
     const opening = this.call(Command.open, w => {
-      w.text(groupId); w.long(generation); w.text(restore); w.byte(Number(discardUnconfirmed));
-    }, r => this.decodeRoot(r, this.initial!.mountRoot));
+      if (token && !restoreToken.test(token)) throw new WorkspaceError('INVALID_PATH', 'Invalid workspace restore token.');
+      w.text(groupId); w.long(generation); w.text(restore); w.byte(Number(discardUnconfirmed)); w.text(token);
+    }, r => this.decodeOpened(r, { group: groupId, generation, token: discardUnconfirmed ? '' : token,
+      checkpointId: restore, seq: restore ? undefined : 0 }));
     this.opens.set(key, opening);
     const settled = () => { this.opens.delete(key); };
     void opening.then(settled, settled);
@@ -411,6 +513,14 @@ class Control implements Workspace {
   }
 
   status() { return this.call(Command.status, () => {}, r => this.decodeStatus(r)); }
+
+  stats() {
+    return this.call(Command.stats, () => {}, response => {
+      const stats = {} as WorkspaceStats;
+      for (const key of statsFields) stats[key] = response.integer();
+      return stats;
+    });
+  }
 
   inspect(groupId: string, paths: readonly string[]) { return this.readObservations(Command.inspect, groupId, paths); }
   inspectSnapshot(id: string, paths: readonly string[]) { return this.readObservations(Command.inspectSnapshot, id, paths); }
@@ -436,17 +546,74 @@ class Control implements Workspace {
     });
   }
 
-  private readCheckpoint(command: number, payload: (w: Writer) => void) {
-    return this.call(command, payload, r => ({
-      id: r.text(), seq: r.integer(), changes: r.entries(), revisions: r.revisions(),
-    }));
-  }
-  checkpoint(groupId: string) { return this.readCheckpoint(Command.checkpoint, w => w.text(groupId)); }
-  capture(groupId: string) { return this.readCheckpoint(Command.capture, w => w.text(groupId)); }
+  checkpoint(groupId: string) { return this.call(Command.checkpoint, w => w.text(groupId), r => r.checkpoint()); }
+  capture(groupId: string) { return this.call(Command.capture, w => w.text(groupId), r => r.checkpoint()); }
 
-  switchView(groupId: string, generation: number, expectedSeq: number, changes: readonly (BaseEntry & { fileId?: string })[]) {
-    return this.readCheckpoint(Command.switchView, w => {
-      w.text(groupId); w.long(generation); w.long(expectedSeq); w.entries(changes, false);
+  private async replaceView<T>(groupId: string, generation: number, expectedSeq: number, changes: SwitchEntries | WorkspaceEntryFile,
+    token: string, proofOnly: boolean, decode: (response: Reader) => T) {
+    if ((token || proofOnly) && !restoreToken.test(token)) throw new WorkspaceError('INVALID_PATH', 'Invalid workspace restore token.');
+    let trailer: Buffer | undefined;
+    if (isWorkspaceEntryFile(changes)) {
+      trailer = await readFile(changes.path);
+      if (trailer.length !== changes.bytes) {
+        throw new WorkspaceError('AUDIT_UNKNOWN', 'The prepared native branch input changed before installation.');
+      }
+    }
+    return this.call(Command.switchView, w => {
+      w.text(groupId); w.long(generation); w.long(expectedSeq); w.text(token); w.byte(Number(proofOnly));
+      if (!isWorkspaceEntryFile(changes)) w.entries(changes, false);
+    }, decode, trailer);
+  }
+
+  switchView(groupId: string, generation: number, expectedSeq: number, changes: SwitchEntries | WorkspaceEntryFile, token = '') {
+    return this.replaceView(groupId, generation, expectedSeq, changes, token, false, r => r.checkpoint());
+  }
+
+  async installRestoreView(groupId: string, generation: number, expectedSeq: number, changes: SwitchEntries | WorkspaceEntryFile,
+    token: string) {
+    if (unsigned(expectedSeq, 'installation sequence') === Number.MAX_SAFE_INTEGER) {
+      throw new WorkspaceError('WORKSPACE_RESOURCE', 'Workspace sequence space is exhausted.');
+    }
+    return this.replaceView(groupId, generation, expectedSeq, changes, token, true,
+      r => this.decodeOpened(r, { group: groupId, generation, token, seq: expectedSeq + 1 }).proof);
+  }
+
+  private assertRestoreMount(binding: WorkspaceRestoreRelease) {
+    const mount = this.initial!;
+    if (binding.instance !== mount.instance || binding.epoch !== mount.epoch || binding.mountRoot !== mount.mountRoot ||
+        binding.mountIdentity !== mount.rootIdentity || !restoreToken.test(binding.token) || !digestId.test(binding.checkpointId)) {
+      throw new WorkspaceError('STALE', 'Workspace restore operation is not bound to the current mount.');
+    }
+  }
+
+  releaseRestoreView(binding: WorkspaceRestoreRelease) {
+    return this.call(Command.releaseRestore, w => {
+      this.assertRestoreMount(binding);
+      w.text(binding.group); w.long(binding.generation); w.long(binding.seq); w.text(binding.token);
+      w.text(binding.checkpointId); w.text(binding.rootIdentity);
+    }, () => {});
+  }
+
+  restoreBaseIds(proof: WorkspaceMappingProof, paths: readonly string[]) {
+    return this.call(Command.restoreBaseIds, w => {
+      this.assertRestoreMount(proof);
+      if (!digestId.test(proof.mapping) || !digestId.test(proof.allocations)) {
+        throw new WorkspaceError('STALE', 'Workspace restore origin lookup needs a valid installation proof.');
+      }
+      if (paths.length > maxInspectPaths) throw new WorkspaceError('WORKSPACE_RESOURCE', 'Too many paths requested for workspace restore origins.');
+      w.text(proof.group); w.long(proof.generation); w.long(proof.seq); w.text(proof.token);
+      w.text(proof.checkpointId); w.text(proof.mapping); w.text(proof.rootIdentity);
+      w.word(paths.length);
+      for (const path of paths) w.text(path);
+    }, r => {
+      if (r.word() !== paths.length) throw new WorkspaceError('WORKSPACE_PROTOCOL', 'Workspace restore origin count does not match the request.');
+      const ids: (string | null)[] = [];
+      for (let i = 0; i < paths.length; ++i) {
+        const id = r.integer();
+        if (id >= 2 ** 48) throw new WorkspaceError('WORKSPACE_PROTOCOL', 'Invalid workspace restore origin identity.');
+        ids.push(id ? String(id) : null);
+      }
+      return ids;
     });
   }
 
@@ -542,4 +709,63 @@ export function stoppedWorkspaceTail(root: string, baselineId: string, groupId: 
       || (dirty !== 0 && dirty !== 1)) throw new WorkspaceError('AUDIT_UNKNOWN', `Damaged native tail for ${groupId}.`);
     return { id, seq, generation, dirty: dirty === 1, fingerprint };
   } finally { closeSync(fd); }
+}
+
+/** Recheck the exact manifest and marker verified by a stopped restore worker. */
+export function nativeCheckpointStamp(root: string, id: string): string {
+  if (!/^[0-9a-f]{64}$/.test(id)) throw new WorkspaceError('AUDIT_UNKNOWN', 'Invalid native checkpoint identity.');
+  const directory = join(safeControl(root, false), 'checkpoints');
+  return ['checkpoint', 'receipt'].map(suffix => {
+    const stat = lstatSync(join(directory, `${id}.${suffix}`), { bigint: true });
+    if (!stat.isFile()) throw new WorkspaceError('AUDIT_UNKNOWN', 'The native checkpoint evidence is not a regular file.');
+    return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+  }).join('/');
+}
+
+/** Verify the immutable native manifest and its publication marker, without mounting the stopped view. */
+export function assertStoppedWorkspaceCheckpoint(root: string, baselineId: string, groupId: string,
+  point: Pick<WorkspaceTail, 'id' | 'seq' | 'generation'>, allowEarlierGeneration = false, signal?: AbortSignal): void {
+  const directory = join(safeControl(root, false), 'checkpoints');
+  const invalid = () => new WorkspaceError('AUDIT_UNKNOWN', `The stopped native checkpoint for ${groupId} is missing or does not match its confirmed manifest.`);
+  if (!/^[0-9a-f]{64}$/.test(point.id)) throw invalid();
+  function readRegular(path: string, inspect: (fd: number, size: number) => void) {
+    const info = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+    if (!info?.isFile() || info.size > 64n * 1024n * 1024n) throw invalid();
+    const fd = openSync(path, 'r');
+    try {
+      const opened = fstatSync(fd, { bigint: true });
+      if (opened.dev !== info.dev || opened.ino !== info.ino || opened.size !== info.size) throw invalid();
+      inspect(fd, Number(info.size));
+      const after = fstatSync(fd, { bigint: true });
+      if (after.size !== info.size || after.mtimeNs !== info.mtimeNs || after.ctimeNs !== info.ctimeNs) throw invalid();
+    } finally { closeSync(fd); }
+  }
+  readRegular(join(directory, `${point.id}.checkpoint`), (fd, size) => {
+    const group = Buffer.from(groupId);
+    const headerSize = 6 + 8 + baselineId.length + 8 + group.length + 16;
+    const buffer = Buffer.allocUnsafe(64 * 1024);
+    if (size < headerSize + 24 || headerSize > buffer.length || readSync(fd, buffer, 0, headerSize, null) !== headerSize ||
+        buffer.toString('ascii', 0, 6) !== 'OMPC02' || buffer.readBigUInt64LE(6) !== BigInt(baselineId.length) ||
+        buffer.toString('ascii', 14, 14 + baselineId.length) !== baselineId) throw invalid();
+    const groupAt = 14 + baselineId.length;
+    const generationAt = groupAt + 8 + group.length;
+    const generation = buffer.readBigUInt64LE(generationAt);
+    if (buffer.readBigUInt64LE(groupAt) !== BigInt(group.length) ||
+        !buffer.subarray(groupAt + 8, generationAt).equals(group) || generation < 1n ||
+        (allowEarlierGeneration ? generation > BigInt(point.generation) : generation !== BigInt(point.generation)) ||
+        buffer.readBigUInt64LE(generationAt + 8) !== BigInt(point.seq)) throw invalid();
+    const hash = createHash('sha256').update(buffer.subarray(0, headerSize));
+    let total = headerSize;
+    for (let bytes: number; (bytes = readSync(fd, buffer)) > 0;) {
+      signal?.throwIfAborted();
+      if ((total += bytes) > size) throw invalid();
+      hash.update(bytes === buffer.length ? buffer : buffer.subarray(0, bytes));
+    }
+    if (total !== size || hash.digest('hex') !== point.id) throw invalid();
+  });
+  readRegular(join(directory, `${point.id}.receipt`), (fd, size) => {
+    const marker = Buffer.allocUnsafe(64);
+    if (size !== marker.length || readSync(fd, marker, 0, marker.length, null) !== marker.length ||
+        marker.toString('ascii') !== point.id) throw invalid();
+  });
 }

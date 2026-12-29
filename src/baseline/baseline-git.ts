@@ -4,6 +4,7 @@ import { lstatSync, readFileSync, realpathSync, type BigIntStats } from 'node:fs
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 const utf8 = new TextDecoder('utf8', { fatal: true, ignoreBOM: true });
+export const directoryMode = 0o040000;
 export const decode = (bytes: Buffer) => utf8.decode(bytes);
 export const digest = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex');
 export const nul = (paths: string[]) => paths.length ? `${paths.join('\0')}\0` : '';
@@ -44,16 +45,19 @@ export function gitEnv(index?: string) {
 
 export const gitBufferLimit = 96 * 1024 * 1024;
 
-export function git(cwd: string, args: string[], options: { dir?: string; index?: string; input?: string | Buffer; literal?: boolean; maxBuffer?: number } = {}) {
+export function git(cwd: string, args: string[], options: {
+  dir?: string; index?: string; input?: string | Buffer; literal?: boolean; maxBuffer?: number; output?: number;
+} = {}) {
   const result = spawnSync('git', [
     '--no-optional-locks', '--no-replace-objects', ...(options.literal ? ['--literal-pathspecs'] : []), '-c', 'user.useConfigOnly=true',
     ...(options.dir ? [`--git-dir=${options.dir}`, `--work-tree=${cwd}`] : []), ...args,
   ], {
     cwd, env: gitEnv(options.index), input: options.input,
+    ...(options.output === undefined ? {} : { stdio: ['pipe' as const, options.output, 'pipe' as const] }),
     windowsHide: true, maxBuffer: options.maxBuffer ?? gitBufferLimit,
   });
   if (result.error) throw new Error(`Cannot run Git (${args[0]}): ${result.error.message}`);
-  const out = result.stdout;
+  const out = result.stdout ?? Buffer.alloc(0);
   const detail = result.stderr.toString().trim();
   return { code: result.status, detail, out, check() {
     if (result.status !== 0) throw new Error(`Git ${args[0]} failed (${result.status ?? result.signal}): ${detail || 'no diagnostic'}`);

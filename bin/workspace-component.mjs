@@ -3,7 +3,12 @@ import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const protocol = 5;
+export const protocol = 10;
+export const collectionProtocol = 2;
+const fenceProtocolFor = platform => platform === 'darwin' ? 0 : 1;
+export const discoveryFenceProtocol = fenceProtocolFor(process.platform);
+const capabilityFor = platform =>
+  `content-objects+collect-v${collectionProtocol}+discovery-fence-v${fenceProtocolFor(platform)}+mapping-attestation-v2+retained-sources-v1`;
 export const target = `${process.platform}-${process.arch}`;
 export const native = fileURLToPath(new URL('../native/workspace/', import.meta.url));
 // An installation never searches
@@ -13,8 +18,14 @@ function backendFor(platform) {
   return platform === 'win32' ? 'winfsp' : platform === 'linux' ? 'fuse3' : platform === 'darwin' ? 'macfuse' : undefined;
 }
 export const backend = backendFor(process.platform);
-export const driver = backend === 'winfsp' ? 'WinFsp 2.x Core' : backend === 'macfuse' ? 'macFUSE (allow it in Privacy & Security)' :
-  'FUSE3, fusermount3, libcrypto and permission to use /dev/fuse';
+export const driver = backend === 'winfsp' ? 'WinFsp 2.x Core and Windows system SQLite' :
+  backend === 'macfuse' ? 'macFUSE (allow it in Privacy & Security) and system SQLite' :
+  'FUSE3, fusermount3, libcrypto, libsqlite3 and permission to use /dev/fuse';
+
+export function matchesWorkspaceProbe(output) {
+  const probe = /^OMP-WORKSPACE (\d+) (\w+) [1-9]\d* ([\w+-]+)$/.exec(output.trim());
+  return probe?.[1] === String(protocol) && probe[2] === backend && probe[3] === capabilityFor(process.platform);
+}
 // Release decisions are code, not an opt-in bit supplied by a binary or a project.
 const supported = /^(win32-x64|(?:darwin|linux)-(?:arm64|x64))$/;
 export const enabled = supported.test(target);
@@ -56,7 +67,12 @@ export function componentManifest(path, platformTarget = target) {
     throw new WorkspaceError('WORKSPACE_COMPONENT', `Invalid workspace executable or execute permission for ${platformTarget}.`);
   const bytes = readFileSync(path);
   if (!machine(bytes, backend, arch)) throw new WorkspaceError('WORKSPACE_ARCH', `Wrong workspace binary architecture or file format for ${platformTarget}.`);
-  return { platform, arch, backend, protocol, enabled: true,
+  const capability = capabilityFor(platform);
+  // The compiled probe token also travels in each executable. Verify it even
+  // for cross-target staging and direct users that do not mount a probe volume.
+  if (!bytes.includes(capability + '\0', 0, 'ascii')) throw new WorkspaceError('WORKSPACE_COMPONENT',
+    `Workspace component capability mismatch for ${platformTarget}. ${source ? 'Run bun run build:workspace.' : 'Reinstall the matching Conductor package.'}`);
+  return { platform, arch, backend, protocol, capability, enabled: true,
     sha256: createHash('sha256').update(bytes).digest('hex') };
 }
 

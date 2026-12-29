@@ -60,6 +60,57 @@ test('recomputes from the actual re-edit and preserves an independently authored
   expect(result.superseded).toEqual([]);
 });
 
+test('a directory type replacement reserves its whole namespace and reports both actual authors', () => {
+  const { objects, file, tree, fragment, value } = history();
+  const parent: TreeEntry = { path: 'dep', fileId: 'parent', mode: 0o040000, size: 0, object: null };
+  const original = file('dep/old', 'old');
+  const added = file('dep/new', 'draft');
+  const before = file('other', 'old input'), after = file('other', 'new input');
+  const replacement = file('dep', 'replacement');
+  const commonBinary = file('binary', '\x000');
+  const localBinary = file('binary', '\x001');
+  const remoteBinary = file('binary', '\x002');
+  const base = tree(commonBinary, parent, original, before);
+  const work = tree(localBinary, parent, original, added, before);
+  const target = tree(remoteBinary, replacement, after);
+  const local = { ...fragment('new-child', added, added), files: [{ path: added.path, before: null, after: added }] };
+  const incoming = { ...fragment('replace-dir', parent, replacement), files: [
+    { path: 'dep', before: parent, after: replacement }, { path: original.path, before: original, after: null },
+  ] };
+  const { conflicts } = mergeTrees(base, work, target, objects, { ours: [local], theirs: [incoming], preferTheirs: true });
+  expect(conflicts).toMatchObject([
+    { kind: 'binary', path: 'binary' },
+    { kind: 'structure', path: added.path, paths: [added.path, 'dep'],
+      contributors: [{ id: 'new-child', paths: [added.path] }, { id: 'replace-dir', paths: ['dep'] }] },
+  ]);
+  const safe = independentTarget(base, target, conflicts, objects)!;
+  expect(safe.get('dep')).toBe(parent);
+  expect(safe.get(original.path)).toBe(original);
+  expect(safe.get('binary')).toBe(commonBinary);
+  expect(value(safe, 'other')).toBe('new input');
+});
+
+test.skipIf(process.platform !== 'win32')('a different case spelling does not hide a Windows namespace replacement', () => {
+  const { objects, file, tree } = history();
+  const dir: TreeEntry = { path: 'Deps', fileId: 'dir', mode: 0o040000, size: 0, object: null };
+  const draft = file('Deps/local', 'draft');
+  const target = tree(file('deps', 'replacement'));
+  const result = mergeTrees(tree(dir), tree(dir, draft), target, objects, { preferTheirs: true });
+  expect(result.conflicts[0]?.paths).toEqual(['Deps/local', 'Deps', 'deps']);
+});
+
+test('partial replay cannot cut a conflicting file using coordinates from a different installed image', () => {
+  const { objects, file, tree, fragment, value } = history();
+  const old = file('x', 'A0|B0'), local = file('x', 'A1|B0'), targetFile = file('x', 'A2|B2');
+  const comparison = rebaseDrafts(tree(old), tree(local), tree(targetFile), [fragment('local', old, local)], objects);
+  expect(comparison.conflicts[0]?.coordinates?.[0]?.theirs).toMatchObject({ start: 1, end: 2 });
+  const installed = file('x', 'prefix|A0|B0'), next = file('x', 'prefix|A2|B2');
+  const y = file('y', 'before'), incomingY = file('y', 'after');
+  const safe = independentTarget(tree(installed, y), tree(next, incomingY), comparison.conflicts, objects)!;
+  expect(safe.get('x')).toBe(installed);
+  expect(value(safe, 'y')).toBe('after');
+});
+
 test('a namespace conflict retains both ends of the incoming move and still admits an independent file', () => {
   const { objects, file, tree, value } = history();
   const x = file('x', 'old'), y = file('y', 'before');

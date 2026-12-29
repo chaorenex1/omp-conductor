@@ -1,9 +1,10 @@
 import { constants as buffer } from 'node:buffer';
 import { join, parse, resolve } from 'node:path';
 import type { Baseline } from '../baseline/baseline.ts';
-import { directoryMode, fileMode, objectWriter, type WriteObject } from '../baseline/baseline-files.ts';
+import { directoryMode, fileMode } from '../baseline/baseline-files.ts';
 import { checkPath, fold, stat, worktreeBoundary } from '../baseline/baseline-git.ts';
 import type { FileDelta } from '../collaboration/contribution-replay.ts';
+import { readContentAsync, withContentReader, writeContent } from '../storage/content-objects.ts';
 import { NtfsHandles, type NtfsInheritedDirectory, type NtfsObject } from './protected-ntfs.ts';
 import type { posixProtection } from './posix-worktree.ts';
 import { inspectPosix, observePosix, protectPosix } from './protected-posix.ts';
@@ -31,9 +32,11 @@ export type DiskItem = Readonly<{
 }>;
 export type DiskReceipt = DiskItem & Readonly<{ afterIdentity: string | null; parentIdentity: string }>;
 export type DiskPrecondition = { parentStamp: string; beforeStamp: string | null };
+type DiskApplyScope = { signal?: AbortSignal; confirmWriters?(): Promise<unknown> };
 export type DiskWindow = {
   readonly items: readonly DiskItem[];
-  apply(index: number, witness?: (receipt: DiskReceipt) => void, beforeWrite?: (precondition: DiskPrecondition) => void): Promise<DiskReceipt>;
+  apply(index: number, witness?: (receipt: DiskReceipt) => void, beforeWrite?: (precondition: DiskPrecondition) => void,
+    scope?: DiskApplyScope): Promise<DiskReceipt>;
   verify(): void;
   close(): Promise<void>;
 };
@@ -48,7 +51,8 @@ export type Plan = {
   delta: FileDelta; path: string; parentPath: string; leaf: string; operation: DiskItem['operation']; directory: boolean;
   movePeer?: string; temporary?: string;
 };
-type Prepared = Plan & { item: DiskItem; object?: NtfsObject; source?: NtfsObject; reservation?: NtfsObject };
+type Content = { catalogRoot: string; loose?: NtfsObject; retained?: boolean };
+type Prepared = Plan & { item: DiskItem; object?: NtfsObject; source?: Content; reservation?: NtfsObject };
 type WorktreeBinding = {
   nt: NtfsHandles;
   drive: NtfsObject;
@@ -58,7 +62,8 @@ type WorktreeBinding = {
   bindDirectory(path: string): NtfsObject | undefined;
   checkEntry(object: NtfsObject, entry: Entry, modifying?: boolean): void;
   bindControl(): NtfsObject;
-  getContent(entry: Entry): NtfsObject;
+  captureContent(bytes: Buffer): string;
+  getContent(entry: Entry): Content;
   verifyBindings(): void;
 };
 const sha256 = /^[0-9a-f]{64}$/;
@@ -196,6 +201,7 @@ function withWorktree<T>(baseline: Baseline, options: DiskOptions, createdDirect
     const identities = baseline.diskIdentities;
     let control: NtfsObject | undefined;
     let contentStore: NtfsObject | undefined;
+    let catalogRoot: string | undefined;
     function expectedIdentity(path: string) {
       return options.identities && Object.hasOwn(options.identities, path) ? options.identities[path] :
         Object.hasOwn(identities, path) ? identities[path] : undefined;
@@ -228,18 +234,43 @@ function withWorktree<T>(baseline: Baseline, options: DiskOptions, createdDirect
       }
       return control;
     }
-    function getContent(entry: Entry) {
-      const oid = entry.object!;
-      let object = objects.get(oid);
-      if (!object) {
-        bindControl();
-        object = nt.child(contentStore!, oid, `content object ${oid}`, false, 'read');
-        checkEntry(object, entry);
-        objects.set(oid, object);
-      } else if (nt.check(object, false) !== BigInt(entry.size)) {
-        throw new Error(`Conflicting content object lengths: ${oid}`);
+    function contentRoot() {
+      if (!catalogRoot) {
+        const catalog = nt.child(bindControl(), 'objects.db', '.omp/conductor/objects.db', false, 'catalog');
+        ancestry.push(catalog);
+        // The handle-pinned volume path cannot be redirected by remapping the drive letter.
+        catalogRoot = nt.volumePath(project);
       }
-      return object;
+      return catalogRoot;
+    }
+    function captureContent(bytes: Buffer) {
+      const path = contentRoot();
+      verifyBindings();
+      return writeContent(path, bytes);
+    }
+    function getContent(entry: Entry): Content {
+      const oid = entry.object!;
+      const path = contentRoot();
+      try {
+        return withContentReader(path, reader => {
+          const location = reader.locate(oid, entry.size);
+          if (location.kind !== 'loose') {
+            if (location.kind === 'blob') reader.readBlob(oid, entry.size, 'materialized');
+            else reader.verify(oid, entry.size);
+            return { catalogRoot: path, retained: location.kind === 'retained' };
+          }
+          let object = objects.get(oid);
+          if (!object) {
+            object = nt.child(contentStore!, oid, `content object ${oid}`, false, 'read');
+            objects.set(oid, object);
+          }
+          checkEntry(object, entry);
+          return { catalogRoot: path, loose: object };
+        });
+      } catch (error) {
+        if (error instanceof DiskProtectionError) throw error;
+        throw new DiskProtectionError('STALE', `Cannot verify content object ${oid}: ${errorMessage(error)}`, { cause: error });
+      }
     }
 
     function verifyBindings() {
@@ -247,7 +278,7 @@ function withWorktree<T>(baseline: Baseline, options: DiskOptions, createdDirect
       for (const entry of ancestry) nt.check(entry, false);
       for (const entry of directories.values()) if (entry !== project) nt.check(entry, false);
     }
-    return prepare({ nt, drive, ancestry, directories, expectedIdentity, bindDirectory, checkEntry, bindControl, getContent, verifyBindings });
+    return prepare({ nt, drive, ancestry, directories, expectedIdentity, bindDirectory, checkEntry, bindControl, captureContent, getContent, verifyBindings });
   } catch (error) {
     try { nt.close(); }
     catch (closeError) { throw new AggregateError([error, closeError], 'Original worktree preflight and handle release failed'); }
@@ -266,11 +297,10 @@ export async function inspectDisk(baseline: Baseline, files: readonly FileDelta[
   if (posix) return inspectPosix(baseline, plans, options);
   const createdDirectories = new Set([...plans.values()].filter(row => row.operation === 'create' && row.directory).map(row => row.path));
   return withWorktree(baseline, options, createdDirectories, new Set(), ({
-    nt, directories, expectedIdentity, bindDirectory, bindControl, checkEntry, getContent, verifyBindings,
+    nt, expectedIdentity, bindDirectory, captureContent, checkEntry, getContent, verifyBindings,
   }) => {
     const entries = new Map<string, { entry: Entry | null; identity: string | null }>();
     const recheck: (() => void)[] = [];
-    let write: WriteObject | undefined;
     for (const { path, parentPath, leaf, directory, delta } of plans.values()) {
       const expected = expectedIdentity(path);
       const parent = bindDirectory(parentPath);
@@ -296,18 +326,10 @@ export async function inspectDisk(baseline: Baseline, files: readonly FileDelta[
         }
         const size = Number(actualSize);
         if (size !== entry.size || nt.hash(object, size) !== entry.object) {
-          const bytes = nt.readBytes(object, size);
-          if (!write) {
-            // Use the pinned directory's volume-GUID path so mutable drive
-            // letter bindings cannot redirect the shared object writer.
-            bindControl();
-            verifyBindings();
-            write = objectWriter(nt.volumePath(directories.get('')!));
-          }
-          entry = { ...entry, size, object: write(bytes) };
-          const content = getContent(entry);
+          entry = { ...entry, size, object: captureContent(nt.readBytes(object, size)) };
           const captured = entry;
-          recheck.push(() => checkEntry(content, captured));
+          getContent(captured);
+          recheck.push(() => { getContent(captured); });
         }
       }
       const captured = Object.freeze(entry);
@@ -360,12 +382,11 @@ export function inspectPublicationDisk(baseline: Baseline, files: readonly FileD
   if (plans.size !== items.length) throw new DiskProtectionError('STALE', 'Publication write set does not match its journal');
   const creates = new Set([...plans.values()].filter(plan => plan.directory && plan.operation === 'create').map(plan => plan.path));
   return withWorktree(baseline, options, creates, new Set(), ({
-    nt, drive, directories, bindDirectory, bindControl, getContent, checkEntry, verifyBindings,
+    nt, drive, directories, bindDirectory, bindControl, captureContent, getContent, verifyBindings,
   }) => {
     const checks: (() => void)[] = [];
     const absences: { parent: NtfsObject; leaf: string; path: string; reserved?: NtfsObject }[] = [];
     const temps = new Map<string, Observation | null>();
-    let write: WriteObject | undefined;
     function read(object: NtfsObject, mode: number): Observation {
       const size = nt.check(object, false);
       if (size < 0n || (!object.directory && size > BigInt(buffer.MAX_LENGTH))) {
@@ -404,16 +425,10 @@ export function inspectPublicationDisk(baseline: Baseline, files: readonly FileD
             if (live.fingerprint === item.afterFingerprint) external = plan.delta.after;
             else {
               const size = Number(nt.check(source, false));
-              const bytes = nt.readBytes(source, size);
-              if (!write) {
-                bindControl();
-                verifyBindings();
-                write = objectWriter(nt.volumePath(directories.get('')!));
-              }
-              external = { ...before, size, object: write(bytes) };
+              external = { ...before, size, object: captureContent(nt.readBytes(source, size)) };
               const captured = external;
-              const object = getContent(captured);
-              checks.push(() => checkEntry(object, captured));
+              getContent(captured);
+              checks.push(() => { getContent(captured); });
             }
           }
         } else absences.push({ parent, leaf: plan.leaf, path: item.path });
@@ -599,6 +614,7 @@ export async function protectDisk(baseline: Baseline, files: readonly FileDelta[
     let next = issued;
     let failed = false;
     let closed = false;
+    let applying = false;
     function assertLive() {
       if (closed || failed) throw new DiskProtectionError('PROTECTION_LOST', 'Original worktree protection is no longer active');
     }
@@ -614,12 +630,34 @@ export async function protectDisk(baseline: Baseline, files: readonly FileDelta[
     }
     return {
       items: Object.freeze(prepared.map(row => row.item)),
-      async apply(index, witness, beforeWrite) {
+      async apply(index, witness, beforeWrite, scope) {
         assertLive();
-        if (index !== next || index >= prepared.length) throw new Error(`Original worktree requires the next planned operation (${next})`);
+        scope?.signal?.throwIfAborted();
+        if (applying || index !== next || index >= prepared.length) {
+          throw new Error(`Original worktree requires the next planned operation (${next})`);
+        }
         const row = prepared[index];
+        applying = true;
         try {
+          const original = row.movePeer && preparedByPath.get(row.movePeer)!.delta.before;
+          const after = row.delta.after;
+          const source = row.source;
+          if (source?.retained) {
+            checkParent(row.parentPath);
+            await readContentAsync(source.catalogRoot, after!.object!, after!.size, { requireBlob: true, signal: scope?.signal });
+          }
+          if (scope?.confirmWriters) await scope.confirmWriters();
+          assertLive();
+          scope?.signal?.throwIfAborted();
           const parent = checkParent(row.parentPath);
+          // Reopen the authoritative row after the final await, never a replacement proof.
+          const bytes = source && withContentReader(source.catalogRoot, reader => {
+            const { object, size } = after!;
+            if (!source.loose) return reader.readBlob(object!, size, 'materialized');
+            if (reader.locate(object!, size).kind !== 'loose') throw new Error(`Content object storage changed: ${object}`);
+            checkEntry(source.loose, after!);
+            return source.loose;
+          });
           if (beforeWrite) beforeWrite({ parentStamp: nt.changeStamp(parent), beforeStamp: row.object ? nt.changeStamp(row.object) : null });
           if (row.operation === 'create') {
             if (row.movePeer) {
@@ -646,15 +684,17 @@ export async function protectDisk(baseline: Baseline, files: readonly FileDelta[
             row.reservation = nt.reserveAbsent(parent, row.leaf, row.path);
           } else {
             if (row.operation === 'replace') nt.check(object, false, true);
-            const original = row.movePeer && preparedByPath.get(row.movePeer)!.delta.before;
-            if (row.source && (!original || original.object !== row.delta.after!.object)) nt.install(object, row.source, row.delta.after!.size);
-            checkEntry(object, row.delta.after!);
+            if (bytes && (!original || original.object !== after!.object)) nt.install(object, bytes, after!.size);
+            checkEntry(object, after!);
           }
           const receipt = { ...row.item, parentIdentity: parent.identity, afterIdentity: row.operation === 'delete' ? null : object.identity };
           witness?.(receipt);
           ++next;
           return receipt;
-        } catch (error) { loseProtection(error); }
+        } catch (error) {
+          if (scope?.signal?.aborted && error === scope.signal.reason) throw error;
+          loseProtection(error);
+        } finally { applying = false; }
       },
       verify() {
         assertLive();

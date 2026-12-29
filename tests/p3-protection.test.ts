@@ -5,10 +5,11 @@ import { closeSync, constants as fs, fstatSync, lstatSync, mkdirSync, mkdtempSyn
 import { constants as os, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { prepareBaseline } from '../src/baseline/baseline.ts';
-import { directoryMode, executableMode, fileMode, objectWriter } from '../src/baseline/baseline-files.ts';
+import { directoryMode, executableMode, fileMode } from '../src/baseline/baseline-files.ts';
 import { digest, git } from '../src/baseline/baseline-git.ts';
 import type { FileDelta } from '../src/collaboration/contribution-replay.ts';
 import { PosixWorktree } from '../src/publication/posix-worktree.ts';
+import { writeContent } from '../src/storage/content-objects.ts';
 import { processIdentity, processStopped } from '../src/storage/process-identity.ts';
 import { inspectDisk, inspectPublicationDisk, protectDisk } from '../src/publication/protected-disk.ts';
 import { worktreeCapabilities } from '../src/publication/worktree-capabilities.ts';
@@ -214,9 +215,8 @@ posix('publishes a mixed batch under one worktree lock, reopens the journal and 
   writeFileSync(user, 'User worktree version');
   const baseline = prepareBaseline(root);
   expect(baseline.worktreeCapabilities?.issue).toBeNull();
-  const write = objectWriter(root);
   const before = (path: string) => baseline.entries.find(entry => entry.path === path)!;
-  const entry = (path: string, bytes: string) => ({ path, mode: fileMode, size: Buffer.byteLength(bytes), object: write(Buffer.from(bytes)) });
+  const entry = (path: string, bytes: string) => ({ path, mode: fileMode, size: Buffer.byteLength(bytes), object: writeContent(root, Buffer.from(bytes)) });
   const moved = { ...before('source'), fileId: 'fixture-move' };
   const deltas: FileDelta[] = [
     { path: 'create', before: null, after: entry('create', 'create') },

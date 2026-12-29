@@ -1,8 +1,12 @@
 import { expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, truncateSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { hashStable } from '../src/baseline/baseline-files.ts';
+import { blobLimit, discardStreamObjectTemp, initializeContentObjects, readContent, withContentWriter } from '../src/storage/content-objects.ts';
+import { stat } from '../src/baseline/baseline-git.ts';
 import type { Baseline, ProjectAnalysis } from '../src/baseline/baseline.ts';
 
 const moduleUrl = new URL('../src/baseline/baseline.ts', import.meta.url).href;
@@ -48,7 +52,7 @@ function isolated(scratch: string) {
     captureExisting: (path = root) => tool<Baseline>(path, 'captureExistingBaseline(analyzeProject(process.cwd()))'),
     captureSealed: (approval: string) => tool<Baseline>(root, `captureSealedInitialization(process.cwd(), ${JSON.stringify(approval)})`),
     capture: (approval?: string, path = root) => tool<Baseline>(path, `prepareBaseline(process.cwd(), ${JSON.stringify(approval)})`),
-    object: (oid: string) => readFileSync(join(root, '.omp', 'conductor', 'objects', oid), 'utf8'),
+    object: (oid: string) => readContent(root, oid).toString(),
   };
 }
 
@@ -298,6 +302,71 @@ test('captures credential-like names, historical bytes, and files beyond the for
   expect(f.object(base.index.entries.find(entry => entry.path === `${privateDir}/original.txt`)!.object!)).toBe('private name and content\n');
   expect(f.object(base.entries.find(entry => entry.path === reviewedFile)!.object!)).toBe('working replacement\n');
   expect(base.workingTree.exclusions).toEqual([]);
+}), 15_000);
+
+test('large working and Git blobs preserve distinct bytes and cancelled large hashing installs no object', () => fixture(f => {
+  f.configure();
+  f.git(f.root, 'init');
+  const path = join(f.root, 'large.bin');
+  const original = Buffer.alloc(5 * 1024 * 1024 + 17, 13);
+  const current = Buffer.from(original);
+  current[256 * 1024] = 77;
+  writeFileSync(path, original);
+  f.git(f.root, 'add', '--', 'large.bin');
+  f.git(f.root, 'commit', '-m', 'large fixture');
+  writeFileSync(path, current);
+  const expected = createHash('sha256').update(current).digest('hex');
+  const cancel = new AbortController();
+  const reason = new Error('cancel on first bounded chunk');
+  initializeContentObjects(f.root);
+  expect(() => withContentWriter(f.root, write => hashStable(path, stat(path)!, { write, signal: cancel.signal, onBytes(bytes) {
+    if (bytes > 0) cancel.abort(reason);
+  } }))).toThrow(reason.message);
+  const objects = join(f.root, '.omp', 'conductor', 'objects');
+  expect(existsSync(join(objects, expected))).toBeFalse();
+
+  const baseline = f.captureExisting();
+  const head = baseline.headTree.entries.find(entry => entry.path === 'large.bin')!;
+  const working = baseline.entries.find(entry => entry.path === 'large.bin')!;
+  expect(working).toMatchObject({ object: expected, size: current.length });
+  expect(readFileSync(join(objects, head.object!)).equals(original)).toBeTrue();
+  expect(readFileSync(join(objects, working.object!)).equals(current)).toBeTrue();
+}), 15_000);
+
+test('stopped streaming object cleanup preserves another owner and permits retry', () => fixture(f => {
+  const path = join(f.root, 'source.txt');
+  const content = Buffer.alloc(blobLimit + 1, 37);
+  writeFileSync(path, content);
+  const owner = crypto.randomUUID(), other = crypto.randomUUID();
+  initializeContentObjects(f.root);
+  const objects = join(f.root, '.omp', 'conductor', 'objects');
+  // The stopped owner left its exclusive staging file before it could install a verified object.
+  writeFileSync(join(objects, `.tmp-${owner}`), 'partial object');
+  const unrelated = join(objects, `.tmp-${other}`);
+  writeFileSync(unrelated, 'other scan');
+  const capture = () => withContentWriter(f.root, write => hashStable(path, stat(path)!, { write }), owner);
+  expect(capture).toThrow(/EEXIST/);
+
+  discardStreamObjectTemp(f.root, owner);
+  const { object } = capture();
+  expect(readContent(f.root, object, content.length)).toEqual(content);
+  expect(readFileSync(join(objects, object)).equals(content)).toBeTrue();
+  expect(readFileSync(unrelated, 'utf8')).toBe('other scan');
+}));
+
+test('approved Git initialization verifies CRLF normalization across streaming chunk boundaries', () => fixture(f => {
+  f.configure();
+  f.git(f.root, 'init');
+  f.git(f.root, 'config', 'core.autocrlf', 'true');
+  const prefix = 'a'.repeat(256 * 1024 - 1);
+  const raw = `${prefix}\r\nsecond\r\nlast`;
+  f.put('line.txt', raw);
+  const proposal = f.analyze().initialization!;
+  const baseline = f.capture(proposal.digest);
+  const head = baseline.headTree.entries.find(item => item.path === 'line.txt')!;
+  const working = baseline.entries.find(item => item.path === 'line.txt')!;
+  expect(f.object(head.object!)).toBe(`${prefix}\nsecond\nlast`);
+  expect(f.object(working.object!)).toBe(raw);
 }), 15_000);
 
 test('does not treat a damaged Git directory as approval to create history', () => fixture(f => {

@@ -4,7 +4,7 @@
   "chooseSelection": "Choose either paths or explicit fragment IDs.",
   "closeLegacy": "Close the existing legacy goal with its original protocol first.",
   "closePreview": "The existing workspace goal uses a retired preview or verification protocol. Complete it with its original launcher before starting a new goal.",
-  "collectObjects": "Remove these unreferenced workspace objects?",
+  "collectObjects": "Remove these unreferenced workspace objects and Merkle pages?",
   "collectUsage": "Usage: /collect-team",
   "configureGit": "Configure Git author and committer identity before initialization.",
   "confirmDrift": "The approved situation drifted. Confirm the newly observed scope.",

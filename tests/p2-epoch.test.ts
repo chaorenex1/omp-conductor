@@ -6,11 +6,15 @@ import { join } from 'node:path';
 import { git } from '../src/baseline/baseline-git.ts';
 import { analyzeProject, prepareBaseline } from '../src/baseline/baseline.ts';
 import { epochRecoveryStatus, initializationIntentKey, reconcileEpoch } from '../src/storage/epoch-recovery.ts';
+import { receiveFeedback } from '../src/planning/control.ts';
 import { recoverApprovedStartup } from '../src/tools/project.ts';
 import { reconcileWorkspace } from '../src/tools/recovery.ts';
 import { processIdentity } from '../src/storage/process-identity.ts';
+import { currentGoalFormat, firstContentObjectsFormat, firstInputHistoryFormat } from '../src/storage/control-db.ts';
 import { assertWorkspaceProtocol, openWorkspaceStore, type WorkspaceLease, type WorkspaceStore } from '../src/storage/workspace-store.ts';
 import { ContributionError } from '../src/workspace/checkpoints.ts';
+import { recoveryCommand } from './p2-recovery-fixture.ts';
+import { removeFixtureVersionRefs, retainLooseFixtureObjects } from './input-upgrade-fixture.ts';
 
 const windows = test.skipIf(process.platform !== 'win32' || process.arch !== 'x64');
 const handles = new Set<WorkspaceStore>();
@@ -55,6 +59,13 @@ function departed(root: string, setup: string): WorkspaceLease {
   return JSON.parse(command.stdout.toString());
 }
 
+async function statusCommand(root: string, store: WorkspaceStore) {
+  const { notices, confirmations } = await recoveryCommand(store, root);
+  expect(notices).toHaveLength(1);
+  expect(confirmations).toEqual([]);
+  return notices[0]!;
+}
+
 windows('released-owner resume reopens the same full-workflow goal without recovery', () => {
   const { root, store } = fixture();
   const first = store.claimCoordinator('live');
@@ -64,18 +75,69 @@ windows('released-owner resume reopens the same full-workflow goal without recov
   expect(next).toEqual({ goalId: first.goalId, runEpoch: first.runEpoch + 1, session: 'fresh' });
 });
 
-windows('a surviving provider or coordinator blocks recovery before any resolver can act', async () => {
+windows('stopping is not stopped: a surviving coordinator or provider blocks recovery before any resolver acts', async () => {
   const { root, store } = fixture();
   const live = store.claimCoordinator('live');
+  store.mutate(board => { receiveFeedback(board, { text: 'Stop after current work', intent: 'stop' }); }, live);
   const unexpectedlyInvoked = async () => { throw new Error('Resolver ran without stopped-owner proof.'); };
+  const beforeStop = store.view();
+  expect(beforeStop.control?.mode).toBe('stopping');
+  expect(await statusCommand(root, store)).toMatchObject({
+    kind: 'info', text: expect.stringMatching(/coordinator.*active/i),
+  });
   await expect(reconcileEpoch(store, unexpectedlyInvoked)).rejects.toThrow(/previous coordinator may still be active/);
+  expect(store.view()).toEqual(beforeStop);
   store.releaseCoordinator(live);
   const prior = departed(root, `store.mutate(board => {
     board.workspace.provider = { state: 'starting', instance: 'known-mount', pid: ${process.pid}, identity: ${JSON.stringify(processIdentity(process.pid))} };
   }, lease);`);
   const current = open(root);
+  expect(await statusCommand(root, current)).toMatchObject({
+    kind: 'info', text: expect.stringMatching(/provider.*active/i),
+  });
   await expect(reconcileEpoch(current, unexpectedlyInvoked)).rejects.toThrow(/previous provider may still be active/);
   expect(current.view().workspace).toMatchObject({ runEpoch: prior.runEpoch, provider: { state: 'starting' } });
+});
+
+windows('unverifiable process identity retains the original recovery protection', async () => {
+  const { root, store } = fixture();
+  store.claimCoordinator('unverifiable');
+  // Fixture-only corruption: the record is well-formed but cannot be checked with a Windows DWORD PID.
+  using db = new Database(join(root, '.omp', 'conductor', 'state.db'), { strict: true });
+  db.run("UPDATE goals SET snapshot=json_set(snapshot,'$.board.workspace.coordinator.pid',?)", [2 ** 32]);
+  const before = store.view();
+  expect(await statusCommand(root, store)).toMatchObject({
+    kind: 'info', text: expect.stringMatching(/owner_unknown[\s\S]*coordinator status is unknown[\s\S]*could not be verified as stopped/i),
+  });
+  await expect(reconcileEpoch(store, async () => { throw new Error('Unverified owner was bypassed.'); }))
+    .rejects.toThrow(/previous coordinator may still be active/);
+  expect(store.view()).toEqual(before);
+});
+
+windows('ownerless recovery distinguishes resuming the existing goal from orphaned pending work', async () => {
+  const { root, store } = fixture();
+  const clean = store.view();
+  expect(await statusCommand(root, store)).toMatchObject({
+    kind: 'info', text: expect.stringMatching(/continue the previous goal/i),
+  });
+  expect(store.view()).toEqual(clean);
+
+  const prior = departed(root, `store.beginIntent({ ...actor, kind: 'initialization', attemptId: 'coordinator', opKey: 'pending',
+    expectedRevision: store.view().workspace.goalRev }, { digest: 'a'.repeat(64) });`);
+  // Simulate a damaged legacy shutdown: the intent remains, but its owner record is gone.
+  using db = new Database(join(root, '.omp', 'conductor', 'state.db'), { strict: true });
+  db.exec("UPDATE goals SET snapshot=json_remove(snapshot,'$.board.workspace.coordinator')");
+  const current = open(root);
+  const before = current.view();
+  const pending = db.query('SELECT payload FROM workspace_receipts').all();
+  expect(await statusCommand(root, current)).toMatchObject({
+    kind: 'info', text: expect.stringMatching(/pending work has no verified previous owner/i),
+  });
+  await expect(reconcileEpoch(current, async () => { throw new Error('An orphaned intent was resolved.'); }))
+    .rejects.toThrow(/no verified previous owner/i);
+  expect(current.view()).toEqual(before);
+  expect(current.view().workspace?.runEpoch).toBe(prior.runEpoch);
+  expect(db.query('SELECT payload FROM workspace_receipts').all()).toEqual(pending);
 });
 
 windows('pending initialization retains the original epoch and only the restricted handle can resolve it', async () => {
@@ -115,7 +177,7 @@ windows('pending initialization retains the original epoch and only the restrict
   expect(store.receipt({ ...next, actorSid: next.session }, 'coordinator', 'first')).toMatchObject({ state: 'aborted', runEpoch: prior.runEpoch });
 });
 
-windows.each([5, 6, 7] as const)('interrupted format-%d initialization follows its exact recovery protocol', async format => {
+windows.each([5, 6, 7, 8, firstContentObjectsFormat, currentGoalFormat] as const)('interrupted format-%d initialization follows its exact recovery protocol', async format => {
   const { root } = fixture();
   git(root, ['init', '--initial-branch=main', '--template=']).check();
   git(root, ['config', 'user.name', 'Fixture']).check();
@@ -139,9 +201,11 @@ windows.each([5, 6, 7] as const)('interrupted format-%d initialization follows i
   `);
   rmSync(hook);
   expect(analyzeProject(root).recovering).toBe(true);
-  if (format !== 7) {
+  if (format !== currentGoalFormat) {
     using db = new Database(join(root, '.omp', 'conductor', 'state.db'), { strict: true });
-    db.run('UPDATE goals SET format=?', [format]);
+    retainLooseFixtureObjects(root);
+    if (format < firstInputHistoryFormat) db.run("UPDATE goals SET format=?,snapshot=json_remove(snapshot,'$.board.workspace.inputHistory')", [format]);
+    else db.run('UPDATE goals SET format=?', [format]);
     const stored = () => db.query('SELECT format,snapshot FROM goals').get();
     const before = stored();
     const store = open(root);
@@ -173,10 +237,14 @@ windows.each([5, 6, 7] as const)('interrupted format-%d initialization follows i
   expect(git(root, ['rev-parse', 'HEAD']).text()).toBe(head);
 });
 
-windows('format-6 recovery retires the original detached execution before format-7 admission', async () => {
-  const { root } = fixture();
+windows('format-6 recovery retires the original detached execution before new-format admission', async () => {
+  const { root, store: initial } = fixture();
+  git(root, ['init', '--initial-branch=main', '--template=']).check();
+  writeFileSync(join(root, 'source.txt'), 'Detached execution base\n');
+  git(root, ['add', 'source.txt']).check();
+  git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-m', 'base']).check();
+  initial.setBaseline(prepareBaseline(root));
   const prior = departed(root, `store.mutate(board => {
-    board.workspace.head = 'base';
     const claim = beginExecution(board, { name: 'UpdateSource', parentSid: lease.session });
     bindAttempt(board, startAttempt(board, claim, 'mount', 'original-view'), 'originating-expert');
     const active = board.executions[0].active;
@@ -185,12 +253,15 @@ windows('format-6 recovery retires the original detached execution before format
     delete active.conditionRevisions;
   }, lease);`);
   using db = new Database(join(root, '.omp', 'conductor', 'state.db'), { strict: true });
-  db.exec('UPDATE goals SET format=6');
+  retainLooseFixtureObjects(root);
+  removeFixtureVersionRefs(db);
+  db.exec("UPDATE goals SET format=6,snapshot=json_remove(snapshot,'$.board.workspace.inputHistory')");
   const store = open(root);
   const saved = store.view().executions![0].active!;
   expect(epochRecoveryStatus(store)).toMatchObject({ format: 6, attempts: [{ attemptId: saved.attemptId, member: 'UpdateSource' }] });
   expect(() => store.claimCoordinator('too-early')).toThrow(/already has a coordinator/);
-  await expect(reconcileWorkspace(store)).resolves.toMatchObject({ state: 'rotated', runEpoch: prior.runEpoch + 1 });
+  const reconciled = await reconcileWorkspace(store);
+  expect(reconciled).toMatchObject({ state: 'rotated', runEpoch: prior.runEpoch + 1 });
   expect(db.query('SELECT format FROM goals').get()).toEqual({ format: 6 });
   expect(store.view().executions![0]).toMatchObject({ history: [{ attemptId: saved.attemptId, state: 'interrupted' }] });
   const next = store.claimCoordinator('replacement');
@@ -265,8 +336,9 @@ windows.each([
   const prior = departed(root, `store.mutate(board => { ${effect} }, lease);`);
   using db = new Database(join(root, '.omp', 'conductor', 'state.db'), { strict: true });
   if (format === 4) {
-    db.exec(`UPDATE goals SET format=4, snapshot=json_set(snapshot,'$.board.workspace.phase','P1','$.board.workspace.p2',json('true'))`);
-  } else db.exec('UPDATE goals SET format=5');
+    db.exec(`UPDATE goals SET format=4, snapshot=json_set(json_remove(snapshot,'$.board.workspace.inputHistory'),
+      '$.board.workspace.phase','P1','$.board.workspace.p2',json('true'))`);
+  } else db.exec("UPDATE goals SET format=5,snapshot=json_remove(snapshot,'$.board.workspace.inputHistory')");
   const read = () => db.query('SELECT format,snapshot FROM goals').get();
   const before = read();
   const store = open(root);
@@ -288,7 +360,9 @@ windows('recovery only aborts a stopped writeback that did not prepare a worktre
   store.setBaseline(baseline);
   const prior = departed(root, '');
   using db = new Database(join(root, '.omp', 'conductor', 'state.db'), { strict: true });
-  db.exec('UPDATE goals SET format=5');
+  retainLooseFixtureObjects(root);
+  removeFixtureVersionRefs(db);
+  db.exec("UPDATE goals SET format=5,snapshot=json_remove(snapshot,'$.board.workspace.inputHistory')");
   const current = open(root).view().workspace!;
   db.run('INSERT INTO workspace_receipts VALUES (?,?,?,?)', [prior.goalId, 'coordinator', 'writeback',
     JSON.stringify({ ...prior, actorSid: prior.session, kind: 'writeback', attemptId: 'coordinator', opKey: 'writeback',

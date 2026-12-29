@@ -2,4 +2,8 @@
 
 Reports are recorded periodically and on material changes. The coordinator can also use `supervise` to report a milestone, blocker or other useful update. Main can inspect current or historical reports against fresh board evidence and offer advice on a specific report. Neither an unread report nor advice requires a reply to continue working, reporting or delivering. The coordinator may use the advice or choose a different approach.
 
+Compare the report's `jobActivity` sample with the current one, not just the open expert attempts. Preparing, admitted, cancellation pending, and cleaning are separate observations; none proves a handoff. State the recorded reason a job has not advanced, or say it is unknown, and report what can be inspected or done next. Do not call the team idle or unblocked while preparation, cancellation or cleanup still needs confirmation, or claim that an absent native row proves it finished.
+
 Advice from Main is not a user instruction or authorization. Honor actual user direction, pauses and stops. Do not treat a completed plan, a report or Main's silence as resolving an outstanding user instruction. Ask Main to obtain genuine user decisions or authorization when needed.
+
+For local evidence about a stalled launch, job or cleanup, use `board_query({action:"diagnostics"})`. If `report_issue` is not available, say no issue was reported and use the local diagnostics; do not send workspace contents elsewhere. Diagnostic notes and supervision reports are not external submissions.

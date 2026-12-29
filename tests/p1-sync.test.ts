@@ -2,12 +2,13 @@ import { expect, test } from 'bun:test';
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { AsyncJobManager } from '@oh-my-pi/pi-coding-agent/async/job-manager';
 import { Settings } from '@oh-my-pi/pi-coding-agent/config/settings';
 import { ReadTool } from '@oh-my-pi/pi-coding-agent/tools/read';
 import { prepareBaseline } from '../src/baseline/baseline.ts';
 import { git } from '../src/baseline/baseline-git.ts';
-import { advanceBranch, revisionTree, saveRevision } from '../src/workspace/branch-state.ts';
-import { fragmentHistory, ledger, readLedger, recoverGroup } from '../src/workspace/checkpoints.ts';
+import { advanceBranch, insertRevision, prepareRevision, revisionChanges, revisionTree } from '../src/workspace/branch-state.ts';
+import { fragmentHistory, ledger, readLedger, recoverGroup, type OperationJob, type OperationResult } from '../src/workspace/checkpoints.ts';
 import { collaborationBoard, saveCollaboration } from '../src/collaboration/collaboration.ts';
 import { contributionObjects, describeDelta, overlayTree, type Fragment } from '../src/collaboration/contribution-replay.ts';
 import { acquireBranchFence, beginOperation, endOperation } from '../src/collaboration/contributions.ts';
@@ -16,9 +17,12 @@ import { assertWriteObservation, beginReadObservation, recordReadObservation } f
 import { branchWakeVersion } from '../src/workspace/operation-queue.ts';
 import { bindAttempt, closeAttempt, createPlanGroup, executions, startAttempt, type SharedAssignment } from '../src/planning/plan.ts';
 import { publishContribution, type Publication } from '../src/publication/publication.ts';
+import { NativeJobAudit } from '../src/host/jobs.ts';
 import { consumerWake } from '../src/host/wakes.ts';
 import { currentSyncConflicts, syncConsumers, syncGroup, syncStatus } from '../src/collaboration/sync.ts';
-import { mountWorkspace, type Workspace } from '../src/workspace/workspace.ts';
+import { mountWorkspace, WorkspaceTransportError, type Workspace, type WorkspaceCheckpoint } from '../src/workspace/workspace.ts';
+import { appendExternalInput, externalRealInputPathPage, realInputCount } from '../src/storage/input-history.ts';
+import { advanceVersionRefs, readVersionRefs, realVersionId } from '../src/storage/version-refs.ts';
 import { openWorkspaceStore, type WorkspaceStore } from '../src/storage/workspace-store.ts';
 import { beginExecution } from './execution-fixture.ts';
 
@@ -32,6 +36,12 @@ const x = 'src/x.txt', moved = 'vendor/x.txt';
 const initial = 'decision: 0\nkeep this distinct middle line\nother: a\n';
 const update = (n: number) => initial.replace('0', String(n));
 const original = 'initial\n';
+
+function versionPins(store: WorkspaceStore, purpose: string) {
+  return store.read((board, db) => db.query<{ revision: string }, [string, string]>(
+    'SELECT revision FROM workspace_version_pins WHERE goal_id=? AND purpose=? ORDER BY revision')
+    .all(board.workspace!.goalId, purpose).map(row => row.revision));
+}
 
 async function fixture() {
   const root = mkdtempSync(join(tmpdir(), 'conductor-p1-sync-'));
@@ -75,7 +85,7 @@ async function fixture() {
       return bindAttempt(board, startAttempt(board, claim, cwd, rootIdentity), `sync-expert-${name}`);
     }), lease);
     let sequence = 0;
-    async function save(attempt: SharedAssignment, path: string, bytes: string) {
+    async function save(attempt: SharedAssignment, path: string, bytes: string | Buffer) {
       const call = `save-${++sequence}`;
       await beginOperation(control, provider, attempt, call, [path]);
       writeFileSync(join(attempt.cwd!, path), bytes);
@@ -85,32 +95,36 @@ async function fixture() {
     async function publish(...fragments: Fragment[]) {
       const fence = await acquireBranchFence(control, provider, 'source', { lease });
       try {
-        const old = control.view().workspace!.head!;
         const next = `published-${++sequence}`;
         ledger(control, 'source', tx => {
           const point = fence.checkpoint!;
-          saveRevision(tx.db, baseline, next, overlayTree(baseline.entries, point.changes));
-          const batch: Publication = { batchId: next, publishedRev: next, previousRev: old, sourceGroup: 'source',
+          const refs = readVersionRefs(tx.db, tx.board);
+          const parent = refs.shared.revision;
+          const before = revisionTree(tx.db, baseline, parent, tx.key.goalId);
+          insertRevision(tx.db, prepareRevision(baseline, next, overlayTree(baseline.entries, point.changes, before),
+            { goalId: tx.key.goalId, parent, before, source: { kind: 'publication', id: next } }));
+          const batch: Publication = { batchId: next, publishedRev: next, previousRev: parent, sourceGroup: 'source',
             paths: fragments.flatMap(fragment => fragment.files.map(file => file.path)), attemptIds: [source!.attemptId],
             treeRef: next, fragments, files: fragments.flatMap(fragment => fragment.files), diskReceipts: [] };
           (tx.board.publications ??= []).push(batch);
-          tx.board.workspace!.head = next;
+          advanceVersionRefs(tx.db, tx.board, refs, { shared: next });
           advanceBranch(tx, next, point, [], []);
         }, lease);
         return next;
       } finally { fence.release(); }
     }
-    async function land(attempt: SharedAssignment, fragments: Fragment[]) {
+    function handoff(attempt: SharedAssignment, fragments: Fragment[]) {
       const now = control.view().workspace!;
-      return publishContribution(control, provider, attempt, {
-        kind: 'contribution', goalId: now.goalId, runEpoch: now.runEpoch, actorSid: attempt.sid!, attemptId: attempt.attemptId,
+      const intent = {
+        kind: 'contribution' as const, goalId: now.goalId, runEpoch: now.runEpoch, actorSid: attempt.sid!, attemptId: attempt.attemptId,
         authRev: attempt.authRev, mountGeneration: attempt.generation, rootIdentity: attempt.rootIdentity!,
         opKey: `real-source-publication-${++sequence}`, expectedRevision: now.goalRev,
-      }, { outcome: 'ready', summary: 'Publish the selected result.', evidence: ['verified fixture'],
-        changeIds: fragments.map(fragment => fragment.id) });
+      };
+      return (summary = 'Publish the selected result.') => publishContribution(control, provider, attempt, intent,
+        { outcome: 'ready', summary, evidence: ['verified fixture'], changeIds: fragments.map(fragment => fragment.id) });
     }
     return { root, baseline, store: control, lease, workspace: provider, source: source!, a: a!, b: b!, other: other!,
-      save, publish, land, close,
+      save, publish, handoff, land: (attempt: SharedAssignment, fragments: Fragment[]) => handoff(attempt, fragments)(), close,
       drafts: (group = 'consumer') => ledger(control, group, tx => fragmentHistory(tx), lease) };
   } catch (error) {
     try { await close(); }
@@ -138,6 +152,111 @@ live('handoff lands only the selected bytes and advances an actual consumer moun
   } finally { await f.close(); }
 }, 10_000);
 
+live('a lost reply after the native switch settles the original handoff and installed checkpoint', async () => {
+  const f = await fixture();
+  try {
+    const { root, store, workspace, lease, source, a, other, save, handoff, drafts } = f;
+    const own = await save(a, 'rest.txt', 'private during a lost reply\n');
+    const before = (await workspace.status()).views[a.group]!;
+    const submit = handoff(source, [await save(source, x, update(1))]);
+    const switchView = workspace.switchView!.bind(workspace);
+    let installed: WorkspaceCheckpoint | undefined;
+    workspace.switchView = async (...args) => {
+      const point = await switchView(...args);
+      if (args[0] === a.group && !installed) {
+        installed = point;
+        throw new WorkspaceTransportError('Fixture lost the response after the native switch.');
+      }
+      return point;
+    };
+    try {
+      const receipt = await submit();
+      expect(receipt).toMatchObject({ state: 'succeeded', result: { disposition: 'published' } });
+      const head = store.view().workspace!.head;
+      if (!installed) throw new Error('The fixture did not lose a native switch response.');
+      const { id, seq } = installed;
+      expect(seq).toBeGreaterThan(before.seq);
+      expect(syncStatus(store, a.group)).toMatchObject({ status: 'current', head, appliedRev: head });
+      expect(syncStatus(store, other.group)).toMatchObject({ status: 'current', head });
+      const different = await submit('A different payload at the same key.').catch((error: unknown) => error);
+      expect(different).toMatchObject({ message: expect.stringContaining('KEY_REUSED') });
+      await syncConsumers(store, workspace, { lease });
+      expect((await workspace.status()).views[a.group]).toMatchObject({ seq, generation: before.generation });
+      store.read((board, db) => {
+        const { group, state } = readLedger(board, db, a.group)!;
+        expect(group).toMatchObject({ head, syncedRev: head, mountGeneration: before.generation });
+        expect(state.checkpoint).toMatchObject({ id, seq, head });
+      });
+      for (const cwd of [root, a.cwd!, other.cwd!]) expect(content(cwd, x)).toBe(update(1));
+      expect(content(a.cwd!, 'rest.txt')).toBe('private during a lost reply\n');
+      expect(content(root, 'rest.txt')).toBe(original);
+      expect(drafts().map(fragment => fragment.id)).toEqual([own.id]);
+
+      const noticePaths = () => store.read((board, db) =>
+        externalRealInputPathPage(db, board, { ordinal: 0, position: -1 }, realInputCount(board), 128).map(row => row.path));
+      expect(noticePaths()).toEqual([]);
+      writeFileSync(join(root, x), update(3));
+      expect(await submit()).toEqual(receipt);
+      expect(content(root, x)).toBe(update(3));
+      await reconcileRealInputs(store, { lease, paths: [x] });
+      await syncConsumers(store, workspace, { lease });
+      expect(noticePaths()).toEqual([x]);
+      expect(content(a.cwd!, x)).toBe(update(3));
+      expect(content(other.cwd!, x)).toBe(update(3));
+    } finally { workspace.switchView = switchView; }
+  } finally { await f.close(); }
+}, 10_000);
+
+live('unavailable confirmation leaves the old durable root and cannot be adopted on reopen', async () => {
+  const f = await fixture();
+  let reopened: Workspace | undefined;
+  try {
+    const { root, baseline, store, workspace, lease, a, other } = f;
+    const before = syncStatus(store, a.group);
+    writeFileSync(join(root, x), update(7));
+    await reconcileRealInputs(store, { lease, paths: [x] });
+    const target = store.view().workspace!.head;
+    const switchView = workspace.switchView!.bind(workspace);
+    const capture = workspace.capture.bind(workspace);
+    let effect: WorkspaceCheckpoint | undefined;
+    workspace.switchView = async (...args) => {
+      const point = await switchView(...args);
+      if (args[0] === a.group) effect = point;
+      return point;
+    };
+    workspace.capture = async group => {
+      if (group === a.group && effect) throw new WorkspaceTransportError('Fixture interrupted the installed-image confirmation.');
+      return capture(group);
+    };
+    try {
+      await syncConsumers(store, workspace, { lease });
+      expect(effect).toBeDefined();
+      expect(content(a.cwd!, x)).toBe(update(7));
+      expect(syncStatus(store, a.group)).toMatchObject({ status: 'pending', appliedRev: before.appliedRev, head: before.head, targetRev: target });
+      expect(syncStatus(store, other.group)).toMatchObject({ status: 'current', appliedRev: target });
+      expect(content(other.cwd!, x)).toBe(update(7));
+    } finally {
+      workspace.capture = capture;
+      workspace.switchView = switchView;
+    }
+    const unconfirmed = await recoverGroup(store, workspace, a.group).catch((error: unknown) => error);
+    expect(unconfirmed).toMatchObject({ code: 'WORKSPACE_BUSY' });
+    expect((await workspace.status()).views[a.group]!.seq).toBe(effect!.seq);
+    store.mutate(board => {
+      for (const execution of executions(board)) if (execution.active) closeAttempt(board, execution.active, 'interrupt', 'Fixture stopped.');
+    }, lease);
+    await workspace.close();
+    store.releaseCoordinator(lease);
+    const next = store.claimCoordinator('after-interrupted-confirmation');
+    reopened = await mountWorkspace(baseline, next.runEpoch);
+    const stopped = await recoverGroup(store, reopened, a.group).catch((error: unknown) => error);
+    expect(stopped).toMatchObject({ code: 'UNCONFIRMED_TAIL' });
+    expect(syncStatus(store, a.group, next)).toMatchObject({ status: 'pending', appliedRev: before.appliedRev, head: before.head });
+    const unaffected = await recoverGroup(store, reopened, other.group);
+    expect(content(unaffected.cwd, x)).toBe(update(7));
+  } finally { await f.close(reopened); }
+}, 15_000);
+
 live('real input supersedes only overlapping private text and composes with virtual sharing', async () => {
   const f = await fixture();
   try {
@@ -153,9 +272,8 @@ live('real input supersedes only overlapping private text and composes with virt
     const shared = await save(source, x, update(1));
     await publish(shared);
     writeFileSync(join(root, x), user);
-    reconcileRealInputs(store, { lease, paths: [x] });
-    const board = store.view();
-    const [team, external] = mainlineSteps(board, baseline.tree, board.workspace!.head!);
+    await reconcileRealInputs(store, { lease, paths: [x] });
+    const [team, external] = store.read((board, db) => mainlineSteps(db, board, baseline.tree, board.workspace!.head!));
     if (!team || !('batchId' in team) || !external || 'batchId' in external) throw new Error('Expected virtual and real lineage.');
     expect(team.fragments.map(fragment => fragment.attemptId)).toEqual([source.attemptId]);
     expect(content(root, x)).toBe(user);
@@ -177,13 +295,16 @@ live('an external change reaches paused and unmounted branches without consumpti
     const { root, store, workspace, lease, source, other } = f;
     store.mutate(board => { board.groups!.find(group => group.groupId === other.group)!.state = 'paused'; }, lease);
     writeFileSync(join(root, x), update(5));
-    reconcileRealInputs(store, { lease, paths: [x] });
-    const head = store.view().workspace!.head;
+    await reconcileRealInputs(store, { lease, paths: [x] });
+    const head = store.view().workspace!.head!;
     expect(consumerWake(store, lease)?.key).toContain(`"${other.group}"`);
     await syncConsumers(store, workspace, { lease });
     expect(syncStatus(store, 'offline')).toMatchObject({ status: 'current', head });
     expect(syncStatus(store, other.group)).toMatchObject({ status: 'current', head });
-    const offline = await recoverGroup(store, workspace, 'offline');
+    const offline = await recoverGroup(store, workspace, 'offline', { progress(stage) {
+      if (stage === 'reserved') expect(versionPins(store, 'mount-restore')).toEqual([head]);
+    } });
+    expect(versionPins(store, 'mount-restore')).toEqual([]);
     for (const cwd of [source.cwd!, other.cwd!, offline.cwd]) expect(content(cwd, x)).toBe(update(5));
   } finally { await f.close(); }
 }, 10_000);
@@ -234,8 +355,22 @@ live('an in-flight operation delays only its own consumer, and a later conflict 
     expect(drafts('other').map(fragment => fragment.id)).toEqual([own.id]);
     expect(content(a.cwd!, 'batch.txt')).toBe(original);
     await endOperation(store, workspace, a, 'in-flight', true);
+    const previous = store.read((board, db) => readLedger(board, db, 'consumer')!.group);
     await syncConsumers(store, workspace, { lease });
-    expect(syncStatus(store, 'consumer')).toMatchObject({ status: 'conflict', targetRev: published });
+    const partial = syncStatus(store, 'consumer');
+    expect(partial).toMatchObject({ status: 'conflict', targetRev: published, head: previous.syncedRev });
+    expect(partial.appliedRev).not.toBe(published);
+    store.read((board, db) => {
+      const tx = readLedger(board, db, 'consumer')!;
+      expect(tx.group).toMatchObject({ head: partial.appliedRev, syncedRev: previous.syncedRev, view: previous.view });
+      expect(tx.group.workRev).toBeGreaterThan(previous.workRev);
+      expect(tx.state.realThrough).toBe(published);
+      expect(tx.state.checkpoint).toMatchObject({ head: partial.appliedRev, generation: previous.mountGeneration, workRev: tx.group.workRev });
+      expect(revisionChanges(db, f.baseline, previous.head, partial.appliedRev, tx.key.goalId).map(change => change.path))
+        .toEqual(['batch.txt']);
+      expect(revisionChanges(db, f.baseline, partial.appliedRev, published, tx.key.goalId).map(change => change.path))
+        .toEqual([x]);
+    });
     expect(content(a.cwd!, 'batch.txt')).toBe('published together\n');
     expect(content(a.cwd!, x)).toBe(update(2));
     const latest = await publish(await save(source, 'batch.txt', 'newer source batch\n'));
@@ -245,13 +380,162 @@ live('an in-flight operation delays only its own consumer, and a later conflict 
     expect(content(a.cwd!, 'batch.txt')).toBe('newer source batch\n');
 
     writeFileSync(join(root, 'user.txt'), 'independent real input\n');
-    reconcileRealInputs(store, { lease, paths: ['user.txt'] });
+    await reconcileRealInputs(store, { lease, paths: ['user.txt'] });
     await syncConsumers(store, workspace, { lease });
     expect(content(a.cwd!, 'user.txt')).toBe('independent real input\n');
     expect(content(a.cwd!, x)).toBe(update(2));
     expect(syncStatus(store, 'consumer')).toMatchObject({ status: 'conflict', targetRev: store.view().workspace!.head });
   } finally { await f.close(); }
 }, 10_000);
+
+live('a pending binary conflict preserves installed path provenance and a later draft', async () => {
+  const f = await fixture();
+  try {
+    const { root, store, workspace, lease, a, b, other, save, drafts } = f;
+    const path = 'batch.txt';
+    const installed = 'initial: 1\n', edited = 'initial: 2\n';
+    const privateBytes = Buffer.from([0, 1, 0xfe]);
+    const realBytes = Buffer.from([0, 2, 0xfd]);
+    const own = await save(a, x, privateBytes);
+    async function read(attempt: SharedAssignment, call: string) {
+      const reader = new ReadTool({ cwd: attempt.cwd!, settings: Settings.isolated(), hasUI: false,
+        getSessionFile: () => null, getSessionSpawns: () => '*' });
+      const observation = await beginReadObservation(store, workspace, attempt, call, 'read', { path }, [path]);
+      await recordReadObservation(store, workspace, attempt, observation, await reader.execute(call, { path }));
+    }
+    await read(b, 'read-before-partial-sync');
+    const start = syncStatus(store, a.group);
+    writeFileSync(join(root, x), realBytes);
+    writeFileSync(join(root, path), installed);
+    await reconcileRealInputs(store, { lease, paths: [x, path] });
+    const first = store.view().workspace!.head!;
+    await syncConsumers(store, workspace, { lease });
+    expect(syncStatus(store, other.group)).toMatchObject({ status: 'current', head: first });
+    expect(readFileSync(join(other.cwd!, x))).toEqual(realBytes);
+    expect(syncStatus(store, a.group)).toMatchObject({ status: 'conflict', targetRev: first });
+    expect(content(a.cwd!, path)).toBe(installed);
+
+    const stale = await assertWriteObservation(store, workspace, b, 'write', { path, content: original }, [path])
+      .catch((error: unknown) => error);
+    expect(stale).toMatchObject({ code: 'STALE_WRITE' });
+    expect(saveCollaboration(store, b, 'overwrite-before-partial-sync', stale)).toMatchObject([{
+      kind: 'stale-write', paths: [path], conflict: { external: true, externalRevisions: [first], contributors: [] },
+    }]);
+    await read(a, 'read-after-partial-sync');
+    await assertWriteObservation(store, workspace, a, 'write', { path, content: edited }, [path]);
+    const fresh = await save(a, path, edited);
+
+    writeFileSync(join(root, 'rest.txt'), 'later independent real input\n');
+    await reconcileRealInputs(store, { lease, paths: ['rest.txt'] });
+    const latest = store.view().workspace!.head!;
+    await syncConsumers(store, workspace, { lease });
+    const pending = syncStatus(store, a.group);
+    expect(pending).toMatchObject({ status: 'conflict', head: start.head, targetRev: latest,
+      conflicts: [{ kind: 'binary', paths: [x], external: true, externalRevisions: [first],
+        contributors: [{ side: 'ours', groupId: a.group, attemptId: a.attemptId, changeId: own.id, paths: [x] }] }] });
+    expect(pending.appliedRev).not.toBe(latest);
+    expect(readFileSync(join(a.cwd!, x))).toEqual(privateBytes);
+    expect(content(a.cwd!, path)).toBe(edited);
+    expect(content(a.cwd!, 'rest.txt')).toBe('later independent real input\n');
+    expect(readFileSync(join(root, x))).toEqual(realBytes);
+    expect(content(root, path)).toBe(installed);
+    expect(content(other.cwd!, path)).toBe(installed);
+    expect(drafts().map(fragment => [fragment.id, fragment.attemptId]))
+      .toEqual([[own.id, a.attemptId], [fresh.id, a.attemptId]]);
+    store.read((board, db) => {
+      const { group, state } = readLedger(board, db, a.group)!;
+      expect(group).toMatchObject({ head: pending.appliedRev, syncedRev: start.head });
+      expect(state.checkpoint).toMatchObject({ head: pending.appliedRev });
+      expect(state.realThrough).toBeUndefined();
+    });
+    const confirmed = (await workspace.status()).views[a.group]!;
+    await syncConsumers(store, workspace, { lease });
+    expect(syncStatus(store, a.group)).toMatchObject({ status: 'conflict', appliedRev: pending.appliedRev });
+    expect((await workspace.status()).views[a.group]!.seq).toBe(confirmed.seq);
+    expect(content(a.cwd!, path)).toBe(edited);
+    expect(syncStatus(store, other.group)).toMatchObject({ status: 'current', head: latest });
+  } finally { await f.close(); }
+}, 10_000);
+
+live.each([true, false])('separate conflicts preserve newer drafts (new independent file: %s)', async withIndependentFile => {
+  const f = await fixture();
+  try {
+    const { root, store, workspace, lease, a, b, other, save, drafts } = f;
+    const y = 'batch.txt', restored = 'rest.txt', z = 'independent.txt';
+    const inputZ = 'independent input after both conflicts\n';
+    const privateRestored = 'initial 2\n', publicRestored = 'initial 3\n';
+    const privateX = Buffer.from([0, 1, 0xfe]), privateY = Buffer.from([0, 3, 0xfc]);
+    const publicX = Buffer.from([0, 2, 0xfd]), publicY = Buffer.from([0, 4, 0xfb]);
+    const left = await save(a, x, privateX);
+    const right = await save(b, y, privateY);
+    const before = syncStatus(store, a.group);
+    writeFileSync(join(root, x), publicX);
+    await reconcileRealInputs(store, { lease, paths: [x] });
+    const first = store.view().workspace!.head!;
+    writeFileSync(join(root, y), publicY);
+    await reconcileRealInputs(store, { lease, paths: [y] });
+    const second = store.view().workspace!.head!;
+    let previous = second;
+    for (const bytes of ['initial 1\n', original]) {
+      writeFileSync(join(root, restored), bytes);
+      await reconcileRealInputs(store, { lease, paths: [restored] });
+      const head = store.view().workspace!.head!;
+      expect(head).not.toBe(previous);
+      previous = head;
+    }
+    if (withIndependentFile) {
+      writeFileSync(join(root, z), inputZ);
+      await reconcileRealInputs(store, { lease, paths: [z] });
+    }
+    const latest = store.view().workspace!.head!;
+
+    await syncConsumers(store, workspace, { lease });
+    expect(syncStatus(store, other.group)).toMatchObject({ status: 'current', head: latest });
+    if (withIndependentFile) {
+      expect(content(a.cwd!, z)).toBe(inputZ);
+      expect(content(other.cwd!, z)).toBe(inputZ);
+    }
+    for (const [path, local, shared] of [[x, privateX, publicX], [y, privateY, publicY]] as const) {
+      expect(readFileSync(join(a.cwd!, path))).toEqual(local);
+      expect(readFileSync(join(other.cwd!, path))).toEqual(shared);
+      expect(readFileSync(join(root, path))).toEqual(shared);
+    }
+    const pending = syncStatus(store, a.group);
+    expect(pending).toMatchObject({ status: 'conflict', head: before.head, targetRev: latest });
+    expect(pending.appliedRev).not.toBe(latest);
+    expect(pending.conflicts?.flatMap(conflict => conflict.paths).sort()).toEqual([y, x]);
+    for (const [path, revision, draft] of [[x, first, left], [y, second, right]] as const) {
+      expect(pending.conflicts?.find(conflict => conflict.paths.includes(path))).toMatchObject({
+        paths: [path], kind: 'binary', external: true, externalRevisions: [revision],
+        contributors: [{ side: 'ours', attemptId: draft.attemptId, changeId: draft.id }],
+      });
+    }
+    expect(drafts().map(fragment => fragment.id)).toEqual([left.id, right.id]);
+    expect(content(a.cwd!, restored)).toBe(original);
+    const fresh = await save(a, restored, privateRestored);
+
+    await syncConsumers(store, workspace, { lease });
+    const retried = syncStatus(store, a.group);
+    expect(retried).toMatchObject({ status: 'conflict', targetRev: latest });
+    expect(retried.conflicts?.flatMap(conflict => conflict.paths).sort()).toEqual([y, x]);
+    expect(content(a.cwd!, restored)).toBe(privateRestored);
+    expect(content(root, restored)).toBe(original);
+    expect(content(other.cwd!, restored)).toBe(original);
+    expect(drafts().map(fragment => fragment.id)).toEqual([left.id, right.id, fresh.id]);
+
+    writeFileSync(join(root, restored), publicRestored);
+    await reconcileRealInputs(store, { lease, paths: [restored] });
+    const newer = store.view().workspace!.head!;
+    expect(newer).not.toBe(latest);
+    await syncConsumers(store, workspace, { lease });
+    const caught = syncStatus(store, a.group);
+    expect(caught).toMatchObject({ status: 'conflict', targetRev: newer });
+    expect(caught.conflicts?.flatMap(conflict => conflict.paths).sort()).toEqual([y, x]);
+    expect(content(a.cwd!, restored)).toBe(publicRestored);
+    expect(content(other.cwd!, restored)).toBe(publicRestored);
+    expect(drafts().map(fragment => fragment.id)).toEqual([left.id, right.id]);
+  } finally { await f.close(); }
+}, 15_000);
 
 live('a migrated comparison base does not masquerade as a user overwrite', async () => {
   const f = await fixture();
@@ -265,13 +549,15 @@ live('a migrated comparison base does not masquerade as a user overwrite', async
     const after = { ...before, object: objects.write(bytes), size: bytes.length };
     const revision = 'format-cutover';
     store.mutate((board, db) => {
-      const previousRev = board.workspace!.head!;
-      const target = revisionTree(db, baseline, previousRev);
-      target.set(x, after);
-      saveRevision(db, baseline, revision, target);
-      (board.externalInputs ??= []).push({ previousRev, revision, cutover: true, identities: {},
+      const refs = readVersionRefs(db, board);
+      const parent = refs.shared.revision;
+      const input = revisionTree(db, baseline, parent, refs.goalId);
+      const target = overlayTree(baseline.entries, [after], input);
+      insertRevision(db, prepareRevision(baseline, revision, target,
+        { goalId: refs.goalId, parent, before: input, source: { kind: 'cutover', id: revision } }));
+      appendExternalInput(db, board, { previousRev: parent, revision, cutover: true, identities: {},
         files: [describeDelta({ path: x, before, after }, objects)] });
-      board.workspace!.head = revision;
+      advanceVersionRefs(db, board, refs, { shared: revision });
     }, lease);
 
     const result = await syncGroup(store, workspace, a.group, { lease });
@@ -294,12 +580,23 @@ live('a migrated comparison base does not masquerade as a user overwrite', async
 live('a late branch never resurrects a user-superseded draft after the real file is reverted', async () => {
   const f = await fixture();
   try {
-    const { root, store, workspace, lease, a, save, drafts } = f;
+    const { root, baseline, store, workspace, lease, a, save, drafts } = f;
     const own = await save(a, x, update(4).replace('other: a', 'other: private'));
+    const starting = store.read((board, db) => readVersionRefs(db, board));
     writeFileSync(join(root, x), update(8));
-    reconcileRealInputs(store, { lease, paths: [x] });
+    await reconcileRealInputs(store, { lease, paths: [x] });
+    const intermediate = store.read((board, db) => readVersionRefs(db, board));
     writeFileSync(join(root, x), initial);
-    reconcileRealInputs(store, { lease, paths: [x] });
+    await reconcileRealInputs(store, { lease, paths: [x] });
+    const reverted = store.read((board, db) => readVersionRefs(db, board));
+    expect(reverted.real.seq).toBe(starting.real.seq + 2);
+    expect(reverted.shared.seq).toBe(starting.shared.seq + 2);
+    expect(reverted.real.revision).not.toBe(starting.real.revision);
+    expect(reverted.shared.revision).not.toBe(starting.shared.revision);
+    store.read((_, db) => {
+      const first = revisionTree(db, baseline, realVersionId(baseline.tree, intermediate.real.revision), starting.goalId);
+      expect(contributionObjects(root).read(first.get(x)!).toString()).toBe(update(8));
+    });
 
     await syncConsumers(store, workspace, { lease });
     expect(content(a.cwd!, x)).toBe(initial.replace('other: a', 'other: private'));
@@ -324,6 +621,65 @@ live('the safe point carries an unrelated late save without repeating or droppin
     expect(content(a.cwd!, x)).toBe(update(1));
     expect(content(a.cwd!, 'rest.txt')).toBe('late unrelated save\n');
     expect(drafts().map(fragment => [fragment.id, fragment.attemptId])).toEqual([[saved.changes[0]!.id, b.attemptId]]);
+  } finally { await f.close(); }
+}, 10_000);
+
+live('a newer unrelated input racing a native switch cannot confirm a stale group reference', async () => {
+  const f = await fixture();
+  try {
+    const { root, store, workspace, lease, source, a, other, save, publish, drafts } = f;
+    const own = await save(a, 'rest.txt', 'private across the switch race\n');
+    const published = await publish(await save(source, x, update(1)));
+    const before = store.read((board, db) => readLedger(board, db, a.group)!.group);
+    const reached = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const switchView = workspace.switchView!.bind(workspace);
+    let intercepted = false;
+    workspace.switchView = async (...args) => {
+      const point = await switchView(...args);
+      if (!intercepted && args[0] === a.group) {
+        intercepted = true;
+        reached.resolve();
+        await resume.promise;
+      }
+      return point;
+    };
+    const expectedPins = [before.head, published].sort();
+    const catchingUp = syncGroup(store, workspace, a.group, { lease });
+    try {
+      await Promise.race([reached.promise, catchingUp.then(() => { throw new Error('Expected the native switch to be paused.'); })]);
+      expect(versionPins(store, 'group-sync')).toEqual(expectedPins);
+      expect(store.read((board, db) => readLedger(board, db, a.group)!.group)).toEqual(before);
+      writeFileSync(join(root, 'batch.txt'), 'new real input during switch\n');
+      await reconcileRealInputs(store, { lease, paths: ['batch.txt'] });
+      expect(versionPins(store, 'group-sync')).toEqual(expectedPins);
+      await syncConsumers(store, workspace, { lease, groups: new Set([other.group]) });
+      expect(content(other.cwd!, x)).toBe(update(1));
+      expect(content(other.cwd!, 'batch.txt')).toBe('new real input during switch\n');
+      const latest = store.view().workspace!.head;
+      expect(syncStatus(store, other.group)).toMatchObject({ status: 'current', head: latest });
+      expect(syncStatus(store, a.group)).toMatchObject({ status: 'pending', appliedRev: before.head, targetRev: latest });
+      expect(content(a.cwd!, 'batch.txt')).toBe(original);
+    } finally {
+      resume.resolve();
+      await catchingUp;
+      workspace.switchView = switchView;
+    }
+    const latest = store.view().workspace!.head!;
+    expect(latest).not.toBe(published);
+    expect(await catchingUp).toMatchObject({ status: 'synced', head: latest, appliedRev: latest });
+    expect(versionPins(store, 'group-sync')).toEqual([]);
+    store.read((board, db) => {
+      const tx = readLedger(board, db, a.group)!;
+      expect(tx.group.view).toEqual(before.view);
+      expect(tx.group.workRev).toBe(before.workRev + 1);
+      expect(tx.state.realThrough).toBeUndefined();
+      expect(tx.state.checkpoint).toMatchObject({ head: latest, workRev: tx.group.workRev });
+    });
+    expect(content(a.cwd!, x)).toBe(update(1));
+    expect(content(a.cwd!, 'batch.txt')).toBe('new real input during switch\n');
+    expect(content(a.cwd!, 'rest.txt')).toBe('private across the switch race\n');
+    expect(drafts()).toMatchObject([{ id: own.id, attemptId: a.attemptId }]);
   } finally { await f.close(); }
 }, 10_000);
 
@@ -362,12 +718,20 @@ live('a stale overlap is recomputed from actual re-edits while a teammate publis
     const published = await save(source, x, update(1).replace('other: a', 'other: source'));
     expect(await land(source, [published])).toMatchObject({ state: 'succeeded', result: { disposition: 'published' } });
     const first = syncStatus(store, a.group);
-    expect(first).toMatchObject({ status: 'conflict', conflicts: [{ paths: [x], kind: 'overlap',
-      baseRev: first.appliedRev, targetRev: first.targetRev, workRev: first.workRev,
-      coordinates: [{ ours: { start: 10, end: 11 }, theirs: { start: 10, end: 11 } }] }] });
+    const publishedRev = store.view().workspace!.head;
+    const rebased = drafts();
+    expect(rebased.map(fragment => fragment.id)).toEqual([local.id]);
+    expect(first).toMatchObject({ status: 'conflict', conflicts: [{ paths: [x], kind: 'overlap', relation: 'cross-group',
+      baseRev: first.appliedRev, targetRev: publishedRev, workRev: first.workRev,
+      coordinates: [{ ours: { start: 10, end: 11 }, theirs: { start: 10, end: 11 } }],
+      contributors: expect.arrayContaining([
+        expect.objectContaining({ groupId: a.group, attemptId: a.attemptId, changeId: local.id, paths: [x],
+          side: 'ours', fragmentRevision: rebased[0]!.revision, revision: String(first.workRev) }),
+        expect.objectContaining({ groupId: source.group, attemptId: source.attemptId, changeId: published.id, paths: [x],
+          side: 'theirs', fragmentRevision: published.revision, revision: publishedRev }),
+      ]) }] });
     expect(content(root, x)).toBe(update(1).replace('other: a', 'other: source'));
     expect(content(a.cwd!, x)).toBe(update(2).replace('other: a', 'other: source'));
-    expect(drafts().map(fragment => fragment.id)).toEqual([local.id]);
     const stale = { path: x, old_string: 'other: a', new_string: 'other: outdated' };
     const rejected = await assertWriteObservation(store, workspace, a, 'edit', stale, [x], 'replace').then(
       () => { throw new Error('Expected the stale edit to be rejected.'); },
@@ -405,27 +769,70 @@ live('a stale overlap is recomputed from actual re-edits while a teammate publis
   }
 });
 
-live('resuming a draft-bearing group restores its durable view before catch-up', async () => {
+live('a reopened group preserves its drafts and rejects a job settlement from the older mount', async () => {
   const f = await fixture();
   let resumed: Workspace | undefined;
   try {
     const { store, workspace, source, a, save, publish, lease, baseline } = f;
-    const own = await save(a, 'rest.txt', 'recover this saved draft\n');
+    const call = 'job-from-prior-mount';
+    const manager = new AsyncJobManager({});
+    const audit = new NativeJobAudit(manager, a.member);
+    const finish = Promise.withResolvers<void>();
+    let terminal: OperationJob;
+    let old: OperationResult;
+    try {
+      await beginOperation(store, workspace, a, call, ['rest.txt']);
+      const id = manager.register('bash', 'Draft writer from the first mount', async () => {
+        await finish.promise;
+        writeFileSync(join(a.cwd!, 'rest.txt'), 'recover this saved draft\n');
+        return 'done';
+      }, { ownerId: a.member, toolCallId: call, origin: 'command' });
+      const job = manager.getJob(id)!;
+      audit.refresh();
+      const held = audit.operationEvidence(call, { ids: [id], foregroundSuccess: true });
+      expect(await endOperation(store, workspace, a, call, true, true, held)).toMatchObject({ status: 'pending' });
+      finish.resolve();
+      await job.promise;
+      audit.refresh();
+      terminal = audit.operationEvidence(call, held);
+      expect(terminal.terminal).toMatchObject([{ id, owner: a.member, status: 'completed' }]);
+      old = await endOperation(store, workspace, a, call, true, false, terminal);
+    } finally {
+      finish.resolve();
+      audit.close();
+      await manager.dispose();
+    }
+    expect(old).toMatchObject({ status: 'succeeded', changes: [{ attemptId: a.attemptId }] });
     const latest = await publish(await save(source, x, update(1)));
+    const previousGeneration = (await workspace.status()).views[a.group]!.generation;
     store.mutate(board => {
       for (const execution of executions(board)) if (execution.active) closeAttempt(board, execution.active, 'interrupt', 'Fixture stopped.');
     }, lease);
     await workspace.close();
     store.releaseCoordinator(lease);
-    const next = store.claimCoordinator('sync-resumed');
+    const next = store.claimCoordinator('sync-resumed', board => { board.workspace!.coordinatorMember = 'SyncLead'; });
     resumed = await mountWorkspace(baseline, next.runEpoch);
     await syncConsumers(store, resumed, { lease: next });
     expect(syncStatus(store, 'consumer', next)).toMatchObject({ status: 'current', head: latest });
     const view = (await resumed.status()).views.consumer!;
     expect(content(view.cwd, x)).toBe(update(1));
     expect(content(view.cwd, 'rest.txt')).toBe('recover this saved draft\n');
+    expect(view.generation).toBeGreaterThan(previousGeneration);
+    const reopened = store.mutate(board => {
+      const claim = beginExecution(board, { name: 'ConsumeSource', parentSid: next.session });
+      return bindAttempt(board, startAttempt(board, claim, view.cwd, view.rootIdentity), 'reopened-consumer');
+    }, next);
+    expect(reopened.member).toBe(a.member);
+    await beginOperation(store, resumed, reopened, call, ['batch.txt']);
+    writeFileSync(join(view.cwd, 'batch.txt'), 'new operation using the same call key\n');
+    const stale = await endOperation(store, resumed, a, call, true, false, terminal).catch((error: unknown) => error);
+    expect(stale).toMatchObject({ code: 'STALE_WORKSPACE' });
+    const fresh = await endOperation(store, resumed, reopened, call, true);
+    expect(fresh).toMatchObject({ status: 'succeeded', changes: [{ attemptId: reopened.attemptId, files: [{ path: 'batch.txt' }] }] });
     const restored = ledger(store, 'consumer', tx => fragmentHistory(tx), next);
-    expect(restored.map(fragment => [fragment.id, fragment.attemptId])).toEqual([[own.id, a.attemptId]]);
+    expect(restored.map(fragment => [fragment.id, fragment.attemptId])).toEqual([
+      [old.changes[0]!.id, a.attemptId], [fresh.changes[0]!.id, reopened.attemptId],
+    ]);
   } finally { await f.close(resumed); }
 }, 10_000);
 

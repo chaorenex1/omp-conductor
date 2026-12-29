@@ -4,24 +4,31 @@ import type { Database } from 'bun:sqlite';
 import { isDeepStrictEqual } from 'node:util';
 import type { Baseline } from '../baseline/baseline.ts';
 import { digest } from '../baseline/baseline-git.ts';
-import { revisionTree, saveRevision } from '../workspace/branch-state.ts';
+import { confirmStagedRevision, discardStagedRevision, revisionTree, type RevisionReference } from '../workspace/branch-state.ts';
 import { ContributionError, fragmentHistory, ledgerTransaction, replaceDrafts, unfinished, writeState,
   type DurableCheckpoint, type LedgerTransaction } from '../workspace/checkpoints.ts';
 import { recordConflicts } from '../collaboration/collaboration.ts';
 import { contributionObjects, describeDelta, overlayTree, portableDelta, proveReplay, relatedPaths, treeDeltas, treeHash,
-  type FileDelta, type Fragment, type Tree } from '../collaboration/contribution-replay.ts';
-import { assertRealPreimages, recordRealPublication, recordRecoveredExternalInput,
-  type ExternalInput } from './external-input.ts';
+  type FileDelta, type Fragment, type Tree, type TreeEntry } from '../collaboration/contribution-replay.ts';
+import { advanceReal, assertRealPreimages, publicationIdentities, recordRealPublication, recordRecoveredExternalInput, withPublicationRealIndex,
+  type ExternalInput, type PreparedPublicationIndex } from './external-input.ts';
+import { realScanAuthority } from './real-scan-request.ts';
 import { mergeTrees, rebaseDrafts, type DraftRebase, type MergeConflict, type MergeResult } from '../collaboration/merge.ts';
 import type { Board } from '../planning/model.ts';
-import { executions, PlanError, requireActiveAttempt, type SharedAssignment } from '../planning/plan.ts';
+import { assertWorkNotCancelled, executions, PlanError, requireActiveAttempt, type SharedAssignment } from '../planning/plan.ts';
 import { currentGoalFormat, latestControlGoal } from '../storage/control-db.ts';
+import { appendExternalInput, externalInputForRecovery } from '../storage/input-history.ts';
 import { processStopped } from '../storage/process-identity.ts';
+import { confirmRealIndex } from '../storage/real-index.ts';
+import { advanceVersionRefs, assertVersionRefs, readVersionRefs, realVersionId, sameVersionRefs, type VersionRefs } from '../storage/version-refs.ts';
+import { prepareRevisionDelta } from '../storage/version-store.ts';
 import { diskFingerprint, inspectPublicationDisk, protectDisk, type DiskReceipt, type PublicationDiskObservation } from './protected-disk.ts';
 import { existingWorktreePublication, guardWorktreePublication } from './publication-input.ts';
-import { publicationPlan, publicationProgress, readPublicationPlan, savePublicationPlan, saveRecoveredSource,
+import { publicationPlan, publicationProgress, publicationVersionRefs, readPublicationPlan, savePublicationPlan, saveRecoveredSource,
   type PublicationObservation, type PublicationPlan } from './publication-state.ts';
-import { handoffIssuer, settleLandedHandoff, type PublicationPayload } from './publication.ts';
+import { confirmLandedHandoff, handoffIssuer, handoffLineage, proveDisjointPublication, settleLandedHandoff,
+  type PublicationPayload } from './publication.ts';
+import { prepareMergedRevision, publicationDeltas, withPublicationVersions, withStagedPublication } from './publication-versions.ts';
 import type { WorkspaceLease, WorkspaceReceipt, WorkspaceStore } from '../storage/workspace-store.ts';
 
 function unresolved(reason: string): never {
@@ -54,17 +61,16 @@ function sameDelta(a: FileDelta, b: FileDelta) {
   return a.path === b.path && diskFingerprint(a.before) === diskFingerprint(b.before) && diskFingerprint(a.after) === diskFingerprint(b.after);
 }
 
-function journalTrees(board: Board, db: Database, baseline: Baseline, plan: PublicationPlan) {
+function journalTrees(db: Database, baseline: Baseline, plan: PublicationPlan) {
   if (!plan.recovery) unresolved('The original handoff is missing its durable write set.');
-  const main = revisionTree(db, baseline, plan.expectedMain);
-  const target = plan.items.length ? overlayTree(baseline.entries, plan.nextTree) : main;
+  const { goalId } = plan.intent;
+  const main = revisionTree(db, baseline, plan.expectedMain, goalId);
+  const target = plan.items.length ? revisionTree(db, baseline, plan.treeRef, goalId) : main;
   const files = plan.recovery.files;
-  assertRealPreimages(board, baseline, files);
   const net = treeDeltas(main, target);
   const byPath = new Map(net.map(file => [file.path, file]));
   if (files.length !== net.length || plan.items.length !== net.length ||
-    files.some(file => !byPath.has(file.path) || !sameDelta(file, byPath.get(file.path)!)) ||
-    (plan.items.length && treeDeltas(target, revisionTree(db, baseline, plan.treeRef)).length)) {
+    files.some(file => !byPath.has(file.path) || !sameDelta(file, byPath.get(file.path)!))) {
     unresolved('The journaled publication write set does not reconstruct the planned mainline.');
   }
   return { main, target, files };
@@ -153,21 +159,31 @@ function assertOriginalAuthority(board: Board, db: Database, plan: PublicationPl
   sourceState(board, db, plan);
   const { active: attempt } = handoffIssuer(board, plan);
   if (!attempt) throw new PlanError('The original publication attempt has retired and cannot issue more writes.');
-  requireActiveAttempt(board, attempt, plan.intent.actorSid, true);
+  const issuer = requireActiveAttempt(board, attempt, plan.intent.actorSid, true);
+  assertWorkNotCancelled(board, issuer);
   const authors = new Map<string, SharedAssignment>();
   for (const { attemptId, authRev } of plan.recovery!.authorities) {
+    if (authors.has(attemptId)) unresolved('The original publication repeats a selected author.');
     const author = executions(board).find(execution => execution.active?.attemptId === attemptId)?.active;
-    if (!author?.sid || author.authRev !== authRev) unresolved(`Publication authority drifted for ${attemptId}.`);
+    if (!author?.sid || author.authRev !== authRev || author.group !== plan.sourceGroup) {
+      throw new PlanError(`Publication authority drifted for ${attemptId}.`);
+    }
     const active = requireActiveAttempt(board, author, author.sid, true);
+    assertWorkNotCancelled(board, active);
     authors.set(attemptId, active);
   }
-  const selected = new Map(plan.selected.map(fragment => [fragment.id, fragment]));
+  const selected = new Set<string>();
+  for (const fragment of plan.selected) {
+    const author = fragment.attemptId ? authors.get(fragment.attemptId) : undefined;
+    if (selected.has(fragment.id) || !author || fragment.ticketId !== author.id ||
+      fragment.member !== author.member || fragment.specRev !== author.version) {
+      unresolved('A selected fragment does not bind to its original author.');
+    }
+    selected.add(fragment.id);
+  }
   for (const row of provenance) for (const contributor of row.contributors) {
-    if (contributor.side !== 'ours') continue;
-    const fragment = selected.get(contributor.id);
-    const author = fragment?.attemptId ? authors.get(fragment.attemptId) : undefined;
-    if (!fragment || !author || fragment.ticketId !== author.id || fragment.member !== author.member || fragment.specRev !== author.version) {
-      unresolved('A selected fragment no longer belongs to its original author.');
+    if (contributor.side === 'ours' && !selected.has(contributor.id)) {
+      unresolved('A recovered write does not bind to a selected fragment.');
     }
   }
 }
@@ -188,7 +204,7 @@ type PartialPartition = {
 };
 
 function partition(baseline: Baseline, plan: PublicationPlan, main: Tree, sourceBase: Tree, rows: readonly PublicationObservation[],
-  source: SourceState): PartialPartition {
+  source: Pick<SourceState, 'point' | 'fragments'>, incoming?: readonly Fragment[]): PartialPartition {
   const { point, fragments } = source;
   const files = new Map(plan.recovery!.files.map(file => [file.path, file]));
   const items = new Map(plan.items.map(item => [item.path, item]));
@@ -221,7 +237,7 @@ function partition(baseline: Baseline, plan: PublicationPlan, main: Tree, source
   const remainder = restored(proof.remainder);
   const teamTree = overlayTree([...sourceBase.values()], proof.changes, sourceBase);
   const diskTree = applyDeltas(main, team);
-  const exact = mergeTrees(sourceBase, teamTree, main, objects, { ours: landed });
+  const exact = mergeTrees(sourceBase, teamTree, main, objects, { ours: landed, theirs: incoming });
   if (exact.conflicts.length || treeDeltas(exact.tree, diskTree).length) {
     unresolved('The applied fragment partition does not reproduce the exact verified team effects.');
   }
@@ -263,34 +279,138 @@ function partition(baseline: Baseline, plan: PublicationPlan, main: Tree, source
     disputes: [...conflicts].map(([id, paths]) => ({ fragment: byId.get(id)!, paths })) };
 }
 
-/** Check the immutable evidence, not present disk bytes, when replaying a terminal partial settlement. */
-function verifyRecoveryPublication(db: Database, board: Board, step: ExternalInput, previous: Tree, next: Tree) {
+/** Certify immutable source records without reading current worktree bytes or writing to the journal. */
+export function verifyRecoveryPublication(db: Database, board: Board, step: ExternalInput, previous: Tree, next: Tree,
+  { legacy }: { legacy?: true } = {}) {
   const recovery = step.recovery;
   if (!recovery) unresolved('The recovery revision lacks its physical publication partition.');
-  const plan = publicationPlan(db, board.workspace!.goalId, recovery.batchId);
-  const seal = plan.recovery?.seal;
-  const observed = plan.recovery?.observed;
-  const receipt = originalReceipt(db, plan);
-  const result = receipt.result as { disposition?: string; batchId?: string; mainRev?: string } | undefined;
-  if (plan.state !== 'aborted_partial' || !seal || !observed || observed.length !== plan.items.length ||
-    observed.some((row, index) => row.state === 'unknown' || row.index !== index || plan.items[index]?.path !== row.path) ||
-    receipt.state !== 'aborted' || result?.disposition !== 'aborted_partial' || result.batchId !== plan.id || result.mainRev !== step.revision ||
-    seal.revision !== step.revision || (seal.previousRev ?? plan.expectedMain) !== step.previousRev || plan.sourceGroup !== step.observedByGroup ||
-    !isDeepStrictEqual(seal.git, step.observed) || !isDeepStrictEqual(seal.files, step.files) ||
-    !isDeepStrictEqual(seal.fragments, recovery.fragments)) {
-    unresolved('The recovery revision does not match its terminal source, journal and receipt.');
+  const goalId = board.workspace!.goalId;
+  const plan = readPublicationPlan(db, goalId, recovery.batchId);
+  const journal = plan?.recovery;
+  const seal = journal?.seal;
+  const observed = journal?.observed;
+  // Pre-handoff publication sealed against an explicit Git observation, not a new real revision.
+  const expectedKind = legacy ? undefined : 'handoff';
+  if (!plan || !journal || plan.id !== recovery.batchId || plan.intent.goalId !== goalId || plan.intent.kind !== 'contribution' ||
+    plan.kind !== expectedKind || plan.state !== 'aborted_partial' || !seal || !observed || !seal.approval ||
+    legacy && (!seal.git || !step.observed || seal.previousRev !== undefined || step.realRevision !== undefined) ||
+    seal.revision !== step.revision || (seal.previousRev ?? plan.expectedMain) !== step.previousRev ||
+    plan.sourceGroup !== step.observedByGroup || !isDeepStrictEqual(seal.git, step.observed) ||
+    !isDeepStrictEqual(seal.files, step.files) || !isDeepStrictEqual(seal.fragments, recovery.fragments)) {
+    unresolved('The recovery revision does not match its terminal source journal.');
   }
-  const net = new Map(treeDeltas(previous, next).map(file => [file.path, file]));
+  const receipt = originalReceipt(db, plan);
+  const result = receipt.result as { disposition?: string; batchId?: string; mainRev?: string; previousRev?: string;
+    selectedIds?: string[]; remaining?: string[]; paths?: string[]; worktreeApplied?: boolean } | undefined;
+  if (receipt.state !== 'aborted' || result?.disposition !== 'aborted_partial' || result.batchId !== plan.id ||
+    result.mainRev !== step.revision || result.previousRev !== plan.expectedMain ||
+    !isDeepStrictEqual(result.selectedIds, plan.selected.map(fragment => fragment.id)) ||
+    !isDeepStrictEqual(result.remaining, seal.remaining) ||
+    (legacy ? result.worktreeApplied !== undefined || result.paths !== undefined :
+      result.worktreeApplied !== true || !isDeepStrictEqual(result.paths, recovery.files.map(file => file.path)))) {
+    unresolved('The recovery revision does not match its terminal receipt.');
+  }
+
+  const net = treeDeltas(previous, next);
+  const files = new Map(step.files.map(file => [file.path, file]));
   const team = new Map(recovery.files.map(file => [file.path, file]));
-  if (net.size !== step.files.length || team.size !== recovery.files.length ||
-    step.files.some(file => !net.has(file.path) || !sameDelta(file, net.get(file.path)!)) ||
-    recovery.files.some(file => !net.has(file.path) || !sameDelta(file, net.get(file.path)!)) ||
-    !isDeepStrictEqual(recovery.diskReceipts, observed.flatMap(row => row.receipt ?? [])) ||
-    recovery.diskReceipts.length !== team.size || recovery.diskReceipts.some(receipt => !team.has(receipt.path) ||
-      receipt.beforeFingerprint !== diskFingerprint(team.get(receipt.path)!.before) ||
-      receipt.afterFingerprint !== diskFingerprint(team.get(receipt.path)!.after)) ||
+  const planned = new Map(journal.files.map(file => [file.path, file]));
+  if (files.size !== step.files.length || files.size !== net.length || team.size !== recovery.files.length ||
+    planned.size !== journal.files.length || planned.size !== plan.items.length || observed.length !== plan.items.length ||
+    net.some(file => !files.has(file.path) || !sameDelta(files.get(file.path)!, file))) {
+    unresolved('The recovery revision does not account for its exact changed paths.');
+  }
+  if (plan.receipts.length > plan.items.length || plan.receipts.some((receipt, index) => receipt?.index !== index) ||
+    plan.inFlight !== undefined && (plan.inFlight !== plan.receipts.length || plan.inFlight >= plan.items.length) ||
+    journal.witness && journal.witness.index !== plan.inFlight) {
+    unresolved('The original recovery journal has an invalid issued prefix.');
+  }
+  const applied: DiskReceipt[] = [];
+  const items = new Map(plan.items.map(item => [item.path, item]));
+  let externalCount = 0;
+  const seen = new Set<string>();
+  for (const [index, row] of observed.entries()) {
+    const item = plan.items[index]!;
+    const delta = planned.get(row.path);
+    const changed = files.get(row.path);
+    const effect = team.get(row.path);
+    if (row.index !== index || item.index !== index || item.path !== row.path || seen.has(row.path) || !delta ||
+        item.beforeFingerprint !== diskFingerprint(delta.before) || item.afterFingerprint !== diskFingerprint(delta.after) ||
+        row.disk.issue || row.state === 'unknown') {
+      unresolved(`The original recovery observation does not match its planned item at ${row.path}.`);
+    }
+    seen.add(row.path);
+    const recorded = plan.receipts[index];
+    const issuedWitness = journal.witness?.index === index ? journal.witness : undefined;
+    if ((recorded || issuedWitness) &&
+      (row.state !== 'applied' || recorded && !isDeepStrictEqual(recorded, row.receipt) ||
+        issuedWitness && !isDeepStrictEqual(issuedWitness, row.receipt))) {
+      unresolved(`The recovery observation disagrees with the original issuance receipt or witness at ${row.path}.`);
+    }
+    if (row.state === 'applied') {
+      const witness = row.receipt;
+      if (!recorded && !issuedWitness) {
+        // Only an issued retirement or the matching pair of a move can supply a missing witness.
+        const candidate = item.movePeer ? items.get(item.movePeer) : undefined;
+        const peer = candidate?.movePeer === row.path && item.temporary !== null && item.temporary === candidate.temporary
+          ? candidate : undefined;
+        const peerLive = peer && observed[peer.index]?.disk.live;
+        const { live, temporary } = row.disk;
+        const inferred = item.operation === 'delete' && !live
+          ? temporary?.identity === item.beforeIdentity && temporary?.fingerprint === item.beforeFingerprint ||
+            peer?.operation === 'create' && !temporary && !!plan.receipts[peer.index] &&
+              peerLive?.identity === item.beforeIdentity && peerLive?.fingerprint === peer.afterFingerprint
+          : item.operation === 'create' && peer?.operation === 'delete' && !temporary && !peerLive &&
+            live?.identity === peer.beforeIdentity && live?.fingerprint === item.afterFingerprint &&
+            peer.beforeFingerprint === item.afterFingerprint;
+        if (plan.inFlight !== index || !inferred) {
+          unresolved(`The recovery observation is missing a trustworthy issued witness at ${row.path}.`);
+        }
+      }
+      if (!effect || !changed || !isDeepStrictEqual(effect, delta) || !sameDelta(effect, changed) || !witness ||
+        !isDeepStrictEqual(witness, { ...item, parentIdentity: row.disk.parentIdentity, afterIdentity: row.disk.live?.identity ?? null }) ||
+        !witness.parentIdentity || (item.parentIdentity !== null && witness.parentIdentity !== item.parentIdentity) ||
+        (row.disk.live?.fingerprint ?? null) !== item.afterFingerprint ||
+        item.movePeer && !team.has(item.movePeer)) {
+        unresolved(`The recovery revision does not match the verified team effect at ${row.path}.`);
+      }
+      applied.push(witness);
+    } else if (row.state === 'external') {
+      if (effect || !changed || row.receipt || diskFingerprint(changed.before) !== item.beforeFingerprint ||
+        !row.disk.external || !row.disk.live || row.disk.live.identity !== item.beforeIdentity ||
+        row.disk.live.fingerprint !== diskFingerprint(changed.after) || diskFingerprint(row.disk.external) !== diskFingerprint(changed.after) ||
+        !Object.hasOwn(step.identities, row.path) || row.disk.live.identity !== step.identities[row.path]) {
+        unresolved(`The recovery revision does not match the verified external input at ${row.path}.`);
+      }
+      externalCount++;
+    } else if (row.state !== 'not_started' || changed || effect || row.receipt) {
+      unresolved(`The recovery revision claims an unissued effect at ${row.path}.`);
+    }
+  }
+  if (!applied.length || applied.length !== team.size || applied.length + externalCount !== files.size ||
+    externalCount !== Object.keys(step.identities).length || !isDeepStrictEqual(recovery.diskReceipts, applied)) {
+    unresolved('The recovery revision does not account for its exact physical receipt set.');
+  }
+
+  const original = new Map(plan.selected.map(fragment => [fragment.id, fragment]));
+  const authorities = new Map(journal.authorities.map(author => [author.attemptId, author]));
+  const landed = new Set<string>();
+  for (const { files: _rebased, ...fragment } of recovery.fragments) {
+    const source = original.get(fragment.id);
+    const author = fragment.attemptId && authorities.get(fragment.attemptId);
+    if (!source || !author || !Number.isSafeInteger(author.authRev) || !plan.attemptIds.includes(author.attemptId) ||
+      author.attemptId === plan.intent.attemptId && author.authRev !== plan.intent.authRev ||
+      landed.has(fragment.id) || !source.files.length || source.files.some(file => !team.has(file.path))) {
+      unresolved(`The recovery revision lacks the original author binding for fragment ${fragment.id}.`);
+    }
+    const { files: _planned, ...binding } = source;
+    if (!isDeepStrictEqual(fragment, binding)) unresolved(`The recovery revision changed the attribution of fragment ${fragment.id}.`);
+    landed.add(fragment.id);
+  }
+  if (authorities.size !== journal.authorities.length || original.size !== plan.selected.length ||
+    plan.selected.some(fragment => fragment.files.some(file => team.has(file.path)) !== landed.has(fragment.id)) ||
     !isDeepStrictEqual(recovery.attemptIds, [...new Set(recovery.fragments.flatMap(fragment => fragment.attemptId ?? []))])) {
-    unresolved('The recovery revision does not account for its exact changed paths or physical receipt set.');
+    unresolved('The recovery revision does not preserve its exact selected authors.');
   }
   return recovery;
 }
@@ -311,6 +431,9 @@ export async function reconcilePublication(store: WorkspaceStore, lease: Workspa
       format: latestControlGoal(db).get()?.format };
   });
   if (!plan) return pending ? { state: 'recovery_required', batchId: pending, reason: 'The pending journal is missing.' } : { state: 'clear' };
+  if (plan.intent.goalId !== lease.goalId || plan.id !== (pending ?? board.lastPublicationSettlement)) {
+    return { state: 'recovery_required', batchId: pending, reason: 'The publication journal does not belong to this goal.' };
+  }
   if (plan.kind !== 'handoff' || format !== currentGoalFormat) return pending ?
     { state: 'recovery_required', batchId: pending, sourceGroup: plan.sourceGroup,
       reason: `Format ${format ?? 'unknown'} publication requires the original Conductor version. Run /reconcile there before upgrading.` } :
@@ -320,11 +443,14 @@ export async function reconcilePublication(store: WorkspaceStore, lease: Workspa
   if (!pending) {
     if (plan.intent.runEpoch !== lease.runEpoch) return { state: 'clear' };
     try {
-      if (plan.state === 'aborted_partial') store.read((current, db) => {
-        const step = current.externalInputs?.find(input => input.recovery?.batchId === plan.id);
+      if (plan.state === 'aborted_partial') {
+        const step = store.read((current, db) => externalInputForRecovery(db, current, plan.id));
         if (!step) unresolved('The terminal handoff lost its verified partial revision.');
-        verifyRecoveryPublication(db, current, step, revisionTree(db, baseline, step.previousRev), revisionTree(db, baseline, step.revision));
-      });
+        await withPublicationVersions(baseline, lease.goalId, [step.previousRev, step.revision], 'verify recovery receipt', db => {
+          verifyRecoveryPublication(db, board, step, revisionTree(db, baseline, step.previousRev, lease.goalId),
+            revisionTree(db, baseline, step.revision, lease.goalId));
+        });
+      }
       if (plan.items.length && existingWorktreePublication(baseline, marker)) {
         const disk = inspectPublicationDisk(baseline, [], []);
         try { existingWorktreePublication(baseline, marker)?.release(); }
@@ -345,7 +471,6 @@ export async function reconcilePublication(store: WorkspaceStore, lease: Workspa
     !processStopped(plan.executor.pid, plan.executor.identity) || (provider && provider.instance !== plan.executor.providerInstance)) {
     return blocked('The exact old publication executor or provider is not proven stopped.');
   }
-  const identities = board.workspace!.realIdentities;
   const update = (change: (current: Board, db: Database, latest: PublicationPlan, receipt: WorkspaceReceipt) => void) => {
     store.assertRecoveryLease(lease);
     const latest = store.mutate((current, db) => {
@@ -383,127 +508,189 @@ export async function reconcilePublication(store: WorkspaceStore, lease: Workspa
     } catch (error) { return blocked(error instanceof Error ? error.message : String(error)); }
   }
   try {
-    const { main, target, files, source, sourceTarget, payload } = store.read((current, db) => {
-      handoffIssuer(current, plan);
-      return { ...journalTrees(current, db, baseline, plan),
-        source: revisionTree(db, baseline, plan.sourceHead ?? plan.expectedMain),
-        sourceTarget: revisionTree(db, baseline, plan.sourceTreeRef ?? plan.treeRef),
-        payload: originalReceipt(db, plan).payload as PublicationPayload };
-    });
-    const objects = contributionObjects(baseline.root);
-    const replay = mergeTrees(source, sourceTarget, main, objects, { ours: plan.selected });
-    const itemsByPath = new Map(replay.files.map(file => [file.path, file]));
-    if (replay.conflicts.length || treeDeltas(target, replay.tree).length || itemsByPath.size !== files.length ||
-      files.some(file => !itemsByPath.has(file.path) || !sameDelta(file, itemsByPath.get(file.path)!))) {
-      return unsettled('The original selected authors do not reconstruct the durable write plan.');
-    }
-    const candidateTree = treeHash(target);
-    if (plan.checks.some(check => check.candidateTree !== candidateTree)) return unsettled('A journaled check differs from the planned candidate.');
-    const disk = inspectPublicationDisk(baseline, files, plan.items, { identities });
-    let verified: DiskReceipt[];
-    try {
-      const markerGuard = existingWorktreePublication(baseline, marker);
-      if (!markerGuard && (plan.inFlight !== undefined || plan.receipts.length)) return unsettled('The issued handoff lost its exact worktree marker.');
-      const rows = classify(baseline, plan, disk.observations);
-      disk.verify();
-      markerGuard?.assertHeld();
-      update((_current, _db, latest) => { latest.recovery!.observed = rows; });
-      if (rows.some(row => row.state === 'unknown')) return unsettled('At least one item lacks durable attribution or a complete move witness.');
-      verified = rows.flatMap(row => row.receipt ?? []);
-      const authority = rows.some(row => row.state === 'not_started') && store.read((current, db) => {
-        try { assertOriginalAuthority(current, db, plan, replay.provenance); }
-        catch (error) {
-          if (!(error instanceof PlanError)) throw error;
-          return { reason: error.message, controlRev: current.control?.revision ?? 0 };
-        }
+    const original = publicationVersionRefs(board, plan);
+    const pins = [plan.expectedMain, plan.treeRef, plan.sourceHead ?? plan.expectedMain, plan.sourceTreeRef ?? plan.treeRef];
+    return await withPublicationVersions(baseline, lease.goalId, pins, 'recover handoff', db => recover(db, plan));
+    async function recover(versionDb: Database, plan: PublicationPlan): Promise<PublicationRecoveryResult> {
+      const { main, target, files } = journalTrees(versionDb, baseline, plan);
+      const source = plan.sourceHead && plan.sourceHead !== plan.expectedMain
+        ? revisionTree(versionDb, baseline, plan.sourceHead, lease.goalId) : main;
+      const sourceTarget = plan.sourceTreeRef ? revisionTree(versionDb, baseline, plan.sourceTreeRef, lease.goalId) : target;
+      const { payload, identities, incoming } = store.read((current, db) => {
+        handoffIssuer(current, plan);
+        return { identities: publicationIdentities(db, current, files), payload: originalReceipt(db, plan).payload as PublicationPayload,
+          incoming: source === main ? undefined :
+            handoffLineage(db, current, sourceState(current, db, plan).tx.group.syncedRev, plan.expectedMain) };
       });
-      const drift = board.workspace!.head !== plan.expectedMain && plan.checks.length > 0;
-      if (authority || drift || rows.some(row => row.state === 'external')) {
-        if (!verified.length) {
-          update((current, db, latest, receipt) => {
-            const { tx } = sourceState(current, db, latest);
-            delete tx.state.fence;
-            writeState(tx);
-            latest.state = 'aborted';
-            writeReceipt(current, db, receipt, 'aborted', { batchId: latest.id, mainRev: current.workspace!.head,
-              disposition: 'aborted', reason: 'The original handoff cannot continue and issued no verified writes. Recheck the latest input.' });
-          });
-          markerGuard?.release();
-          return { state: 'aborted', batchId: plan.id, receipt: store.read((_board, db) => originalReceipt(db, plan)) };
-        }
-        const rebuild = store.read((current, db) => {
-          const result = partition(baseline, plan, main, source, rows, sourceState(current, db, plan));
-          // These are disjoint, independently witnessed paths. Bind each to
-          // the last confirmed physical preimage, not the startup tree: an
-          // input may have been created or replaced since project baseline.
-          assertRealPreimages(current, baseline, [...result.team, ...result.external]);
-          return result;
-        });
-        const scope = digest(JSON.stringify([lease.goalId, baseline.rootIdentity, plan.intent.runEpoch, plan.id, board.workspace!.head,
-          plan.checkpointId, plan.workRev, rows, authority, rebuild.pending.map(draft => draft.id), rebuild.disputes]));
-        const conflicts = rebuild.disputes.map(({ fragment, paths }) => ({ changeId: fragment.id, ticketId: fragment.ticketId, paths }));
-        const remaining = rebuild.pending.map(draft => draft.id);
-        if (approval !== scope) return { state: 'approval_required', batchId: plan.id, approval: scope, mainRev: plan.expectedMain,
-          items: publicationProgress(plan).items, remaining, conflicts, sourceGroup: plan.sourceGroup, attemptIds: plan.attemptIds,
-          affectedGroups: board.groups?.filter(group => group.state !== 'discarded').map(group => group.groupId),
-          reason: approval ? guidance.confirmDrift : authority ? authority.reason : guidance.abortBatch };
-        disk.verify(true);
-        markerGuard?.assertHeld();
-        update((current, db, latest, receipt) => {
-          if (authority && (current.control?.revision ?? 0) !== authority.controlRev) {
-            unresolved('The original write authority changed after termination was confirmed.');
-          }
-          sealPartial(current, db, baseline, latest, receipt, approval, rows, rebuild);
-        });
-        markerGuard?.release();
-        return { state: 'aborted_partial', batchId: plan.id, mainRev: plan.recovery!.seal!.revision, remaining, conflicts,
-          receipt: store.read((_board, db) => originalReceipt(db, plan)) };
+      // Only this stopped journal owns any abandoned preparation for these revisions.
+      for (const revision of [realVersionId(baseline.tree, plan.id), realVersionId(baseline.tree, `${plan.id}:partial`),
+        `${plan.id}:landed`, `${plan.id}:partial`, `${plan.id}:recovery-source`]) {
+        discardStagedRevision(versionDb, revision, lease.goalId);
       }
-    } finally { disk.close(); }
-    if (verified.length < plan.receipts.length || verified.some((receipt, i) => receipt.index !== i)) {
-      return unsettled('The original write effects are not a verified prefix of the journal.');
-    }
-    const continuation = await protectDisk(baseline, files, { identities, continuation: { items: plan.items, receipts: verified } });
-    try {
-      const markerGuard = existingWorktreePublication(baseline, marker) ?? guardWorktreePublication(baseline, marker, () => false);
-      update((current, db, latest) => {
-        if (verified.length < latest.items.length) assertOriginalAuthority(current, db, latest, replay.provenance);
-        else sourceState(current, db, latest);
-        latest.receipts = verified;
-        delete latest.inFlight;
-        delete latest.recovery!.witness;
-        delete latest.recovery!.precondition;
-        latest.state = 'applying';
-      });
-      for (let index = verified.length; index < plan.items.length; ++index) {
-        markerGuard.assertHeld();
-        const item = await continuation.apply(index, witness => update((_current, _db, latest) => { latest.recovery!.witness = witness; }),
-          precondition => update((current, db, latest) => {
+      const objects = contributionObjects(baseline.root);
+      const replay = mergeTrees(source, sourceTarget, main, objects, { ours: plan.selected, theirs: incoming });
+      const itemsByPath = new Map(replay.files.map(file => [file.path, file]));
+      if (replay.conflicts.length || treeDeltas(target, replay.tree).length || itemsByPath.size !== files.length ||
+        files.some(file => !itemsByPath.has(file.path) || !sameDelta(file, itemsByPath.get(file.path)!))) {
+        return unsettled('The original selected authors do not reconstruct the durable write plan.');
+      }
+      const candidateTree = plan.checks.length && treeHash(target);
+      if (plan.checks.some(check => check.candidateTree !== candidateTree)) {
+        // When source and main were the same, selection checks covered the
+        // V0-relative view, not the installed provider identities.
+        if (source !== main) return unsettled('A journaled check differs from the planned candidate.');
+        const v0 = overlayTree(baseline.entries, []);
+        const checkedView = treeHash(overlayTree(baseline.entries, portableDelta(v0, target)));
+        if (plan.checks.some(check => check.candidateTree !== checkedView)) {
+          return unsettled('A journaled check differs from the planned candidate.');
+        }
+      }
+      const disk = inspectPublicationDisk(baseline, files, plan.items, { identities });
+      let verified: DiskReceipt[];
+      try {
+        const markerGuard = existingWorktreePublication(baseline, marker);
+        if (!markerGuard && (plan.inFlight !== undefined || plan.receipts.length)) return unsettled('The issued handoff lost its exact worktree marker.');
+        const rows = classify(baseline, plan, disk.observations);
+        disk.verify();
+        markerGuard?.assertHeld();
+        update((_current, _db, latest) => { latest.recovery!.observed = rows; });
+        if (rows.some(row => row.state === 'unknown')) return unsettled('At least one item lacks durable attribution or a complete move witness.');
+        verified = rows.flatMap(row => row.receipt ?? []);
+        const authority = rows.some(row => row.state === 'not_started') && store.read((current, db) => {
+          try { assertOriginalAuthority(current, db, plan, replay.provenance); }
+          catch (error) {
+            if (!(error instanceof PlanError)) throw error;
+            return { reason: error.message, controlRev: current.control?.revision ?? 0 };
+          }
+        });
+        const currentRefs = store.read((current, db) => readVersionRefs(db, current));
+        const moved = !sameVersionRefs(original, currentRefs);
+        const drift = moved && (plan.checks.length > 0 || verified.length < plan.items.length);
+        if (authority || drift || rows.some(row => row.state === 'external')) {
+          if (!verified.length) {
+            update((current, db, latest, receipt) => {
+              const { tx } = sourceState(current, db, latest);
+              delete tx.state.fence;
+              writeState(tx);
+              latest.state = 'aborted';
+              writeReceipt(current, db, receipt, 'aborted', { batchId: latest.id, mainRev: current.workspace!.head,
+                disposition: 'aborted', reason: 'The original handoff cannot continue and issued no verified writes. Recheck the latest input.' });
+            });
+            markerGuard?.release();
+            return { state: 'aborted', batchId: plan.id, receipt: store.read((_board, db) => originalReceipt(db, plan)) };
+          }
+          const snapshot = store.read((current, db) => {
+            const { point, fragments } = sourceState(current, db, plan);
+            assertVersionRefs(db, current, currentRefs, 'RECOVERY_REQUIRED');
+            return { refs: currentRefs, point, fragments, indexAuthority: realScanAuthority(current, db) };
+          });
+          if (moved) proveDisjointPublication(versionDb, original, snapshot.refs, files);
+          const rebuild = partition(baseline, plan, main, source, rows, snapshot, incoming);
+          const scope = digest(JSON.stringify([lease.goalId, baseline.rootIdentity, plan.intent.runEpoch, plan.id, snapshot.refs,
+            plan.checkpointId, plan.workRev, rows, authority, rebuild.pending.map(draft => draft.id), rebuild.disputes]));
+          const conflicts = rebuild.disputes.map(({ fragment, paths }) => ({ changeId: fragment.id, ticketId: fragment.ticketId, paths }));
+          const remaining = rebuild.pending.map(draft => draft.id);
+          const partialFiles = [...rebuild.team, ...rebuild.external];
+          store.read((current, db) => {
+            assertVersionRefs(db, current, snapshot.refs, 'RECOVERY_REQUIRED');
+            assertRealPreimages(db, current, baseline, partialFiles);
+          });
+          if (approval !== scope) return { state: 'approval_required', batchId: plan.id, approval: scope, mainRev: plan.expectedMain,
+            items: publicationProgress(plan).items, remaining, conflicts, sourceGroup: plan.sourceGroup, attemptIds: plan.attemptIds,
+            affectedGroups: board.groups?.filter(group => group.state !== 'discarded').map(group => group.groupId),
+            reason: approval ? guidance.confirmDrift : authority ? authority.reason : guidance.abortBatch };
+          const realParent = realVersionId(baseline.tree, snapshot.refs.real.revision);
+          await withPublicationVersions(baseline, lease.goalId, [snapshot.refs.shared.revision, realParent], 'prepare partial recovery',
+            db => {
+              const prepared = preparePartial(db, baseline, plan, snapshot.refs, main, source, partialFiles, rebuild);
+              const versions = prepared.source ? [prepared.next, prepared.team, prepared.source] : [prepared.next, prepared.team];
+              return withStagedPublication(db, versions, ([next, team, source]) => {
+                const seal = (external?: RevisionReference) =>
+                  withPublicationRealIndex(baseline, plan.id, snapshot.indexAuthority, true, index => {
+                    disk.verify(true);
+                    markerGuard?.assertHeld();
+                    update((current, db, latest, receipt) => {
+                      if (authority && (current.control?.revision ?? 0) !== authority.controlRev) {
+                        unresolved('The original write authority changed after termination was confirmed.');
+                      }
+                      sealPartial(current, db, baseline, latest, receipt, scope, rows, rebuild, prepared,
+                        { next: next!, team: team!, source, external }, index);
+                    });
+                  });
+                if (!rebuild.external.length) return seal();
+                const parentReceipt = team!;
+                const files = publicationDeltas(db, baseline, lease.goalId, parentReceipt, rebuild.external);
+                const external = prepareRevisionDelta(db, baseline, realVersionId(baseline.tree, next!.revision), files,
+                  { goalId: lease.goalId, parent: parentReceipt.revision, parentReceipt, source: parentReceipt.source });
+                return withStagedPublication(db, [external], ([staged]) => seal(staged!));
+              });
+            });
+          markerGuard?.release();
+          return { state: 'aborted_partial', batchId: plan.id, mainRev: plan.recovery!.seal!.revision, remaining, conflicts,
+            receipt: store.read((_board, db) => originalReceipt(db, plan)) };
+        }
+      } finally { disk.close(); }
+      if (verified.length < plan.receipts.length || verified.some((receipt, i) => receipt.index !== i)) {
+        return unsettled('The original write effects are not a verified prefix of the journal.');
+      }
+      const continuation = await protectDisk(baseline, files, { identities, continuation: { items: plan.items, receipts: verified } });
+      try {
+        const markerGuard = existingWorktreePublication(baseline, marker) ?? guardWorktreePublication(baseline, marker, () => false);
+        update((current, db, latest) => {
+          if (verified.length < latest.items.length) {
+            assertVersionRefs(db, current, publicationVersionRefs(current, latest), 'RECOVERY_REQUIRED');
             assertOriginalAuthority(current, db, latest, replay.provenance);
-            latest.inFlight = index;
-            latest.recovery!.precondition = precondition;
-          }));
-        update((_current, _db, latest) => {
-          latest.receipts.push(item);
+          } else sourceState(current, db, latest);
+          assertRealPreimages(db, current, baseline, files);
+          latest.receipts = verified;
           delete latest.inFlight;
           delete latest.recovery!.witness;
           delete latest.recovery!.precondition;
+          latest.state = 'applying';
         });
-      }
-      continuation.verify();
-      markerGuard.assertHeld();
-      update((current, db, latest, receipt) => {
-        sourceState(current, db, latest);
-        const result = settleLandedHandoff(current, db, baseline, latest, payload);
-        const tx = ledgerTransaction(current, db, latest.sourceGroup);
-        delete tx.state.fence;
-        writeState(tx);
-        writeReceipt(current, db, receipt, 'succeeded', result);
-      });
-      markerGuard.release();
-      return { state: 'published', batchId: plan.id, mainRev: plan.settlementRev ?? plan.treeRef,
-        receipt: store.read((_board, db) => originalReceipt(db, plan)) };
-    } finally { await continuation.close(); }
+        for (let index = verified.length; index < plan.items.length; ++index) {
+          markerGuard.assertHeld();
+          const item = await continuation.apply(index, witness => update((_current, _db, latest) => {
+            if (latest.inFlight !== witness.index) unresolved('The witness is not for the current recovered write.');
+            latest.recovery!.witness = witness;
+          }), precondition => {
+            markerGuard.assertHeld();
+            update((current, db, latest) => {
+              assertVersionRefs(db, current, publicationVersionRefs(current, latest), 'RECOVERY_REQUIRED');
+              assertOriginalAuthority(current, db, latest, replay.provenance);
+              if (latest.inFlight !== undefined || index !== latest.receipts.length) {
+                unresolved('The preceding recovered writes are not confirmed.');
+              }
+              latest.inFlight = index;
+              latest.recovery!.precondition = precondition;
+            });
+          });
+          update((_current, _db, latest) => {
+            if (latest.inFlight !== item.index || item.path !== latest.items[index]?.path) {
+              unresolved('The receipt is not for the current recovered write.');
+            }
+            latest.receipts.push(item);
+            delete latest.inFlight;
+            delete latest.recovery!.witness;
+            delete latest.recovery!.precondition;
+          });
+        }
+        await confirmLandedHandoff(store, baseline, plan, () => {
+          continuation.verify();
+          markerGuard.assertHeld();
+        }, landed => update((current, db, latest, receipt) => {
+          sourceState(current, db, latest);
+          const result = settleLandedHandoff(current, db, baseline, latest, payload, landed);
+          const tx = ledgerTransaction(current, db, latest.sourceGroup);
+          delete tx.state.fence;
+          writeState(tx);
+          writeReceipt(current, db, receipt, 'succeeded', result);
+        }));
+        markerGuard.release();
+        return { state: 'published', batchId: plan.id, mainRev: plan.settlementRev ?? plan.treeRef,
+          receipt: store.read((_board, db) => originalReceipt(db, plan)) };
+      } finally { await continuation.close(); }
+    }
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
     if (plan.state === 'published' || plan.state === 'aborted_partial' || plan.state === 'aborted') {
@@ -513,35 +700,67 @@ export async function reconcilePublication(store: WorkspaceStore, lease: Workspa
   }
 }
 
+type PartialProjection = { refs: VersionRefs; files: FileDelta[]; target: Tree; changes: TreeEntry[] };
+type PartialVersions = { next: RevisionReference; team: RevisionReference; external?: RevisionReference; source?: RevisionReference };
+
+function preparePartial(db: Database, baseline: Baseline, plan: PublicationPlan, refs: VersionRefs, originalMain: Tree, sourceBase: Tree,
+  files: FileDelta[], result: PartialPartition) {
+  const { goalId } = refs;
+  const previousRev = refs.shared.revision;
+  const realParent = realVersionId(baseline.tree, refs.real.revision);
+  const sourceParent = plan.sourceHead ?? plan.expectedMain;
+  const origin = { kind: 'partial-recovery', id: plan.id };
+  const main = previousRev === plan.expectedMain ? originalMain : revisionTree(db, baseline, previousRev, goalId);
+  const target = new Map(main);
+  advanceReal(target, files);
+  const next = prepareRevisionDelta(db, baseline, `${plan.id}:partial`,
+    files.map(({ path, after }) => ({ path, before: main.get(path) ?? null, after })),
+    { goalId, parent: previousRev, source: origin });
+  const team = prepareRevisionDelta(db, baseline, realVersionId(baseline.tree, plan.id),
+    publicationDeltas(db, baseline, goalId, realParent, result.team), { goalId, parent: realParent, source: origin });
+  const source = treeDeltas(target, result.sourceTarget).length
+    ? prepareMergedRevision(db, baseline, `${plan.id}:recovery-source`, sourceBase, result.sourceTarget,
+      { goalId, parent: sourceParent, source: origin }) : undefined;
+  return { refs, files, target, source, next, team, changes: portableDelta(overlayTree(baseline.entries, []), result.work) };
+}
+
 function sealPartial(board: Board, db: Database, baseline: Baseline, plan: PublicationPlan, receipt: WorkspaceReceipt,
-  approval: string, rows: PublicationObservation[], result: PartialPartition) {
+  approval: string, rows: PublicationObservation[], result: PartialPartition, prepared: PartialProjection,
+  staged: PartialVersions, index: PreparedPublicationIndex) {
   const { tx, point, fragments } = sourceState(board, db, plan);
-  const { sourceTarget, team, external, landed, pending, work, disputes } = result;
-  const previousRev = board.workspace!.head!;
-  const main = revisionTree(db, baseline, previousRev);
-  const files = [...team, ...external];
-  const target = applyDeltas(main, files);
-  const revision = treeDeltas(main, target).length ? crypto.randomUUID() : previousRev;
+  const { team, external, landed, pending, disputes } = result;
+  const { refs, files, target, changes } = prepared;
+  const { source, next } = staged;
+  assertVersionRefs(db, board, refs, 'RECOVERY_REQUIRED');
+  const previousRev = refs.shared.revision;
+  const revision = next.revision;
+  if (realScanAuthority(board, db) !== index.authority) {
+    unresolved('The real index changed before the partial handoff could be confirmed.');
+  }
   const remaining = pending.map(draft => draft.id);
   const diskReceipts = rows.flatMap(row => row.receipt ?? []);
-  if (revision !== previousRev) {
-    saveRevision(db, baseline, revision, target);
-    board.workspace!.head = revision;
-    const input: ExternalInput = { previousRev, revision, files, observedByGroup: plan.sourceGroup,
-      ...(external.length && { realRevision: revision }),
-      identities: Object.fromEntries(rows.filter(row => row.state === 'external').map(row => [row.path, row.disk.live!.identity])),
-      recovery: { batchId: plan.id, files: team, fragments: landed, diskReceipts,
-        attemptIds: [...new Set(landed.flatMap(fragment => fragment.attemptId ?? []))] } };
-    (board.externalInputs ??= []).push(input);
-    recordRealPublication(board, baseline, input.recovery!);
-    recordRecoveredExternalInput(board, baseline, input);
+  confirmStagedRevision(db, next);
+  confirmStagedRevision(db, staged.team);
+  const input: ExternalInput = { previousRev, revision, files, observedByGroup: plan.sourceGroup,
+    ...(external.length && { realRevision: revision }),
+    identities: Object.fromEntries(rows.filter(row => row.state === 'external').map(row => [row.path, row.disk.live!.identity])),
+    recovery: { batchId: plan.id, files: team, fragments: landed, diskReceipts,
+      attemptIds: [...new Set(landed.flatMap(fragment => fragment.attemptId ?? []))] } };
+  appendExternalInput(db, board, input);
+  recordRealPublication(db, board, baseline, input.recovery!, refs.real.revision);
+  advanceVersionRefs(db, board, refs, { real: plan.id, shared: revision });
+  if (staged.external) {
+    confirmStagedRevision(db, staged.external);
+    recordRecoveredExternalInput(db, board, baseline, input, plan.id);
+    advanceVersionRefs(db, board, { ...refs, real: { revision: plan.id, seq: refs.real.seq + 1 },
+      shared: { revision, seq: refs.shared.seq + 1 } }, { real: revision });
   }
-  const needsSync = treeDeltas(target, sourceTarget).length > 0;
-  const sourceRevision = needsSync ? `${plan.id}:recovery-source` : revision;
-  if (needsSync) saveRevision(db, baseline, sourceRevision, sourceTarget);
+  confirmRealIndex(db, board, index.batch, index.digest);
+  const sourceRevision = source?.revision ?? revision;
+  if (source) confirmStagedRevision(db, source);
   replaceDrafts(tx, fragments, pending, [], sourceRevision);
   tx.group.head = sourceRevision;
-  if (!needsSync) {
+  if (!source) {
     tx.group.syncedRev = revision;
     delete tx.state.realThrough;
   }
@@ -552,8 +771,8 @@ function sealPartial(board: Board, db: Database, baseline: Baseline, plan: Publi
   delete tx.state.fence;
   delete tx.group.checkpointId;
   writeState(tx);
-  saveRecoveredSource(board, db, plan.sourceGroup, { head: sourceRevision, workRev: tx.group.workRev,
-    changes: portableDelta(overlayTree(baseline.entries, []), work), operationRefs: point.operationRefs });
+  saveRecoveredSource(board, db, plan.sourceGroup, { head: sourceRevision, workRev: tx.group.workRev, changes,
+    operationRefs: point.operationRefs });
   const conflictEvidence: MergeConflict[] = disputes.flatMap(({ fragment }) => fragment.files.map(file => ({ kind: 'overlap',
     reason: 'A preserved recovery draft requires an authorized repair against the verified original worktree.',
     path: file.path, paths: fragment.files.map(delta => delta.path), fileId: file.before?.fileId ?? file.after?.fileId,

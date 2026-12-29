@@ -1,6 +1,8 @@
+// MSVC x64: cl /std:c++17 /EHsc /utf-8 /DNOMINMAX tests\workspace-core.cpp native\workspace\core.cpp /link bcrypt.lib
 #include "../native/workspace/core-storage.hpp"
 
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <thread>
 
@@ -28,19 +30,40 @@ struct Fixture {
     std::string baseline = detail::hashOf("core test baseline");
     std::vector<Entry> entries;
 
-    Fixture() { check(fs::create_directories(objects), "fixture path already exists"); }
+    Fixture() {
+        check(fs::create_directories(objects), "fixture path already exists");
+        detail::ContentCatalog initialize(root, true);
+    }
     ~Fixture() { std::error_code error; fs::remove_all(root, error); }
 
-    void add(std::string path, std::string_view value, uint32_t mode = fileMode) {
+    void add(std::string path, std::string_view value, uint32_t mode = fileMode, bool legacyLoose = false) {
         auto hash = detail::hashOf(value);
-        std::ofstream out(objects / hash, std::ios::binary);
-        out.write(value.data(), value.size());
-        out.close();
-        check(out.good(), "could not create baseline fixture");
+        if (legacyLoose) {
+            std::ofstream out(objects / hash, std::ios::binary);
+            out.write(value.data(), value.size());
+            out.close();
+            check(out.good(), "could not create baseline fixture");
+            check(detail::ContentCatalog(root).insert(hash, value.size()), "could not register baseline fixture");
+        } else {
+            const auto id = detail::Objects(objects).persist(value.size(), [&](uint64_t offset, unsigned char* bytes, size_t length) {
+                std::memcpy(bytes, value.data() + offset, length);
+            });
+            check(id == hash, "fixture object digest differed from input");
+        }
         entries.push_back({std::move(path), std::move(hash), value.size(), mode});
     }
     Engine engine() const { return Engine(objects, journal, baseline, entries); }
 };
+
+static void editCatalog(const Fixture& fixture, const std::string& statement, int changes = 1) {
+    const auto& sql = detail::sqlite();
+    detail::sqlite3* raw = nullptr;
+    const auto opened = sql.open_v2((fixture.root / "objects.db").u8string().c_str(), &raw, detail::SQLITE_OPEN_READWRITE, nullptr);
+    std::unique_ptr<detail::sqlite3, decltype(sql.close)> db(raw, sql.close);
+    check(opened == detail::SQLITE_OK, "could not open fixture catalog for edit");
+    check(sql.exec(db.get(), statement.c_str(), nullptr, nullptr, nullptr) == detail::SQLITE_OK && sql.changes(db.get()) == changes,
+          "fixture catalog statement failed or changed the wrong number of rows");
+}
 
 static std::string read(View& view, Handle& handle, size_t length = 64, uint64_t offset = 0) {
     std::string data(length, '\0');
@@ -88,7 +111,62 @@ static void indexedReads(Fixture& f, Engine& engine) {
     rejects(Code::invalidPath, [&] { Engine bad(f.objects, f.journal, f.baseline, colliding); });
 }
 
+static void lowCacheBudget(const Fixture& f) {
+    constexpr size_t budget = detail::ioChunk + 1024;
+    Engine engine(f.objects, f.journal, f.baseline, f.entries, f.root, budget);
+    const auto a = engine.openView("limited", 1), b = engine.openView("limited-peer", 1);
+    for (size_t i = 0; i < 16; ++i) {
+        rejects(Code::notFound, [&] { a->open("rebuild/d/sub/missing"); });
+        rejects(Code::exists, [&] { a->create("rebuild/d/sub/x", fileMode); });
+    }
+    check(a->usage().privateNodes == 1, "negative queries or failed creates retained indexed paths");
+    auto source = a->open("large.bin"), other = b->open("large.bin");
+    check(read(*a, source, 2, detail::ioChunk - 1) == "qq", "limited cache changed a cross-page read");
+    const auto warm = engine.stats();
+    check(warm.cleanPeakBytes <= budget && warm.rangeBytes == detail::ioChunk && warm.cleanEvictions == 1,
+          "limited cache failed to evict its oldest page");
+    check(read(*b, other, 1, detail::ioChunk) == "q" && engine.stats().cleanHits == warm.cleanHits + 1,
+          "the peer did not reuse a digest-page cache entry");
+    check(read(*b, other, detail::ioChunk + 2, detail::ioChunk - 1) == std::string(detail::ioChunk + 2, 'q'),
+          "direct runs and cached pages did not preserve the original bytes");
+    auto edit = a->open("large.bin", true);
+    put(*a, edit, 1, "X");
+    check(engine.stats().dirtyBytes == blockSize && read(*a, edit, 3) == "qXq" &&
+          read(*b, other, 3) == "qqq", "cache pressure changed dirty data or the peer");
+    edit.releaseWriter();
+    const auto checkpoint = a->checkpoint();
+    check(engine.stats().dirtyBytes == 0 && engine.stats().dirtyPeakBytes == blockSize &&
+          read(*engine.openView("limited", 2, checkpoint.id), "large.bin", 3) == "qXq",
+          "low budget caused a loss of durable draft data");
+
+    // A partial read of a tiny final range can be eligible for admission even
+    // when the map's bookkeeping allocation alone exhausts the clean budget.
+    constexpr size_t tailSize = detail::blobLimit + 3, tailOffset = detail::blobLimit + 1;
+    const auto tail = detail::Objects(f.objects).persist(tailSize, [](uint64_t offset, unsigned char* bytes, size_t length) {
+        std::memset(bytes, 'r', length);
+        if (offset == detail::blobLimit) bytes[1] = 't';
+    });
+    for (size_t smallBudget = 0; smallBudget <= 512; smallBudget += 8) {
+        detail::Objects objects(f.objects, smallBudget);
+        char value = '\0';
+        objects.read(tail, tailSize, tailOffset, &value, 1);
+        const auto stats = objects.stats();
+        check(value == 't' && stats.cleanPeakBytes <= smallBudget &&
+              (smallBudget != 0 || (stats.rangeBytes == 0 && stats.directReads != 0)),
+              "partial final range did not fall back to a budgeted direct read");
+    }
+}
+
 static Checkpoint sharedChanges(Engine& engine) {
+    {
+        const auto range = engine.openView("whole-write-range", 1);
+        auto whole = range->open("src/x.txt", true), last = range->open("src/x.txt", true);
+        check(read(*range, whole) == "abcdefgh" && read(*range, last) == "abcdefgh",
+              "writers did not observe the current preimage");
+        put(*range, whole, 0, "Abcdefgh");
+        put(*range, last, 7, "Z");
+        check(read(*range, whole) == "AbcdefgZ", "whole replacement claimed a byte it left unchanged");
+    }
     const auto a = engine.openView("edits", 1), b = engine.openView("independent", 1);
     check(a == engine.openView("edits", 1), "the same branch generation obtained two live roots");
     auto first = a->open("src/x.txt", true), second = a->open("src/x.txt", true), conflicting = a->open("src/x.txt", true);
@@ -204,6 +282,7 @@ static void recovery(Fixture& f, std::unique_ptr<Engine>& engine, const Checkpoi
         const auto previous = engine->openView("edits", 1);
         auto old = previous->open("src/x.txt", true);
         const auto renewed = engine->openView("edits", 2, edits.id);
+        rejects(Code::staleGeneration, [&] { read(*previous, old, 1); });
         rejects(Code::staleGeneration, [&] { put(*previous, old, 0, "Z"); });
         check(renewed->sequence() == edits.seq && read(*renewed, "src/x.txt") == "aXcdeYgh" &&
               renewed->stat("src/x.txt").fileId == changed(edits, "src/x.txt").fileId,
@@ -233,13 +312,212 @@ static void recovery(Fixture& f, std::unique_ptr<Engine>& engine, const Checkpoi
     check(read(*restarted.openView("dirty", 2, after.id), "src/x.txt") == "Zbcdefgh", "acknowledged durable tail was not recoverable");
 
     const auto digest = changed(edits, "src/x.txt").object;
-    std::ofstream damaged(f.objects / digest, std::ios::binary | std::ios::trunc);
-    damaged << "corrupt!";
-    damaged.close();
-    check(damaged.good(), "could not corrupt the released checkpoint object");
+    editCatalog(f, "UPDATE content_objects SET body=X'6158636465596721' WHERE digest='" + digest + "'");
     rejects(Code::corrupt, [&] { restarted.openView("edits", 3, edits.id); });
+    const auto before = restarted.stats();
+    const auto ready = restarted.openView("edits", 3, edits.id, false, detail::hashOf("reopen-edits"));
+    const auto opened = restarted.stats();
+    check(ready->sequence() == edits.seq && ready->stat("src/x.txt").size == 8 &&
+          opened.validatedObjects == before.validatedObjects && opened.validatedObjectBytes == before.validatedObjectBytes,
+          "attested installation validated object bodies before access");
+    rejects(Code::corrupt, [&] { read(*ready, "src/x.txt", 7); });
+    const auto damaged = restarted.stats();
+    check(damaged.validatedObjects == opened.validatedObjects + 1 && damaged.validatedObjectBytes == opened.validatedObjectBytes + 8,
+          "failed prefix read did not hash the complete catalog object");
+    check(read(*ready, "src/alpha.txt") == "Alpha", "attested installation lost an unaffected path");
     fs::remove(f.journal / (moves.id + ".checkpoint"));
     rejects(Code::corrupt, [&] { restarted.openView("moves", 3, moves.id); });
+}
+
+static void sharedVersionNamespace(Fixture& f) {
+    auto engine = f.engine();
+    auto a = engine.openView("shared-namespace-a", 1);
+    auto b = engine.openView("shared-namespace-b", 1);
+    auto old = a->open("src/x.txt");
+    const auto oldTree = a;
+    const auto alpha = a->stat("src/alpha.txt");
+    const auto x = a->stat(old);
+    const auto source = f.entries[0].object;
+    std::vector<Entry> changes{
+        {"src/alpha.txt", {}, 0, 0},
+        {"src/ALPHA.txt", source, alpha.size, alpha.mode, alpha.fileId},
+        {"src/x.txt", {}, 0, 0},
+        {"src/Keep.txt", source, alpha.size, fileMode, x.fileId},
+    };
+    {
+        auto draft = a->open("unicode.txt", true);
+        a->truncate(draft, 0);
+    }
+    a = engine.switchView("shared-namespace-a", 1, 1, changes).first;
+    const auto built = a->usage().indexedNodesBuilt;
+    std::reverse(changes.begin(), changes.end());
+    b = engine.switchView("shared-namespace-b", 1, 0, changes).first;
+    check(built == 4 && b->usage().indexedNodesBuilt == built && b->usage().privateNodes == 1,
+          "equivalent switch inputs did not share their sparse immutable index");
+    check(a->stat("SRC/alpha.TXT").revision == 2 && b->stat("SRC/alpha.TXT").revision == 1,
+          "shared index leaked a group's file revision");
+    check(read(*oldTree, old) == "abcdefgh" && read(*a, "SRC/KEEP.TXT") == "Alpha",
+          "a switch retargeted a previously opened file or lost its replacement");
+
+    auto dir = a->open("src"), movedChild = a->open("src/ALPHA.txt"), peerDir = b->open("src");
+    check(a->list(dir, "alpha.txt", 1).at(0).name == "Keep.txt", "case-folded marker did not advance past the recased slot");
+    a->rename(dir, "src", "Taken", false);
+    auto replacement = a->create("src", directoryMode);
+    replacement.releaseWriter();
+    check(a->list(replacement).empty() && a->canonicalPath(movedChild) == "Taken/ALPHA.txt" &&
+          b->canonicalPath(peerDir) == "src" && b->list(peerDir).size() == 2,
+          "moving or recreating a directory exposed a masked child or modified another branch's parent");
+    auto consumed = a->create("Taken/0.txt", fileMode);
+    consumed.releaseWriter();
+    const auto revision = a->stat(dir).revision;
+    const auto firstPage = a->list(dir, {}, 1, revision);
+    check(firstPage.at(0).name == "0.txt", "directory page did not start with the new private file");
+    a->remove(consumed, "Taken/0.txt");
+    const auto nextPage = a->list(dir, firstPage.at(0).name, 1, revision);
+    check(nextPage.at(0).name == "ALPHA.txt", "deleting an already listed slot invalidated an unchanged suffix");
+    auto deleted = a->open("Taken/KEEP.TXT");
+    a->remove(deleted, "Taken/keep.txt");
+    rejects(Code::stale, [&] { a->list(dir, nextPage.at(0).name, 1, revision); });
+    const auto finalRevision = a->stat(dir).revision;
+    auto unseen = a->create("Taken/Z.txt", fileMode);
+    unseen.releaseWriter();
+    rejects(Code::stale, [&] { a->list(dir, "ALPHA.txt", 1, finalRevision); });
+    a->remove(unseen, "Taken/Z.txt");
+    check(a->list(dir).size() == 1 && read(*a, deleted) == "Alpha" && b->list(peerDir).size() == 2,
+          "private deletion walked through a tombstone or retargeted an old handle");
+    rejects(Code::notFound, [&] { a->stat("Taken/Keep.txt"); });
+    rejects(Code::notFound, [&] { b->stat("src/x.txt"); });
+
+    const auto saved = a->checkpoint();
+    const auto restored = engine.openView("shared-namespace-a", 2, saved.id);
+    const auto restoredBuilt = restored->usage().indexedNodesBuilt;
+    const auto reused = engine.openView("shared-namespace-a", 3, saved.id);
+    check(restoredBuilt == reused->usage().indexedNodesBuilt &&
+          reused->usage().privateNodes == 1 && reused->stat("TAKEN/alpha.txt").name == "ALPHA.txt",
+          "repeated historical restore cloned private nodes or lost exact spelling");
+    auto empty = reused->open("src");
+    check(reused->list(empty).empty() && read(*reused, "Taken/alpha.txt") == "Alpha",
+          "historical restore reattached a deleted descendant to the recreated directory");
+
+    const auto snapshot = engine.openSnapshot("shared-namespace-snapshot", saved.changes);
+    const auto snapshotBuilt = snapshot->usage().indexedNodesBuilt;
+    auto shuffled = saved.changes;
+    std::reverse(shuffled.begin(), shuffled.end());
+    const auto another = engine.openSnapshot("shared-namespace-another", shuffled);
+    auto candidate = another->open("Taken");
+    check(another->readOnly() && another->usage().indexedNodesBuilt == snapshotBuilt &&
+          another->list(candidate).at(0).name == "ALPHA.txt" && read(*snapshot, "Taken/ALPHA.txt") == "Alpha",
+          "two immutable candidate roots did not share their validated directory index");
+}
+
+static void installedMappings(const Fixture& fixture) {
+    auto engine = fixture.engine();
+    const auto ids = engine.openView("mapping-ids", 1);
+    const auto allocateDirectory = [&](const char* path) {
+        auto directory = ids->create(path, directoryMode);
+        return ids->stat(directory).fileId;
+    };
+    const auto directoryId = allocateDirectory("first");
+    const auto otherId = allocateDirectory("second");
+
+    const auto install = [&](const char* group, const std::vector<Entry>& changes) {
+        const auto token = detail::hashOf(group);
+        const auto baseline = engine.openView(group, 1, {}, false, token);
+        rejects(Code::writersPending, [&] { baseline->open("src/x.txt", true); });
+        auto installed = engine.switchView(group, 1, 0, changes, token);
+        const auto proof = installed.first->mappingAttestation();
+        check(proof && proof->checkpointId == installed.second.id && proof->seq == installed.second.seq,
+              "effective mapping proof was not bound to the installed receipt");
+        return std::make_pair(std::move(installed.first), *proof);
+    };
+    const std::vector<Entry> expected{
+        {"src/x.txt", detail::hashOf("first"), 5, fileMode},
+        {"src/alpha.txt", detail::hashOf("second"), 6, executableMode},
+        {"new-dir", {}, 0, directoryMode, directoryId},
+        {"unicode.txt", {}, 0, 0},
+    };
+    const auto [correct, proof] = install("mapping-correct", expected);
+
+    auto changes = expected;
+    std::reverse(changes.begin(), changes.end());
+    const auto reordered = install("mapping-reordered", changes).second;
+    check(reordered.checkpointId != proof.checkpointId && reordered.mapping == proof.mapping,
+          "equivalent installed mappings depended on their input order or receipt");
+
+    changes = expected;
+    std::swap(changes[0].object, changes[1].object);
+    std::swap(changes[0].size, changes[1].size);
+    const auto [swapped, swappedProof] = install("mapping-swapped", changes);
+    check(read(*swapped, "src/x.txt") == "second" && read(*swapped, "src/alpha.txt") == "first" &&
+          swappedProof.mapping != proof.mapping, "valid objects at the wrong paths reused the original mapping proof");
+
+    changes = expected;
+    changes[2].fileId = otherId;
+    const auto [otherDirectory, directoryProof] = install("mapping-directory", changes);
+    const auto directory = otherDirectory->stat("new-dir");
+    check(directory.mode == directoryMode && directory.fileId == otherId && directoryProof.mapping != proof.mapping,
+          "a replaced directory identity reused the original mapping proof");
+
+    changes = expected;
+    changes[1].mode = fileMode;
+    const auto [otherMode, modeProof] = install("mapping-mode", changes);
+    check(otherMode->stat("src/alpha.txt").mode == fileMode && modeProof.mapping != proof.mapping,
+          "a file mode change reused the original mapping proof");
+
+    changes = expected;
+    changes.pop_back();
+    const auto [notRemoved, deletionProof] = install("mapping-no-tombstone", changes);
+    rejects(Code::notFound, [&] { correct->stat("unicode.txt"); });
+    check(notRemoved->stat("unicode.txt").mode == fileMode && deletionProof.mapping != proof.mapping,
+          "an omitted tombstone reused the original mapping proof");
+
+    auto reader = correct->open("src/x.txt");
+    check(read(*correct, reader) == "first", "installation reservation blocked a legitimate read");
+    const auto origins = correct->baselineFileIds(proof.checkpointId, proof.mapping, proof.seq, {"src/x.txt", "new-dir"});
+    check(origins == std::vector<uint64_t>{ids->stat("src/x.txt").fileId, 0},
+          "held proof did not expose the baseline origins it binds");
+    const auto token = detail::hashOf("mapping-correct"), wrong = detail::hashOf("wrong");
+    rejects(Code::staleGeneration, [&] { engine.switchView("mapping-correct", 1, proof.seq, expected); });
+    rejects(Code::staleGeneration, [&] { engine.switchView("mapping-correct", 1, proof.seq, expected, wrong); });
+    rejects(Code::staleGeneration, [&] { correct->finishRestore(wrong, 1, proof.seq, proof.checkpointId); });
+    rejects(Code::stale, [&] { correct->finishRestore(token, 1, proof.seq + 1, proof.checkpointId); });
+    rejects(Code::writersPending, [&] { correct->open("src/x.txt", true); });
+    rejects(Code::writersPending, [&] { correct->chmod(reader, executableMode); });
+    check(correct->mappingAttestation().has_value(), "a rejected writer invalidated the held proof");
+    correct->finishRestore(token, 1, proof.seq, proof.checkpointId);
+    auto writer = correct->open("src/x.txt", true);
+    put(*correct, writer, 0, "F");
+    correct->finishRestore(token, 1, proof.seq, proof.checkpointId);
+    writer.releaseWriter();
+    check(read(*correct, reader) == "First" && !correct->mappingAttestation(),
+          "matching release did not allow writes, or the old proof survived them");
+    rejects(Code::stale, [&] { correct->baselineFileIds(proof.checkpointId, proof.mapping, proof.seq, {"src/x.txt"}); });
+
+    std::vector<Entry> fresh{
+        {"allocated/zeta", detail::hashOf("second"), 6, fileMode},
+        {"allocated/alpha", detail::hashOf("first"), 5, fileMode},
+        {"allocated", {}, 0, directoryMode},
+    };
+    const auto [allocated, allocatedProof] = install("mapping-fresh-allocation", fresh);
+    const auto noAllocations = detail::hashOf(std::string("OMPALLOC01") + std::string(8, '\0'));
+    check(proof.allocations == noAllocations, "existing IDs were reported as native allocations");
+
+    std::string evidence = "OMPALLOC01";
+    const auto appendNumber = [&](uint64_t value) {
+        for (unsigned byte = 0; byte < 8; ++byte, value >>= 8) evidence.push_back(static_cast<char>(value & 0xff));
+    };
+    for (auto entry = fresh.rbegin(); entry != fresh.rend(); ++entry) {
+        entry->fileId = allocated->stat(entry->path).fileId;
+        appendNumber(entry->path.size());
+        evidence += entry->path;
+        appendNumber(entry->fileId);
+    }
+    appendNumber(fresh.size());
+    check(allocatedProof.allocations == detail::hashOf(evidence) && allocatedProof.allocations != noAllocations,
+          "native allocation proof did not bind fresh installed path identities");
+    const auto reused = install("mapping-reused-allocation", fresh).second;
+    check(reused.mapping == allocatedProof.mapping && reused.allocations == noAllocations,
+          "reusing the very same installed identities was reported as allocating them");
 }
 
 static void rebuiltAncestorsAndRevisions(Fixture& fixture) {
@@ -370,8 +648,64 @@ static void deleteFences(Engine& engine) {
 static void objectIntegrity(Fixture& fixture, Engine& engine) {
     const auto view = engine.openView("integrity", 1);
     const auto object = fixture.objects / detail::hashOf("good");
-    rejects(Code::corrupt, [&] { read(*view, "integrity/cold"); });
-    check(read(*view, "integrity/evicted") == "good", "valid object did not verify");
+    auto damaged = view->open("integrity/cold", true);
+    rejects(Code::corrupt, [&] { read(*view, damaged, 3); });
+    const auto seq = view->sequence();
+    rejects(Code::corrupt, [&] { put(*view, damaged, 1, "O"); });
+    check(view->sequence() == seq && view->usage().privateBlocks == 0, "failed partial write published an edit");
+    put(*view, damaged, 0, "fine");
+    check(read(*view, damaged) == "fine", "full overwrite depended on the corrupt base");
+    put(*view, damaged, 1, "I");
+    check(read(*view, damaged) == "fIne", "edit of fully private contents depended on the corrupt base");
+    damaged.releaseWriter();
+    const auto beforeStream = engine.stats();
+    rejects(Code::corrupt, [&] { read(*view, "integrity/stream", detail::ioChunk); });
+    const auto afterStream = engine.stats();
+    check(afterStream.validatedObjects == beforeStream.validatedObjects + 1 &&
+          afterStream.validatedObjectBytes == beforeStream.validatedObjectBytes + detail::ioChunk + 1,
+          "failed stream read did not hash the complete loose object");
+
+    check(read(*view, "integrity/blob", 4) == "BLOB", "valid BLOB did not verify and cache");
+    const auto warm = engine.stats();
+    check(read(*view, "integrity/blob", 4) == "BLOB" && engine.stats().validatedObjectBytes == warm.validatedObjectBytes,
+          "reading an unchanged cached BLOB repeated payload validation");
+    editCatalog(fixture, "UPDATE content_objects SET body=X'424c4f422d62616421' WHERE digest='" + detail::hashOf("BLOB-good") + "'");
+    rejects(Code::corrupt, [&] { read(*view, "integrity/blob", 4); });
+
+    const auto beforeEmpty = engine.stats();
+    check(read(*view, "integrity/empty").empty(), "valid sealed empty file did not return EOF");
+    const auto afterEmpty = engine.stats();
+    check(afterEmpty.validatedObjects == beforeEmpty.validatedObjects + 1 &&
+          afterEmpty.validatedObjectBytes == beforeEmpty.validatedObjectBytes,
+          "sealed empty object was not verified independently of its byte count");
+    editCatalog(fixture, "DELETE FROM content_objects WHERE digest='" + detail::hashOf("") + "'");
+    check(view->stat("integrity/empty").size == 0 && read(*view, "integrity/empty", 0).empty(),
+          "lookup or an empty request unexpectedly read a missing object");
+    rejects(Code::corrupt, [&] { read(*view, "integrity/empty"); });
+    auto empty = view->create("integrity/new-empty", fileMode);
+    check(read(*view, empty).empty(), "unsealed empty file incorrectly depended on the catalog");
+    empty.releaseWriter();
+
+    const auto detached = engine.openView("empty-detach", 1);
+    auto replaced = detached->open("integrity/empty", true);
+    put(*detached, replaced, 0, "x");
+    detached->truncate(replaced, 0);
+    check(read(*detached, replaced).empty(), "truncated private contents still depended on the missing sealed object");
+    replaced.releaseWriter();
+    const auto point = detached->checkpoint();
+    const auto reopened = engine.openView("empty-detach", 2, point.id, false, detail::hashOf("reopen-empty"));
+    check(read(*reopened, "integrity/empty").empty(), "sealing privately truncated contents reused the missing empty object");
+
+    check(read(*view, "integrity/evicted", 2) == "go", "valid object did not verify and cache");
+    const auto warmLoose = engine.stats();
+    const std::string_view unrelated = "unrelated CAS write after pinning a legacy loose object";
+    check(detail::ContentCatalog(fixture.root).insert(detail::hashOf(unrelated), unrelated.size(), unrelated.data()),
+          "could not make an independent catalog commit");
+    check(read(*view, "integrity/evicted", 2) == "go", "an unrelated commit changed the pinned loose bytes");
+    const auto afterCommit = engine.stats();
+    check(afterCommit.validatedObjects == warmLoose.validatedObjects &&
+          afterCommit.validatedObjectBytes == warmLoose.validatedObjectBytes,
+          "an unrelated catalog commit repeated verification of an unchanged pinned loose object");
     const auto writer = CreateFileW(object.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     const auto error = GetLastError();
@@ -380,10 +714,154 @@ static void objectIntegrity(Fixture& fixture, Engine& engine) {
     for (size_t i = 0; i < 72; ++i)
         check(read(*view, "integrity/fill-" + std::to_string(i)) == "page " + std::to_string(i), "cache did not preserve object bytes");
     std::ofstream damage(object, std::ios::binary | std::ios::trunc);
-    damage << "evil";
+    damage << "go";
     damage.close();
     check(damage.good(), "verified handles were not evicted");
-    rejects(Code::corrupt, [&] { read(*view, "integrity/evicted"); });
+    rejects(Code::corrupt, [&] { read(*view, "integrity/evicted", 2); });
+    const auto replacement = fixture.root / "reinstalled-object";
+    {
+        std::ofstream wrong(replacement, std::ios::binary);
+        wrong << "gone";
+    }
+    check(MoveFileExW(replacement.c_str(), object.c_str(), MOVEFILE_REPLACE_EXISTING), "could not replace the object");
+    rejects(Code::corrupt, [&] { read(*view, "integrity/evicted", 2); });
+    {
+        std::ofstream restored(replacement, std::ios::binary);
+        restored << "good";
+    }
+    check(MoveFileExW(replacement.c_str(), object.c_str(), MOVEFILE_REPLACE_EXISTING), "could not reinstall the object");
+    check(read(*view, "integrity/evicted", 2) == "go", "reinstalled immutable bytes did not rebind to the digest");
+}
+
+// Independent zlib fixtures: one stored block, fixed-Huffman SHA-1 Git blob,
+// and dynamic-Huffman SHA-256 Git blob. No production encoder is used.
+static constexpr auto storedStream = "7801010600f9ff51007465737406450212";
+static constexpr auto fixedBlob = "78014bcac94f523031b03463701c05a360148c8251300a46c1281805a360148c8251300a4681e3700700338e12cf";
+static constexpr auto dynamicBlob = "789cedc1b10900200c00304ff1040711baf694ce82ff6ffe5192d47d35f78a3312000000c8ee3e430e22cf";
+static constexpr auto fixedOid = "f25428736d585749c266161777294c54a03fba1e";
+static constexpr auto dynamicOid = "6badcb44812ab4430d1733ea7b393d1fc5bb6467e779bf9850ed4520acb4a9d9";
+
+static std::string unhex(std::string_view bytes) {
+    std::string out(bytes.size() / 2, '\0');
+    const std::string_view hex(detail::hex);
+    for (size_t i = 0; i < out.size(); ++i)
+        out[i] = static_cast<char>((hex.find(bytes[2 * i]) << 4) | hex.find(bytes[2 * i + 1]));
+    return out;
+}
+
+static void retainedDecoderCorpus() {
+    const auto decompress = [](const std::string& input, size_t size) {
+        std::string payload(size, '\0');
+        detail::RetainedInflate::zlib(reinterpret_cast<const unsigned char*>(input.data()), input.size(),
+                                     reinterpret_cast<unsigned char*>(payload.data()), payload.size(), "test zlib fixture");
+        return payload;
+    };
+    const auto stored = unhex(storedStream);
+    check(decompress(stored, 6) == std::string("Q\0test", 6), "stored DEFLATE block changed bytes");
+    const auto fixed = unhex(fixedBlob);
+    const auto dynamic = unhex(dynamicBlob);
+    const auto raw = [](char byte) { return std::string("blob 4096\0", 10) + std::string(4096, byte); };
+    check(decompress(fixed, 4106) == raw('A'), "fixed-Huffman blob changed bytes");
+    check(decompress(dynamic, 4106) == raw('B'), "dynamic-Huffman blob changed bytes");
+
+    auto badStored = stored, badChecksum = dynamic;
+    badStored[5] ^= 1;
+    badChecksum.back() ^= 1;
+    rejects(Code::corrupt, [&] { decompress(badStored, 6); });
+    rejects(Code::corrupt, [&] { decompress(badChecksum, 4106); });
+    rejects(Code::corrupt, [&] { decompress(dynamic + fixed, 4106); });
+    rejects(Code::corrupt, [&] { decompress(dynamic.substr(0, dynamic.size() - 1), 4106); });
+    rejects(Code::corrupt, [&] { decompress(dynamic, 4105); });
+    rejects(Code::corrupt, [&] { decompress(dynamic, 4107); });
+}
+
+static void sharedRetainedObjects(Fixture& fixture) {
+    constexpr size_t size = 4096, budget = 6144;
+    editCatalog(fixture,
+        "CREATE TABLE retained_content_sources (id TEXT PRIMARY KEY,byte_length INTEGER,kind TEXT,snapshot_id TEXT,"
+        "object_format TEXT,object_id TEXT,byte_semantics TEXT,compressed_bytes BLOB) WITHOUT ROWID", 0);
+    const auto registerSource = [&](char byte, std::string_view compressed, const std::string& oid, const char* format) {
+        const auto id = detail::hashOf(std::string(size, byte));
+        const auto snapshot = detail::hashOf(unhex(compressed));
+        editCatalog(fixture, "INSERT INTO retained_content_sources VALUES('" + id + "',4096,'git-loose','" +
+            snapshot + "','" + format + "','" + oid + "','git-blob-raw',X'" + std::string(compressed) + "')");
+        return id;
+    };
+    const auto first = registerSource('A', fixedBlob, fixedOid, "sha1");
+    const auto second = registerSource('B', dynamicBlob, dynamicOid, "sha256");
+    // The compressed snapshot and Git OID are individually valid, but identify the wrong requested digest.
+    const auto mismatch = registerSource('C', fixedBlob, fixedOid, "sha1");
+
+    const std::vector<Entry> entries{{"first.bin", first, size, fileMode}, {"second.bin", second, size, fileMode},
+        {"wrong.bin", mismatch, size, fileMode}, {"wrong-size.bin", first, size + 1, fileMode}};
+    Engine engine(fixture.objects, fixture.journal, fixture.baseline, entries, fixture.root, budget);
+    const auto a = engine.openView("retained-first", 1), b = engine.openView("retained-peer", 1),
+        wrongSize = engine.openView("retained-wrong-size", 1);
+    detail::ContentCatalog catalog(fixture.root);
+    {
+        const auto cold = catalog.lookupRead(first);
+        check(cold.retained && !cold.object, "opening views eagerly installed retained bytes");
+    }
+    const auto cold = engine.stats();
+    std::promise<void> go;
+    const auto start = go.get_future().share();
+    auto badRead = std::async(std::launch::async, [&] {
+        start.wait();
+        rejects(Code::corrupt, [&] { read(*wrongSize, "wrong-size.bin", 1); });
+    });
+    auto firstRead = std::async(std::launch::async, [&] { start.wait(); return read(*a, "first.bin", 32, 123); });
+    auto peerRead = std::async(std::launch::async, [&] { start.wait(); return read(*b, "first.bin", 64, size - 64); });
+    go.set_value();
+    check(firstRead.get() == std::string(32, 'A') && peerRead.get() == std::string(64, 'A'),
+          "a concurrent conflicting length prevented healthy readers from obtaining the retained blob");
+    badRead.get();
+    const auto warm = engine.stats();
+    check(warm.retainedObjectLoads == cold.retainedObjectLoads + 1 && warm.validatedObjects == cold.validatedObjects + 1 &&
+          warm.validatedObjectBytes == cold.validatedObjectBytes + size && warm.wholeBytes == size && warm.rangeBytes == 0 &&
+          warm.sharedObjectWaits + warm.cleanHits > cold.sharedObjectWaits + cold.cleanHits,
+          "parallel ranges did not share one verified whole-object load");
+    {
+        const auto installed = catalog.lookupRead(first);
+        check(installed.object && installed.object->blob && installed.object->size == size && !installed.retained,
+              "native read did not atomically retire the source for the BLOB");
+    }
+    check(read(*b, "first.bin", 1) == "A" && engine.stats().validatedObjects == warm.validatedObjects,
+          "warm peer repeated validated object work");
+    {
+        const auto inFlight = catalog.lookupRead(second);
+        check(inFlight.retained && !inFlight.object, "replacement fixture did not begin with a retained proof");
+        const auto verified = detail::verifyRetained(second, *inFlight.retained, [](size_t) {});
+        // Change only the advisory zlib compression level; the canonical Git
+        // bytes and OID stay the same, but this is a different saved proof.
+        const auto replacement = "7801" + std::string(dynamicBlob + 4);
+        const auto snapshot = detail::hashOf(unhex(replacement));
+        editCatalog(fixture, "UPDATE retained_content_sources SET snapshot_id='" + snapshot +
+            "',compressed_bytes=X'" + replacement + "' WHERE id='" + second + "'");
+        rejects(Code::corrupt, [&] { catalog.completeRetained(second, *inFlight.retained, verified.data()); });
+        const auto current = catalog.lookupRead(second);
+        check(!current.object && current.retained && current.retained->snapshotId == snapshot,
+              "an obsolete in-flight proof wrote CAS or consumed the current source");
+    }
+    check(read(*a, "second.bin", size) == std::string(size, 'B'), "SHA-256 Git source did not materialize after replacement");
+    const auto evicted = engine.stats();
+    check(evicted.cleanEvictions > warm.cleanEvictions && evicted.cleanPeakBytes <= budget &&
+          evicted.wholeBytes == size && evicted.rangeBytes == 0, "whole objects did not respect the shared cache budget");
+    check(read(*a, "first.bin", size) == std::string(size, 'A'), "eviction lost the materialized historical bytes");
+    const auto reloaded = engine.stats();
+    check(reloaded.retainedObjectLoads == evicted.retainedObjectLoads &&
+          reloaded.validatedObjects == evicted.validatedObjects + 1, "evicted bytes were not verified again from CAS");
+
+    editCatalog(fixture, "UPDATE content_objects SET body=zeroblob(4096) WHERE digest='" + first + "'");
+    rejects(Code::corrupt, [&] { read(*a, "first.bin", 1); });
+    rejects(Code::corrupt, [&] { read(*a, "wrong.bin", 1); });
+    {
+        const auto rejected = catalog.lookupRead(mismatch);
+        check(!rejected.object && rejected.retained, "digest mismatch installed a CAS row or consumed the proof");
+    }
+    editCatalog(fixture, "UPDATE retained_content_sources SET snapshot_id='" + std::string(64, '0') + "' WHERE id='" + mismatch + "'");
+    rejects(Code::corrupt, [&] { read(*b, "wrong.bin", 1); });
+    editCatalog(fixture, "DELETE FROM retained_content_sources WHERE id='" + mismatch + "'");
+    rejects(Code::corrupt, [&] { read(*b, "wrong.bin", 1); });
 }
 
 static void explicitDiscard(Fixture& fixture) {
@@ -492,17 +970,29 @@ int wmain(int argc, wchar_t** argv) {
         fixture.add("rebuild/d/sub/x", "retained");
         fixture.add("targets/d/x", "first");
         fixture.add("targets/e/x", "second");
-        fixture.add("integrity/evicted", "good");
+        fixture.add("integrity/evicted", "good", fileMode, true);
+        fixture.add("integrity/blob", "BLOB-good");
+        fixture.add("integrity/empty", "");
+        fixture.add("integrity/stream", std::string(detail::ioChunk + 1, 's'), fileMode, true);
+        {
+            std::fstream bad(fixture.objects / fixture.entries.back().object, std::ios::in | std::ios::out | std::ios::binary);
+            bad.seekp(detail::ioChunk);
+            bad.put('x');
+            bad.close();
+            check(bad.good(), "could not damage the streamed object's unrequested suffix");
+        }
         for (size_t i = 0; i < 72; ++i)
-            fixture.add("integrity/fill-" + std::to_string(i), "page " + std::to_string(i));
+            fixture.add("integrity/fill-" + std::to_string(i), "page " + std::to_string(i), fileMode, true);
         fixture.entries.push_back({"integrity/cold", detail::hashOf("cold"), 4, fileMode});
         {
             std::ofstream bad(fixture.objects / detail::hashOf("cold"), std::ios::binary);
-            bad << "warm";
+            bad << "colX";
         }
+        check(detail::ContentCatalog(fixture.root).insert(detail::hashOf("cold"), 4), "could not register corrupt fixture");
         fixture.entries.push_back({"unrelated/broken.txt", std::string(64, '0'), 7, fileMode});
         auto engine = std::make_unique<Engine>(fixture.objects, fixture.journal, fixture.baseline, fixture.entries);
         indexedReads(fixture, *engine);
+        lowCacheBudget(fixture);
         std::cout << "PASS indexed reads, case rules, cache bounds and missing-object errors\n";
         const auto edits = sharedChanges(*engine);
         std::cout << "PASS shared branch, stale byte-range merge, sparse COW and truncate\n";
@@ -510,11 +1000,17 @@ int wmain(int argc, wchar_t** argv) {
         std::cout << "PASS replacement identity, directory moves and read-only snapshots\n";
         rebuiltAncestorsAndRevisions(fixture);
         std::cout << "PASS rebuilt ancestors retain children and durable direct path revisions\n";
+        sharedVersionNamespace(fixture);
+        installedMappings(fixture);
+        std::cout << "PASS shared version index, namespace fences and installed mapping attestations\n";
         unicodeAndRenameFences(*engine);
         deleteFences(*engine);
         std::cout << "PASS Unicode conflicts, stale rename destinations and fenced cleanup\n";
         objectIntegrity(fixture, *engine);
-        std::cout << "PASS first-load and post-eviction object integrity\n";
+        std::cout << "PASS on-access object integrity, empty files and independent full overwrites\n";
+        retainedDecoderCorpus();
+        sharedRetainedObjects(fixture);
+        std::cout << "PASS retained source decoding, shared verification, materialization and eviction\n";
         recovery(fixture, engine, edits, moves);
         abruptStop(fixture, argv[0]);
         std::cout << "PASS durable restore, generation fencing, abrupt stop and uncertain/corrupt recovery\n";

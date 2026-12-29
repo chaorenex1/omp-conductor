@@ -61,7 +61,7 @@ const wide = (text: string) => Buffer.from(`${text}\0`, 'utf16le');
 
 export type NtfsObject = { handle: bigint; path: string; identity: string; fileId: string; volume: string; directory: boolean };
 export type NtfsInheritedDirectory = { path: string; descriptor: Pointer };
-type Access = 'read' | 'inspect' | 'content-directory' | 'replace' | 'retire' | 'create' | 'reservation';
+type Access = 'read' | 'inspect' | 'catalog' | 'content-directory' | 'replace' | 'retire' | 'create' | 'reservation';
 
 export class NtfsHandles {
   #native = dlopen('ntdll.dll', nativeOpen);
@@ -277,13 +277,14 @@ export class NtfsHandles {
     const create = access === 'create' || reserve;
     const writable = !directory && (access === 'create' || access === 'replace' || access === 'retire');
     const remove = access === 'retire' || reserve;
-    const desired = readAttributes | synchronize | (access === 'inspect' ? 0 : readData) |
+    const desired = readAttributes | synchronize | (access === 'inspect' || access === 'catalog' ? 0 : readData) |
       (writable ? writeData : 0) | (remove ? deleteAccess : 0) | (directory ? readControl : 0);
     // OPEN_REPARSE_POINT | SYNCHRONOUS_IO_NONALERT; WRITE_THROUGH for changes.
     // DELETE_ON_CLOSE also releases an unfinished reservation if the process exits.
     const options = 0x200020 | (directory === undefined ? 0 : directory ? 1 : 0x40) |
       (create || writable ? 2 : 0) | (reserve ? 0x1000 : 0);
-    const share = remove ? 0 : access === 'content-directory' ? 3 : access === 'inspect' ? 7 : shareRead;
+    // A catalog handle pins the name but must allow ordinary SQLite reads/writes.
+    const share = remove ? 0 : access === 'content-directory' || access === 'catalog' ? 3 : access === 'inspect' ? 7 : shareRead;
     const status = this.#native.symbols.NtCreateFile(out, desired, attributes, this.#result, null, 0x80,
       share, create ? 2 : 1, options, null, 0);
     if ((status >>> 0) === absent && !create) return;
@@ -417,7 +418,7 @@ export class NtfsHandles {
     return hash.digest('hex');
   }
 
-  install(object: NtfsObject, source: NtfsObject, size: number) {
+  install(object: NtfsObject, source: NtfsObject | Buffer, size: number) {
     const api = this.#kernel.symbols;
     const previousSize = this.#query(object.handle, object.path, standardInfo, 24).readBigInt64LE(8);
     // A read-only view can survive compatible share checks and prevent an EOF
@@ -427,10 +428,12 @@ export class NtfsHandles {
       this.#win(object.path, 'Truncate protected file');
     }
     this.#seek(object);
-    this.#read(source, size, (chunk, count) => {
+    const write = (chunk: Buffer, count: number) => {
       if (!api.WriteFile(object.handle, chunk, count, this.#result, null)) this.#win(object.path, 'Write protected file');
       if (this.#result.readUInt32LE() !== count) throw new Error(`Short write to original file: ${object.path}`);
-    });
+    };
+    if (!Buffer.isBuffer(source)) this.#read(source, size, write);
+    else if (size) write(source, size);
     if (!api.FlushFileBuffers(object.handle)) this.#win(object.path, 'Durably install protected file');
   }
 

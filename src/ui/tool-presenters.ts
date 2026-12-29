@@ -12,8 +12,8 @@ for (const name of teamToolNames) {
   const display = toolDisplay(name);
   const view = (args: unknown, state: ToolViewState, result?: ToolResult) => {
     const theme = currentTheme();
-    const parts = [display.renderCall(args, state, theme)];
-    if (result) parts.push(display.renderResult(result, state, theme));
+    const parts = [display.renderCall(args, result ? { ...state, isPartial: false, cancelled: false } : state, theme)];
+    if (result) parts.push(display.renderResult(result, state, theme, args));
     return {
       term: { look: 'legacy', boxed: true, parts },
       body: jsx('canvas', { paint: (width: number) => parts.flatMap(part => part.render(width)) }),

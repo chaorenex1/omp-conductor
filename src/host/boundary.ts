@@ -2,7 +2,8 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import type { AgentTool, AgentToolResult } from '@oh-my-pi/pi-agent-core';
 import type { Context } from '@oh-my-pi/pi-ai';
 import { isArkSchema } from '@oh-my-pi/pi-ai/utils/schema';
-import type { AsyncJobManagerApi, AsyncJobRegisterOptions, AsyncJobRun, AsyncJobType } from '@oh-my-pi/pi-coding-agent/async/job-manager';
+import type { AsyncJob, AsyncJobManagerApi, AsyncJobRegisterOptions, AsyncJobRun, AsyncJobType } from '@oh-my-pi/pi-coding-agent/async/job-manager';
+import type { InternalUrl, WriteContext } from '@oh-my-pi/pi-coding-agent/internal-urls/types';
 import type { ExtensionAgentIdentity, ExtensionAsyncJobAccess } from '@oh-my-pi/pi-coding-agent/extensibility/extensions/types';
 import type { EditMode } from '@oh-my-pi/pi-coding-agent/tools/details/edit';
 import type { ExtensionRunner } from '@oh-my-pi/pi-coding-agent/extensibility/extensions/runner';
@@ -11,9 +12,20 @@ import type { AgentRef } from '@oh-my-pi/pi-coding-agent/registry/agent-registry
 type Execute = OmitThisParameter<AgentTool['execute']>;
 export type ToolGate = (name: string, cwd: string, execute: Execute, args: Parameters<Execute>, editMode?: EditMode,
   enclosingCall?: string, opaque?: boolean) => Promise<AgentToolResult>;
-interface NativeOperation { sid: string; member: string; callId: string; evalCallId?: string; skillReadPath?: string }
+interface NativeOperation { sid: string; member: string; callId: string; evalCallId?: string; skillReadPath?: string; cancellation?: Cancellation }
+interface Cancellation {
+  live: boolean;
+  id: string;
+  path: string;
+  callId: string;
+  cwd: string;
+  manager: AsyncJobManagerApi;
+  ownerGeneration: number;
+  authorize(): AsyncJob;
+}
 interface NativeBoundaryState {
   localSkillReads?: true;
+  procWrites?: true;
   gates: Map<string, { actor: ExtensionAgentIdentity; gate: ToolGate; modelContext?: (cwd: string) => string | undefined }>;
   active: AsyncLocalStorage<NativeOperation>;
   evalCells: Map<string, Map<string, NativeOperation>>;
@@ -60,8 +72,79 @@ export function nativeIrcGeneration(from: string, to: string) {
   return authority.generation;
 }
 
+export function bindNativeProcProtocol() {
+  boundary.procWrites = true;
+}
+
+export function exactNativeJob(manager: AsyncJobManagerApi, id: string, owner: string, ownerGeneration: number) {
+  const native = manager as AsyncJobManagerApi & {
+    getConductorJob?(id: string, owner: string, ownerGeneration: number): AsyncJob | undefined;
+  };
+  return native.getConductorJob?.(id, owner, ownerGeneration);
+}
+
+export async function withNativeJobCancellation(scope: Omit<Cancellation, 'live'>, execute: () => Promise<AgentToolResult>) {
+  const operation = active.getStore();
+  if (!operation || !boundary.procWrites || !gates.has(operation.sid)) throw new Error('OMP job cancellation authorization is unavailable.');
+  const cancellation = { ...scope, live: true };
+  try {
+    const result = await active.run({ ...operation, cancellation }, execute);
+    if (cancellation.live && !result.isError) throw new Error('OMP did not dispatch the authorized native cancellation.');
+    return result;
+  } finally {
+    cancellation.live = false;
+  }
+}
+
+// The native protocol may normalize an address and dispatch to a service or
+// agent. Require the exact admitted tool invocation before any such lookup.
+export function authorizeNativeProcWrite(url: InternalUrl, id: string, action: string, content: string, ctx?: WriteContext) {
+  const session = ctx?.session;
+  const sid = session?.sessionManager?.getSessionId?.();
+  const operation = active.getStore();
+  const cancellation = operation?.cancellation;
+  if (!operation && !(sid && gates.has(sid))) return;
+  if (!operation || !cancellation?.live || operation.sid !== sid || !gates.has(operation.sid) ||
+      ctx?.cwd !== cancellation.cwd || session?.cwd !== cancellation.cwd || session?.getAgentId?.() !== operation.member ||
+      session?.asyncJobManager !== cancellation.manager || ctx?.toolCall?.id !== cancellation.callId ||
+      url.rawHref !== cancellation.path || id !== cancellation.id || action !== 'kill' || content !== '') {
+    throw new Error('This proc write has no authorized native job cancellation.');
+  }
+  const owner = session.agentRegistry?.get(operation.member);
+  const caller = session.getAgentSession?.();
+  if (!caller || owner?.session?.instanceKey !== caller.instanceKey || owner.status === 'aborted' ||
+      owner.generation !== cancellation.ownerGeneration) {
+    throw new Error('The original native cancellation owner is no longer current.');
+  }
+  ctx?.signal?.throwIfAborted();
+  cancellation.live = false;
+  const job = cancellation.authorize();
+  if (job.id !== id || job.ownerId !== operation.member) throw new Error('The native cancellation target changed.');
+  return { job, ownerGeneration: owner.generation };
+}
+
+const shellParentPrefix = 'conductor-shell-parent:';
+const foregroundCallSeparator = '\0';
+
 export function shellJobKey(id: string, generation: number) {
-  return `conductor-shell-parent:${id}/${generation}`;
+  return `${shellParentPrefix}${id}/${generation}`;
+}
+
+export interface ShellJobParent {
+  key: string;
+  foreground?: { ownerId: string; callId: string };
+}
+
+export function shellJobParent(toolCallId: string | undefined): ShellJobParent | undefined {
+  if (!toolCallId?.startsWith(shellParentPrefix)) return;
+  const separator = toolCallId.indexOf(foregroundCallSeparator, shellParentPrefix.length);
+  if (separator === -1) return { key: toolCallId };
+  try {
+    const receipt: unknown = JSON.parse(toolCallId.slice(separator + 1));
+    if (Array.isArray(receipt) && receipt.length === 2 && typeof receipt[0] === 'string' && typeof receipt[1] === 'string') {
+      return { key: toolCallId.slice(0, separator), foreground: { ownerId: receipt[0], callId: receipt[1] } };
+    }
+  } catch { /* A malformed marker cannot prove an enclosing call. */ }
 }
 
 export function openNativeEvalCell(sid: string | undefined, cell: string) {
@@ -119,8 +202,12 @@ export function nativeShellCall(sid: string | undefined, callId: string) {
 export function bindNativeJob(manager: Pick<AsyncJobManagerApi, 'getJob'>, type: AsyncJobType, options?: AsyncJobRegisterOptions) {
   if (type === 'bash' && options?.origin === 'shellChild' && options.parentJob) {
     const parent = manager.getJob(options.parentJob.id);
-    return parent?.generation === options.parentJob.generation
-      ? { ...options, toolCallId: shellJobKey(parent.id, parent.generation) } : options;
+    if (parent?.generation !== options.parentJob.generation) return options;
+    const key = shellJobKey(parent.id, parent.generation);
+    // The exact foreground parent is hidden and may be retired by the time its result names the child.
+    const call = parent.type === 'bash' && parent.foreground && options.ownerId !== undefined &&
+      options.ownerId === parent.ownerId ? parent.toolCallId : undefined;
+    return { ...options, toolCallId: call ? `${key}${foregroundCallSeparator}${JSON.stringify([parent.ownerId, call])}` : key };
   }
   const enclosing = active.getStore();
   if (enclosing && options?.ownerId === enclosing.member && !options.toolCallId &&

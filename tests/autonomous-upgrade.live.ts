@@ -3,9 +3,18 @@ import { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { identity, stat } from '../src/baseline/baseline-git.ts';
+import type { Board } from '../src/planning/model.ts';
+import { readContent } from '../src/storage/content-objects.ts';
+import { currentGoalFormat } from '../src/storage/control-db.ts';
+import type * as InstalledHistory from '../src/storage/input-history.ts';
+import type * as InstalledVersions from '../src/storage/version-store.ts';
+import { comparableVersionTree, formatTenGraphRows, loadFormatTen } from './input-upgrade-fixture.ts';
 import { savedGoal, type InstalledFixture, type LiveEvidence } from './autonomous-team-evidence.ts';
 import { liveRpc } from './autonomous-team-rpc.ts';
-import { actorInput, expertRow, fixturePrompt, inspectNative, lead, makeGroup, nativeBatch, nativeDenial, report, sharedContext } from './autonomous-team-scripted.ts';
+import { actorInput, expertRow, fixturePrompt, initializeGoal, inspectNative, lead, makeGroup, nativeBatch, nativeDenial, report,
+  sharedContext } from './autonomous-team-scripted.ts';
 import { call, edit, json, original as originalSource, rpc, shell, x, y, type Driver, type Json } from './p0-driver.ts';
 import { arrived, assertFiles, board, finished, handoff, marked, native, object, project, rows, run, scripted, snapshot, string, wait } from './p1-live-driver.ts';
 import { waitForNativeExit } from './supervision.live.ts';
@@ -187,7 +196,12 @@ export async function formatFiveUpgrade(f: InstalledFixture, e: LiveEvidence, ol
   record('legacy-owner-released-before-migration', { id: stored.id, goalId: workspace.goalId, runEpoch: workspace.runEpoch });
   assert(rows(object(stored.board.control).alternatives).some(row => row.id === 'LegacyArbitration' && !row.choice));
   const readOnly = scripted(f, {
-    async *Main() { yield* snapshot(f, board('current-read-only-before-claim')); },
+    async *Main() {
+      const startup = yield* snapshot(f, board('current-read-only-before-claim'));
+      assert.equal(startup.state, 'main_unbound');
+      assert.equal(startup.runEpoch, workspace.runEpoch);
+      assert.equal(startup.goal, undefined);
+    },
   });
   try { await rpc(readOnly, fixturePrompt('Read the board without taking coordination ownership.')); }
   finally { readOnly.stop(); }
@@ -362,7 +376,7 @@ async function reconcileOriginal(f: InstalledFixture, old: PriorInstallation, fo
   }
 }
 
-async function refuseOldReader(f: InstalledFixture, old: PriorInstallation, record: RecordUpgrade) {
+async function refuseOldReader(f: InstalledFixture, old: PriorInstallation, record: RecordUpgrade, format = currentGoalFormat) {
   f.launcherOverride = old.launcher;
   const process = Bun.spawn([...f.args(), '--print', fixturePrompt('Try to read a future goal format.')],
     { cwd: f.cwd, env: f.env, stdout: 'pipe', stderr: 'pipe' });
@@ -373,7 +387,7 @@ async function refuseOldReader(f: InstalledFixture, old: PriorInstallation, reco
     ]);
     record('old-reader-refused-future-format', { exitCode, stdout, stderr });
     assert.notEqual(exitCode, 0);
-    assert.match(`${stdout}\n${stderr}`, /(?:format|protocol|格式|协议).*7/i);
+    assert.match(`${stdout}\n${stderr}`, new RegExp(`(?:format|protocol|格式|协议).*${format}`, 'i'));
   } finally {
     clearTimeout(timer);
     if (process.exitCode === null) process.kill();
@@ -513,7 +527,7 @@ export async function formatSixUpgrade(f: InstalledFixture, e: LiveEvidence, old
   });
   try { await rpc(migrated, fixturePrompt('Recover the prior team state; inspect and preserve the old draft.')); }
   finally { migrated.stop(); }
-  const after = observe('format-seven-preserves-format-six-evidence', 7);
+  const after = observe('current-format-preserves-format-six-evidence', currentGoalFormat);
   const current = object(rows(after.board.executions).find(row => row.id === priorExecution.id));
   assert.equal(after.id, stopped.id);
   assert.equal(object(after.board.workspace).baselineId, priorWs.baselineId);
@@ -521,7 +535,7 @@ export async function formatSixUpgrade(f: InstalledFixture, e: LiveEvidence, old
   assert.deepEqual(reports(object(after.board.supervision)).find(entry => entry.id === priorReport?.id), priorReport);
   assertFiles(f, 'six-draft-remains-private-in-real-worktree', f.cwd, expectOriginal);
   await refuseOldReader(f, old, record);
-  assert.equal(observe('format-seven-unchanged-by-old-reader', 7).snapshot, after.snapshot);
+  assert.equal(observe('current-format-unchanged-by-old-reader', currentGoalFormat).snapshot, after.snapshot);
   assert.deepEqual(f.gitState('six-upgrade-does-not-change-git'), initial);
 }
 
@@ -558,6 +572,309 @@ export async function formatSixCorruptSnapshot(f: InstalledFixture, e: LiveEvide
   assert.deepEqual(f.gitState('format-six-corrupted-source-unchanged-git'), before);
 }
 
+export async function formatSevenUpgrade(f: InstalledFixture, e: LiveEvidence, old: PriorInstallation) {
+  assert.equal(f.evidence, e);
+  assert.equal(old.evidence.version, '0.5.1', 'Input history acceptance requires the real released format-7 package');
+  const { record, observe, database } = upgradeTrace(f, 'format-7 installed input history', { formatSeven: old });
+  const input = fixturePrompt(`Preserve the external change, published work, staged file and independent user bytes during upgrade. ${prohibition}`);
+  const realFiles = { [x]: left, [y]: 'external-observation\n', 'user.txt': 'user-unstaged\n' };
+  writeFileSync(join(f.cwd, 'user.txt'), 'user-staged\n');
+  f.git('add', '--', 'user.txt');
+  writeFileSync(join(f.cwd, 'user.txt'), realFiles['user.txt']);
+  const initial = f.gitState('before-format-seven-history');
+  const seed: Driver = scripted(f, {
+    async *Main() {
+      yield* native(lead('seed-seven-input-history'));
+      await finished(seed, 'Coordinator');
+      yield* waitForNativeExit('ConductorFixture', 'format-seven-seed-stopped');
+    },
+    async *Coordinator() {
+      yield* initializeGoal(f, input, [prohibition]);
+      yield* run(makeGroup('PriorSources', ['OriginalWriter']));
+      yield* native(nativeBatch('seed-seven-writer', [['OriginalWriter', 'Publish the link correction, without a Git change.']]));
+      await finished(seed, 'OriginalWriter');
+      yield* waitForNativeExit('ConductorFixture.OriginalWriter', 'format-seven-publication-stopped');
+      const published = yield* snapshot(f, board('format-seven-has-team-publication'));
+      assert.equal(rows(published.handoffs).length, 1);
+      const teamHead = string(object(published.workspace).head);
+      // This write is from the external fixture process, not a child or a file-edit tool.
+      writeFileSync(join(f.cwd, y), realFiles[y]);
+      for (let i = 0; i < 20; ++i) {
+        const observed = yield* snapshot(f, board(`format-seven-observe-external-${i}`));
+        if (object(observed.workspace).head !== teamHead) return;
+      }
+      assert.fail('The released package did not record the external file as a shared input');
+    },
+    async *OriginalWriter() {
+      yield* inspectNative(x, 'format-seven-old-writer-preimage', originalSource);
+      yield* native(marked(edit(x, 'request=old', 'request=legacy-left'), 'format-seven-publish-team-file'));
+      yield* run(handoff('format-seven-original-handoff', 'submit', { paths: [x] }));
+    },
+  });
+  f.launcherOverride = old.launcher;
+  try { await rpc(seed, input); }
+  finally { seed.stop(); f.launcherOverride = undefined; }
+
+  const stopped = await reconcileOriginal(f, old, 7, observe);
+  const ws = object(stopped.board.workspace);
+  const real = rows(stopped.board.realInputs);
+  const external = rows(stopped.board.externalInputs);
+  const identities = object(ws.realIdentities);
+  assert(real.some(step => step.writebackId && rows(step.files).some(file => file.path === x)));
+  assert(real.some(step => !step.writebackId && rows(step.files).some(file => file.path === y)));
+  assert(external.some(step => rows(step.files).some(file => file.path === y)));
+  const diskReceipts = rows(stopped.board.publications).flatMap(pub => rows(pub.diskReceipts));
+  assert.deepEqual(diskReceipts.map(receipt => receipt.path), [x]);
+  const publishedIdentity = string(diskReceipts[0]?.afterIdentity);
+  assert.equal(identities[x], publishedIdentity, 'The persisted handoff identity must match its disk receipt');
+  assert.equal(Object.hasOwn(identities, y), false, 'An in-place rewrite should inherit the original identity');
+  assertFiles(f, 'released-format-seven-real-and-user-files', f.cwd, realFiles);
+  const before = f.gitState('format-seven-index-and-head-before-upgrade');
+  const { baselinePayload, priorReceipts } = (() => {
+    using db = new Database(database, { readonly: true, strict: true });
+    return {
+      baselinePayload: string(db.query<{ payload: string }, [string]>('SELECT payload FROM workspace_baselines WHERE goal_id=?')
+        .get(string(ws.goalId))?.payload),
+      priorReceipts: db.query<{ payload: string }, []>('SELECT payload FROM workspace_receipts ORDER BY attempt_id,key').all(),
+    };
+  })();
+  const inheritedIdentity = string(object(json(baselinePayload).diskIdentities)[y]);
+  const observed = stat(join(f.cwd, y));
+  if (!observed || !observed.isFile()) throw new Error(`Expected the observed external file at ${y}`);
+  assert.equal(identity(observed), inheritedIdentity, 'The external content change must preserve the baseline file identity');
+  record('format-seven-disk-identity-sources', { publishedPath: x, publishedIdentity, inheritedPath: y, inheritedIdentity });
+  assert.deepEqual({ head: before.head, indexBytes: before.indexBytes }, { head: initial.head, indexBytes: initial.indexBytes });
+
+  // Read the stopped old installation's physical bytes before any adoption.
+  const storage = join(f.cwd, '.omp', 'conductor');
+  const inherited = ([x, y] as const).map(path => {
+    const bytes = Buffer.from(realFiles[path]);
+    const object = digest(bytes);
+    const loose = join(storage, 'objects', object);
+    assert.deepEqual(readFileSync(loose), bytes);
+    return { path, object, loose, bytes };
+  });
+  const checkLegacyBytes = () => {
+    for (const { loose, bytes } of inherited) assert.deepEqual(readFileSync(loose), bytes);
+  };
+
+  {
+    using db = new Database(database, { strict: true });
+    db.exec(`CREATE TRIGGER acceptance_abort_format_upgrade BEFORE UPDATE OF format ON goals
+      WHEN OLD.format=7 AND NEW.format=${currentGoalFormat} BEGIN SELECT RAISE(ABORT, 'acceptance-seven-cutover-interrupted'); END;`);
+  }
+  try {
+    await refuseClaim(f, /acceptance-seven-cutover-interrupted/, 'abort-seven-final-cutover');
+    assert.equal(observe('old-format-seven-unchanged-after-cutover-failure', 7).snapshot, stopped.snapshot);
+    const oldReader = scripted(f, { async *Main() { yield* snapshot(f, board('released-package-still-reads-format-seven')); } });
+    f.launcherOverride = old.launcher;
+    try { await rpc(oldReader, fixturePrompt('Read the intact format-7 goal without starting a coordinator.')); }
+    finally { oldReader.stop(); f.launcherOverride = undefined; }
+    assert.equal(observe('old-reader-did-not-mutate-after-failure', 7).snapshot, stopped.snapshot);
+    checkLegacyBytes();
+    assert.deepEqual(f.gitState('format-seven-final-rollback-unchanged-git'), before);
+  } finally {
+    using db = new Database(database, { strict: true });
+    db.exec('DROP TRIGGER acceptance_abort_format_upgrade');
+  }
+
+  const upgraded: Driver = scripted(f, {
+    async *Main() {
+      yield* native(lead('upgrade-format-seven-native', 'HistoryLead'));
+      await finished(upgraded, 'Coordinator');
+      yield* waitForNativeExit('HistoryLead', 'upgraded-first-coordinator-stopped');
+    },
+    async *Coordinator() {
+      const state = yield* snapshot(f, board('upgraded-control-without-history-body'));
+      assert.equal(object(state.workspace).head, ws.head);
+      assert.deepEqual(state.goalPlan, stopped.board.goalPlan);
+      assert.equal(upgraded.entered.size, 2, 'Migration dispatched work on its own');
+    },
+  });
+  try { await rpc(upgraded, fixturePrompt('Resume the installed goal and inspect control history without starting more work.')); }
+  finally { upgraded.stop(); }
+
+  const after = observe('current-format-verified-after-exit', currentGoalFormat);
+  const afterWs = object(after.board.workspace);
+  assert.equal(after.id, stopped.id);
+  for (const key of ['goalId', 'baselineId', 'head', 'realRev', 'mode']) assert.equal(afterWs[key], ws[key]);
+  assert.equal(afterWs.runEpoch, Number(ws.runEpoch) + 1);
+  for (const key of ['coordinator', 'provider', 'recovery', 'realIdentities']) assert.equal(afterWs[key], undefined);
+  for (const key of ['realInputs', 'externalInputs']) assert.equal(Object.hasOwn(after.board, key), false);
+  for (const key of ['executions', 'publications', 'sealedBatches']) assert.deepEqual(after.board[key], stopped.board[key]);
+  checkLegacyBytes();
+  {
+    using catalog = new Database(join(storage, 'objects.db'), { readonly: true, strict: true });
+    for (const { path, object, bytes } of inherited) {
+      assert.deepEqual(catalog.query('SELECT kind,size,body FROM content_objects WHERE digest=?').get(object),
+        { kind: 0, size: bytes.length, body: null }, `${path}: existing legacy bytes must be registered in place`);
+      assert.deepEqual(readContent(f.cwd, object, bytes.length), bytes);
+    }
+    record('exact-legacy-object-adoption', { objects: inherited.map(({ path, object, bytes }) => ({ path, object, size: bytes.length })) });
+  }
+  const historyModule = pathToFileURL(join(f.packageRoot, 'src', 'storage', 'input-history.ts')).href;
+  // Read through the selected installation, not through the source checkout.
+  const history: typeof InstalledHistory = await import(historyModule);
+  {
+    using db = new Database(database, { readonly: true, strict: true });
+    db.transaction(() => {
+      const compact = after.board as unknown as Board;
+      const migratedReal = history.realInputs(db, compact), migratedExternal = history.externalInputs(db, compact);
+      assert.equal(JSON.stringify(migratedReal), JSON.stringify(real));
+      assert.equal(JSON.stringify(migratedExternal), JSON.stringify(external));
+      assert.deepEqual({ ...history.realIdentities(db, compact) }, identities);
+      assert.equal(db.query<{ payload: string }, [string]>('SELECT payload FROM workspace_baselines WHERE goal_id=?')
+        .get(string(afterWs.goalId))?.payload, baselinePayload, 'Migration must preserve the inherited baseline identities');
+      assert.deepEqual(db.query('SELECT payload FROM workspace_receipts ORDER BY attempt_id,key').all(), priorReceipts);
+      const committed = db.query<{ backup: string; source_digest: string }, [number]>(`SELECT backup,source_digest
+        FROM workspace_input_upgrades WHERE source_format=7 AND target_format=? AND state='committed'`).all(currentGoalFormat);
+      assert.equal(committed.length, 1);
+      assert.equal(committed[0]!.source_digest, digest(stopped.snapshot));
+      const { directory, auditDigest } = json(committed[0]!.backup);
+      const backupPath = join(f.cwd, '.omp', 'conductor', 'input-history-backups', string(directory));
+      assert.equal(digest(readFileSync(join(backupPath, 'audit.json'))), auditDigest);
+      using backup = new Database(join(backupPath, 'state.db'), { readonly: true, strict: true });
+      assert.equal(savedGoal(backup, 7).snapshot, stopped.snapshot);
+      record('exact-input-roundtrip-from-installed-format-seven', { realCount: migratedReal.length, sharedCount: migratedExternal.length,
+        realDigest: digest(JSON.stringify(migratedReal)), sharedDigest: digest(JSON.stringify(migratedExternal)),
+        identityCount: Object.keys(identities).length, teamAttemptIds: rows(stopped.board.publications)[0]?.attemptIds,
+        oldSnapshotBytes: Buffer.byteLength(stopped.snapshot), currentSnapshotBytes: Buffer.byteLength(after.snapshot), auditDigest });
+    }).deferred();
+  }
+  await refuseOldReader(f, old, record);
+  assert.equal(observe('current-format-unchanged-after-rejected-downgrade', currentGoalFormat).snapshot, after.snapshot);
+  assert.deepEqual(f.gitState('upgrade-did-not-touch-user-index-or-refs'), before);
+  assertFiles(f, 'upgrade-preserves-user-and-team-file-bytes', f.cwd, realFiles);
+  f.usage('stopped-current-format', {});
+}
+
+export async function formatTenUpgrade(f: InstalledFixture, e: LiveEvidence, old: PriorInstallation) {
+  assert.equal(f.evidence, e);
+  const { record, observe, database } = upgradeTrace(f, 'format-10 original graph and Merkle activation', { formatTen: old });
+  const input = fixturePrompt(`Retain the original published team's correction, without changing Git. ${prohibition}`);
+  const initial = f.gitState('before-format-ten-publication');
+  const seed: Driver = scripted(f, {
+    async *Main() {
+      yield* native(lead('seed-ten-version-graph'));
+      await finished(seed, 'Coordinator');
+      yield* waitForNativeExit('ConductorFixture', 'format-ten-owner-stopped');
+    },
+    async *Coordinator() {
+      yield* initializeGoal(f, input, [prohibition]);
+      yield* run(makeGroup('PriorSources', ['OriginalWriter']));
+      yield* native(nativeBatch('seed-ten-writer', [['OriginalWriter', 'Publish only the request correction.']]));
+      await finished(seed, 'OriginalWriter');
+      yield* waitForNativeExit('ConductorFixture.OriginalWriter', 'format-ten-author-stopped');
+      const state = yield* snapshot(f, board('format-ten-publication'));
+      assert.equal(rows(state.handoffs).length, 1);
+    },
+    async *OriginalWriter() {
+      yield* inspectNative(x, 'format-ten-writer-preimage', originalSource);
+      yield* native(marked(edit(x, 'request=old', 'request=legacy-left'), 'format-ten-publish-team-file'));
+      yield* run(handoff('format-ten-original-handoff', 'submit', { paths: [x] }));
+    },
+  });
+  f.launcherOverride = old.launcher;
+  try { await rpc(seed, input); }
+  finally { seed.stop(); f.launcherOverride = undefined; }
+
+  const stopped = await reconcileOriginal(f, old, 10, observe);
+  const workspace = object(stopped.board.workspace);
+  const goalId = string(workspace.goalId);
+  const { old: prior, versions, replay } = await loadFormatTen(old.launcher);
+  const baseline = (() => {
+    const store = prior.openWorkspaceStore(f.cwd, e.mode);
+    try { return store.baseline(); } finally { store.close(); }
+  })();
+  const stored = (() => {
+    using db = new Database(database, { readonly: true, strict: true });
+    const revisions = db.query<{ revision: string }, [string]>('SELECT revision FROM workspace_versions WHERE goal_id=? ORDER BY revision')
+      .all(goalId).map(row => row.revision);
+    assert(revisions.length > 1, 'A real installed handoff must have advanced the original graph');
+    return { revisions, graph: formatTenGraphRows(db),
+      images: revisions.map(revision => comparableVersionTree(versions.revisionTree(db, baseline, revision, goalId), replay.baselineIdentities)) };
+  })();
+  assert.equal(rows(stopped.board.publications).length, 1);
+  assertFiles(f, 'format-ten-landed-original-publication', f.cwd, { [x]: left });
+  const before = f.gitState('format-ten-original-index-and-head');
+  assert.deepEqual({ head: before.head, indexBytes: before.indexBytes }, { head: initial.head, indexBytes: initial.indexBytes });
+
+  // Keep the format-10 graph, handoff journal and physical input intact; corrupt only the public classification.
+  {
+    using db = new Database(database, { strict: true });
+    db.run("UPDATE goals SET snapshot=json_set(snapshot,'$.board.publications[0].diskReceipts',json('[]')) WHERE id=?", [stopped.id]);
+  }
+  try {
+    const damaged = observe('format-ten-handoff-with-missing-disk-receipts', 10);
+    await refuseClaim(f, /original physical handoff receipts/, 'forged-synthetic-publication');
+    assert.equal(observe('damaged-format-ten-handoff-left-unchanged', 10).snapshot, damaged.snapshot);
+    using db = new Database(database, { readonly: true, strict: true });
+    assert.deepEqual(formatTenGraphRows(db), stored.graph);
+  } finally {
+    using db = new Database(database, { strict: true });
+    db.run('UPDATE goals SET snapshot=? WHERE id=?', [stopped.snapshot, stopped.id]);
+  }
+
+  {
+    using db = new Database(database, { strict: true });
+    db.exec(`CREATE TRIGGER acceptance_abort_merkle_activate BEFORE UPDATE OF format ON goals
+      WHEN OLD.format=10 AND NEW.format=${currentGoalFormat} BEGIN SELECT RAISE(ABORT, 'acceptance-merkle-activation-interrupted'); END;`);
+  }
+  try {
+    await refuseClaim(f, /acceptance-merkle-activation-interrupted/, 'abort-merkle-activation');
+    assert.equal(observe('original-format-ten-after-rollback', 10).snapshot, stopped.snapshot);
+    using db = new Database(database, { readonly: true, strict: true });
+    assert.deepEqual(formatTenGraphRows(db), stored.graph);
+  } finally {
+    using db = new Database(database, { strict: true });
+    db.exec('DROP TRIGGER acceptance_abort_merkle_activate');
+  }
+
+  const resume: Driver = scripted(f, {
+    async *Main() {
+      yield* native(lead('activate-format-eleven', 'MerkleLead'));
+      await finished(resume, 'Coordinator');
+      yield* waitForNativeExit('MerkleLead', 'format-eleven-owner-stopped');
+    },
+    async *Coordinator() {
+      const state = yield* snapshot(f, board('after-merkle-activation'));
+      assert.equal(object(state.workspace).head, workspace.head);
+      assert.equal(rows(state.handoffs).length, 1);
+    },
+  });
+  try { await rpc(resume, fixturePrompt('Resume the previous goal without duplicating or altering the original handoff.')); }
+  finally { resume.stop(); }
+
+  const upgraded = observe('format-eleven-stopped', currentGoalFormat);
+  assert.equal(upgraded.id, stopped.id);
+  assert.deepEqual(upgraded.board.publications, stopped.board.publications);
+  assert.deepEqual(upgraded.board.sealedBatches, stopped.board.sealedBatches);
+  // Evaluate the new reader from the selected installed candidate against the old installed reader.
+  const candidateVersions: typeof InstalledVersions = await import(pathToFileURL(join(f.packageRoot, 'src', 'storage', 'version-store.ts')).href);
+  const candidateReplay: typeof replay = await import(pathToFileURL(join(f.packageRoot, 'src', 'collaboration', 'contribution-replay.ts')).href);
+  {
+    using db = new Database(database, { readonly: true, strict: true });
+    assert.deepEqual(formatTenGraphRows(db), stored.graph);
+    assert.deepEqual(stored.revisions.map(revision => comparableVersionTree(
+      candidateVersions.revisionTree(db, baseline, revision, goalId), candidateReplay.baselineIdentities)), stored.images);
+    const committed = db.query<{ backup: string }, []>(`SELECT backup FROM workspace_input_upgrades
+      WHERE source_format=10 AND target_format=${currentGoalFormat} AND state='committed'`).all();
+    assert.equal(committed.length, 1);
+    const audit = json(committed[0]!.backup);
+    const folder = join(f.cwd, '.omp', 'conductor', 'input-history-backups', string(audit.directory));
+    const manifest = readFileSync(join(folder, 'audit.json'));
+    assert.equal(digest(manifest), audit.auditDigest);
+    using archive = new Database(join(folder, 'state.db'), { readonly: true, strict: true });
+    assert.equal(savedGoal(archive, 10).snapshot, stopped.snapshot);
+    assert.deepEqual(formatTenGraphRows(archive), stored.graph);
+    record('original-ten-graph-and-all-merkle-images-agree', { revisions: stored.revisions.length,
+      originalGraphDigest: digest(JSON.stringify(stored.graph)), auditDigest: audit.auditDigest });
+  }
+  await refuseOldReader(f, old, record);
+  assert.deepEqual(f.gitState('merkle-upgrade-did-not-touch-user-index-or-refs'), before);
+  assertFiles(f, 'merkle-upgrade-preserved-original-publication', f.cwd, { [x]: left });
+}
+
 const legacyDraftPath = 'src/legacy-outside.txt';
 const legacyDraftBytes = 'Historical outside-scope draft\n';
 const legacyBlockerKey = 'original-author-private-blocked';
@@ -579,7 +896,7 @@ function legacyBusiness(state: Json) {
   };
 }
 
-function legacyFragments(f: InstalledFixture, fragments: Json[]) {
+function legacyFragments(fragments: Json[], read: (hash: string, size: number) => Buffer) {
   return fragments.map(fragment => ({
     member: fragment.member, status: fragment.status,
     files: rows(fragment.files).map(file => {
@@ -588,7 +905,9 @@ function legacyFragments(f: InstalledFixture, fragments: Json[]) {
         const entry = object(value);
         const hash = string(entry.object);
         assert.match(hash, /^[a-f0-9]{64}$/);
-        const bytes = readFileSync(join(f.cwd, '.omp', 'conductor', 'objects', hash));
+        const size = Number(entry.size);
+        const bytes = read(hash, size);
+        assert.equal(bytes.length, entry.size);
         assert.equal(digest(bytes), hash);
         return { hash, text: bytes.toString('utf8') };
       };
@@ -599,7 +918,7 @@ function legacyFragments(f: InstalledFixture, fragments: Json[]) {
 
 export async function legacyUpgradePaths(direct: InstalledFixture, stepped: InstalledFixture, prior: {
   baseline: PriorInstallation; formatThree: PriorInstallation; formatFour: PriorInstallation;
-  formatFive: PriorInstallation; formatSix: PriorInstallation;
+  formatFive: PriorInstallation; formatSix: PriorInstallation; formatSeven: PriorInstallation;
 }) {
   assert.equal(direct.evidence.mode, stepped.evidence.mode);
   assert.notEqual(direct.cwd, stepped.cwd, 'The direct and stepped upgrades require independent workspaces');
@@ -664,7 +983,8 @@ export async function legacyUpgradePaths(direct: InstalledFixture, stepped: Inst
       using db = new Database(database, { readonly: true, strict: true });
       return { fragments: readDrafts(db), receipt: string(readReceipt(db)) };
     })();
-    const privateDrafts = legacyFragments(f, beforePayload.fragments);
+    const privateDrafts = legacyFragments(beforePayload.fragments, hash =>
+      readFileSync(join(f.cwd, '.omp', 'conductor', 'objects', hash)));
     assert.equal(object(attempt.report).outcome, 'blocked');
     for (const [path, text, status] of [[x, left, 'eligible'], [legacyDraftPath, legacyDraftBytes, 'unauthorized']] as const) {
       const fragment = object(beforePayload.fragments.find(row => rows(row.files).some(file => file.path === path)));
@@ -675,12 +995,13 @@ export async function legacyUpgradePaths(direct: InstalledFixture, stepped: Inst
     }
     record('original-040-authorship-and-private-drafts', { attemptId, report: attempt.report, privateDrafts });
     f.evidence.snapshot('files', { label: 'original-040-private-draft-objects', fragments: privateDrafts });
-    const latestStep = [7, undefined, 'RecoveryLead'] as const;
+    const latestStep = [currentGoalFormat, undefined, 'RecoveryLead'] as const;
     const upgrades = stepwise ? [
       [3, prior.formatThree, 'PlanningLead'],
       [4, prior.formatFour, 'ControlLead'],
       [5, prior.formatFive, 'WorkspaceLead'],
       [6, prior.formatSix, 'NativeLead'],
+      [7, prior.formatSeven, 'HistoryLead'],
       latestStep,
     ] as const : [latestStep];
     for (const [format, installation, successor] of upgrades) {
@@ -704,7 +1025,7 @@ export async function legacyUpgradePaths(direct: InstalledFixture, stepped: Inst
       assert.equal(object(updated.board.workspace).baselineId, originalWs.baselineId);
       assert.equal(driver.entered.size, 2, 'Upgrade started an expert without a native request');
     }
-    const latest = observe('upgraded-business-state', 7);
+    const latest = observe('upgraded-business-state', currentGoalFormat);
     const { board: state } = latest;
     assert.equal(state.goal, goal);
     assert.deepEqual(state.goalPlan, originalGoal.board.goalPlan);
@@ -740,10 +1061,12 @@ export async function legacyUpgradePaths(direct: InstalledFixture, stepped: Inst
         assert(snapshots.some(archive => archive.format === format), `Missing historical archive for format ${format}`);
       }
       record('immutable-legacy-snapshots-and-receipts', { snapshots, receipt: json(beforePayload.receipt), privateDrafts });
-      f.evidence.snapshot('files', { label: 'retained-0.4.0-private-draft-objects', fragments: legacyFragments(f, retainedDrafts) });
+      const retainedObjects = legacyFragments(retainedDrafts, (hash, size) => readContent(f.cwd, hash, size));
+      assert.deepEqual(retainedObjects, privateDrafts);
+      f.evidence.snapshot('files', { label: 'retained-0.4.0-private-draft-objects', fragments: retainedObjects });
     }
     await refuseOldReader(f, prior.baseline, record);
-    assert.equal(observe('old-0.4.0-reader-leaves-new-format-unchanged', 7).snapshot, latest.snapshot);
+    assert.equal(observe('old-0.4.0-reader-leaves-new-format-unchanged', currentGoalFormat).snapshot, latest.snapshot);
     assert.deepEqual(f.gitState('0.4.0-upgrade-unchanged-git'), initial);
     return { goal: state.goal, goalPlan: state.goalPlan, tickets, checks: state.requiredChecks, originalBusiness, privateDrafts,
       execution: { name: execution.name, status: execution.status, member: retained.member, report: retained.report, roleSource: retained.roleSource } };

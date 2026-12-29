@@ -8,7 +8,7 @@ import { AsyncJobManager } from '@oh-my-pi/pi-coding-agent/async/job-manager';
 import type { ExtensionContext } from '@oh-my-pi/pi-coding-agent';
 import { digest, directoryIdentity, git } from '../src/baseline/baseline-git.ts';
 import { prepareBaseline } from '../src/baseline/baseline.ts';
-import { advanceBranch, revisionTree, saveRevision } from '../src/workspace/branch-state.ts';
+import { advanceBranch, insertRevision, prepareRevision, revisionTree } from '../src/workspace/branch-state.ts';
 import { commitWindows, fragmentHistory, getCall, ledger, ledgerTransaction, prepareWindows, recordCheckpoint, workspaceSaves, writeState,
   type OperationRecord } from '../src/workspace/checkpoints.ts';
 import { collaborationBoard, coordinatorNotices, recordCollaborationInput, recordConflicts, recordPublication, recordSaves,
@@ -17,13 +17,16 @@ import { contributionObjects, type Fragment, type Tree } from '../src/collaborat
 import { mergeTrees } from '../src/collaboration/merge.ts';
 import { assertAttemptDrained, beginOperation, endOperation } from '../src/collaboration/contributions.ts';
 import { NativeJobAudit } from '../src/host/jobs.ts';
-import { shellJobKey } from '../src/host/boundary.ts';
+import { bindNativeJob, shellJobKey } from '../src/host/boundary.ts';
+import { sampleHandoffRealInputs } from '../src/host/real-watch.ts';
 import { SharedExpert } from '../src/tools/expert.ts';
 import { assertWriteObservation, beginReadObservation, recordReadObservation } from '../src/workspace/observations.ts';
 import { bindAttempt, createPlanGroup, startAttempt, teamMemberName, type SharedAssignment } from '../src/planning/plan.ts';
-import { reconcileRealInputs } from '../src/publication/external-input.ts';
+import { currentRealTree, reconcileRealInputs } from '../src/publication/external-input.ts';
 import type { Publication } from '../src/publication/publication-state.ts';
 import { workspaceBackend, type Workspace, type WorkspaceCheckpoint, type WorkspaceEntry, type WorkspaceStatus } from '../src/workspace/workspace.ts';
+import { externalInputAt, realInputs } from '../src/storage/input-history.ts';
+import { advanceVersionRefs, readVersionRefs } from '../src/storage/version-refs.ts';
 import { openWorkspaceStore, type WorkspaceStore } from '../src/storage/workspace-store.ts';
 import { beginExecution } from './execution-fixture.ts';
 
@@ -101,17 +104,23 @@ function fixture() {
   function point(group: string, seq: number, changes: WorkspaceEntry[]): WorkspaceCheckpoint {
     return { id: digest(JSON.stringify([group, seq, changes])), seq, changes, revisions: changes.map(({ path, revision }) => ({ path, revision })) };
   }
+  const initial = [entry('api.txt', original, 0), entry('private-branch.txt', original, 0)];
   for (const group of ['source', 'consumer', 'reader', 'other']) ledger(store, group, tx => {
-    recordCheckpoint(tx, point(group, 0, [entry('api.txt', original, 0), entry('private-branch.txt', original, 0)]), false, []);
+    recordCheckpoint(tx, point(group, 0, initial), false, []);
   });
   function save(attempt: typeof author, callId: string, changes: [string, string][], abort = false): Fragment[] {
+    const staged = changes.map(([path, content]) => entry(path, content, 0));
     return ledger(store, attempt.group, tx => {
       const previous = tx.state.checkpoint!;
       const seq = previous.seq + 1;
+      const revision = String(seq);
       const overlay = new Map(previous.changes.map(entry => [entry.path, entry]));
-      for (const [path, content] of changes) overlay.set(path, entry(path, content, seq));
+      for (const file of staged) {
+        file.revision = revision;
+        overlay.set(file.path, file);
+      }
       const next = point(attempt.group, seq, [...overlay.values()]);
-      const operation: OperationRecord = { attempt, callId, paths: changes.map(([path]) => path),
+      const operation: OperationRecord = { attempt, callId, paths: staged.map(file => file.path),
         start: { id: previous.id, seq: previous.seq },
         phase: 'terminal', terminalSeq: seq, success: true };
       const finished = prepareWindows(tx.key, baseline, previous, fragmentHistory(tx), next, [operation]);
@@ -190,9 +199,12 @@ test(`a native tool holds its actual mount changes until its own jobs drain: ${p
             const shell = manager.register('bash', 'Foreground bridge command', async () => 'launched',
               { ownerId: author.member, toolCallId: nestedId, foreground: true });
             const parent = manager.getJob(shell)!;
-            ownId = manager.register('bash', 'Delayed writer', save,
-              { ownerId: author.member, origin: 'shellChild', toolCallId: shellJobKey(parent.id, parent.generation) });
+            ownId = manager.register('bash', 'Delayed writer', save, bindNativeJob(manager, 'bash', {
+              ownerId: author.member, origin: 'shellChild', parentJob: { id: parent.id, generation: parent.generation },
+            }));
             await parent.promise;
+            manager.releaseForegroundJob(parent.id);
+            expect(manager.getJob(parent.id)).toBeUndefined();
             return { content: [], details: { backgroundJobs: [{ id: ownId, label: 'Delayed writer' }] } };
           }, ['nested-shell', { command: 'node delayed-writer.js &' }]);
           expect(ledger(store, author.group, tx => getCall(tx, author.attemptId, callId)?.job?.ids)).toContain(ownId);
@@ -230,13 +242,25 @@ test(`a native tool holds its actual mount changes until its own jobs drain: ${p
     // Some native runners publish the process exit time before their wrapper reports final status.
     job.endTime = Date.now();
     audit.refresh();
-    write.resolve();
-    await job.promise;
-    await expert.drained();
+    await expert.reconcile();
+    expect(() => assertAttemptDrained(store, author)).toThrow('WRITERS_PENDING');
+    expect(ledger(store, author.group, tx => getCall(tx, author.attemptId, 'extra-call')?.job?.terminal)
+      ?.some(row => row.id === job.id) ?? false).toBe(false);
+    const readCall = () => ledger(store, author.group, tx => getCall(tx, author.attemptId, 'extra-call'));
+    const settled = Promise.withResolvers<void>();
+    const unwatch = store.watchSignals(signal => {
+      if (signal.type === 'branch-available' && signal.groupId === author.group && readCall()?.phase === 'settled') settled.resolve();
+    });
+    try {
+      write.resolve();
+      await job.promise;
+      if (readCall()?.phase === 'settled') settled.resolve();
+      await settled.promise;
+    } finally { unwatch(); }
     const jobs = cell ? [cell, job] : [job];
     expect(ledger(store, author.group, tx => getCall(tx, author.attemptId, 'extra-call')?.job)).toMatchObject({
       ids: jobs.map(row => row.id), generations: Object.fromEntries(jobs.map(row => [row.id, row.generation])),
-      terminal: jobs.map(row => ({ id: row.id, status: 'completed' })),
+      terminal: jobs.map(row => ({ id: row.id, owner: author.member, status: 'completed', endTime: row.endTime })),
     });
     const events = saveCollaboration(store, author, 'extra-call');
     expect(events).toEqual([expect.objectContaining({ kind: 'saved', paths: ['new-caller.txt'],
@@ -246,9 +270,37 @@ test(`a native tool holds its actual mount changes until its own jobs drain: ${p
     write.resolve();
     resumeCell.resolve();
     unrelated.resolve('done');
-    await manager.dispose();
-    await expert.shutdown();
+    try {
+      await manager.waitForAll();
+      await manager.getJob(ownId)?.promise;
+      await expert.shutdown();
+    } finally { await manager.dispose(); }
   }
+});
+
+test('a direct handoff uses verified real bytes only for worktree paths it requires', async () => {
+  const { store, root, author, lease, baseline, objects } = fixture();
+  await reconcileRealInputs(store, { lease });
+  const path = 'api.txt', unrelated = 'unrelated.txt';
+  writeFileSync(join(root, path), text(7));
+  writeFileSync(join(root, unrelated), 'not part of this handoff\n');
+  const ws = store.view().workspace!;
+  const settled = await sampleHandoffRealInputs(store, {
+    paths: [path], signal: AbortSignal.timeout(5000), expert: {
+      attempt: author, intent: { kind: 'handoff', opKey: 'sample-direct-handoff', goalId: ws.goalId, runEpoch: ws.runEpoch,
+        actorSid: author.sid!, attemptId: author.attemptId, expectedRevision: ws.goalRev,
+        rootIdentity: author.rootIdentity, authRev: author.authRev, mountGeneration: author.generation },
+    },
+  });
+  expect(settled.issues).toEqual([]);
+  expect(settled.deferred).toEqual([]);
+  store.read((board, db) => {
+    const real = currentRealTree(db, board, baseline);
+    expect(objects.read(real.get(path)!).toString()).toBe(text(7));
+    expect(objects.read(real.get(unrelated)!).toString()).toBe(original);
+    expect(realInputs(db, board).flatMap(step => step.files.map(file => file.path))).toEqual([path]);
+    expect(externalInputAt(db, board, board.workspace!.head!)!.files.map(file => file.path)).toEqual([path]);
+  });
 });
 
 test('nested native observation and mutation stay within the enclosing author window', async () => {
@@ -337,8 +389,9 @@ test('stale writes and actual publication conflicts retain separate provenance a
   const error = Object.assign(new Error('The observed version no longer matches.'), { evidence: { conflicts: [{ ...raw,
     contributors: raw.contributors.filter(source => source.side === 'theirs') }] } });
   const [local] = saveCollaboration(store, author, 'stale-native-edit', error);
-  expect(local).toMatchObject({ callId: 'stale-native-edit', kind: 'stale-write', contributors: [
-    { attemptId: author.attemptId }, { attemptId: teammate.attemptId },
+  expect(local).toMatchObject({ callId: 'stale-native-edit', kind: 'stale-write', conflict: { relation: 'within-group' }, contributors: [
+    { attemptId: author.attemptId, groupId: author.group, paths: ['api.txt'], fragmentRevision: a!.revision, seq: a!.seq },
+    { attemptId: teammate.attemptId, groupId: teammate.group, paths: ['api.txt'], fragmentRevision: b!.revision, seq: b!.seq },
   ] });
   expect(saveCollaboration(store, author, 'stale-native-edit', error)).toEqual([local]);
 
@@ -349,10 +402,13 @@ test('stale writes and actual publication conflicts retain separate provenance a
   const publish = () => store.mutate((board, db) => {
     const tx = ledgerTransaction(board, db, author.group);
     if (tx.group.head !== publishedRev) {
-      const target = revisionTree(db, baseline, baseRev);
-      target.set('api.txt', theirs.get('api.txt')!);
-      saveRevision(db, baseline, publishedRev, target);
-      board.workspace!.head = publishedRev;
+      const refs = readVersionRefs(db, board);
+      const parent = refs.shared.revision;
+      const before = revisionTree(db, baseline, parent, refs.goalId);
+      const target = new Map(before).set('api.txt', theirs.get('api.txt')!);
+      insertRevision(db, prepareRevision(baseline, publishedRev, target,
+        { goalId: refs.goalId, parent, before, source: { kind: 'publication', id: publication.batchId } }));
+      advanceVersionRefs(db, board, refs, { shared: publishedRev });
       tx.state.fence = { kind: 'advance', token: 'fixture-publish', epoch: tx.epoch, generation: tx.group.mountGeneration };
       advanceBranch(tx, publishedRev, tx.state.checkpoint, [], []);
     }
@@ -371,12 +427,12 @@ test('stale writes and actual publication conflicts retain separate provenance a
   const { nextCursor } = coordinatorNotices(store);
   const [comparison] = store.mutate((board, db) => recordConflicts(board, db, input));
   store.mutate((board, db) => recordConflicts(board, db, input));
-  expect(comparison).toMatchObject({ baseRev, targetRev: publishedRev, workRev, paths: ['api.txt'],
+  expect(comparison).toMatchObject({ baseRev, targetRev: publishedRev, workRev, paths: ['api.txt'], relation: 'cross-group',
     oursRef: { object: raw.ours!.object }, theirsRef: { object: raw.theirs!.object }, coordinates: raw.coordinates,
     contributors: [
-      { attemptId: consumer.attemptId, origin: 'draft' },
-      { attemptId: author.attemptId, origin: 'published', executionId: author.id },
-      { attemptId: teammate.attemptId, origin: 'published', executionId: teammate.id },
+      { attemptId: consumer.attemptId, origin: 'draft', paths: ['api.txt'] },
+      { attemptId: author.attemptId, origin: 'published', executionId: author.id, groupId: author.group, revision: publishedRev, paths: ['api.txt'] },
+      { attemptId: teammate.attemptId, origin: 'published', executionId: teammate.id, groupId: teammate.group, revision: publishedRev, paths: ['api.txt'] },
     ] });
   const page = collaborationBoard(store, { attempt: consumer, view: 'conflicts' });
   expect(page.items.map(({ conflict }) => conflict?.targetRev)).toEqual([publishedRev]);
@@ -384,6 +440,19 @@ test('stale writes and actual publication conflicts retain separate provenance a
   expect(coordinatorNotices(store, nextCursor).items.map(event => event.eventId)).toEqual(page.items.map(event => event.eventId));
   expect(collaborationBoard(store, { attempt: author, view: 'conflicts' }).items.map(item => item.kind)).toEqual(['stale-write']);
   expect(saveCollaboration(store, consumer, 'unrelated-native-call')).toEqual([]);
+});
+
+test('an operation without a settled or shared origin is not assigned to the observing group', () => {
+  const { store, author, consumer, entry, objects, save } = fixture();
+  const [authored] = save(author, 'not-shared', [['api.txt', text(1)]]);
+  const tree = (value: string, seq: number): Tree => new Map([['api.txt', entry('api.txt', value, seq)]]);
+  const base = tree(original, 0), local = tree(text(2), 1), remote = tree(text(1), 1);
+  const compared = mergeTrees(base, local, remote, objects, { theirs: [authored!] });
+  expect(compared.conflicts[0]?.contributors.map(row => row.attemptId)).toEqual([author.attemptId]);
+  const [notice] = saveCollaboration(store, consumer, 'unproved-origin', { evidence: { conflicts: compared.conflicts } });
+  expect(notice?.kind).toBe('stale-write');
+  expect(notice?.conflict?.contributors).toEqual([]);
+  expect(notice?.conflict?.relation).toBeUndefined();
 });
 
 test('rejected team writes attribute the author and allow accepting the current bytes without another write', async () => {
@@ -407,13 +476,15 @@ test('rejected team writes attribute the author and allow accepting the current 
   liveFile = entry(path, text(1), 1);
   writeFileSync(join(root, path), text(1));
   store.mutate((board, db) => {
-    const previousRev = board.workspace!.head!;
+    const refs = readVersionRefs(db, board);
+    const previousRev = refs.shared.revision;
     const tx = ledgerTransaction(board, db, author.group);
-    const target = revisionTree(db, baseline, previousRev);
-    target.set(path, liveFile);
+    const before = revisionTree(db, baseline, previousRev, refs.goalId);
+    const target = new Map(before).set(path, liveFile);
     const publishedRev = 'verified-author-batch';
-    saveRevision(db, baseline, publishedRev, target);
-    board.workspace!.head = publishedRev;
+    insertRevision(db, prepareRevision(baseline, publishedRev, target,
+      { goalId: refs.goalId, parent: previousRev, before, source: { kind: 'publication', id: publishedRev } }));
+    advanceVersionRefs(db, board, refs, { shared: publishedRev });
     tx.state.fence = { kind: 'advance', token: 'fixture-publish', epoch: tx.epoch, generation: tx.group.mountGeneration };
     advanceBranch(tx, publishedRev, tx.state.checkpoint, [], []);
     delete tx.state.fence;
@@ -438,7 +509,29 @@ test('rejected team writes attribute the author and allow accepting the current 
   expect(await Bun.file(join(root, path)).text()).toBe(text(1));
 });
 
-test('a stale overwrite of a verified external change requires rereading, not team arbitration', async () => {
+test('a stale whole-file overwrite omits authors of changes already reverted in the same group', async () => {
+  const { store, root, author, teammate, entry, point, save } = fixture();
+  const path = 'api.txt';
+  const view = trackedView(store, author, root);
+  const reader = new ReadTool({ cwd: root, settings: Settings.isolated(), hasUI: false, getSessionFile: () => null, getSessionSpawns: () => '*' });
+  const observation = await beginReadObservation(store, view.workspace, author, 'before-reverted-saves', 'read', { path }, [path]);
+  await recordReadObservation(store, view.workspace, author, observation, await reader.execute('before-reverted-saves', { path }));
+
+  save(author, 'reverted-save', [[path, text(1)]]);
+  save(teammate, 'undo-save', [[path, original]]);
+  const [latest] = save(teammate, 'current-save', [[path, text(3)]]);
+  view.capture(point(author.group, 3, [entry(path, text(3), 3)]));
+  writeFileSync(join(root, path), text(3));
+
+  const stale = await assertWriteObservation(store, view.workspace, author, 'write', { path, content: original }, [path])
+    .catch((error: unknown) => error);
+  expect(stale).toMatchObject({ code: 'STALE_WRITE', evidence: {
+    conflicts: [{ contributors: [{ changeId: latest!.id, attemptId: teammate.attemptId }] }],
+  } });
+  expect(await Bun.file(join(root, path)).text()).toBe(text(3));
+});
+
+test.each([false, true])('a stale external overwrite requires rereading, not team arbitration (after partial sync: %s)', async partial => {
   const { store, lease, root, baseline, author, entry, point, notices } = fixture();
   const path = 'api.txt';
   let live = entry(path, original, 0);
@@ -457,27 +550,43 @@ test('a stale overwrite of a verified external change requires rereading, not te
     await recordReadObservation(store, workspace, author, observed, await reader.execute(call, { path }));
   }
 
-  await read('before-external-write');
-  writeFileSync(join(root, path), text(9));
-  reconcileRealInputs(store, { lease, paths: [path] });
-  const latest = store.view();
-  const external = latest.externalInputs!.at(-1)!;
-  live = entry(path, text(9), 1);
-  expect(external.files[0]!.after!.fileId).not.toBe(live.fileId);
-  ledger(store, author.group, tx => {
-    tx.state.fence = { kind: 'advance', token: 'applied-external', epoch: tx.epoch, generation: tx.group.mountGeneration };
-    advanceBranch(tx, external.revision, point(author.group, 1, [live]), [], []);
-    delete tx.state.fence;
-    writeState(tx);
-  }, lease);
+  async function applyExternal(textToInstall: string, seq: number, part: boolean) {
+    writeFileSync(join(root, path), textToInstall);
+    await reconcileRealInputs(store, { lease, paths: [path] });
+    live = entry(path, textToInstall, seq);
+    return ledger(store, author.group, tx => {
+      const external = externalInputAt(tx.db, tx.board, tx.board.workspace!.head!)!;
+      expect(external.files[0]!.after!.fileId).not.toBe(live.fileId);
+      const revision = part ? 'partially-synced-checkpoint' : external.revision;
+      if (part) {
+        const { head: parent } = tx.group;
+        const before = revisionTree(tx.db, baseline, parent, tx.key.goalId);
+        const target = revisionTree(tx.db, baseline, external.revision, tx.key.goalId);
+        insertRevision(tx.db, prepareRevision(baseline, revision, target,
+          { goalId: tx.key.goalId, parent, before, source: { kind: 'group-sync', id: author.group } }));
+      }
+      tx.state.fence = { kind: 'advance', token: 'applied-external', epoch: tx.epoch, generation: tx.group.mountGeneration };
+      advanceBranch(tx, revision, point(author.group, seq, [live]), [], [], part ? { partial: true, realThrough: external.revision } : {});
+      delete tx.state.fence;
+      writeState(tx);
+      return external;
+    }, lease);
+  }
 
-  const stale = await assertWriteObservation(store, workspace, author, 'write', { path, content: original }, [path])
+  const previouslyRead = partial ? text(5) : original;
+  if (partial) await applyExternal(previouslyRead, 1, true);
+  await read('before-external-write');
+  const external = await applyExternal(text(9), partial ? 2 : 1, false);
+
+  const stale = await assertWriteObservation(store, workspace, author, 'write', { path, content: previouslyRead }, [path])
     .catch((error: unknown) => error);
   expect(stale).toMatchObject({ code: 'STALE_WRITE', message: expect.stringContaining('Read the current file'),
     evidence: { conflicts: [{ path, contributors: [{ side: 'theirs', changeId: external.revision, attemptId: null }] }] } });
-  expect(saveCollaboration(store, author, 'rejected-obsolete-overwrite', stale)).toMatchObject([{
-    kind: 'stale-write', paths: [path], conflict: { external: true, externalRevisions: [external.revision], contributors: [] },
+  const events = saveCollaboration(store, author, 'rejected-obsolete-overwrite', stale);
+  expect(events).toMatchObject([{
+    kind: 'stale-write', paths: [path], conflict: { external: true, contributors: [] },
   }]);
+  expect(events[0]?.conflict?.externalRevisions).toEqual([external.revision]);
   expect(notices(author).filter(notice => notice.kind === 'conflict')).toEqual([]);
 
   await read('after-external-write');
@@ -490,10 +599,12 @@ test('retiring a draft records its disposition only in the originating branch an
   const [removed] = save(author, 'retiring-draft', [['api.txt', text(1)]]);
   save(teammate, 'retained-draft', [['private-branch.txt', text(3)]]);
   const { nextCursor } = coordinatorNotices(store);
+  const retired = entry('api.txt', original, 0);
   ledger(store, author.group, tx => {
     const previous = tx.state.checkpoint!;
-    const next = point(author.group, previous.seq + 1, previous.changes.map(file => file.path === 'api.txt'
-      ? entry(file.path, original, previous.seq + 1) : file));
+    const seq = previous.seq + 1;
+    retired.revision = String(seq);
+    const next = point(author.group, seq, previous.changes.map(file => file.path === retired.path ? retired : file));
     tx.state.fence = { kind: 'advance', token: 'fixture-cancel', epoch: tx.epoch, generation: tx.group.mountGeneration };
     advanceBranch(tx, tx.group.head, next, fragmentHistory(tx).filter(fragment => fragment.id !== removed!.id), []);
     retireCollaborationDrafts(tx.board, tx.db, { groupId: author.group, changeIds: [removed!.id], key: 'cancel-first',

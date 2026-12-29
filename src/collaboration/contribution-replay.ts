@@ -1,9 +1,9 @@
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { directoryMode, objectWriter, safeControl } from '../baseline/baseline-files.ts';
+import { directoryMode } from '../baseline/baseline-files.ts';
 import { checkPath, digest, isControl, order } from '../baseline/baseline-git.ts';
 import type { BaseEntry } from '../baseline/baseline.ts';
 import type { WorkspaceEntry } from '../workspace/workspace.ts';
+import { readContent, withContentAccess, withContentReader, writeContent,
+  type ContentReader, type ContentWriteReservation } from '../storage/content-objects.ts';
 
 export type TreeEntry = BaseEntry & Partial<Pick<WorkspaceEntry, 'fileId' | 'revision' | 'baseFileId'>>;
 export type Span = { start: number; end: number; outputStart: number; outputEnd: number; ambiguous?: true };
@@ -28,17 +28,31 @@ export type Tree = Map<string, TreeEntry>;
 const overlayIdentities = new WeakMap<Tree, ReadonlyMap<string, string>>();
 export const baselineIdentities = (tree: Tree) => overlayIdentities.get(tree);
 
+export function setBaselineIdentities(tree: Tree, ids: ReadonlyMap<string, string>): void {
+  if (ids.size) overlayIdentities.set(tree, ids);
+}
+
 export function inheritBaselineIdentities(tree: Tree, ...sources: Tree[]): void {
-  let inherited: ReadonlyMap<string, string> | undefined;
+  inheritBaselineIdentitiesFrom(tree, sources);
+}
+
+/** Sources inherit in order; record origins absent from the first source even when no live entry exists. */
+export function inheritBaselineIdentitiesFrom(tree: Tree, sources: readonly Tree[], added?: Set<string>): void {
+  let inherited = sources[0] && overlayIdentities.get(sources[0]);
   let combined: Map<string, string> | undefined;
-  for (const source of sources) {
-    const identities = overlayIdentities.get(source);
+  for (let i = 1; i < sources.length; i++) {
+    const identities = overlayIdentities.get(sources[i]!);
     if (!identities || identities === inherited) continue;
-    if (!inherited) { inherited = identities; continue; }
+    if (!inherited) {
+      inherited = identities;
+      if (added) for (const path of identities.keys()) added.add(path);
+      continue;
+    }
     combined ??= new Map(inherited);
     for (const [path, id] of identities) {
       const previous = combined.get(path);
       if (previous && previous !== id) throw new Error(`Conflicting V0 identity at ${path}`);
+      if (previous === undefined) added?.add(path);
       combined.set(path, id);
     }
   }
@@ -46,6 +60,7 @@ export function inheritBaselineIdentities(tree: Tree, ...sources: Tree[]): void 
 }
 type Step = { fragment: Fragment; offsets: Map<string, number[]> };
 export interface ContributionObjects { read(entry: TreeEntry): Buffer; write(bytes: Buffer): string; }
+const objectRoots = new WeakMap<ContributionObjects, string>();
 const hash = /^[0-9a-f]{64}$/;
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 // Non-ASCII authorization uses the exact spelling; JavaScript does not implement CompareStringOrdinal.
@@ -57,16 +72,16 @@ export function coversPath(scope: string, path: string): boolean {
 }
 export const relatedPaths = (a: string, b: string) => coversPath(a, b) || coversPath(b, a);
 
+function readObject(read: ContentReader['read'], entry: TreeEntry): Buffer {
+  if (!entry.object || !hash.test(entry.object)) throw new Error(`Invalid workspace object for ${entry.path}`);
+  return read(entry.object, entry.size);
+}
+
 export function contributionObjects(root: string): ContributionObjects {
-  const dir = join(safeControl(root, false), 'objects');
-  let writer: ((bytes: Buffer) => string) | undefined;
-  function read(entry: TreeEntry): Buffer {
-    if (!entry.object || !hash.test(entry.object)) throw new Error(`Invalid workspace object for ${entry.path}`);
-    const bytes = readFileSync(join(dir, entry.object));
-    if (bytes.length !== entry.size || digest(bytes) !== entry.object) throw new Error(`Corrupt workspace object: ${entry.object}`);
-    return bytes;
-  }
-  return { read, write(bytes: Buffer) { return (writer ??= objectWriter(root))(bytes); } };
+  const read: ContentReader['read'] = (digest, size) => readContent(root, digest, size);
+  const objects = { read: (entry: TreeEntry) => readObject(read, entry), write: (bytes: Buffer) => writeContent(root, bytes) };
+  objectRoots.set(objects, root);
+  return objects;
 }
 
 function same(a: TreeEntry | undefined | null, b: TreeEntry | undefined | null) {
@@ -114,20 +129,27 @@ function validateTree(tree: Tree) {
   }
 }
 
-export function treeDeltas(before: Tree, after: Tree, journal: readonly TreeEntry[] = []): FileDelta[] {
+export function treeDeltas(before: Tree, after: Tree, journal: readonly TreeEntry[] = [], mappingPaths?: Set<string>): FileDelta[] {
   const files: FileDelta[] = [];
-  const removed = new Map(journal.filter(entry => !entry.mode).map(entry => [entry.path, entry]));
+  if (before === after) return files;
+  const removed = journal.length ? new Map(journal.filter(entry => !entry.mode).map(entry => [entry.path, entry])) : undefined;
   const oldIds = overlayIdentities.get(before), newIds = overlayIdentities.get(after);
   for (const [path, from] of before) {
     const to = after.get(path);
-    const tombstone = removed.get(path);
+    if (mappingPaths && to !== from && (!same(from, to) || from.fileId !== to?.fileId || from.baseFileId !== to?.baseFileId)) {
+      mappingPaths.add(path);
+    }
+    const tombstone = removed?.get(path);
     const baseFileId = from.baseFileId ?? to?.baseFileId ?? tombstone?.baseFileId ?? tombstone?.fileId ??
       oldIds?.get(path) ?? newIds?.get(path);
     const original = from.fileId === undefined && baseFileId ? { ...from, fileId: baseFileId } : from;
     const current = to && to.fileId === undefined && baseFileId ? { ...to, fileId: baseFileId } : to;
     if (!same(original, current)) files.push({ path, before: original, after: current ?? null });
   }
-  for (const [path, to] of after) if (!before.has(path)) files.push({ path, before: null, after: to });
+  for (const [path, to] of after) if (!before.has(path)) {
+    mappingPaths?.add(path);
+    files.push({ path, before: null, after: to });
+  }
   return files.sort(order);
 }
 
@@ -325,7 +347,9 @@ export function describeDelta(file: FileDelta, objects: ContributionObjects): Fi
   const { before, after } = file;
   if (!before?.object || !after?.object || before.object === after.object || before.mode !== after.mode ||
     before.fileId !== after.fileId || Math.max(before.size, after.size) > 2 * 1024 * 1024) return file;
-  const spans = diffSpans(objects.read(before), objects.read(after));
+  const root = objectRoots.get(objects);
+  const spans = root === undefined ? diffSpans(objects.read(before), objects.read(after)) :
+    withContentReader(root, reader => diffSpans(readObject(reader.read, before), readObject(reader.read, after)));
   return Array.isArray(spans) ? { ...file, spans } : file;
 }
 
@@ -479,6 +503,19 @@ class ByteComposition {
   }
 }
 
+// Even if the output has several optimal internal alignments, a complete
+// replacement with no surviving scalar provably overlaps its whole old range.
+function completelyReplaced(before: Buffer, after: Buffer, span: Span): boolean {
+  if (!width(span)) return false;
+  const old = utf8.decode(before.subarray(span.start, span.end));
+  const next = utf8.decode(after.subarray(span.outputStart, span.outputEnd));
+  const small = old.length < next.length ? old : next;
+  const large = old.length < next.length ? next : old;
+  const replaced = new Set(small);
+  for (const scalar of large) if (replaced.has(scalar)) return false;
+  return true;
+}
+
 type ByteEdit = { span: Span; output: Buffer; side: 'ours' | 'theirs' };
 type ByteConflict = { reason: DiffFailure | 'overlap'; ours?: Span; theirs?: Span };
 type ByteMerge = { bytes: Buffer; spans: Span[]; oursOnly: Span[]; equivalent: Span[]; superseded: Span[]; conflicts?: never } |
@@ -494,11 +531,7 @@ export function mergeContent(base: Buffer, ours: Buffer, theirs: Buffer,
     ...(Array.isArray(a) ? { spans: a, oursOnly: a } : {}) };
   const b = (known?.theirs && refineSpans(base, theirs, known.theirs)) ?? diffSpans(base, theirs);
   if (typeof a === 'string' || typeof b === 'string') {
-    if (known?.preferTheirs === true && (a === 'binary' || b === 'binary')) {
-      superseded.push({ start: 0, end: base.length, outputStart: 0, outputEnd: ours.length });
-      return { bytes: theirs, ...empty };
-    }
-    return { conflicts: [{ reason: typeof a === 'string' ? a : b as DiffFailure }] };
+    return { conflicts: [{ reason: a === 'binary' || b === 'binary' ? 'binary' : typeof a === 'string' ? a : b as DiffFailure }] };
   }
   const edits: ByteEdit[] = [];
   const conflicts: ByteConflict[] = [];
@@ -512,7 +545,6 @@ export function mergeContent(base: Buffer, ours: Buffer, theirs: Buffer,
     let consumed = false;
     const kept: Span[] = [], same: Span[] = [], removed: Span[] = [];
     const clip = (start: number, end: number) => clipSpan(base, ours, left, start, end);
-    let inseparable = false;
     while (cursor < b.length && b[cursor]!.end < left.start) cursor++;
     for (let i = cursor; i < b.length && b[i]!.start <= left.end; i++) {
       const right = b[i]!;
@@ -522,19 +554,19 @@ export function mergeContent(base: Buffer, ours: Buffer, theirs: Buffer,
       const incoming = clipSpan(base, theirs, right, start, end);
       const identical = local && incoming && (width(left) === 0) === (width(right) === 0) &&
         ours.subarray(local.outputStart, local.outputEnd).equals(theirs.subarray(incoming.outputStart, incoming.outputEnd));
-      if (!identical && known?.preferTheirs !== true && !known?.preferTheirs?.(incoming ?? right)) {
-        const uncertain = left.ambiguous || right.ambiguous;
-        conflicts.push({ reason: uncertain ? 'ambiguous' : 'overlap', ours: left, theirs: right });
+      if (!local || !identical && (
+          known?.preferTheirs !== true && !(incoming && known?.preferTheirs?.(incoming)) ||
+          left.ambiguous && (local !== left || !completelyReplaced(base, ours, left)) ||
+          right.ambiguous && (incoming !== right || !completelyReplaced(base, theirs, right)))) {
+        conflicts.push({ reason: left.ambiguous || right.ambiguous ? 'ambiguous' : 'overlap', ours: left, theirs: right });
         continue;
       }
-      if (!local) { inseparable = true; continue; }
       if (from < start) kept.push(clip(from, start)!);
       if (identical) same.push(local);
       else if (width(local) || !width(left)) removed.push(local);
       from = end;
       consumed = true;
     }
-    if (inseparable) { superseded.push(left); continue; }
     if (!consumed) save(left);
     else {
       for (const span of kept) save(span);
@@ -682,7 +714,12 @@ export function treeHash(tree: Tree) {
 }
 
 export function proveReplay(base: Tree, work: Tree, fragments: readonly Fragment[], selected: ReadonlySet<string>, objects: ContributionObjects,
-  options?: { retainSelected: boolean }): ReplayProof {
+  options?: { retainSelected?: boolean; reservation?: ContentWriteReservation }): ReplayProof {
+  const root = objectRoots.get(objects);
+  if (root !== undefined) {
+    return withContentAccess(root, (reader, write) =>
+      proveReplay(base, work, fragments, selected, { read: entry => readObject(reader.read, entry), write }, options), options?.reservation);
+  }
   const original = new Map(base);
   for (const fragment of fragments) apply(original, step(fragment), objects);
   if (treeDeltas(original, work).length) throw new Error('AUDIT_UNKNOWN: original ledger does not reconstruct the checkpoint.');

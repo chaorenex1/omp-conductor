@@ -6,9 +6,9 @@ import type { CheckRequirement, SubmissionCheckProof } from '../collaboration/su
 import type { Assignment, Board, Execution, RecordEntry, Ticket, TicketRecord } from '../planning/model.ts';
 import type { LogicalGroup, MilestoneRef, PinnedInput } from '../planning/plan.ts';
 import { migrateTodos } from '../planning/team-todo.ts';
-import { currentRealTree, initializeRealInputs } from '../publication/external-input.ts';
+import { legacyCurrentRealTree, legacyInitialise, type LegacyInputBoard } from '../publication/legacy-input.ts';
 import { readPublicationPlan, type SealedBatch } from '../publication/publication-state.ts';
-import { revisionTree, saveRevision } from '../workspace/branch-state.ts';
+import { legacyRevisionTree, saveLegacyRevision } from './version-legacy.ts';
 import { firstFullWorkspaceFormat, type ControlGoal } from './control-db.ts';
 import { archiveRetiredReceipts } from './goal-upgrade.ts';
 import type { WorkspaceReceipt, WorkspaceState } from './workspace-store.ts';
@@ -205,7 +205,7 @@ function restoreBatch(board: Board, db: Database, baseline: Baseline, old: Legac
         addBinding(bindings, proof.check.name, proof.check.digest);
       }
     }
-    const candidateTree = treeHash(revisionTree(db, baseline, plan.treeRef));
+    const candidateTree = treeHash(legacyRevisionTree(db, baseline, plan.treeRef));
     // R2 recorded passing names on the exact tree, not their definition digests.
     // Restore a proof only when durable and independently bound sources agree.
     for (const proof of plan.checks) {
@@ -254,8 +254,8 @@ export function migrateSharedWorkspace(board: Board, db: Database, original: Con
 
   const workspace = board.workspace as WorkspaceState & { phase?: string; p2?: boolean };
   if (baseline) {
-    initializeRealInputs(board, baseline);
-    revisionTree(db, baseline, workspace.head!);
+    legacyInitialise(board as LegacyInputBoard, baseline);
+    legacyRevisionTree(db, baseline, workspace.head!);
   }
   delete workspace.phase;
   delete workspace.p2;
@@ -372,14 +372,15 @@ export function migrateRecordExecutions(board: Board, db: Database, original: Co
   if (baseline && board.publications?.some(publication => !publication.diskReceipts.length)) {
     // Keep the old virtual trees as history and branch preimages. New merges
     // begin at physically verified input, never at an unapplied virtual result.
-    const real = currentRealTree(board, baseline);
+    const legacy = board as LegacyInputBoard;
+    const real = legacyCurrentRealTree(legacy, baseline);
     const previousRev = workspace.head!;
-    const main = revisionTree(db, baseline, previousRev);
+    const main = legacyRevisionTree(db, baseline, previousRev);
     const revision = crypto.randomUUID();
     const objects = contributionObjects(baseline.root);
     const files = treeDeltas(main, real).map(file => describeDelta(file, objects));
-    saveRevision(db, baseline, revision, real);
-    (board.externalInputs ??= []).push({ previousRev, revision, files, identities: {}, cutover: true });
+    saveLegacyRevision(db, baseline, revision, real);
+    (legacy.externalInputs ??= []).push({ previousRev, revision, files, identities: {}, cutover: true });
     workspace.head = revision;
   }
   const groups = new Map(board.groups?.map(group => [group.groupId, group]));

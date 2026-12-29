@@ -8,8 +8,8 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { directoryIdentity, digest, git, gitIgnorePatterns, identity, inspectRepository, nul, optionalFile, order,
   records, selectGitPaths, stat, indexEntries, type RepositoryState } from './baseline-git.ts';
-import { checkedIgnoreText, ignoreAfter, readStable, safeControl, scanWorkingTree,
-  writeAtomic, type BaseEntry, type Exclusion } from './baseline-files.ts';
+import { checkedIgnoreText, ignoreAfter, readStable, readStableChunks, safeControl, scanWorkingTree,
+  writeAtomic, type BaseEntry, type CaptureControl, type Exclusion } from './baseline-files.ts';
 
 const subject = 'Initial project baseline';
 const message = `${subject}\n\nRecord the approved starting files for this project.\n`;
@@ -34,7 +34,7 @@ export type InitializationPlan = {
 export type InitializationReceipt = { plan: string; targetRef: string; head: string; tree: string; subject: string };
 
 type Candidate = { head: string; tree: string; index: string; indexIdentity: string };
-type Journal = {
+export type InitializationJournal = {
   version: 1;
   plan: InitializationPlan;
   gitIdentity?: string;
@@ -43,8 +43,8 @@ type Journal = {
   receipt?: InitializationReceipt;
 };
 
-function contents(root: string, dir?: string) {
-  const scan = scanWorkingTree(root, []);
+function contents(root: string, dir?: string, control?: CaptureControl) {
+  const scan = scanWorkingTree(root, [], { signal: control?.signal, ...control?.scan?.('reviewing-initialization-inputs') });
   const files = scan.entries.filter(entry => entry.object !== null);
   const included = selectGitPaths(root, '', files.map(entry => entry.path), [], dir);
   return { entries: files.filter(entry => included.has(entry.path)), exclusions: scan.exclusions.concat(
@@ -57,9 +57,9 @@ function configuredIdentity(root: string, role: 'AUTHOR' | 'COMMITTER', dir?: st
   return result.text().replace(/ \d+ [+-]\d{4}$/, '');
 }
 
-function makePlan(state: RepositoryState & { kind: InitializationPlan['kind'] }, dir?: string): InitializationPlan {
+function makePlan(state: RepositoryState & { kind: InitializationPlan['kind'] }, dir?: string, control?: CaptureControl): InitializationPlan {
   const { root, kind, targetRef, rootIdentity, repository } = state;
-  const scan = contents(root, dir);
+  const scan = contents(root, dir, control);
   const ignorePath = join(root, '.gitignore');
   const ignoreInfo = stat(ignorePath);
   if (ignoreInfo && !ignoreInfo.isFile()) throw new Error('Initial .gitignore must be a regular file');
@@ -95,15 +95,16 @@ function makePlan(state: RepositoryState & { kind: InitializationPlan['kind'] },
   return { ...plan, digest: digest(JSON.stringify(plan)) };
 }
 
-export function planInitialization(state: RepositoryState): InitializationPlan {
+export function planInitialization(state: RepositoryState, control?: CaptureControl): InitializationPlan {
+  control?.signal?.throwIfAborted();
   if (state.kind === 'existing') throw new Error('An existing branch does not need Git initialization');
   const planState = { ...state, kind: state.kind };
-  if (state.kind === 'unborn') return makePlan(planState);
+  if (state.kind === 'unborn') return makePlan(planState, undefined, control);
   // Query real ignore precedence and Git configuration without creating metadata in the project.
   const temporary = mkdtempSync(join(tmpdir(), 'conductor-git-inspect-'));
   try {
     git(temporary, ['init', '--initial-branch', state.targetRef.slice('refs/heads/'.length)]).check();
-    return makePlan(planState, join(temporary, '.git'));
+    return makePlan(planState, join(temporary, '.git'), control);
   } finally { rmSync(temporary, { recursive: true, force: true }); }
 }
 
@@ -111,10 +112,10 @@ function journalPath(root: string) {
   return join(safeControl(root, false), 'initialization.json');
 }
 
-export function initializationJournal(state: RepositoryState): Journal | undefined {
+export function initializationJournal(state: RepositoryState): InitializationJournal | undefined {
   const raw = optionalFile(journalPath(state.root));
   if (!raw) return;
-  const journal = JSON.parse(raw.toString()) as Journal;
+  const journal = JSON.parse(raw.toString()) as InitializationJournal;
   if (journal.version !== 1 || journal.plan.root !== state.root || journal.plan.rootIdentity !== state.rootIdentity) {
     throw new Error('Git initialization intent does not belong to this working tree');
   }
@@ -123,7 +124,7 @@ export function initializationJournal(state: RepositoryState): Journal | undefin
   return journal;
 }
 
-function ensureGit(state: RepositoryState, journal: Journal, save: () => void): RepositoryState {
+function ensureGit(state: RepositoryState, journal: InitializationJournal, save: () => void): RepositoryState {
   if (state.repository) {
     if (state.repository.gitIdentity !== journal.gitIdentity) throw new Error('Pending Git initialization: unexpected repository identity');
     return state;
@@ -154,8 +155,8 @@ function ensureGit(state: RepositoryState, journal: Journal, save: () => void): 
   return installed;
 }
 
-function checkCheckout(plan: InitializationPlan, beforeIgnore = false, dir?: string) {
-  const scan = contents(plan.root, dir);
+function checkCheckout(plan: InitializationPlan, beforeIgnore = false, control?: CaptureControl) {
+  const scan = contents(plan.root, undefined, control);
   const obstruction = scan.exclusions.find(entry => entry.review);
   if (obstruction) throw new Error(`${obstruction.reason}: ${obstruction.path}`);
   const expected = new Map(plan.include.map(entry => [entry.path, entry]));
@@ -204,28 +205,58 @@ function refuseFilters(root: string, files: string[]) {
   }
 }
 
-function verifiedIndex(state: RepositoryState, plan: InitializationPlan, index: string) {
+function verifiedIndex(state: RepositoryState, plan: InitializationPlan, index: string, control?: CaptureControl) {
   const repository = state.repository!;
   const entries = indexEntries(repository.worktree, '', index);
   if (entries.length !== plan.include.length) throw new Error('Staged paths differ from the approved initial manifest');
+  const signal = control?.signal;
+  const progress = control?.scan?.('verifying-initialization-index');
   for (let i = 0; i < entries.length; ++i) {
+    signal?.throwIfAborted();
     const entry = entries[i];
     const wanted = plan.include[i];
     if (wanted.path !== entry.path || wanted.mode !== entry.mode || entry.stage !== 0) throw new Error(`Unapproved staged path or mode: ${entry.path}`);
     const path = join(state.root, entry.path);
-    const bytes = readStable(path, stat(path)!);
-    if (digest(bytes) !== wanted.object) throw new Error(`Approved Git input changed: ${entry.path}`);
-    const gitHash = (data: Buffer) => createHash(repository.objectFormat).update(`blob ${data.length}\0`).update(data).digest('hex');
-    if (gitHash(bytes) !== entry.oid) {
+    const info = stat(path);
+    if (!info?.isFile()) throw new Error(`Approved Git input changed: ${entry.path}`);
+    const original = createHash('sha256');
+    const raw = createHash(repository.objectFormat).update(`blob ${info.size}\0`);
+    let crlf = 0, previousCr = false;
+    readStableChunks(path, info, bytes => {
+      original.update(bytes);
+      raw.update(bytes);
+      if (previousCr && bytes[0] === 10) crlf++;
+      for (let at = bytes.indexOf(13); at !== -1; at = bytes.indexOf(13, at + 1)) {
+        if (bytes[at + 1] === 10) crlf++;
+      }
+      previousCr = bytes.at(-1) === 13;
+      progress?.onBytes(bytes.length);
+    }, signal);
+    if (original.digest('hex') !== wanted.object) throw new Error(`Approved Git input changed: ${entry.path}`);
+    if (raw.digest('hex') !== entry.oid) {
       // Git's built-in CRLF normalization is allowed; external filters or transformations are not.
-      const normalized = Buffer.from(bytes.toString('latin1').replace(/\r\n/g, '\n'), 'latin1');
-      if (gitHash(normalized) !== entry.oid) throw new Error(`Git produced unapproved staged bytes: ${entry.path}`);
+      if (!crlf) throw new Error(`Git produced unapproved staged bytes: ${entry.path}`);
+      const normalized = createHash(repository.objectFormat).update(`blob ${info.size - BigInt(crlf)}\0`);
+      previousCr = false;
+      readStableChunks(path, info, bytes => {
+        if (previousCr && bytes[0] !== 10) normalized.update('\r');
+        const end = bytes.length - Number(bytes.at(-1) === 13);
+        let writeAt = 0;
+        for (let i = 0; i < end; i++) {
+          if (bytes[i] !== 13 || bytes[i + 1] !== 10) bytes[writeAt++] = bytes[i]!;
+        }
+        previousCr = end < bytes.length;
+        normalized.update(bytes.subarray(0, writeAt));
+      }, signal);
+      if (previousCr) normalized.update('\r');
+      if (normalized.digest('hex') !== entry.oid) throw new Error(`Git produced unapproved staged bytes: ${entry.path}`);
     }
+    progress?.onEntry();
   }
   return git(state.root, ['write-tree'], { index }).text();
 }
 
-function buildCandidate(state: RepositoryState, plan: InitializationPlan, index: string) {
+function buildCandidate(state: RepositoryState, plan: InitializationPlan, index: string, control?: CaptureControl) {
   const { root } = state;
   const paths = plan.include.map(entry => entry.path);
   const options = { index };
@@ -237,16 +268,18 @@ function buildCandidate(state: RepositoryState, plan: InitializationPlan, index:
   if (configuredIdentity(root, 'AUTHOR') !== plan.author || configuredIdentity(root, 'COMMITTER') !== plan.committer) {
     throw new Error('The configured Git identity changed from the approved plan');
   }
-  const tree = verifiedIndex(state, plan, index);
+  const tree = verifiedIndex(state, plan, index, control);
+  control?.assertAuthority?.();
   const messagePath = join(safeControl(root, false), 'initial-message');
   writeAtomic(messagePath, plan.message, true);
   git(root, ['hook', 'run', '--ignore-missing', 'pre-commit'], options).check();
   git(root, ['hook', 'run', '--ignore-missing', 'prepare-commit-msg', '--', messagePath, 'message'], options).check();
   git(root, ['hook', 'run', '--ignore-missing', 'commit-msg', '--', messagePath], options).check();
-  if (optionalFile(messagePath)?.toString() !== plan.message || verifiedIndex(state, plan, index) !== tree) {
+  if (optionalFile(messagePath)?.toString() !== plan.message || verifiedIndex(state, plan, index, control) !== tree) {
     throw new Error('A Git hook changed the approved initial tree or message');
   }
-  checkCheckout(plan);
+  checkCheckout(plan, false, control);
+  control?.assertAuthority?.();
   const signing = git(root, ['config', '--bool', '--get', 'commit.gpgSign']);
   const sign = signing.code !== 1 && signing.text() === 'true';
   const head = git(root, ['commit-tree', tree, ...(sign ? ['-S'] : []), '-F', messagePath]).text();
@@ -255,7 +288,9 @@ function buildCandidate(state: RepositoryState, plan: InitializationPlan, index:
   return { head, tree, index: digest(readFileSync(index)), indexIdentity: identity(stat(index)!) };
 }
 
-export function initializeProject(state: RepositoryState, approval: string | undefined, journal = initializationJournal(state)) {
+export function initializeProject(state: RepositoryState, approval: string | undefined, control?: CaptureControl) {
+  control?.signal?.throwIfAborted();
+  let journal = initializationJournal(state);
   if (journal?.receipt) {
     if (state.repository?.gitIdentity !== journal.gitIdentity) throw new Error('Git initialization receipt refers to a different repository');
     return state.head === journal.receipt.head ? journal.receipt : undefined;
@@ -263,9 +298,10 @@ export function initializeProject(state: RepositoryState, approval: string | und
   if (!journal && state.kind === 'existing') return;
   if (!approval) throw new Error('Git initialization requires approval of the exact initialization plan');
   if (!journal) {
-    const plan = planInitialization(state);
+    const plan = planInitialization(state, control);
     if (approval !== plan.digest) throw new Error('Git initialization approval is stale or does not match this project');
     if (plan.blockers.length) throw new Error(plan.blockers.join('; '));
+    control?.assertAuthority?.();
     safeControl(state.root, true);
     journal = { version: 1, plan, ...(plan.gitIdentity ? { gitIdentity: plan.gitIdentity } : {}) };
     writeAtomic(journalPath(state.root), JSON.stringify(journal), false);
@@ -276,9 +312,10 @@ export function initializeProject(state: RepositoryState, approval: string | und
   const save = () => writeAtomic(journalPath(root), JSON.stringify(operation), true);
   if (state.targetRef !== plan.targetRef) throw new Error('Git initialization target branch changed');
   if (state.kind === 'unmanaged' && !operation.gitIdentity) {
-    const current = planInitialization(state);
+    const current = planInitialization(state, control);
     if (current.digest !== plan.digest) throw new Error('Approved Git initialization inputs changed before repository installation');
   }
+  control?.assertAuthority?.();
   state = ensureGit(state, operation, save);
   const index = state.repository!.indexPath;
   const actualIndex = () => { const bytes = optionalFile(index); return bytes ? digest(bytes) : null; };
@@ -289,11 +326,12 @@ export function initializeProject(state: RepositoryState, approval: string | und
   if (!operation.candidate && (state.head || actualIndex() !== plan.index || stat(`${index}.lock`))) {
     throw new Error('The approved unborn branch or empty index changed');
   }
-  checkCheckout(plan, beforeIgnore);
+  checkCheckout(plan, beforeIgnore, control);
+  control?.assertAuthority?.();
   installIgnore(plan);
   const preparedIndex = join(safeControl(root, false), 'initial-index');
   if (!operation.candidate) {
-    operation.candidate = buildCandidate(state, plan, preparedIndex);
+    operation.candidate = buildCandidate(state, plan, preparedIndex, control);
     save();
   }
   const candidate = operation.candidate;
@@ -307,12 +345,14 @@ export function initializeProject(state: RepositoryState, approval: string | und
     if (!source?.isFile() || identity(source) !== candidate.indexIdentity || digest(readFileSync(preparedIndex)) !== candidate.index) {
       throw new Error('Cannot verify the prepared initial index');
     }
+    control?.assertAuthority?.();
     if (!stat(indexLock)) linkSync(preparedIndex, indexLock);
     const acquired = stat(indexLock);
     if (!acquired || identity(acquired) !== candidate.indexIdentity) throw new Error('Git index is locked by another operation');
     try {
       if (actualIndex() !== plan.index) throw new Error(`Git index changed before the lock was acquired (initial candidate ${candidate.head})`);
-      checkCheckout(plan);
+      checkCheckout(plan, false, control);
+      control?.assertAuthority?.();
       if (!state.head) {
         const helper = fileURLToPath(new URL('./baseline-ref.ts', import.meta.url));
         const ref = spawnSync(process.execPath, ['--no-env-file', '--no-install', helper,
@@ -334,6 +374,7 @@ export function initializeProject(state: RepositoryState, approval: string | und
     // Match Git commit: post-commit runs after the commit and cannot veto it.
     const hook = git(root, ['rev-parse', '--path-format=absolute', '--git-path', 'hooks/post-commit']).text();
     if (stat(hook)) {
+      control?.assertAuthority?.();
       operation.postHook = 'started';
       save();
       git(root, ['hook', 'run', '--ignore-missing', 'post-commit']);
@@ -341,7 +382,7 @@ export function initializeProject(state: RepositoryState, approval: string | und
     operation.postHook = 'done';
     save();
   }
-  checkCheckout(plan);
+  checkCheckout(plan, false, control);
   const final = inspectRepository(root);
   if (final.head !== candidate.head || final.targetRef !== plan.targetRef || final.repository?.gitIdentity !== operation.gitIdentity ||
     actualIndex() !== candidate.index) throw new Error(`Initial commit or index changed during post-commit: ${candidate.head}`);

@@ -16,7 +16,12 @@ export interface ControlGoal {
 export const firstWorkspaceFormat = 2;
 export const firstFullWorkspaceFormat = 5;
 export const firstExecutionFormat = 6;
-export const currentGoalFormat = 7;
+export const firstGoalIntentFormat = 7;
+export const firstInputHistoryFormat = 8;
+export const firstContentObjectsFormat = 9;
+export const firstVersionGraphFormat = 10;
+export const firstMerkleFormat = 11;
+export const currentGoalFormat = firstMerkleFormat;
 
 export function isWorkspaceFormat(format: number): boolean {
   return Number.isInteger(format) && format >= firstWorkspaceFormat && format <= currentGoalFormat;

@@ -3,9 +3,15 @@ import { Database } from 'bun:sqlite';
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
-import { currentGoalFormat } from '../src/storage/control-db.ts';
+import { currentGoalFormat, firstMerkleFormat } from '../src/storage/control-db.ts';
+import { processIdentity } from '../src/storage/process-identity.ts';
+import { realVersionId } from '../src/storage/version-refs.ts';
 import { Evidence, Fixture, json, type Json } from './p0-driver.ts';
 import { object, rows } from './p1-live-driver.ts';
+import { versionRoot } from './scan-background-fixture.ts';
+import { teamWaitChain } from './team-trace.ts';
+import { TeamDaemonObservation } from './team-trace-daemon.ts';
+import type { TeamSnapshots } from './team-trace-facts.ts';
 
 export const nativeBan = 'No TODO tracking, no progress updates.';
 export const quote = `Literal quotation for the fixture: ${nativeBan}`;
@@ -49,6 +55,21 @@ export class InstalledFixture extends Fixture {
 // reasoning and credential fields are excluded even if a provider echoes them in a payload.
 export class LiveEvidence extends Evidence {
   readonly secret = process.env.OMP_CONDUCTOR_MODEL_KEY;
+  readonly #team?: TeamSnapshots;
+  #lastGroupSample?: string;
+  #daemon?: TeamDaemonObservation;
+
+  constructor(root: string, scenario: string, mode: Evidence['mode'], launcher?: string, options?: { traceTeam: boolean }) {
+    super(root, scenario, mode, launcher);
+    if (options?.traceTeam) this.#team = { board: [], files: [], git: [] };
+  }
+
+  override get traceTeam() { return this.#team !== undefined; }
+  get daemonObservation() { return this.#daemon; }
+  attachDaemonScope(directory: string) {
+    assert(this.#team && !this.#daemon, 'Attach the disposable daemon directory once per paired scenario');
+    this.#daemon = new TeamDaemonObservation(directory, this.dir);
+  }
 
   cleanValue(value: unknown): unknown {
     if (typeof value === 'string') {
@@ -62,9 +83,52 @@ export class LiveEvidence extends Evidence {
       .map(([key, item]) => [key, this.cleanValue(item)]));
   }
 
-  note(event: string, fields: Json = {}) { super.note(event, this.cleanValue(fields) as Json); }
-  snapshot(name: 'board' | 'files' | 'git' | 'usage', row: Json) { super.snapshot(name, this.cleanValue(row) as Json); }
-  saveStatus(status: string, details?: string) { super.saveStatus(status, this.cleanValue(details) as typeof details); }
+  note(event: string, fields: Json = {}) {
+    if (event === 'provider-mount-observed' && this.#team && fields.provider && typeof fields.provider === 'object') {
+      const pid = Reflect.get(fields.provider, 'pid');
+      if (typeof pid === 'number') {
+        let ownerIdentity: string | undefined;
+        try { ownerIdentity = processIdentity(pid); }
+        catch { /* The recorded mount may have disappeared before this independent probe. */ }
+        fields = { ...fields, provider: { ...fields.provider, ownerIdentity } };
+      }
+    }
+    super.note(event, this.cleanValue(fields) as Json);
+  }
+  snapshot(name: 'board' | 'files' | 'git' | 'usage', row: Json) {
+    const clean = this.cleanValue(row) as Json;
+    if (this.#team && name !== 'usage') {
+      this.note('snapshot-observed', { stream: name, label: clean.label });
+      this.#team[name].push({ ...clean, seq: this.trace.length });
+    }
+    super.snapshot(name, clean);
+  }
+  observeDurableGroups(board: Json) {
+    if (!this.#team || !board.workspace) return;
+    const { goalId, runEpoch, head, provider } = object(board.workspace);
+    const groups = rows(board.groups ?? []).map(({ groupId, head, syncedRev, mountGeneration, checkpointId, view, state }) =>
+      ({ groupId, head, syncedRev, mountGeneration, checkpointId, view, state }));
+    const sample = { workspace: { goalId, runEpoch, head, provider }, groups };
+    const position = JSON.stringify(sample);
+    if (this.#lastGroupSample === position) return;
+    this.#lastGroupSample = position;
+    this.note('durable-group-observed', sample);
+  }
+  saveStatus<T extends string>(status: T, details?: string) {
+    let result: T | 'failed' = status;
+    if (this.#team) {
+      const chain = teamWaitChain(this.trace, this.#team, status);
+      result = chain.status;
+      if (chain.receiptFailures.length) {
+        const failures = chain.receiptFailures.map(row => `${row.toolCallId} (${row.reasons.join(', ')})`).join('; ');
+        const message = `Successful handoffs lacked verified receipt evidence: ${failures}`;
+        details = details ? `${details}\n${message}` : message;
+      }
+      writeFileSync(join(this.dir, 'wait-chain.json'), JSON.stringify(chain, null, 2) + '\n');
+    }
+    super.saveStatus(result, this.cleanValue(details) as typeof details);
+    return { status: result, details };
+  }
   model(row: Json) {
     appendFileSync(join(this.dir, 'model.jsonl'), JSON.stringify(this.cleanValue({ seq: this.trace.length, ...row })) + '\n');
   }
@@ -107,11 +171,14 @@ export function savedGoal(db: Database, format = currentGoalFormat) {
 
 export function readSavedBoard(f: Fixture) {
   using db = new Database(join(f.cwd, '.omp', 'conductor', 'state.db'), { readonly: true, strict: true });
-  return savedGoal(db).board;
+  const { board } = savedGoal(db);
+  if (f.evidence instanceof LiveEvidence) f.evidence.observeDurableGroups(board);
+  return board;
 }
 
-export function stoppedBoard(f: Fixture, label: string, format = currentGoalFormat) {
-  using db = new Database(join(f.cwd, '.omp', 'conductor', 'state.db'), { readonly: true, strict: true });
+export function stoppedBoard(f: Fixture, label: string, format = currentGoalFormat, source?: Database) {
+  using opened = source ? undefined : new Database(join(f.cwd, '.omp', 'conductor', 'state.db'), { readonly: true, strict: true });
+  const db = source ?? opened!;
   const row = savedGoal(db, format);
   const { board } = row;
   const workspace = object(board.workspace);
@@ -125,17 +192,36 @@ export function stoppedBoard(f: Fixture, label: string, format = currentGoalForm
   const receipts = db.query<{ attempt_id: string; key: string; payload: string }, [string]>(
     'SELECT attempt_id, key, payload FROM workspace_receipts WHERE goal_id = ? ORDER BY attempt_id, key',
   ).all(String(workspace.goalId)).map(({ attempt_id: attemptId, key, payload }) => {
-    const { kind, state, result } = json(payload);
-    return { attemptId, opKey: key, kind, state, result };
+    const { kind, state, result, runEpoch, expectedRevision, payloadDigest, authRev, mountGeneration, publishedRevision } = json(payload);
+    return { attemptId, opKey: key, kind, state, result,
+      ...(f.evidence.traceTeam && { runEpoch, expectedRevision, payloadDigest, authRev, mountGeneration, publishedRevision }) };
   });
   const goalPlan = board.goalPlan ? object(board.goalPlan) : undefined;
   const goal = goalPlan?.text ?? board.goal;
-  f.evidence.snapshot('board', { label, format: row.format, databaseGoal: row.id, goal, goalPlan,
+  const { baselineId, goalId, head, realRev } = workspace;
+  let versionRoots;
+  if (row.format >= firstMerkleFormat && typeof goalId === 'string' && typeof baselineId === 'string' &&
+      typeof head === 'string' && typeof realRev === 'string') {
+    const real = realVersionId(baselineId, realRev);
+    versionRoots = { shared: { revision: head, ...versionRoot(db, goalId, head) },
+      real: { revision: real, ...versionRoot(db, goalId, real) } };
+  }
+  const syncStatus = f.evidence.traceTeam && typeof goalId === 'string' && db.query(
+    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='workspace_sync_status'",
+  ).get() ? db.query<{ payload: string }, [string]>(
+    'SELECT payload FROM workspace_sync_status WHERE goal_id=? ORDER BY group_id',
+  ).all(goalId).map(({ payload }) => json(payload)) : undefined;
+  f.evidence.snapshot('board', { label, format: row.format, databaseGoal: row.id, goal, goalPlan, versionRoots,
     ...(goal === board.goal ? {} : { historicalOriginal: board.goal }),
     workspace: { goalId: workspace.goalId, runEpoch: workspace.runEpoch, goalRev: workspace.goalRev, mode: workspace.mode },
     closed: board.closed, controlMode: control.mode, supervision: board.supervision, goalHistory: board.goalHistory,
     goalCompletions: board.goalCompletions, publications: board.publications, sealedBatches: board.sealedBatches,
-    plans, tickets, executions, receipts, feedback });
+    plans, tickets, executions, receipts, feedback,
+    ...(f.evidence.traceTeam && {
+      workspaceControl: { coordinator: workspace.coordinator, provider: workspace.provider, recovery: workspace.recovery,
+        cleanup: workspace.cleanupProgress, publicationPending: board.publicationPending, delivery: board.delivery },
+      groups: board.groups, preparations: board.preparations, syncStatus,
+    }) });
   assert.equal(workspace.mode, f.evidence.mode);
   return { board, plans, tickets, workspace, receipts, feedback, executions };
 }

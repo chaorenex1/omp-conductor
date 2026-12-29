@@ -1,12 +1,24 @@
-import { closeSync, constants, fsyncSync, fstatSync, linkSync, mkdirSync, openSync, readFileSync,
-  readdirSync, realpathSync, renameSync, rmSync, writeFileSync, type BigIntStats } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { closeSync, constants, fsyncSync, fstatSync, linkSync, mkdirSync, openSync, readFileSync, readSync,
+  readdirSync, realpathSync, renameSync, rmSync, writeFileSync, writeSync, type BigIntStats } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { checkPath, controlPath, decode, digest, fold, git, gitBufferLimit, identity, isWorktreeInternal, order,
+import { checkPath, controlPath, decode, digest, directoryIdentity, directoryMode, fold, git, gitBufferLimit, gitEnv, identity, isWorktreeInternal, order,
   relativePosix, stat, type GitEntry } from './baseline-git.ts';
+import { blobLimit } from '../storage/content-object-files.ts';
+import type { ContentInput, ContentSource, ContentWriter } from '../storage/content-objects.ts';
 
 export type BaseEntry = { path: string; object: string | null; size: number; mode: number };
 export type Exclusion = { path: string; reason: string; review?: true; directory?: true };
 type Scan = { entries: BaseEntry[]; exclusions: Exclusion[] };
+
+export type CaptureControl = {
+  signal?: AbortSignal;
+  scan?: (stage: string) => { onEntry: () => void; onBytes: (bytes: number) => void };
+  assertAuthority?: () => void;
+  verified?: (gitStamp: string) => void;
+  legacyLooseObjects?: true;
+};
 
 export function findBaselineExclusion(exclusions: readonly Exclusion[], path: string): Exclusion | undefined {
   const key = fold(path);
@@ -16,7 +28,7 @@ export function findBaselineExclusion(exclusions: readonly Exclusion[], path: st
   });
 }
 
-export const directoryMode = 0o040000;
+export { directoryMode };
 export const fileMode = 0o100644;
 export const executableMode = 0o100755;
 const windows = process.platform === 'win32';
@@ -42,34 +54,6 @@ export function writeAtomic(path: string, data: string | Buffer, replace: boolea
   } finally { rmSync(temp, { force: true }); }
 }
 
-export type WriteObject = (bytes: Buffer, oid?: string) => string;
-
-export function objectWriter(root: string): WriteObject {
-  const control = safeControl(root, true);
-  const dir = join(control, 'objects');
-  if (!stat(dir)) mkdirSync(dir, { mode: 0o700 });
-  if (!stat(dir)?.isDirectory()) throw new Error('The Conductor object store must be a regular directory');
-  const seen = new Set<string>();
-  return (bytes: Buffer, oid = digest(bytes)) => {
-    if (!seen.has(oid)) {
-      const path = join(dir, oid);
-      const existing = stat(path);
-      if (existing) {
-        if (!existing.isFile() || existing.size !== BigInt(bytes.length) || digest(readFileSync(path)) !== oid) {
-          throw new Error(`Corrupted Conductor object: ${oid}`);
-        }
-      } else {
-        try { writeAtomic(path, bytes, false); }
-        catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || !stat(path)?.isFile() || digest(readFileSync(path)) !== oid) throw error;
-        }
-      }
-      seen.add(oid);
-    }
-    return oid;
-  };
-}
-
 function unchanged(before: BigIntStats, after: BigIntStats) {
   return identity(before) === identity(after) && before.mode === after.mode && before.size === after.size &&
     before.mtimeNs === after.mtimeNs && before.ctimeNs === after.ctimeNs;
@@ -89,21 +73,142 @@ export function readStable(path: string, info: BigIntStats) {
   } finally { closeSync(fd); }
 }
 
-export function scanWorkingTree(root: string, tracked: readonly GitEntry[], options: {
-  write?: WriteObject; identities?: Map<string, string>; versions?: Map<string, string>; internal?: (path: string) => boolean;
-} = {}): Scan {
-  const entries: BaseEntry[] = [], exclusions: Exclusion[] = [];
-  const files = new Map<string, GitEntry>();
-  const internal = options.internal ?? isWorktreeInternal;
+const chunkSize = blobLimit;
+
+function fileSize(info: BigIntStats) {
+  const size = Number(info.size);
+  if (!Number.isSafeInteger(size) || size < 0) throw new Error('File size is outside the supported range.');
+  return size;
+}
+
+function stableFile<T>(path: string, info: BigIntStats, visit: (fd: number, size: number) => T) {
+  const fd = openSync(path, constants.O_RDONLY | (windows ? 0 : constants.O_NOFOLLOW));
+  try {
+    const initial = fstatSync(fd, { bigint: true });
+    if (!initial.isFile() || !unchanged(info, initial)) throw new Error(`Working file replaced while collecting: ${path}`);
+    const result = visit(fd, fileSize(info));
+    const after = stat(path);
+    if (!after?.isFile() || !unchanged(info, after) || !unchanged(info, fstatSync(fd, { bigint: true }))) {
+      throw new Error(`Working file changed while collecting: ${path}`);
+    }
+    return result;
+  } finally { closeSync(fd); }
+}
+
+function readChunks(fd: number, size: number, bytes: Buffer, visit: (bytes: Buffer) => void, signal?: AbortSignal) {
+  for (let offset = 0; offset < size;) {
+    signal?.throwIfAborted();
+    const count = readSync(fd, bytes, 0, Math.min(bytes.length, size - offset), offset);
+    if (count === 0) throw new Error('Working file was truncated while collecting.');
+    offset += count;
+    visit(count === bytes.length ? bytes : bytes.subarray(0, count));
+  }
+  signal?.throwIfAborted();
+}
+
+/** A visitor must consume the chunk synchronously; the buffer is reused on the next read. */
+export function readStableChunks(path: string, info: BigIntStats, visit: (bytes: Buffer) => void, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  return stableFile(path, info, (fd, size) => {
+    readChunks(fd, size, Buffer.allocUnsafe(Math.min(size, chunkSize)), visit, signal);
+    return size;
+  });
+}
+
+export type StreamObject = ContentWriter;
+
+/** Hash actual file bytes and optionally install the verified immutable object. */
+export function hashStable(path: string, info: BigIntStats, options: {
+  write?: StreamObject; signal?: AbortSignal; onBytes?: (bytes: number) => void; onReread?: (bytes: number) => void;
+} = {}) {
+  const { signal, write, onBytes, onReread } = options;
+  signal?.throwIfAborted();
+  return stableFile(path, info, (fd, size) => {
+    const hash = createHash('sha256');
+    const buffer = Buffer.allocUnsafe(Math.min(size, chunkSize));
+    const oneChunk = size <= chunkSize;
+    if (oneChunk) {
+      for (let offset = 0; offset < size;) {
+        const count = readSync(fd, buffer, offset, size - offset, offset);
+        if (!count) throw new Error(`Working file was truncated while collecting: ${path}`);
+        offset += count;
+        onBytes?.(count);
+      }
+      signal?.throwIfAborted();
+      hash.update(buffer);
+    } else readChunks(fd, size, buffer, chunk => { hash.update(chunk); onBytes?.(chunk.length); }, signal);
+    const object = hash.digest('hex');
+    if (write) write(oneChunk ? { object, size, bytes: buffer } : { object, size, stream(visit) {
+      stableFile(path, info, from => readChunks(from, size, buffer, chunk => {
+        onReread?.(chunk.length);
+        visit(chunk);
+      }, signal));
+    } }, signal);
+    return { object, size };
+  });
+}
+
+type ScanOptions = {
+  identities?: Map<string, string>; versions?: Map<string, string>; internal?: (path: string) => boolean;
+  signal?: AbortSignal; onEntry?: () => void; onBytes?: (bytes: number) => void;
+};
+
+export function scanWorkingTree(root: string, tracked: readonly GitEntry[], options: ScanOptions = {}): Scan {
+  const result = scanWorkingTreeSources(root, tracked, options).next();
+  if (!result.done) throw new Error('A read-only baseline scan cannot yield objects.');
+  return result.value;
+}
+
+export function baselineTrackedModes(tracked: readonly GitEntry[], internal: (path: string) => boolean, signal?: AbortSignal) {
+  const modes = new Map<string, number>();
   for (const entry of tracked) {
+    signal?.throwIfAborted();
     if (internal(entry.path)) continue;
     checkPath(entry.path);
     if (entry.flag?.toUpperCase() === 'S') throw new Error(`Sparse checkout input is not available: ${entry.path}`);
     if (entry.mode !== fileMode && entry.mode !== executableMode) throw new Error(`Unsupported Git input (symlink, submodule or special mode): ${entry.path}`);
-    files.set(fold(entry.path), entry);
+    if (windows) modes.set(fold(entry.path), entry.mode);
   }
+  return modes;
+}
+
+export function baselineFileMode(tracked: ReadonlyMap<string, number>, path: string, mode: number) {
+  return windows ? tracked.get(fold(path)) ?? fileMode : mode & 0o100 ? executableMode : fileMode;
+}
+
+export function baselinePathExclusion(path: string): Exclusion | undefined {
+  try { checkPath(path); }
+  catch (error) { return { path, reason: (error as Error).message, review: true }; }
+}
+
+export function baselineNestedRepository(path: string): Exclusion {
+  return { path, reason: 'Nested Git repository', review: true, directory: true };
+}
+
+export function baselineSpecialPath(path: string): Exclusion {
+  return { path, reason: 'Symlink, junction or special file', review: true };
+}
+
+export function finishWorkingScan(entries: BaseEntry[], exclusions: Exclusion[], identities?: Map<string, string>): Scan {
+  // A container created solely for control data is not a workspace input.
+  const omp = entries.findIndex(entry => /^\.omp$/i.test(entry.path) && entry.mode === directoryMode);
+  if (omp >= 0 && !entries.some(entry => /^\.omp\//i.test(entry.path))) {
+    identities?.delete(entries[omp]!.path);
+    entries.splice(omp, 1);
+  }
+  return { entries: entries.sort(order), exclusions: exclusions.sort(order) };
+}
+
+export function* scanWorkingTreeSources(root: string, tracked: readonly GitEntry[], options: ScanOptions,
+  capture = false): Generator<ContentSource, Scan> {
+  const entries: BaseEntry[] = [], exclusions: Exclusion[] = [];
+  const internal = options.internal ?? isWorktreeInternal;
+  const modes = baselineTrackedModes(tracked, internal, options.signal);
+  let source: ContentSource | undefined;
+  const fileOptions = capture ? { ...options, write: (value: ContentSource) => { source = value; } } : options;
   const stack: { path: string; info?: BigIntStats }[] = [{ path: '' }];
   while (stack.length) {
+    options.signal?.throwIfAborted();
     const { path: dir, info: queued } = stack.pop()!;
     const fullDir = join(root, dir);
     const original = stat(fullDir);
@@ -112,16 +217,18 @@ export function scanWorkingTree(root: string, tracked: readonly GitEntry[], opti
       throw new Error(`Working directory changed while collecting: ${dir || root}`);
     }
     if (dir && stat(join(fullDir, '.git'))) {
-      exclusions.push({ path: dir, reason: 'Nested Git repository', review: true, directory: true });
+      exclusions.push(baselineNestedRepository(dir));
       continue;
     }
     const children = readdirSync(fullDir, { encoding: 'buffer' });
     if (dir) {
       entries.push({ path: dir, mode: directoryMode, size: 0, object: null });
       options.identities?.set(dir, identity(original));
+      options.onEntry?.();
     }
     const seen = new Set<string>();
     for (const name of children) {
+      options.signal?.throwIfAborted();
       let leaf: string;
       try { leaf = decode(name); }
       catch {
@@ -129,11 +236,8 @@ export function scanWorkingTree(root: string, tracked: readonly GitEntry[], opti
       }
       const path = dir ? `${dir}/${leaf}` : leaf;
       if (internal(path)) continue;
-      try { checkPath(path); }
-      catch (error) {
-        exclusions.push({ path, reason: (error as Error).message, review: true });
-        continue;
-      }
+      const exclusion = baselinePathExclusion(path);
+      if (exclusion) { exclusions.push(exclusion); continue; }
       const key = fold(path);
       if (seen.has(key)) throw new Error(`Ambiguous path casing: ${path}`);
       seen.add(key);
@@ -143,48 +247,173 @@ export function scanWorkingTree(root: string, tracked: readonly GitEntry[], opti
       if (info.isDirectory()) {
         stack.push({ path, info });
       } else if (info.isFile()) {
-        const bytes = readStable(absolute, info);
-        const object = digest(bytes);
-        options.write?.(bytes, object);
-        const mode = windows ? files.get(key)?.mode ?? fileMode : (info.mode & 0o100n ? executableMode : fileMode);
-        entries.push({ path, mode, size: bytes.length, object });
+        const { object, size } = hashStable(absolute, info, fileOptions);
+        if (source) { yield source; source = undefined; }
+        const mode = baselineFileMode(modes, path, Number(info.mode));
+        entries.push({ path, mode, size, object });
+        options.onEntry?.();
         options.identities?.set(path, identity(info));
         options.versions?.set(path, `${info.mtimeNs}:${info.ctimeNs}`);
       } else {
-        exclusions.push({ path, reason: 'Symlink, junction or special file', review: true });
+        exclusions.push(baselineSpecialPath(path));
       }
     }
     const after = stat(fullDir);
     if (!after?.isDirectory() || !unchanged(original, after)) throw new Error(`Working directory changed while collecting: ${dir || root}`);
   }
-  // A container created solely for control data is not a workspace input.
-  const omp = entries.findIndex(entry => /^\.omp$/i.test(entry.path) && entry.mode === directoryMode);
-  if (omp >= 0 && !entries.some(entry => /^\.omp\//i.test(entry.path))) {
-    options.identities?.delete(entries[omp]!.path);
-    entries.splice(omp, 1);
-  }
-  return { entries: entries.sort(order), exclusions: exclusions.sort(order) };
+  return finishWorkingScan(entries, exclusions, options.identities);
 }
 
-export function readGitObjects(worktree: string, requested: GitEntry[], format: string, write: WriteObject) {
+async function streamGitBlob(worktree: string, oid: string, fd: number, size: number, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  // Only the worker can write the reserved file. A stopped worker cannot leave
+  // an unregistered Git child holding a writable inherited spool descriptor.
+  const child = spawn('git', ['--no-optional-locks', '--no-replace-objects', '-c', 'user.useConfigOnly=true', 'cat-file', 'blob', oid],
+    { cwd: worktree, env: gitEnv(), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+  const exited = Promise.withResolvers<{ code: number | null; signal: NodeJS.Signals | null }>();
+  child.once('close', (code, killed) => exited.resolve({ code, signal: killed }));
+  let output = '', failure: Error | undefined;
+  child.once('error', error => { failure = error; });
+  child.stderr.setEncoding('utf8').on('data', (text: string) => { output = (output + text).slice(-2048); });
+  const stop = () => { child.kill('SIGKILL'); };
+  signal?.addEventListener('abort', stop, { once: true });
+  try {
+    signal?.throwIfAborted();
+    let written = 0;
+    for await (const bytes of child.stdout as AsyncIterable<Buffer>) {
+      signal?.throwIfAborted();
+      if (bytes.length > size - written) throw new Error(`Git baseline blob ${oid} exceeded its expected size.`);
+      for (let offset = 0; offset < bytes.length;) {
+        const count = writeSync(fd, bytes, offset, bytes.length - offset);
+        if (!count) throw new Error(`Git baseline blob ${oid} could not be spooled.`);
+        offset += count;
+      }
+      written += bytes.length;
+    }
+    const result = await exited.promise;
+    signal?.throwIfAborted();
+    if (failure || result.code !== 0 || written !== size) {
+      throw new Error(`Cannot read Git baseline blob ${oid}: ${failure?.message ?? (output.trim() || result.signal || result.code)}`);
+    }
+  } finally {
+    signal?.removeEventListener('abort', stop);
+    if (child.exitCode === null && child.signalCode === null) stop();
+    await exited.promise;
+  }
+}
+
+function gitSpoolInfo(path: string, written: BigIntStats, size: number, oid: string) {
+  const info = stat(path);
+  if (!info?.isFile() || identity(info) !== identity(written) || info.size !== BigInt(size)) {
+    throw new Error(`Cannot read Git baseline blob ${oid}`);
+  }
+  return info;
+}
+
+export async function* gitObjectInputs(worktree: string, requested: readonly GitEntry[], format: string,
+  spool: { directory: string; identity: string; bindInput(id: string | null): void },
+  options: { signal?: AbortSignal; onBytes?: (bytes: number) => void } = {}):
+  AsyncGenerator<{ oid: string; size: number; input: ContentInput }> {
+  const { signal } = options;
   const oids = [...new Set(requested.map(entry => entry.oid))];
+  function checkSpool() {
+    if (directoryIdentity(spool.directory) !== spool.identity) throw new Error('The Git object spool was replaced.');
+  }
+  for (const { oid, size, bytes } of gitBlobs(worktree, oids, format, { limit: 1024 * 1024, limitFile: blobLimit, signal })) {
+    if (bytes) {
+      yield { oid, size, input: bytes };
+      continue;
+    }
+    checkSpool();
+    const temp = join(spool.directory, 'input');
+    spool.bindInput(null);
+    const fd = openSync(temp, 'wx', 0o600);
+    let inputIdentity: string | undefined;
+    try {
+      let written: BigIntStats;
+      try {
+        inputIdentity = identity(fstatSync(fd, { bigint: true }));
+        checkSpool();
+        spool.bindInput(inputIdentity);
+        await streamGitBlob(worktree, oid, fd, size, signal);
+        written = fstatSync(fd, { bigint: true });
+      } finally { closeSync(fd); }
+      checkSpool();
+      const info = gitSpoolInfo(temp, written, size, oid);
+      yield { oid, size, input: { size, stream: visit => {
+        checkSpool();
+        readStableChunks(temp, info, chunk => { options.onBytes?.(chunk.length); visit(chunk); }, signal);
+        checkSpool();
+      } } };
+    } finally {
+      checkSpool();
+      const current = stat(temp);
+      if (current) {
+        if (!current.isFile() || identity(current) !== inputIdentity) throw new Error('The reserved Git input was replaced.');
+        rmSync(temp, { force: true });
+      }
+    }
+  }
+}
+
+export function* gitObjectSources(root: string, worktree: string, requested: readonly GitEntry[], format: string,
+  options: { signal?: AbortSignal; onEntry?: () => void; onBytes?: (bytes: number) => void }) {
   const objects = new Map<string, { object: string; size: number }>();
-  visitGitBlobs(worktree, oids, format, (oid, data) => {
-    objects.set(oid, { object: write(data), size: data.length });
-  });
+  const oids = [...new Set(requested.map(entry => entry.oid))];
+  for (const { oid, size, bytes } of gitBlobs(worktree, oids, format,
+    { limit: 1024 * 1024, limitFile: blobLimit, signal: options.signal })) {
+    if (bytes) {
+      const object = digest(bytes);
+      yield { object, size, bytes };
+      objects.set(oid, { object, size });
+    } else {
+      const temp = join(safeControl(root, false), `.git-object-${crypto.randomUUID()}`);
+      const fd = openSync(temp, 'wx', 0o600);
+      try {
+        let written: BigIntStats;
+        try {
+          git(worktree, ['cat-file', 'blob', oid], { output: fd }).check();
+          written = fstatSync(fd, { bigint: true });
+        } finally { closeSync(fd); }
+        const info = gitSpoolInfo(temp, written, size, oid);
+        let source: ContentSource | undefined;
+        objects.set(oid, hashStable(temp, info, { signal: options.signal, write: value => { source = value; } }));
+        yield source!;
+      } finally { rmSync(temp, { force: true }); }
+    }
+    options.onBytes?.(size);
+    options.onEntry?.();
+  }
   return objects;
 }
 
-export function visitGitBlobs(worktree: string, oids: string[], format: string, visit: (oid: string, bytes: Buffer) => void) {
+export function visitGitBlobs(worktree: string, oids: string[], format: string, visit: (oid: string, bytes: Buffer) => void,
+  options?: { limit: number; signal?: AbortSignal; large: (oid: string, size: number) => void }) {
+  for (const { oid, size, bytes } of gitBlobs(worktree, oids, format, options)) {
+    if (bytes) visit(oid, bytes);
+    else if (options) options.large(oid, size);
+    else {
+      const bytes = git(worktree, ['cat-file', 'blob', oid], { maxBuffer: size + 1 }).check();
+      if (bytes.length !== size) throw new Error(`Cannot read Git baseline blob ${oid}`);
+      visit(oid, bytes);
+    }
+  }
+}
+
+function* gitBlobs(worktree: string, oids: string[], format: string,
+  options?: { limit: number; limitFile?: number; signal?: AbortSignal }): Generator<{ oid: string; size: number; bytes?: Buffer }> {
   if (!oids.length) return;
   const info = git(worktree, ['cat-file', '--batch-check'], { input: `${oids.join('\n')}\n` }).text().split('\n');
+  const limit = options?.limit ?? gitBufferLimit;
   let batch: string[] = [];
   let total = 0;
-  function flush() {
+  function* flush() {
     if (!batch.length) return;
+    options?.signal?.throwIfAborted();
     const bytes = git(worktree, ['cat-file', '--batch'], { input: `${batch.join('\n')}\n` }).check();
     let offset = 0;
     for (const desired of batch) {
+      options?.signal?.throwIfAborted();
       const end = bytes.indexOf(10, offset);
       const [oid, type, sizeText] = bytes.toString('ascii', offset, end).split(' ');
       const size = Number(sizeText);
@@ -192,7 +421,7 @@ export function visitGitBlobs(worktree: string, oids: string[], format: string, 
       if (oid !== desired || type !== 'blob' || !Number.isSafeInteger(size) || size < 0 || bytes[start + size] !== 10) {
         throw new Error(`Cannot read Git baseline blob ${desired}`);
       }
-      visit(oid, bytes.subarray(start, start + size));
+      yield { oid, size, bytes: bytes.subarray(start, start + size) };
       offset = start + size + 1;
     }
     batch = [];
@@ -204,17 +433,17 @@ export function visitGitBlobs(worktree: string, oids: string[], format: string, 
     if (name !== oid || type !== 'blob' || !Number.isSafeInteger(size) || size < 0 ||
       oid.length !== (format === 'sha1' ? 40 : 64)) throw new Error(`Unsupported or unavailable Git baseline blob: ${oid}`);
     const packetSize = size + 128; // Batch header and trailing newline.
-    if (total + packetSize > gitBufferLimit || batch.length >= 4096) flush();
-    if (packetSize > gitBufferLimit) {
-      const bytes = git(worktree, ['cat-file', 'blob', oid], { maxBuffer: size + 1 }).check();
-      if (bytes.length !== size) throw new Error(`Cannot read Git baseline blob ${oid}`);
-      visit(oid, bytes);
+    const large = packetSize > limit || (options?.limitFile !== undefined && size > options.limitFile);
+    if (large || total + packetSize > limit || batch.length >= 4096) yield* flush();
+    if (large) {
+      options?.signal?.throwIfAborted();
+      yield { oid, size };
       continue;
     }
     batch.push(oid);
     total += packetSize;
   }
-  flush();
+  yield* flush();
 }
 
 export function ignoreAfter(before: Buffer | undefined, paths: string[]) {

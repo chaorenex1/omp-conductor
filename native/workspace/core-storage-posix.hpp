@@ -59,7 +59,7 @@ public:
         if (EVP_DigestUpdate(hash_.get(), bytes, length) != 1) fail(Code::io, "updating SHA-256 context");
 #endif
     }
-    std::string finish() {
+    std::array<unsigned char, 32> finishBytes() {
         std::array<unsigned char, 32> digest;
 #ifdef __APPLE__
         if (CC_SHA256_Final(digest.data(), &hash_) != 1) fail(Code::io, "finalizing SHA-256 context");
@@ -68,8 +68,9 @@ public:
         if (EVP_DigestFinal_ex(hash_.get(), digest.data(), &size) != 1 || size != digest.size())
             fail(Code::io, "finalizing SHA-256 context");
 #endif
-        return hexDigest(digest);
+        return digest;
     }
+    std::string finish() { return hexDigest(finishBytes()); }
 };
 
 static_assert(sizeof(off_t) >= sizeof(int64_t), "workspace storage requires 64-bit file offsets");
@@ -133,6 +134,7 @@ public:
 
 using DiskIdentity = struct stat;
 inline uint64_t dataSize(const DiskIdentity& info) { return static_cast<uint64_t>(info.st_size); }
+inline bool singleLink(const DiskIdentity& info) { return info.st_nlink == 1; }
 inline bool sameFile(const DiskIdentity& a, const DiskIdentity& b) {
     return S_ISREG(b.st_mode) && a.st_dev == b.st_dev && a.st_ino == b.st_ino;
 }
@@ -148,7 +150,7 @@ inline bool sameVersion(const DiskIdentity& a, const DiskIdentity& b) {
     const auto& ac = a.st_ctim;
     const auto& bc = b.st_ctim;
 #endif
-    return sameFile(a, b) && a.st_size == b.st_size &&
+    return sameFile(a, b) && a.st_size == b.st_size && a.st_nlink == b.st_nlink &&
         am.tv_sec == bm.tv_sec && am.tv_nsec == bm.tv_nsec && ac.tv_sec == bc.tv_sec && ac.tv_nsec == bc.tv_nsec;
 }
 
@@ -186,8 +188,12 @@ public:
         return interrupted([&] { return fstatat(get(), name, &current, AT_SYMLINK_NOFOLLOW); }) == 0 &&
             sameFile(identity, current);
     }
-    void verify(const char* name, const DiskIdentity& identity, const DiskFile& file) const {
-        if (!bound(name, identity) || !sameVersion(identity, file.identity()))
+    void verify(const char* name, const DiskIdentity& identity, const DiskFile&) const {
+        // The open descriptor prevents inode reuse. One stat checks the
+        // current name and version together, including writes to that inode.
+        DiskIdentity current{};
+        if (interrupted([&] { return fstatat(get(), name, &current, AT_SYMLINK_NOFOLLOW); }) == -1 ||
+            !sameVersion(identity, current))
             fail(Code::corrupt, "workspace data identity changed: " + std::string(name));
     }
 };

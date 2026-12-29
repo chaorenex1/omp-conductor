@@ -4,8 +4,9 @@ import { accessSync, closeSync, constants, fchmodSync, fstatSync, fsyncSync, ftr
 import { constants as os } from 'node:os';
 import { join } from 'node:path';
 import type { Baseline } from '../baseline/baseline.ts';
-import { directoryMode, executableMode, fileMode, objectWriter, type WriteObject } from '../baseline/baseline-files.ts';
+import { directoryMode, executableMode, fileMode } from '../baseline/baseline-files.ts';
 import { digest, identity, stat } from '../baseline/baseline-git.ts';
+import { readContentAsync, withContentReader, writeContent, type ContentLocation } from '../storage/content-objects.ts';
 import { PosixProbeError, PosixWorktree, posixProtection } from './posix-worktree.ts';
 import { diskFingerprint, type DiskInspection, type DiskItem, type DiskOptions, type DiskReceipt, type DiskWindow,
   type Plan, type PublicationDiskInspection, type PublicationDiskObservation } from './protected-disk.ts';
@@ -53,8 +54,8 @@ class Tree {
   readonly volume: string;
   readonly root: PosixWorktree;
   readonly repository: PosixWorktree;
-  private writeObject?: WriteObject;
   private closed = false;
+  private catalogueIdentity?: string;
 
   constructor(readonly baseline: Baseline, readonly options: DiskOptions) {
     const cap = baseline.worktreeCapabilities;
@@ -110,13 +111,57 @@ class Tree {
     finally { closeSync(fd); }
   }
 
-  content(entry: Entry) {
-    const path = `${control}/objects/${entry.object}`;
-    const source = this.read(path, false, true);
-    if (!source?.bytes || source.fingerprint !== `${fileMode}:${entry.size}:${entry.object}`) {
+  checkContentBinding(entry: Entry): void {
+    this.root.verify();
+    const storage = this.directory(control);
+    const dir = join(this.baseline.root, control);
+    const parent = stat(dir);
+    const info = stat(join(dir, 'objects.db'));
+    if (!parent?.isDirectory() || identity(parent) !== storage.id || !info?.isFile() || !info.ino || info.nlink !== 1n) {
+      return stale(`Missing or replaced content catalog for ${entry.path}`);
+    }
+    const id = identity(info);
+    this.catalogueIdentity ??= id;
+    if (id !== this.catalogueIdentity) stale(`Content catalog changed for ${entry.path}`);
+  }
+
+  private checkedLoose(entry: Entry, keep: boolean) {
+    const source = this.read(`${control}/objects/${entry.object!}`, false, keep);
+    if (!source || source.fingerprint !== `${fileMode}:${entry.size}:${entry.object!}`) {
       return stale(`Content object is missing or invalid: ${entry.path}`);
     }
-    return source.bytes;
+    return source;
+  }
+
+  verifyContent(entry: Entry): ContentLocation['kind'] {
+    const oid = entry.object!;
+    try {
+      this.checkContentBinding(entry);
+      const kind = withContentReader(this.baseline.root, reader => {
+        const { kind } = reader.locate(oid, entry.size);
+        if (kind === 'loose') this.checkedLoose(entry, false);
+        else if (kind === 'blob') reader.readBlob(oid, entry.size, 'materialized');
+        else reader.verify(oid, entry.size);
+        return kind;
+      });
+      this.checkContentBinding(entry);
+      return kind;
+    } catch (error) {
+      if (error instanceof DiskProtectionError) throw error;
+      throw new DiskProtectionError('STALE', `Cannot verify content object ${oid}: ${message(error)}`, { cause: error });
+    }
+  }
+
+  content(entry: Entry, loose: boolean, keep: boolean) {
+    const oid = entry.object!;
+    this.checkContentBinding(entry);
+    const bytes = withContentReader(this.baseline.root, reader => {
+      if (!loose) return reader.readBlob(oid, entry.size, 'materialized');
+      if (reader.locate(oid, entry.size).kind !== 'loose') return stale(`Content object storage changed: ${oid}`);
+      return this.checkedLoose(entry, keep).bytes;
+    });
+    this.checkContentBinding(entry);
+    return bytes;
   }
 
   capture(entry: Entry, live: Image) {
@@ -124,8 +169,7 @@ class Tree {
     if (!live.bytes || live.mode !== entry.mode) {
       throw new DiskProtectionError('UNSUPPORTED', `Cannot capture changed mode or directory: ${entry.path}`);
     }
-    this.writeObject ??= objectWriter(this.baseline.root);
-    return { ...entry, size: live.bytes.length, object: this.writeObject(live.bytes) };
+    return { ...entry, size: live.bytes.length, object: writeContent(this.baseline.root, live.bytes) };
   }
 
   verify() {
@@ -237,10 +281,9 @@ export function observePosix(baseline: Baseline, plans: Map<string, Plan>, items
   });
 }
 
-function install(tree: Tree, parent: Directory, plan: Plan, original: Image | null) {
+function install(tree: Tree, parent: Directory, plan: Plan, original: Image | null, bytes: Buffer) {
   const storage = tree.directory(control);
   const entry = plan.delta.after!;
-  const bytes = tree.content(entry);
   const name = `install-${crypto.randomUUID()}`;
   const path = join(tree.baseline.root, control, name);
   const fd = openSync(path, 'wx', 0o600);
@@ -263,11 +306,10 @@ function install(tree: Tree, parent: Directory, plan: Plan, original: Image | nu
   }
 }
 
-function moveRetired(tree: Tree, parent: Directory, plan: Plan, source: DiskItem) {
+function moveRetired(tree: Tree, parent: Directory, plan: Plan, source: DiskItem, bytes: Buffer | undefined) {
   const storage = tree.directory(control);
   const temp = retirement(source.temporary);
-  const changed = source.beforeFingerprint !== diskFingerprint(plan.delta.after);
-  const fd = tree.root.child(storage.fd, leafOf(temp), changed ? 'update' : 'file');
+  const fd = tree.root.child(storage.fd, leafOf(temp), bytes ? 'update' : 'file');
   if (fd === undefined) return stale(`Missing retired move source: ${source.path}`);
   try {
     const old = image(fd, temp, false, tree.device);
@@ -275,8 +317,7 @@ function moveRetired(tree: Tree, parent: Directory, plan: Plan, source: DiskItem
     // Keep the source inode, including for a move carrying an edit. A crash during
     // that edit is not evidence of either image; recovery must classify it as unknown.
     tree.root.rename(storage.fd, leafOf(temp), parent.fd, plan.leaf);
-    if (changed) {
-      const bytes = tree.content(plan.delta.after!);
+    if (bytes) {
       ftruncateSync(fd, 0);
       let offset = 0;
       while (offset < bytes.length) {
@@ -308,6 +349,7 @@ export function protectPosix(baseline: Baseline, plans: Plan[], options: DiskOpt
         assertImage(temp, tree.read(temp), moved ? null : receipt.beforeIdentity, moved ? null : receipt.beforeFingerprint);
       }
     }
+    const sources = new Map<number, ContentLocation['kind']>();
     const items = Object.freeze(plans.map((plan, index): DiskItem => {
       const { path, operation, parentPath, directory, delta, movePeer } = plan;
       const journal = options.continuation?.items[index];
@@ -329,7 +371,7 @@ export function protectPosix(baseline: Baseline, plans: Plan[], options: DiskOpt
         assertImage(temp, tree.read(temp), null, null);
       } else if (directory) growth += 4096n;
       else {
-        tree.content(delta.after!);
+        sources.set(index, tree.verifyContent(delta.after!));
         growth += BigInt(delta.after!.size);
       }
       if (journal && (journal.beforeIdentity !== expected || (journal.parentIdentity !== null && journal.parentIdentity !== parent?.id))) {
@@ -347,20 +389,45 @@ export function protectPosix(baseline: Baseline, plans: Plan[], options: DiskOpt
     }
     tree.verify();
     let failed = false;
+    let applying = false;
     function valid() {
       if (failed) throw new DiskProtectionError('PROTECTION_LOST', 'Worktree operation failed; inspect the durable journal before retrying.');
       tree.verify();
     }
     return {
       items,
-      async apply(index, witness, beforeWrite) {
-        if (index !== receipts.length || !items[index]) throw new Error(`Original worktree requires the next planned operation (${receipts.length})`);
+      async apply(index, witness, beforeWrite, scope) {
+        scope?.signal?.throwIfAborted();
+        if (applying || index !== receipts.length || !items[index]) {
+          throw new Error(`Original worktree requires the next planned operation (${receipts.length})`);
+        }
         const plan = plans[index], item = items[index];
+        applying = true;
         try {
           valid();
+          const move = plan.movePeer ? completed.get(plan.movePeer)! : undefined;
+          const source = sources.get(index);
+          const after = plan.delta.after;
+          if (source === 'retained') {
+            tree.checkContentBinding(after!);
+            await readContentAsync(baseline.root, after!.object!, after!.size, { requireBlob: true, signal: scope?.signal });
+          }
+          if (scope?.confirmWriters) await scope.confirmWriters();
+          if (source === 'retained' || scope?.confirmWriters) {
+            scope?.signal?.throwIfAborted();
+            valid();
+          }
           const parent = tree.directory(plan.parentPath);
           const original = tree.read(plan.path, plan.directory);
           assertImage(plan.path, original, item.beforeIdentity, item.beforeFingerprint);
+          // Materialization and writer confirmation may have yielded; require the
+          // original catalog and authoritative bytes again before issuing anything.
+          let bytes: Buffer | undefined;
+          if (source) {
+            const changed = !move || move.beforeFingerprint !== item.afterFingerprint;
+            const contents = tree.content(after!, source === 'loose', changed);
+            if (changed) bytes = contents;
+          }
           beforeWrite?.({ parentStamp: stamp(fstatSync(parent.fd, { bigint: true })), beforeStamp: original?.stamp ?? null });
           let afterIdentity: string | null;
           if (plan.operation === 'delete') {
@@ -373,9 +440,9 @@ export function protectPosix(baseline: Baseline, plans: Plan[], options: DiskOpt
             tree.root.mkdir(parent.fd, plan.leaf);
             afterIdentity = tree.read(plan.path, true)!.identity;
             tree.directory(plan.path, afterIdentity);
-          } else if (plan.movePeer) {
-            afterIdentity = moveRetired(tree, parent, plan, completed.get(plan.movePeer)!);
-          } else afterIdentity = install(tree, parent, plan, original);
+          } else if (move) {
+            afterIdentity = moveRetired(tree, parent, plan, move, bytes);
+          } else afterIdentity = install(tree, parent, plan, original, bytes!);
           fsyncSync(parent.fd);
           const receipt = Object.freeze({ ...item, parentIdentity: parent.id, afterIdentity });
           checkEffect(receipt, plan);
@@ -384,9 +451,10 @@ export function protectPosix(baseline: Baseline, plans: Plan[], options: DiskOpt
           completed.set(item.path, receipt);
           return receipt;
         } catch (error) {
+          if (scope?.signal?.aborted && error === scope.signal.reason) throw error;
           failed = true;
           throw new DiskProtectionError('PROTECTION_LOST', message(error), { cause: error });
-        }
+        } finally { applying = false; }
       },
       verify() {
         valid();

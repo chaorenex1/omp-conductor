@@ -1,10 +1,11 @@
 import { grep } from '@oh-my-pi/pi-natives';
 import { afterEach, expect, test } from 'bun:test';
+import { Database } from 'bun:sqlite';
 import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { git } from '../src/baseline/baseline-git.ts';
-import { objectWriter } from '../src/baseline/baseline-files.ts';
+import { initializeContentObjects, readContent, writeContent } from '../src/storage/content-objects.ts';
 import { prepareBaseline, type Baseline } from '../src/baseline/baseline.ts';
 import { checkedCapture, commitWindows, fragmentHistory, getCall, ledger, prepareWindows, putCall, recordCheckpoint,
   recoverGroup, type CheckpointWorkspace, type OperationRecord } from '../src/workspace/checkpoints.ts';
@@ -31,10 +32,10 @@ afterEach(() => {
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), 'conductor-contribution-'));
   roots.push(root);
-  const write = objectWriter(root);
+  initializeContentObjects(root);
   function entry(path: string, content: string | Buffer, revision = '0', fileId = '2', baseFileId?: string): WorkspaceEntry {
     const bytes = Buffer.isBuffer(content) ? content : Buffer.from(content);
-    return { path, mode: 0o100644, object: write(bytes), size: bytes.length, revision, fileId, baseFileId };
+    return { path, mode: 0o100644, object: writeContent(root, bytes), size: bytes.length, revision, fileId, baseFileId };
   }
   return { entry, objects: contributionObjects(root), root };
 }
@@ -518,10 +519,10 @@ test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_LIVE !== '
     writeFileSync(join(cwd, 'note.txt'), 'snapshot-needle selected');
     await endOperation(store, workspace, attempt, 'update-note', true);
     const cold = baseline.entries.find(entry => entry.path === 'cold.txt')!;
-    const object = join(baseline.root, '.omp', 'conductor', 'objects', cold.object!);
     const failure = await selectContribution(store, workspace, attempt, ['note.txt'], {
       async check(snapshot) {
-        rmSync(object);
+        using catalog = new Database(join(baseline.root, '.omp', 'conductor', 'objects.db'), { readwrite: true });
+        expect(catalog.run('DELETE FROM content_objects WHERE digest=? AND kind=1', [cold.object!]).changes).toBe(1);
         const result = await grep({ path: snapshot, pattern: 'snapshot-needle', gitignore: false, hidden: true, followLinks: false });
         expect(result.matches.map(match => match.path)).toEqual(['note.txt']);
       },
@@ -685,15 +686,16 @@ test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_LIVE !== '
       ]);
 
       const fixed = baseline.entries.find(file => file.path === 'preimage.txt')!;
-      const object = join(root, '.omp', 'conductor', 'objects', fixed.object!);
-      const originalObject = readFileSync(object);
-      rmSync(object);
+      using catalog = new Database(join(root, '.omp', 'conductor', 'objects.db'), { readwrite: true });
+      const originalObject = readContent(root, fixed.object!, fixed.size);
+      expect(catalog.run('DELETE FROM content_objects WHERE digest=? AND kind=1', [fixed.object!]).changes).toBe(1);
       const missing = await beginOperation(store, provider, a!, 'missing-preimage', null).catch(error => error);
       expect(missing).toMatchObject({ code: 'PREIMAGE_UNAVAILABLE', evidence: { path: 'preimage.txt' } });
-      writeFileSync(object, Buffer.alloc(originalObject.length, 0x5a));
+      catalog.run('INSERT INTO content_objects(digest,size,kind,body) VALUES(?,?,1,?)',
+        [fixed.object!, fixed.size, Buffer.alloc(originalObject.length, 0x5a)]);
       const corrupt = await beginOperation(store, provider, a!, 'corrupt-preimage', null).catch(error => error);
       expect(corrupt).toMatchObject({ code: 'PREIMAGE_UNAVAILABLE', evidence: { path: 'preimage.txt' } });
-      writeFileSync(object, originalObject);
+      catalog.run('UPDATE content_objects SET body=? WHERE digest=?', [originalObject, fixed.object!]);
       await beginOperation(store, provider, a!, 'verified-preimage', null);
       await endOperation(store, provider, a!, 'verified-preimage', true);
 

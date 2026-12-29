@@ -2,7 +2,7 @@
 // bun tests/p0-live.ts [shared|fault|pty|init|workers|lsp|check] [evidence-root] [isolated|local]
 // The provider fault and stock-vs-Conductor PTY comparisons require Windows x64.
 import { strict as assert } from 'node:assert';
-import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -25,7 +25,29 @@ const backendLiteral = 'contract-p0';
 const frontendLiteral = 'frontend-p0';
 const tsc = fileURLToPath(import.meta.resolve('typescript/bin/tsc')).replaceAll('\\', '/').replaceAll("'", "'\\''");
 const compile = (label: string, entry = compileEntry) => marked(shell(`node probe.cjs compile '${tsc}' '${entry}'`), label);
-const hover = (label: string, entry = compileEntry) => call('lsp', { action: 'hover', file: entry, line: 2, symbol: 'branchLiteral' }, label);
+const hover = (label: string, entry = compileEntry) => call('lsp', { action: 'hover', file: entry, line: 3, symbol: 'branchLiteral' }, label);
+const lspDependency = 'node_modules/p0-mounted-dep';
+
+function seedLspDependency(cwd: string) {
+  mkdirSync(join(cwd, lspDependency), { recursive: true });
+  appendFileSync(join(cwd, '.gitignore'), 'node_modules/\n');
+  writeFileSync(join(cwd, lspDependency, 'package.json'), JSON.stringify({
+    name: 'p0-mounted-dep', version: '1.0.0', main: 'index.js', types: 'index.d.ts',
+  }));
+  writeFileSync(join(cwd, lspDependency, 'index.js'), 'exports.keep = value => value;\n');
+  writeFileSync(join(cwd, lspDependency, 'index.d.ts'), 'export declare function keep<T>(value: T): T;\n');
+  for (const entry of [compileEntry, frontendEntry]) {
+    const file = join(cwd, entry);
+    const source = readFileSync(file, 'utf8').replace('const branchLiteral = branchValue;', 'const branchLiteral = keep(branchValue);');
+    writeFileSync(file, `import { keep } from "p0-mounted-dep";\n${source}`);
+  }
+}
+
+function* readLspDependency(actor: string) {
+  const files = yield* native(marked(shell(`ls -1 ${lspDependency}`), `${actor}-dependency-list`));
+  assert.match(files, /^index\.d\.ts\r?\nindex\.js\r?\npackage\.json(?:\r?\n|$)/m);
+  assert.match(yield* native(marked(read(`${lspDependency}/index.d.ts`), `${actor}-dependency-read`)), /function keep<T>/);
+}
 const submit = (label: string, outcome: 'ready' | 'submit', paths?: string[]) =>
   handoff(label, outcome, paths ? { paths } : {});
 const blocked = (label: string) => handoff(label, 'blocked');
@@ -241,7 +263,10 @@ async function shared(fixture: Fixture, mode: 'shared' | 'fault' | 'workers' | '
         releaseFault.resolve();
         return;
       }
-      reportOnly(yield* run(submit('A-final-report', 'submit', [])));
+      // Reverting the probe restored its bytes, not its two authored history entries.
+      const report = yield* run(submit('A-final-report', 'submit', [outside]));
+      reportOnly(report);
+      assert(Array.isArray(report.selectedIds) && report.selectedIds.length === 2);
       published.resolve();
     },
     async *B() {
@@ -250,6 +275,7 @@ async function shared(fixture: Fixture, mode: 'shared' | 'fault' | 'workers' | '
       const bytes = yield* native(marked(read(x), 'B-sees-A'));
       assert.match(bytes, /request=contract-p0\nresponse=old/);
       assert.match(yield* native(call('grep', { pattern: `request=${backendLiteral}`, path: 'src' }, 'B-grep')), /x\.txt.*request=contract-p0/s);
+      if (lsp) yield* readLspDependency('B');
       assert.match(yield* native(compile('B-compile')), new RegExp(`P0_COMPILED ${backendLiteral}`));
       yield* native(marked(edit(x, 'response=old', 'response=implementation-p0'), 'B-edit'));
       assert.equal(content(yield marked(read(y), 'B-read-y')).trim(), 'other');
@@ -281,7 +307,9 @@ async function shared(fixture: Fixture, mode: 'shared' | 'fault' | 'workers' | '
       yield* native(marked(edit(frontendVariant, '"baseline-p0"', `"${frontendLiteral}"`), 'C-edit-variant'));
       assert.match(yield* native(marked(read(x), 'C-after')), /request=old\nresponse=frontend-p0/);
       if (lsp) {
+        // Both shell probes need the post-edit observation before opening an opaque write window.
         assert.equal(content(yield marked(read(frontendVariant), 'C-confirm-variant')).trim(), variantBytes(frontendLiteral).trim());
+        yield* readLspDependency('C');
         assert.match(yield* native(compile('C-compile', frontendEntry)), /P0_COMPILED frontend-p0/);
         assert.match(yield* native(hover('C-hover', frontendEntry)), /branchLiteral: "frontend-p0"/);
       }
@@ -290,7 +318,7 @@ async function shared(fixture: Fixture, mode: 'shared' | 'fault' | 'workers' | '
       await published.promise;
       if (!fault) {
         assert.match(yield* native(marked(read(x), 'C-sees-landed-A')), /request=contract-p0\nresponse=old/);
-        publication(yield* snapshot(fixture, submit('C-publish', 'submit', [frontendVariant])), [frontendVariant], true);
+        publication(yield* snapshot(fixture, submit('C-publish', 'submit', [frontendVariant, x])), [frontendVariant], true);
       }
     },
     ...Object.fromEntries(workers.map((actor, i) => [actor, async function* (): Script {
@@ -746,7 +774,10 @@ export async function runP0Live(scenario: string, root: string, mode: Evidence['
     const fixture = new Fixture(evidence, { isolated: mode === 'isolated', history: scenario !== 'init',
       workerThreads: scenario === 'workers' || scenario === 'check' && mode === 'isolated' ? 2 : 0, lsp: scenario === 'lsp' });
     try {
-      if (scenario === 'lsp') await prepareTypeScriptLsp(fixture);
+      if (scenario === 'lsp') {
+        await prepareTypeScriptLsp(fixture);
+        seedLspDependency(fixture.cwd);
+      }
       if (scenario === 'init') await initialize(fixture);
       else if (scenario === 'check') await checkedDelivery(fixture);
       else if (scenario === 'shared' || scenario === 'fault' || scenario === 'workers' || scenario === 'lsp') await shared(fixture, scenario);

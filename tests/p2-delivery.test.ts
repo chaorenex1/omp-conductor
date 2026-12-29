@@ -166,6 +166,7 @@ test('format 6 reads archived selection and saved restrictions without exposing 
     store.start('Original user objective');
     using db = new Database(controlLocation(root).file);
     const legacy = store.view();
+    delete legacy.workspace!.inputHistory;
     legacy.freeze = { id: 'old-candidate', state: 'blocked', commit: false };
     legacy.goalPlan = { revision: 1, text: legacy.goal, conditions: [], constraints: ['Keep the audit log'] };
     db.run('UPDATE goals SET format=5, snapshot=?', [JSON.stringify({ board: legacy })]);
@@ -240,6 +241,7 @@ test('a closed legacy delivery exports committed blobs; a current report is neve
     const board = store.view();
     const { targetRef } = base;
     const freezeId = 'old-freeze';
+    delete board.workspace!.inputHistory;
     delete board.supervision;
     board.freeze = { id: freezeId, state: 'verified', binding: { parent: base.head, tree } };
     board.delivery = { state: 'committed', key: 'old-finish', freezeId, commit, parent: base.head, tree, targetRef };

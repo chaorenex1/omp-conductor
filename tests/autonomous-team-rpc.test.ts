@@ -60,6 +60,9 @@ for (const rejects of [false, true]) test(rejects
     });
     const [runner, operator] = await Promise.allSettled([rpc, control.promise]);
     expect(runner).toEqual({ status: 'fulfilled', value: undefined });
+    const spawned = e.trace.find(row => row.event === 'rpc-spawn');
+    expect(spawned?.pid).toBeGreaterThan(0);
+    expect(e.trace.find(row => row.event === 'rpc-exit')).toMatchObject({ pid: spawned?.pid, exit: 0, timedOut: false });
     if (rejects) {
       expect(operator).toMatchObject({ status: 'rejected', reason: { message: 'Native RPC did not confirm local execution of the operator command' } });
       expect(acknowledged).toEqual([]);

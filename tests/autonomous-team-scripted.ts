@@ -1,10 +1,11 @@
 import { strict as assert } from 'node:assert';
+import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { assertInstructions, stoppedBoard, type InstalledFixture } from './autonomous-team-evidence.ts';
 import { liveRpc } from './autonomous-team-rpc.ts';
-import { call, edit, json, original, read, rpc, shell, x, y, type Driver, type Json, type Step, type ToolResult, type Turn } from './p0-driver.ts';
+import { call, edit, json, original, read, rootIdentity, rpc, shell, x, y, type Driver, type Json, type Step, type ToolResult, type Turn } from './p0-driver.ts';
 import { arrived, assertFiles, board, dispatch, finished, handoff, launch, marked, native, object, project, rejected, reportOnly,
   result, rows, run, scripted, snapshot, string, unchangedGit, wait, type Script } from './p1-live-driver.ts';
 
@@ -85,8 +86,103 @@ export function* inspectNative(path: string, label: string, expected: string) {
   assert(result.includes(expected.trim()), `${label}: ${result}`);
 }
 
+export function mountedWriters(f: InstalledFixture, harness: string,
+  authors: Readonly<Record<string, { path: string; bytes: string; label: string }>>) {
+  const count = Object.keys(authors).length;
+  assert(count >= 2);
+  const gate = Promise.withResolvers<void>();
+  const held = new Map<string, { pid: number; volume: string; inode: string; receivedMs: number }>();
+  const release = gate.resolve;
+  return {
+    release,
+    attach(d: Driver) {
+      d.hold = async (pid, request) => {
+        const fields = new URL(request.url).searchParams;
+        const actor = string(fields.get('actor'));
+        assert(Object.hasOwn(authors, actor) && !held.has(actor));
+        const { path, bytes } = authors[actor]!;
+        assert.equal(fields.get('path'), path);
+        const prefixBytes = Number(fields.get('prefixBytes'));
+        assert.equal(prefixBytes, Buffer.byteLength(bytes) - 1);
+        const writer = { pid, volume: string(fields.get('volume')), inode: string(fields.get('inode')), receivedMs: performance.now() };
+        held.set(actor, writer);
+        f.evidence.note('integration-author-prefix-written', { actor, ...writer, path, prefixBytes });
+        d.signal();
+        await gate.promise;
+        return new Response(null, { status: 204 });
+      };
+    },
+    *write(d: Driver, actor: string) {
+      const { path, bytes, label } = authors[actor]!;
+      const command = `node ${harness} author ${actor} ${path} ${Buffer.from(bytes).toString('base64')} ${new URL('/hold', d.server.url).href}`;
+      const output = yield* native(marked(shell(`${command}; status=$?; printf 'TEAM_SHELL_EXIT %s\\n' "$status"; (exit "$status")`), label));
+      assert.match(output, /^TEAM_SHELL_EXIT 0\s*$/m);
+      const written = /^TEAM_AUTHORED (.+)$/m.exec(output);
+      assert(written, output);
+      assert.deepEqual(json(written[1]!), { actor, path, pid: held.get(actor)?.pid, bytes: Buffer.byteLength(bytes),
+        sha256: createHash('sha256').update(bytes).digest('hex') });
+    },
+    async observeOverlap(d: Driver, attempts: ReadonlyMap<string, { cwd: string }>, observeDrafts: () => void) {
+      try {
+        await d.until('both author commands wrote with handles still open', () => held.size === count || undefined);
+        assert.equal(new Set([...held.values()].map(writer => writer.pid)).size, count);
+        const writers = [...held].map(([actor, writer]) => {
+          const attempt = attempts.get(actor);
+          assert(attempt, `${actor} has no admitted attempt`);
+          const root = rootIdentity(attempt.cwd);
+          assert.deepEqual({ volume: writer.volume, inode: writer.inode }, { volume: root.volume, inode: root.inode });
+          const { label } = authors[actor]!;
+          const toolCall = [...d.calls].find(([, entry]) => entry.actor === actor && entry.step.label === label);
+          assert(toolCall && !d.get(label), `${actor}'s native authoring command is not in flight`);
+          return { actor, ...writer, ...attempt, toolCallId: toolCall[0] };
+        });
+        observeDrafts();
+        const from = Math.max(...writers.map(writer => writer.receivedMs));
+        const to = performance.now();
+        assert(to > from, 'No positive time interval with both written prefixes and their handles open');
+        f.evidence.note('integration-overlapping-write-windows', { writers, from, to, elapsedMs: to - from });
+      } finally { release(); }
+    },
+  };
+}
+
+function nativeCompletionReceipts(expected: Readonly<Record<string, readonly string[]>>) {
+  const completed = new Set<string>();
+  function observe(actor: string, text: string) {
+    const ids = expected[actor];
+    if (!ids) return;
+    for (const match of text.matchAll(/<task-result id="([^"]+)"[^>\r\n]*\bstatus="([^"]+)"/g)) {
+      const [, id, status] = match;
+      if (!id || !ids.includes(id)) continue;
+      assert.equal(status, 'completed', `${id} returned an unsuccessful native result`);
+      completed.add(id);
+    }
+  }
+  function* drain(actor: string, label: string) {
+    const ids = expected[actor]!;
+    const replies: string[] = [];
+    for (let i = 0; i < ids.length + 4 && !ids.every(id => completed.has(id)); i++) {
+      const previous = completed.size;
+      const reply = yield* native(wait(`${label}-${i}`));
+      replies.push(reply);
+      observe(actor, reply);
+      // A notification can wake wait; only an exact native terminal envelope proves success.
+      if (reply.trim() !== 'Wait interrupted by message.' && !reply.includes('## Still Running') && completed.size === previous) break;
+    }
+    assert(ids.every(id => completed.has(id)), `Missing native completion for ${ids.filter(id => !completed.has(id)).join(', ')}:\n${replies.join('\n')}`);
+  }
+  return { observe, drain };
+}
+
 export async function fixedTicketless(f: InstalledFixture) {
   const before = f.gitState('fixed-before-handoff');
+  const originalReport = { outcome: 'submit', summary: `Verified request and response:\n${'证据😀"\\\n'.repeat(2500)}`,
+    evidence: ['Read back both selected files exactly.\n', '结果与两份输入一致。'] };
+  const receipts = nativeCompletionReceipts({
+    Main: ['ConductorFixture'],
+    Coordinator: ['ConductorFixture.Writer', 'ConductorFixture.Verifier'],
+  });
+  let priorReportPage: Json | undefined;
   const d: Driver = scripted(f, {
     async *Main() {
       yield* native(lead());
@@ -94,7 +190,20 @@ export async function fixedTicketless(f: InstalledFixture) {
       const duplicate = yield lead('duplicate-coordinator', 'NeverSecondLeader');
       yield* nativeDenial(duplicate.text, /current coordinator|already starting|already running/i, 'duplicate-coordinator');
       await finished(d, 'Coordinator');
-      yield* native(wait('main-native-wait'));
+      yield* receipts.drain('Main', 'main-native-wait');
+      const archived = yield* snapshot(f, board('archived-goal-after-native-exit'));
+      assert.equal(archived.closed, true);
+      assert.equal(object(archived.workspace).goalId, object(result(d, 'ticketless-after-handoffs').workspace).goalId);
+      assert.equal(object(archived.completion).revision, 1);
+      assert.equal(object(archived.reportedGit).state, 'not_committed');
+      assert(priorReportPage);
+      rejected(yield board('archived-rejects-old-reader-page', priorReportPage), /BOARD_DETAIL_CHANGED/);
+      const { executionId, attemptId } = priorReportPage;
+      const preview = yield* snapshot(f, board('archived-historical-report-reference', { action: 'report', executionId, attemptId }));
+      const reference = object(preview.reportDetail);
+      const page = yield* snapshot(f, board('archived-historical-report-first-page', reference));
+      const chunk = string(page.chunk);
+      assert.equal(chunk, JSON.stringify(originalReport).slice(0, chunk.length));
     },
     async *Coordinator() {
       const plan = yield* initPlan('lead', 'Verify two independent handoffs and observe their worktree effects.');
@@ -127,15 +236,92 @@ export async function fixedTicketless(f: InstalledFixture) {
       yield* finishPlan('lead', plan);
       await finished(d, 'Writer');
       await finished(d, 'Verifier');
-      let drained = yield* native(wait('coordinator-native-wait'));
-      if (drained.includes('## Still Running')) drained = yield* native(wait('coordinator-final-native-wait'));
-      assert.doesNotMatch(drained, /## Still Running/, 'Both native jobs must be terminal before coordinator release');
+      yield* receipts.drain('Coordinator', 'coordinator-native-wait');
       const state = yield* snapshot(f, board('ticketless-after-handoffs'));
       assert.deepEqual(state.tickets, []);
       assert.equal(rows(state.executions).length, 2);
-      assert.equal(rows(state.handoffs).filter(h => Array.isArray(h.paths) && h.paths.length).length, 2);
+      let handoffs = state.handoffs;
+      if (state.continuation !== undefined) {
+        const { detailVersion: _outlineVersion, ...selector } = object(object(state.continuation).next);
+        // Native cleanup can legitimately advance the board after the compact response.
+        // Take a fresh detail snapshot, then pin its version across any subsequent chunks.
+        let next: Json = { ...selector, detailPath: ['handoffs'], detailOffset: 0 };
+        let version: string | undefined;
+        const chunks: string[] = [];
+        let offset = 0;
+        for (;;) {
+          const detail = yield* snapshot(f, board(`ticketless-handoff-detail-${offset}`, next));
+          version ??= string(detail.version);
+          assert.equal(detail.version, version);
+          if (Object.hasOwn(detail, 'value')) {
+            assert.equal(offset, 0);
+            assert.equal(detail.next, null);
+            handoffs = detail.value;
+            break;
+          }
+          assert.equal(detail.format, 'json');
+          assert.equal(detail.offset, offset);
+          const chunk = string(detail.chunk);
+          chunks.push(chunk);
+          offset += chunk.length;
+          if (detail.next === null) {
+            handoffs = JSON.parse(chunks.join(''));
+            break;
+          }
+          next = object(detail.next);
+          assert.equal(next.detailVersion, version);
+          assert.deepEqual(next.detailPath, ['handoffs']);
+          assert.equal(next.detailOffset, offset);
+        }
+      }
+      const publications = rows(handoffs).filter(h => Array.isArray(h.paths) && h.paths.length);
+      assert.equal(publications.length, 2);
+      for (const [outcome, label, path] of [['ready', 'partial-ready', x], ['submit', 'remaining-submit', y]] as const) {
+        const publication = publications.find(h => h.outcome === outcome);
+        const receipt = result(d, label);
+        assert.deepEqual(publication?.paths, [path]);
+        assert.equal(publication?.batchId, receipt.batchId);
+        assert.equal(publication?.attemptId, receipt.attemptId);
+      }
       assert.equal(object(state.completion).revision, revision);
       assert.equal(object(state.reportedGit).state, 'not_committed');
+      const finalReceipt = result(d, 'remaining-submit');
+      const writerExecution = object(rows(state.executions).find(row => row.executionId === writer.executionId));
+      const recorded = object(rows(writerExecution.history).find(entry => entry.attemptId === finalReceipt.attemptId));
+      const finalized = object(rows(state.handoffs).find(entry => entry.batchId === finalReceipt.batchId));
+      const readyBatch = object(rows(handoffs).find(entry => entry.batchId === result(d, 'partial-ready').batchId));
+      assert(!Object.hasOwn(readyBatch, 'reportDetail'));
+      const attemptRef = object(recorded.reportDetail), batchRef = object(finalized.reportDetail);
+      assert.equal(attemptRef.executionId, writer.executionId);
+      assert.equal(attemptRef.attemptId, finalReceipt.attemptId);
+      assert.equal(batchRef.batchId, finalReceipt.batchId);
+      for (const [kind, reference] of [['attempt', attemptRef], ['batch', batchRef]] as const) {
+        assert.equal(reference.action, 'report');
+        assert.deepEqual(reference.detailPath, ['report']);
+        assert.equal(reference.detailOffset, 0);
+        const version = string(reference.detailVersion);
+        assert.match(version, /^[0-9a-f]{64}$/);
+        const chunks: string[] = [];
+        let next = reference;
+        let offset = 0;
+        for (;;) {
+          const page = yield* snapshot(f, board(`ticketless-original-${kind}-${offset}`, next));
+          assert(Buffer.byteLength(JSON.stringify(page)) <= 24 * 1024);
+          assert.equal(page.version, version);
+          assert.equal(page.format, 'json');
+          assert.equal(page.offset, offset);
+          const chunk = string(page.chunk);
+          assert(chunk.isWellFormed());
+          chunks.push(chunk);
+          offset += chunk.length;
+          if (page.next === null) break;
+          next = object(page.next);
+          assert.deepEqual(next, { ...reference, detailOffset: offset });
+          if (kind === 'attempt') priorReportPage ??= next;
+        }
+        assert(chunks.length > 1);
+        assert.deepEqual(Buffer.from(chunks.join('')), Buffer.from(JSON.stringify(originalReport)));
+      }
     },
     async *Writer() {
       const plan = yield* initPlan('writer', 'Modify and verify the request and response fixtures.');
@@ -155,7 +341,7 @@ export async function fixedTicketless(f: InstalledFixture) {
       await arrived(d, 'partial-observed');
       yield* inspectNative(y, 'verify-response', response);
       yield* finishPlan('writer', plan);
-      assertPublished(yield* run(handoff('remaining-submit', 'submit', { paths: [y] })), [y]);
+      assertPublished(yield* run(handoff('remaining-submit', 'submit', { ...originalReport, paths: [y] })), [y]);
     },
     async *Verifier() {
       const plan = yield* initPlan('verifier', 'Independently verify both real handoffs in my view.');
@@ -168,6 +354,7 @@ export async function fixedTicketless(f: InstalledFixture) {
     },
   }, turn => {
     actorInput(f, turn);
+    receipts.observe(turn.actor, turn.text);
     if (turn.index === 0 && ['Writer', 'Verifier'].includes(turn.actor)) {
       assert(turn.wire.instructions.join('\n').includes(sharedContext));
       assert(turn.text.includes(`P0Actor_${turn.actor}:`));
@@ -183,18 +370,24 @@ export async function fixedTicketless(f: InstalledFixture) {
   assert.equal(completion.length, 1);
   assert.equal(completion[0]?.revision, 1);
   assert.equal(old.board.closed, true, `Native release did not archive the completed goal; previous owner: ${JSON.stringify(old.workspace.coordinator)}`);
-  const priorAttempt = string(old.executions.find(row => row.name === 'Writer')?.attempts.at(-1)?.attemptId);
+  const priorWriter = old.executions.find(row => row.name === 'Writer');
+  const priorAttempt = string(priorWriter?.attempts.at(-1)?.attemptId);
+  const archivedReport = { action: 'report', executionId: string(priorWriter?.id), attemptId: priorAttempt };
+  assert(priorReportPage);
   const nextGoal = fixturePrompt('Start a separate read-only check of the landed files, without making a Git commit.');
+  const successorReceipts = nativeCompletionReceipts({ Main: ['ReopenFixture'], Coordinator: ['ReopenFixture.Writer'] });
   const reopened: Driver = scripted(f, {
     async *Main() {
-      const archived = yield* snapshot(f, board('archived-goal-before-fresh-dispatch'));
-      assert.equal(archived.closed, true);
-      assert.equal(object(archived.workspace).goalId, old.workspace.goalId);
-      assert.equal(object(archived.completion).revision, 1);
-      assert.equal(object(archived.reportedGit).state, 'not_committed');
+      const startup = yield* snapshot(f, board('archived-goal-before-fresh-dispatch'));
+      assert.equal(startup.state, 'main_unbound');
+      assert.equal(startup.stage, 'awaiting_goal_launch');
+      assert.equal(startup.goal, undefined);
+      assert.equal(startup.reportedGit, undefined);
+      assert.deepEqual(yield* snapshot(f, board('unbound-main-cannot-read-archived-report', archivedReport)), startup);
+      assert.deepEqual(yield* snapshot(f, board('unbound-main-cannot-use-old-reader-page', priorReportPage)), startup);
       yield* native(lead('fresh-goal-no-automatic-git', 'ReopenFixture'));
-      const completed = yield* native(wait('wait-fresh-coordinator'));
-      assert(reopened.completed.has('Coordinator'), `Native successor coordinator did not complete: ${completed}`);
+      yield* successorReceipts.drain('Main', 'wait-fresh-coordinator');
+      assert(reopened.completed.has('Coordinator'), 'Native successor coordinator did not complete its fixture');
     },
     async *Coordinator() {
       const startup = yield* run(project('view', {}, 'fresh-goal-source'));
@@ -203,9 +396,10 @@ export async function fixedTicketless(f: InstalledFixture) {
       assert.notEqual(object(state.workspace).goalId, old.workspace.goalId);
       assert.equal(state.reportedGit, undefined);
       assert.deepEqual(state.executions, []);
+      assert.deepEqual(yield* snapshot(f, board('new-goal-cannot-read-prior-report', archivedReport)), { reportAvailable: false });
       yield* native(nativeBatch('reuse-member-name-without-old-authority', [['Writer', 'Check the existing result as a new observer.']]));
-      const completed = yield* native(wait('wait-new-same-name-member'));
-      assert(reopened.completed.has('Writer'), `Native successor expert did not complete: ${completed}`);
+      yield* successorReceipts.drain('Coordinator', 'wait-new-same-name-member');
+      assert(reopened.completed.has('Writer'), 'Native successor expert did not complete its fixture');
     },
     async *Writer() {
       const view = yield* run(call('team_todo', { op: 'view' }, 'same-name-does-not-inherit-old-plan'));
@@ -216,7 +410,10 @@ export async function fixedTicketless(f: InstalledFixture) {
       assert.equal(result.disposition, 'no_change');
       assert.notEqual(result.attemptId, priorAttempt, 'A new session consumed the old author’s receipt');
     },
-  }, turn => actorInput(f, turn));
+  }, turn => {
+    actorInput(f, turn);
+    successorReceipts.observe(turn.actor, turn.text);
+  });
   try { await rpc(reopened, nextGoal); } finally { reopened.stop(); }
   unchangedGit(f, 'unchanged-after-reopen', before);
   assertFiles(f, 'reopen-preserves-worktree-result', f.cwd, { [x]: request, [y]: response });
@@ -364,7 +561,7 @@ export async function goalHistory(f: InstalledFixture) {
 }
 
 // Fault-only shim: instrument the real installed launcher without modifying its files.
-export function installNativeFaultPreload(f: InstalledFixture, preload: string) {
+export function installNativeFaultPreload(f: InstalledFixture, preload: string, placement: 'before-launcher-preloads' | 'after-shared-hooks' = 'before-launcher-preloads') {
   const priorOverride = f.launcherOverride;
   const launcher = priorOverride ?? f.evidence.launcher;
   const shim = join(f.dir, 'native-fault-launch.mjs');
@@ -376,7 +573,12 @@ const childProcess = createRequire(import.meta.url)('node:child_process');
 const spawn = childProcess.spawn;
 childProcess.spawn = (command, args, options) => {
   if (command !== 'bun') return spawn(command, args, options);
-  const instrumented = ['--preload', ${JSON.stringify(preload)}, ...args];
+  const instrumented = [...args];
+  const placement = ${JSON.stringify(placement)};
+  const lastHook = instrumented.findIndex((arg, i) => instrumented[i - 1] === '--preload' &&
+    arg === ${JSON.stringify(join(f.packageRoot, 'bin', 'shared-hooks.ts'))});
+  if (placement === 'after-shared-hooks' && lastHook < 0) throw Error('Cannot locate the installed shared hooks preload.');
+  instrumented.splice(placement === 'after-shared-hooks' ? lastHook + 1 : 0, 0, '--preload', ${JSON.stringify(preload)});
   appendFileSync(${JSON.stringify(evidence)}, JSON.stringify({ command, args: instrumented }) + '\\n');
   return spawn(command, instrumented, options);
 };

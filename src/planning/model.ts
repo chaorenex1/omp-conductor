@@ -1,5 +1,6 @@
 import type { TeamControl } from './control.ts';
-import type { AttemptState, GoalPlan, LogicalGroup, MilestoneRef, PinnedInput, PlanArtifact, PlanEdge, PlanOutput, SharedAssignment } from './plan.ts';
+import type { AttemptState, GoalPlan, GoalVersion, LogicalGroup, MilestoneRef, PinnedInput, PlanArtifact, PlanEdge, PlanOutput,
+  SharedAssignment } from './plan.ts';
 import type { WorkspaceState } from '../storage/workspace-store.ts';
 import type { SupervisionState } from '../supervision/reports.ts';
 
@@ -66,6 +67,8 @@ export interface Report {
   outcome: 'submit' | 'blocked';
   summary: string;
   evidence: string[];
+  /** When present, summary and evidence are bounded previews of an immutable report. */
+  detail?: { digest: string };
 }
 export interface RecordEntry extends Assignment {
   report?: Report;
@@ -158,6 +161,7 @@ export interface Board {
   native?: NativeGoal;
   groups?: LogicalGroup[];
   goalPlan?: GoalPlan;
+  goalHistory?: GoalVersion[];
   planSeq?: number;
   control?: TeamControl;
   supervision?: SupervisionState;

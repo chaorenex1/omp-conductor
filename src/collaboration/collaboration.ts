@@ -1,11 +1,12 @@
 import type { Database } from 'bun:sqlite';
 import { checkPath, digest, isControl } from '../baseline/baseline-git.ts';
-import { fragmentHistory, ledgerTransaction, workspaceSaves } from '../workspace/checkpoints.ts';
+import { fragmentHistory, getCall, ledgerTransaction, workspaceSaves } from '../workspace/checkpoints.ts';
 import { pathKey, type FileDelta, type Fragment, type Span, type TreeEntry } from './contribution-replay.ts';
 import type { MergeConflict, MergeContributor } from './merge.ts';
 import type { Assignment, Board } from '../planning/model.ts';
 import { requireActiveAttempt, teamMemberName, type SharedAssignment } from '../planning/plan.ts';
 import type { Publication } from '../publication/publication-state.ts';
+import { externalInputAt, externalInputsForFragment } from '../storage/input-history.ts';
 import type { WorkspaceStore } from '../storage/workspace-store.ts';
 
 type Kind = 'saved' | 'reverted' | 'published' | 'external' | 'pending' | 'synced' | 'conflict' | 'stale-write' |
@@ -16,13 +17,13 @@ type Reference = Pick<TreeEntry, 'object' | 'path' | 'mode' | 'size' | 'fileId' 
 type Source = {
   groupId: string; executionId: string; attemptId: string; member: string;
   revision: string; origin: 'draft' | 'published' | 'recovered'; changeId: string; side?: Side;
-  fragmentRevision: number; seq: number;
+  fragmentRevision: number; seq: number; paths?: string[];
 };
 export type FileConflict = SyncInput & {
   operation: 'save' | 'publication' | 'sync'; kind: MergeConflict['kind']; paths: string[];
-  fileId?: string; spans?: Span[]; coordinates?: MergeConflict['coordinates'];
+  fileId?: string; spans?: Span[]; coordinates?: MergeConflict['coordinates']; realInput?: MergeConflict['realInput'];
   baseRef?: Reference | null; oursRef?: Reference | null; theirsRef?: Reference | null;
-  contributors: Source[]; external?: true; externalRevisions?: string[]; reason: string;
+  contributors: Source[]; relation?: 'within-group' | 'cross-group'; external?: true; externalRevisions?: string[]; reason: string;
 };
 export type ChangeNotice = {
   seq: number; eventId: string; kind: Kind; groupId: string; sourceGroup?: string; paths: string[];
@@ -279,35 +280,47 @@ export type SyncInput = { groupId: string; baseRev: string; targetRev: string; w
 type ConflictInput = SyncInput & { operation: FileConflict['operation']; conflicts: readonly MergeConflict[];
   attempt?: Assignment; callId?: string; external?: boolean };
 
-function comparison(board: Board, input: ConflictInput, conflict: MergeConflict): FileConflict {
+function comparison(board: Board, db: Database, input: ConflictInput, conflict: MergeConflict): FileConflict {
   const { groupId, baseRev, targetRev, workRev, operation } = input;
   const contributors: Source[] = [];
   const externalRevisions = new Set<string>();
+  let unidentifiedIncoming = false;
   for (const row of conflict.contributors) {
     let source: Source | undefined;
+    // A merge trace identifies an operation, not proof that it was shared.
+    const matches = (fragment: Fragment) => fragment.id === row.changeId && fragment.attemptId === row.attemptId &&
+      fragment.ticketId === row.ticketId && fragment.member === row.member && fragment.specRev === row.specRev &&
+      fragment.seq === row.seq && fragment.callId === row.callId;
+    const exact = (fragment: Fragment) => matches(fragment) && fragment.revision === row.revision;
     if (row.side === 'ours') {
       source = author(row, groupId, String(workRev), 'draft', row.side);
     } else {
-      // A merge trace identifies an operation, not proof that it was shared.
-      const matches = (fragment: Fragment) => fragment.id === row.changeId && fragment.attemptId === row.attemptId &&
-        fragment.ticketId === row.ticketId && fragment.member === row.member;
-      const published = board.publications?.find(batch => batch.fragments.some(matches));
+      const published = board.publications?.find(batch => batch.fragments.some(exact));
       if (published) {
-        source = author(published.fragments.find(matches)!, published.sourceGroup, published.publishedRev, 'published', row.side);
+        source = author(published.fragments.find(exact)!, published.sourceGroup, published.publishedRev, 'published', row.side);
       } else {
-        const step = board.externalInputs?.find(entry => entry.writeback?.fragments.some(matches) || entry.recovery?.fragments.some(matches));
+        const step = board.workspace && externalInputsForFragment(db, board, row.changeId)
+          .find(entry => entry.writeback?.fragments.some(exact) || entry.recovery?.fragments.some(exact));
         if (step?.writeback) {
           const receipt = board.worktreeWritebacks?.find(batch => batch.id === step.writeback!.id && batch.realRev === step.realRevision);
           const batch = board.sealedBatches?.find(batch => receipt?.batchIds.includes(batch.batchId) && batch.fragments.some(matches));
-          if (batch) source = author(step.writeback.fragments.find(matches)!, batch.sourceGroup, step.revision, 'published', row.side);
+          if (batch) source = author(step.writeback.fragments.find(exact)!, batch.sourceGroup, step.revision, 'published', row.side);
         } else if (step?.recovery && step.observedByGroup) {
-          source = author(step.recovery.fragments.find(matches)!, step.observedByGroup, step.revision, 'recovered', row.side);
-        } else if (!row.attemptId && board.externalInputs?.some(entry => !entry.cutover && entry.revision === row.changeId)) {
-          externalRevisions.add(row.changeId);
-        } else if (operation === 'save') source = author(row, groupId, String(workRev), 'draft', row.side);
+          source = author(step.recovery.fragments.find(exact)!, step.observedByGroup, step.revision, 'recovered', row.side);
+        } else {
+          const external = !row.attemptId && board.workspace && externalInputAt(db, board, row.changeId);
+          if (external && !external.cutover) externalRevisions.add(row.changeId);
+          else if (operation === 'save' && row.attemptId && board.groups?.some(group => group.groupId === groupId)) {
+            const call = getCall(ledgerTransaction(board, db, groupId), row.attemptId, row.callId);
+            if (call?.phase === 'settled' && call.result?.changes.some(matches)) source = author(row, groupId, String(workRev), 'draft', row.side);
+          }
+        }
       }
     }
-    if (source) contributors.push(source);
+    if (source) {
+      source.paths = publicPaths(row.paths);
+      contributors.push(source);
+    } else if (row.side === 'theirs' && !externalRevisions.has(row.changeId)) unidentifiedIncoming = true;
   }
   // Validate both path spellings before sharing byte ranges or object references.
   const names = new Set([...conflict.paths, conflict.path, conflict.base?.path, conflict.ours?.path, conflict.theirs?.path]
@@ -315,16 +328,21 @@ function comparison(board: Board, input: ConflictInput, conflict: MergeConflict)
   const paths = publicPaths([...names]);
   if (paths.length !== names.size) return { operation, kind: conflict.kind, groupId, baseRev, targetRev, workRev, paths,
     contributors: [], reason: 'A change affecting a restricted path could not be merged.' };
+  const incoming = contributors.filter(source => source.side === 'theirs');
+  const relation = incoming.some(source => source.groupId !== groupId) ? 'cross-group' :
+    incoming.length && !unidentifiedIncoming ? 'within-group' : undefined;
   return { operation, kind: conflict.kind, groupId, baseRev, targetRev, workRev, paths, fileId: conflict.fileId,
-    spans: conflict.spans, coordinates: conflict.coordinates, baseRef: conflict.base, oursRef: conflict.ours, theirsRef: conflict.theirs,
-    contributors, ...(input.external || externalRevisions.size ? { external: true as const } : {}),
+    spans: conflict.spans, coordinates: conflict.coordinates, realInput: conflict.realInput,
+    baseRef: conflict.base, oursRef: conflict.ours, theirsRef: conflict.theirs,
+    contributors, ...(relation && { relation }),
+    ...(input.external || externalRevisions.size ? { external: true as const } : {}),
     ...(externalRevisions.size ? { externalRevisions: [...externalRevisions] } : {}), reason: conflict.reason };
 }
 
 /** Record an immutable comparison of actual inputs, not a workflow state. */
 export function recordConflicts(board: Board, db: Database, input: ConflictInput): FileConflict[] {
   const { groupId, baseRev, targetRev, workRev, operation, attempt, callId } = input;
-  const conflicts = input.conflicts.map(conflict => comparison(board, input, conflict));
+  const conflicts = input.conflicts.map(conflict => comparison(board, db, input, conflict));
   if (!board.workspace || !conflicts.length) return conflicts;
   schema(db);
   for (const conflict of conflicts) {
@@ -378,7 +396,7 @@ export function saveCollaboration(store: WorkspaceStore, claim: SharedAssignment
     if (conflicts?.length) {
       const group = board.groups!.find(group => group.groupId === attempt.group)!;
       recordConflicts(board, db, { operation: 'save', groupId: attempt.group, baseRev: evidence?.observed?.head ?? group.head,
-        targetRev: board.workspace!.head!, workRev: group.workRev, conflicts, attempt, callId });
+        targetRev: group.head, workRev: group.workRev, conflicts, attempt, callId });
     }
     if (!exists(db)) return [];
     return db.query<EventRow, [string, string, string, string]>(`${selectEvents} WHERE e.goal_id=? AND e.actor_id=? AND e.call_id=?

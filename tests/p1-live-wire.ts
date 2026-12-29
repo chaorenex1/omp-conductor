@@ -59,16 +59,20 @@ export function assertWireAccess(f: Fixture, turn: Turn) {
     assert.deepEqual((object(fields).enum as string[]).slice().sort(), expected.slice().sort());
   };
   const overview = schema('board').props;
-  for (const key of ['view', 'cursor', 'limit', 'detailPath', 'detailVersion', 'detailOffset']) {
+  for (const key of ['view', 'cursor', 'limit', 'detailPath', 'detailVersion', 'detailOffset', 'batchId', 'attemptId']) {
     assert(!Object.hasOwn(overview, key), `${actor} startup read exposes ${key}`);
   }
-  const query = schema('board_query').props;
-  actions(query.action, ['view', 'receipt', 'changes', 'inputs', 'conflicts', 'plan', 'plans', 'history', ...(coordinator ? ['roles'] : [])]);
+  const { props: query, description: boardDescription } = schema('board_query');
+  actions(query.action, ['view', 'receipt', 'changes', 'inputs', 'conflicts', 'plan', 'plans', 'history', 'report', 'diagnostics',
+    ...(main ? ['recovery'] : coordinator ? ['roles'] : [])]);
   actions(query.view, ['changes', 'inputs', 'conflicts']);
   assert.equal(object(query.limit).maximum, 50);
   assert.equal(object(query.executionId).type, 'string');
   assert.equal(object(query.attemptId).type, 'string');
   assert.equal(object(query.key).type, 'string');
+  assert.equal(object(query.batchId).type, 'string');
+  assert.match(boardDescription, /reportDetail.*board_query/);
+  assert.match(boardDescription, /not execution or handoff report history/);
 
   if (!expert) {
     const { props: task } = schema('task', true);

@@ -1,11 +1,11 @@
 import { execFileSync } from 'node:child_process';
 import { chmodSync, copyFileSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { backend, build, componentManifest, dist, filename, native, packagedProvider, protocol, target } from '../../bin/workspace-component.mjs';
+import { backend, build, componentManifest, dist, filename, matchesWorkspaceProbe, native, packagedProvider, protocol, target } from '../../bin/workspace-component.mjs';
 
 function probe(exe) {
   const result = execFileSync(exe, ['--probe'], { cwd: native, encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'inherit'] });
-  if (!new RegExp(`^OMP-WORKSPACE ${protocol} ${backend} [1-9]\\d*$`).test(result.trim()))
+  if (!matchesWorkspaceProbe(result))
     throw new Error(`Unexpected provider probe for ${target}: ${result}`);
 }
 

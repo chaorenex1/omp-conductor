@@ -143,10 +143,10 @@ export async function pendingPublicationUpgrade(f: InstalledFixture, e: LiveEvid
   assert.equal(gitAfterWrite.head, before.head);
   assert.equal(gitAfterWrite.indexBytes, before.indexBytes);
   const refusal = `Settle worktree publication ${batchId} with /reconcile under its original format 6`;
-  record('v7-refused-unwitnessed-effect', { refusal: await refuseUpgrade(f, 'deny-format-six-publication', refusal) });
+  record('candidate-refused-unwitnessed-effect', { refusal: await refuseUpgrade(f, 'deny-format-six-publication', refusal) });
   assert.deepEqual(read('same-durable-format-six-after-refusal'), issued);
-  assert.deepEqual(f.gitState('v7-refusal-did-not-touch-git'), gitAfterWrite);
-  assert.deepEqual(physical(f, 'v7-refusal-did-not-replay-the-write'), landed);
+  assert.deepEqual(f.gitState('candidate-refusal-did-not-touch-git'), gitAfterWrite);
+  assert.deepEqual(physical(f, 'candidate-refusal-did-not-replay-the-write'), landed);
 
   await reconcileOriginal(f, prior, 'Inspect the unwitnessed physical write with the original installed version.');
   const reconciled = read('original-format-six-still-requires-attribution');
@@ -167,10 +167,10 @@ export async function pendingPublicationUpgrade(f: InstalledFixture, e: LiveEvid
   assert.equal(json(unresolvedReceipt.payload).state, 'pending');
   assert.deepEqual(f.gitState('original-recovery-did-not-touch-git'), gitAfterWrite);
   assert.deepEqual(physical(f, 'original-recovery-did-not-replay-the-write'), landed);
-  record('v7-refused-again-after-original-recovery', { refusal: await refuseUpgrade(f, 'retry-format-six-publication', refusal) });
-  assert.deepEqual(read('still-unsettled-after-v7-retry'), reconciled);
-  assert.deepEqual(f.gitState('v7-retry-did-not-touch-git'), gitAfterWrite);
-  assert.deepEqual(physical(f, 'v7-retry-did-not-replay-the-write'), landed);
+  record('candidate-refused-again-after-original-recovery', { refusal: await refuseUpgrade(f, 'retry-format-six-publication', refusal) });
+  assert.deepEqual(read('still-unsettled-after-candidate-retry'), reconciled);
+  assert.deepEqual(f.gitState('candidate-retry-did-not-touch-git'), gitAfterWrite);
+  assert.deepEqual(physical(f, 'candidate-retry-did-not-replay-the-write'), landed);
 }
 
 function gitEffects(f: InstalledFixture, label: string) {
@@ -288,11 +288,11 @@ export async function pendingGitUpgrade(f: InstalledFixture, e: LiveEvidence, pr
   assert.equal(effect.state.staged, '');
   assert.equal(effect.state.unstaged, '');
   assert.deepEqual(physical(f, 'format-five-commit-did-not-rewrite-worktree'), landed);
-  record('v7-refused-pending-git', { refusal: await refuseUpgrade(f, 'deny-format-five-git',
+  record('candidate-refused-pending-git', { refusal: await refuseUpgrade(f, 'deny-format-five-git',
     `Settle Git delivery ${key} with /reconcile under its original format 5`) });
   assert.deepEqual(read('same-durable-format-five-after-refusal'), issued);
-  assert.deepEqual(gitEffects(f, 'v7-refusal-did-not-replay-git'), effect);
-  assert.deepEqual(physical(f, 'v7-git-refusal-did-not-rewrite-worktree'), landed);
+  assert.deepEqual(gitEffects(f, 'candidate-refusal-did-not-replay-git'), effect);
+  assert.deepEqual(physical(f, 'candidate-git-refusal-did-not-rewrite-worktree'), landed);
 
   await reconcileOriginal(f, prior, 'Settle the already verified Git journal under the original installed version.');
   const closed = read('original-format-five-settled-the-existing-commit');
@@ -325,13 +325,13 @@ export async function pendingGitUpgrade(f: InstalledFixture, e: LiveEvidence, pr
   const line = `#${closed.id} ${commit}`;
   try {
     await terminal(history, fixturePrompt('Inspect settled Git delivery in the current installation.'), false, async (send, painted) => {
-      await painted('v7 Main ready to read closed format-five history', 'P0 finished Main');
+      await painted('candidate Main ready to read closed format-five history', 'P0 finished Main');
       send('/team-history\r');
-      await painted('v7 shows the original verified format-five commit', line, true);
+      await painted('candidate shows the original verified format-five commit', line, true);
     });
   } finally { history.stop(); }
-  record('v7-read-closed-format-five-history', { command: '/team-history', line });
-  assert.deepEqual(read('v7-history-did-not-adopt-or-rewrite-old-goal'), closed);
-  assert.deepEqual(gitEffects(f, 'v7-history-did-not-replay-git'), effect);
-  assert.deepEqual(physical(f, 'v7-history-did-not-rewrite-worktree'), landed);
+  record('candidate-read-closed-format-five-history', { command: '/team-history', line });
+  assert.deepEqual(read('candidate-history-did-not-adopt-or-rewrite-old-goal'), closed);
+  assert.deepEqual(gitEffects(f, 'candidate-history-did-not-replay-git'), effect);
+  assert.deepEqual(physical(f, 'candidate-history-did-not-rewrite-worktree'), landed);
 }

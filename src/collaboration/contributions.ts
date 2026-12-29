@@ -18,8 +18,11 @@ import { contributionObjects, coversPath, overlayTree, pathKey, portableDelta, p
   type Fragment, type ReplayProof, type Tree } from './contribution-replay.ts';
 import type { Assignment, Board } from '../planning/model.ts';
 import { acquireBranchSlot, acquireOperation, branchWakeVersion, releaseOperation, releaseOperationTransaction } from '../workspace/operation-queue.ts';
-import { logicalGroup, requireActiveAttempt, type SharedAssignment } from '../planning/plan.ts';
+import { assertWorkNotCancelled, logicalGroup, requireActiveAttempt, type SharedAssignment } from '../planning/plan.ts';
+import type { ContentWriteReservation } from '../storage/content-objects.ts';
 import { controlLocation } from '../storage/control-db.ts';
+import { assertVersionRefs, readVersionRefs, type VersionRefs } from '../storage/version-refs.ts';
+import { acquireVersionPin, releaseVersionPin } from '../storage/version-store.ts';
 import { sealedSourceIds } from '../publication/publication-state.ts';
 import { requireCheckDefinition, runSubmissionChecks, type CheckRequirement, type SubmissionCheckProof } from './submission-check.ts';
 import type { Workspace } from '../workspace/workspace.ts';
@@ -35,6 +38,7 @@ export interface ContributionSelection {
   checkpointId: string;
   head: string;
   main: string;
+  versionRefs: VersionRefs;
   workRev: number;
   runEpoch: number;
   generation: number;
@@ -139,6 +143,7 @@ export function assertDelegatedOperation(store: WorkspaceStore, attempt: Assignm
       throw new ContributionError('STALE_WORKSPACE', 'The enclosing native operation no longer owns the mounted view.');
     }
     const claim = requireActiveAttempt(board, attempt, attempt.sid ?? '', writing);
+    if (writing) assertWorkNotCancelled(board, claim);
     assertCallOwner(call, claim);
     mountedRoot(tx, claim);
   });
@@ -213,6 +218,7 @@ export async function beginOperation(store: WorkspaceStore, workspace: Workspace
       signal?.throwIfAborted();
       const before = ledger(store, groupId, tx => {
         const claim = writeClaim(tx, attempt);
+        assertWorkNotCancelled(tx.board, claim);
         busy(tx);
         const prior = getCall(tx, attemptId, callId);
         if (prior) {
@@ -233,6 +239,7 @@ export async function beginOperation(store: WorkspaceStore, workspace: Workspace
       signal?.throwIfAborted();
       const recorded = ledger(store, groupId, tx => {
         const claim = writeClaim(tx, attempt);
+        assertWorkNotCancelled(tx.board, claim);
         mountedRoot(tx, claim);
         if (tx.state.fence || tx.state.checkpoint?.id !== before.checkpoint?.id ||
           !isDeepStrictEqual(unfinished(tx), before.calls)) return { retry: true } as const;
@@ -256,7 +263,8 @@ function isWritersPending(error: unknown) {
   return error instanceof Error && ('code' in error ? error.code === 'WRITERS_PENDING' : /^WRITERS_PENDING\b/.test(error.message));
 }
 
-async function settleWindows(store: WorkspaceStore, workspace: CheckpointWorkspace, groupId: string, lease?: WorkspaceLease): Promise<void> {
+async function settleWindows(store: WorkspaceStore, workspace: CheckpointWorkspace, groupId: string, lease?: WorkspaceLease,
+  onWritersPending?: (groupId: string) => void): Promise<void> {
   const window = ledger(store, groupId, tx => {
     const calls = unfinished(tx);
     if (!calls.length || calls.some(call => call.phase !== 'terminal') || tx.state.fence) return;
@@ -285,14 +293,15 @@ async function settleWindows(store: WorkspaceStore, workspace: CheckpointWorkspa
     ledger(store, groupId, tx => {
       if (tx.state.fence?.token === window.token) { delete tx.state.fence; writeState(tx); }
     }, lease);
-    return;
+    onWritersPending?.(groupId);
   }
 }
 
-export async function reconcileTerminalOperations(store: WorkspaceStore, workspace: Workspace, lease: WorkspaceLease): Promise<void> {
-  for (const groupId of terminalWindowGroups(store, lease)) {
+export async function reconcileTerminalOperations(store: WorkspaceStore, workspace: Workspace, lease: WorkspaceLease,
+  groups?: ReadonlySet<string>, onWritersPending?: (groupId: string) => void): Promise<void> {
+  for (const groupId of terminalWindowGroups(store, lease, groups)) {
     try {
-      await settleWindows(store, workspace, groupId, lease);
+      await settleWindows(store, workspace, groupId, lease, onWritersPending);
     } catch (error) {
       // Unverified groups retain their holds without stopping the coordinator from draining others.
       if (!(error instanceof Error && 'code' in error && (error.code === 'WORKSPACE_IO_FAULT' ||
@@ -309,13 +318,14 @@ export async function flushOperations(store: WorkspaceStore, workspace: Workspac
   assertAttemptDrained(store, attempt);
 }
 
-export function branchBusy(store: WorkspaceStore, groupId: string, lease?: WorkspaceLease): ContributionError {
+export function branchBusy(store: WorkspaceStore, groupId: string, lease?: WorkspaceLease, releasedSlot = false): ContributionError {
   return ledger(store, groupId, tx => {
     const version = branchWakeVersion(tx.board, tx.db, groupId);
     return new ContributionError('BUSY', `Group ${groupId} could not reach a stable safe point.`, {
       groupId, mainRev: tx.board.workspace!.head, head: tx.group.head, workRev: tx.group.workRev,
       blockers: unfinished(tx).map(call => ({ callId: call.callId, attemptId: call.attempt.attemptId, paths: call.paths })),
       fence: tx.state.fence?.kind,
+      ...(releasedSlot && { releasedSlot }),
       wakeOn: { type: 'branch-available', goalId: tx.key.goalId, groupId, after: version },
     });
   }, lease);
@@ -356,7 +366,8 @@ export async function acquireBranchFence(store: WorkspaceStore, workspace: Check
     const pinned = ledger(store, groupId, tx => {
       if (tx.state.issue) throw new ContributionError('AUDIT_UNKNOWN', 'The branch contains an unattributed change.', tx.state.issue);
       if (tx.state.fence || unfinished(tx).length) return;
-      const root = tx.group.view?.epoch === tx.epoch ? mountedRoot(tx) : undefined;
+      const root = tx.group.view?.epoch === tx.epoch ?
+        { ...mountedRoot(tx), instance: tx.board.workspace!.provider?.instance } : undefined;
       const { head, workRev } = tx.group;
       const checkpoint = tx.state.checkpoint;
       if (root && !checkpoint) throw new ContributionError('AUDIT_UNKNOWN', 'The mounted branch has no confirmed checkpoint.');
@@ -386,7 +397,7 @@ export async function acquireBranchFence(store: WorkspaceStore, workspace: Check
   } catch (error) {
     release();
     throw isWritersPending(error) || (error instanceof ContributionError && error.code === 'BUSY') ?
-      branchBusy(store, groupId, lease) : error;
+      branchBusy(store, groupId, lease, true) : error;
   }
 }
 
@@ -513,19 +524,21 @@ function selectionAuthors(claim: SharedAssignment, selected: readonly Fragment[]
   return selected.length ? [{ attemptId: claim.attemptId, authRev: claim.authRev, version: claim.version }] : [];
 }
 
-function selectionRequirements(board: Board, claim: Assignment) {
+export function selectionRequirements(board: Board, claim: Assignment) {
   return (board.requiredChecks ?? []).filter(check => (!check.ticketId || check.ticketId === claim.id) &&
     (check.ticketVersion === undefined || check.ticketVersion === claim.version));
 }
 
 function assertSelectionBinding(board: Board, attempt: Assignment, selection: SelectionBinding, verifyOnly: boolean) {
+  // Live confirmation still requires the exact issuing identity even if
+  // writes are paused. Retired issuers are verified by the journal recovery path.
   const claim = requireActiveAttempt(board, attempt, attempt.sid ?? '', !verifyOnly);
   const group = logicalGroup(board, claim.group);
   if (claim.attemptId !== selection.attemptId || group.checkpointId !== selection.checkpointId || group.workRev !== selection.workRev ||
     group.head !== selection.head || board.workspace!.head !== selection.main ||
     board.workspace!.runEpoch !== selection.runEpoch || group.mountGeneration !== selection.generation ||
     !isDeepStrictEqual(selection.authors, selectionAuthors(claim, selection.selected)) ||
-    !isDeepStrictEqual(selection.requirements, selectionRequirements(board, claim))) {
+    (!verifyOnly && !isDeepStrictEqual(selection.requirements, selectionRequirements(board, claim)))) {
     throw new ContributionError('STALE_SELECTION', 'The checkpoint, mainline, group head or view generation changed; select again.');
   }
 }
@@ -543,6 +556,7 @@ export function assertSelectionTransaction(board: Board, db: Database, attempt: 
 function assertSelectionLedger(tx: LedgerTransaction, attempt: Assignment, selection: SelectionBinding,
   fenceToken?: string, verifyOnly = false) {
   assertSelectionBinding(tx.board, attempt, selection, verifyOnly);
+  assertVersionRefs(tx.db, tx.board, selection.versionRefs, 'STALE_SELECTION');
   mountedRoot(tx, attempt);
   const { checkpoint, fence } = tx.state;
   if (checkpoint?.seq !== selection.durableSeq || fence?.token !== fenceToken ||
@@ -556,6 +570,7 @@ export function assertSelectionCurrent(store: WorkspaceStore, attempt: Assignmen
   const { groupId } = keys(attempt);
   ledger(store, groupId, tx => {
     assertSelectionBoard(tx.board, attempt, selection);
+    assertVersionRefs(tx.db, tx.board, selection.versionRefs, 'STALE_SELECTION');
     busy(tx);
     requireSettled(unfinished(tx));
   });
@@ -610,13 +625,14 @@ function saveSnapshot(tx: LedgerTransaction, binding: SelectionBinding) {
     DO NOTHING`, [tx.key.goalId, tx.key.groupId, binding.id, JSON.stringify(proof)]);
 }
 
-function bindSelection(groupId: string, checkpoint: DurableCheckpoint, main: string, attemptId: string, authors: ContributionSelection['authors'],
+function bindSelection(groupId: string, checkpoint: DurableCheckpoint, versionRefs: VersionRefs, attemptId: string, authors: ContributionSelection['authors'],
   selected: Fragment[], remaining: Fragment[], changes: ReplayProof['changes'], proof: ReplayProof, draftOrder: string[],
   requirements: CheckRequirement[]): SelectionBinding {
   const { epoch: runEpoch, head, generation, workRev, seq: durableSeq, id: checkpointId } = checkpoint;
-  const id = digest(JSON.stringify([groupId, attemptId, runEpoch, generation, main, head, checkpointId, workRev,
+  const main = versionRefs.shared.revision;
+  const id = digest(JSON.stringify([groupId, attemptId, runEpoch, generation, versionRefs, head, checkpointId, workRev,
     selected.map(change => [change.id, change.revision]), authors, proof.candidateTree, requirements]));
-  return { id, attemptId, checkpointId, head, main, workRev, runEpoch, generation, durableSeq, draftOrder,
+  return { id, attemptId, checkpointId, head, main, versionRefs, workRev, runEpoch, generation, durableSeq, draftOrder,
     authors, selected, remaining, changes, proof, requirements };
 }
 
@@ -630,7 +646,7 @@ function resultWithChecks(binding: SelectionBinding, cwd: string, checks: Submis
 }
 
 function extendSelection(tx: LedgerTransaction, binding: SelectionBinding, baseline: Baseline,
-  previousWork?: Tree) {
+  protection: ContentWriteReservation['protection'], previousWork?: Tree) {
   const checkpoint = tx.state.checkpoint!;
   if (checkpoint.id === binding.checkpointId && checkpoint.workRev === binding.workRev) return binding;
   const selected = new Map(binding.selected.map(fragment => [fragment.id, fragment]));
@@ -655,15 +671,18 @@ function extendSelection(tx: LedgerTransaction, binding: SelectionBinding, basel
   if (!previousWork && !previous) throw new ContributionError('AUDIT_UNKNOWN', 'The selection preimage is missing.');
   const work = previousWork ?? overlayTree(entries, previous!.changes);
   const latest = overlayTree(entries, checkpoint.changes);
-  const extra = proveReplay(work, latest, suffix, new Set(), contributionObjects(baseline.root));
+  const extra = proveReplay(work, latest, suffix, new Set(), contributionObjects(baseline.root), {
+    reservation: { db: tx.db, goalId: tx.key.goalId, runEpoch: tx.epoch, coordinator: tx.board.workspace!.coordinator!.session, protection },
+  });
   const proof = { ...binding.proof, workTree: extra.workTree, remainder: [...binding.proof.remainder, ...extra.remainder] };
-  return bindSelection(tx.key.groupId, checkpoint, binding.main, binding.attemptId, binding.authors, binding.selected,
+  return bindSelection(tx.key.groupId, checkpoint, binding.versionRefs, binding.attemptId, binding.authors, binding.selected,
     [...binding.remaining, ...suffix], binding.changes, proof, pending.map(fragment => fragment.id), binding.requirements);
 }
 
 function assertSelectionInput(tx: LedgerTransaction, attempt: Assignment, binding: SelectionBinding) {
   const claim = writeClaim(tx, attempt);
   mountedRoot(tx, claim);
+  assertVersionRefs(tx.db, tx.board, binding.versionRefs, 'STALE_SELECTION');
   if (claim.attemptId !== binding.attemptId || tx.epoch !== binding.runEpoch || tx.group.mountGeneration !== binding.generation ||
     tx.group.head !== binding.head || tx.board.workspace!.head !== binding.main ||
     !isDeepStrictEqual(binding.authors, selectionAuthors(claim, binding.selected)) ||
@@ -678,7 +697,7 @@ export function refreshSelection(store: WorkspaceStore, attempt: Assignment, sel
   return ledger(store, keys(attempt).groupId, tx => {
     if (tx.state.fence?.token !== fence.token) throw new ContributionError('STALE_SELECTION', 'The branch safe point was released.');
     assertSelectionInput(tx, attempt, selection);
-    const updated = extendSelection(tx, selection, baseline);
+    const updated = extendSelection(tx, selection, baseline, { groupId: tx.key.groupId, fence: fence.token });
     if (updated !== selection) saveSnapshot(tx, updated);
     const result = updated === selection ? selection : { ...selection, ...updated };
     assertSelectionTransaction(tx.board, tx.db, attempt, result, fence.token);
@@ -718,7 +737,7 @@ async function selectAtCheckpoint(store: WorkspaceStore, workspace: Workspace, a
     if (!checkpoint || checkpoint.head !== tx.group.head) {
       throw new ContributionError('STALE_WORKSPACE', 'No verified checkpoint against the group input is available.');
     }
-    const main = tx.board.workspace!.head!;
+    const versionRefs = readVersionRefs(tx.db, tx.board);
     mountedRoot(tx, claim);
     const all = fragmentHistory(tx);
     const sealed = sealedSourceIds(tx.board, groupId);
@@ -730,22 +749,29 @@ async function selectAtCheckpoint(store: WorkspaceStore, workspace: Workspace, a
       throw new ContributionError(run.revisions ? 'STALE_FRAGMENT' : 'INVALID_SELECTION', 'Expected unique, unsealed pending fragment IDs from this attempt.');
     }
     const rejected = pieces.find(change => change.status !== 'eligible');
-    if (rejected) throw new ContributionError('UNSELECTABLE_CHANGE', `Fragment ${rejected.id} is not eligible (${rejected.status}).`, rejected);
+    if (rejected) throw new ContributionError('UNSELECTABLE_CHANGE', `Fragment ${rejected.id} is not eligible (${rejected.status}).`, {
+      changeId: rejected.id, revision: rejected.revision, status: rejected.status,
+      paths: rejected.files.map(file => file.path),
+    });
     const ids = new Set(pieces.map(change => change.id));
     for (const change of pieces) for (const dependency of change.prerequisites) if (!ids.has(dependency)) {
       const required = all.find(piece => piece.id === dependency);
       throw new ContributionError('NEEDS_INPUT', `Fragment ${change.id} requires ${dependency} from ${required?.member ?? 'an unknown author'}.`, {
         paths: change.files.map(file => file.path), changeId: change.id, revision: change.revision,
-        ranges: change.files.map(file => ({ path: file.path, spans: file.spans })), required,
+        ranges: change.files.map(file => ({ path: file.path, spans: file.spans })),
+        ...(required && { required: { changeId: required.id, revision: required.revision,
+          ticketId: required.ticketId, attemptId: required.attemptId, member: required.member } }),
       });
     }
     if (run.revisions && pieces.some(piece => run.revisions!.get(piece.id) !== piece.revision)) {
       throw new ContributionError('STALE_FRAGMENT', 'A selected fragment changed; review the latest fragment before submitting again.');
     }
     const authors = selectionAuthors(claim, pieces);
-    return { checkpoint, main, all, pieces, ids, authors, requirements: selectionRequirements(tx.board, claim),
-      base: revisionTree(tx.db, baseline, checkpoint.head), entries: selectionEntries(tx, baseline, pieces, checkpoint) };
+    return { checkpoint, versionRefs, all, pieces, ids, authors, requirements: selectionRequirements(tx.board, claim),
+      base: revisionTree(tx.db, baseline, checkpoint.head, tx.key.goalId), entries: selectionEntries(tx, baseline, pieces, checkpoint),
+      pin: acquireVersionPin(tx.db, baseline, tx.key.goalId, checkpoint.head, { purpose: 'selection' }) };
   });
+  using protection = { [Symbol.dispose]: () => releaseVersionPin(baseline.root, before.pin) };
   const objects = contributionObjects(baseline.root);
   const { entries } = before;
   if (entries !== baseline.entries) for (const [i, entry] of entries.entries()) {
@@ -762,13 +788,13 @@ async function selectAtCheckpoint(store: WorkspaceStore, workspace: Workspace, a
     portableDelta(overlayTree(entries, []), overlayTree([...base.values()], proof.changes, base));
   // Checks and publication reopen this exact V0-relative view, including corrections that omit a restored V0 entry.
   proof.candidateTree = treeHash(overlayTree(baseline.entries, changes));
-  const preview = bindSelection(groupId, before.checkpoint, before.main, attemptId, before.authors, selected, remaining, changes, proof,
+  const preview = bindSelection(groupId, before.checkpoint, before.versionRefs, attemptId, before.authors, selected, remaining, changes, proof,
     before.all.map(fragment => fragment.id), before.requirements);
   const binding = ledger(store, groupId, tx => {
     assertSelectionInput(tx, attempt, preview);
     busy(tx);
     requireSettled(unfinished(tx));
-    const current = extendSelection(tx, preview, baseline, work);
+    const current = extendSelection(tx, preview, baseline, { revision: before.checkpoint.head, pin: before.pin }, work);
     saveSnapshot(tx, current);
     return current;
   });
@@ -802,7 +828,7 @@ async function selectAtCheckpoint(store: WorkspaceStore, workspace: Workspace, a
     try {
       const latest = ledger(store, groupId, tx => {
         assertSelectionInput(tx, attempt, binding);
-        const updated = extendSelection(tx, binding, baseline, binding === preview ? work : undefined);
+        const updated = extendSelection(tx, binding, baseline, { groupId, fence: fence.token }, binding === preview ? work : undefined);
         if (updated !== binding) saveSnapshot(tx, updated);
         assertSelectionLedger(tx, attempt, updated, fence.token);
         return updated;
@@ -810,5 +836,5 @@ async function selectAtCheckpoint(store: WorkspaceStore, workspace: Workspace, a
       return resultWithChecks(latest, cwd, checks);
     } finally { fence.release(); }
   };
-  return finalize(false);
+  return await finalize(false);
 }

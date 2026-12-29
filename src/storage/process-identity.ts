@@ -35,9 +35,18 @@ export function processIdentity(pid: number): string {
   return state.identity;
 }
 
-/** A reused PID is not the recorded executor; an inaccessible process is not proof of exit. */
+/** PID presence alone cannot establish that the recorded executor still owns it. */
+export function processOwnerState(pid: number, identity: string | undefined): 'active' | 'stopped' | 'unknown' {
+  if (!identity || !/^[1-9]\d{0,19}$/.test(identity)) return 'unknown';
+  try {
+    const state = inspect(pid);
+    if (state) return state.stopped || state.identity !== identity ? 'stopped' : 'active';
+  } catch {
+    // An unavailable kernel probe is not evidence of exit.
+  }
+  return 'unknown';
+}
+
 export function processStopped(pid: number, identity: string): boolean {
-  if (!/^[1-9]\d{0,19}$/.test(identity)) return false;
-  const state = inspect(pid);
-  return !!state && (state.stopped || state.identity !== identity);
+  return processOwnerState(pid, identity) === 'stopped';
 }

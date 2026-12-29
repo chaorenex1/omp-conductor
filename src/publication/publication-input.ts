@@ -7,7 +7,9 @@ import { readStable } from '../baseline/baseline-files.ts';
 import type { Baseline } from '../baseline/baseline.ts';
 import { ContributionError } from '../workspace/checkpoints.ts';
 
-function checkedHead(baseline: Baseline): string {
+type RepositoryBinding = Pick<Baseline, 'root' | 'rootIdentity' | 'repository'>;
+
+function checkedHead(baseline: RepositoryBinding): string {
   const actual = inspectRepository(baseline.root);
   if (actual.kind !== 'existing' || !actual.head || actual.rootIdentity !== baseline.rootIdentity ||
     !isDeepStrictEqual(actual.repository, baseline.repository)) {
@@ -26,11 +28,11 @@ function checkedIndex(path: string) {
 export type PublicationGitInput = { head: string; index: string | null };
 
 /** Snapshot only the read inputs used to classify an unsupported real filesystem object. */
-export function readPublicationGitInput(baseline: Baseline): PublicationGitInput {
+export function readPublicationGitInput(baseline: RepositoryBinding): PublicationGitInput {
   return { head: checkedHead(baseline), index: checkedIndex(baseline.repository.indexPath) };
 }
 
-export function assertPublicationInput(baseline: Baseline, input: PublicationGitInput): void {
+export function assertPublicationInput(baseline: RepositoryBinding, input: PublicationGitInput): void {
   if (checkedHead(baseline) !== input.head || checkedIndex(baseline.repository.indexPath) !== input.index) {
     throw new ContributionError('STALE_GIT_INPUT', 'Git HEAD or index changed while classifying a working path.');
   }

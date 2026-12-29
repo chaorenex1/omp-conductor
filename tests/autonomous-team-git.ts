@@ -1,10 +1,11 @@
 import { strict as assert } from 'node:assert';
 import { createHash } from 'node:crypto';
-import { Database } from 'bun:sqlite';
 import { chmodSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import type { Board } from '../src/planning/model.ts';
 import type * as ProcessIdentity from '../src/storage/process-identity.ts';
+import { latestGitReport } from '../src/supervision/reports.ts';
 import { readSavedBoard, stoppedBoard, type InstalledFixture, type LiveEvidence } from './autonomous-team-evidence.ts';
 import { captureModel, type ModelRoute, type ObservedModelCall } from './autonomous-team-model.ts';
 import { setPeers } from './autonomous-team-peers.ts';
@@ -13,6 +14,7 @@ import { call, json, original, rpc, shell, x, y, type Driver, type Json } from '
 import { actorInput, assertPublished, fixturePrompt, initializeGoal, inspectNative, installNativeFaultPreload, lead, nativeBatch,
   report } from './autonomous-team-scripted.ts';
 import { arrived, assertFiles, board, finished, handoff, marked, native, object, rows, run, scripted, snapshot, string, wait } from './p1-live-driver.ts';
+import { withStoppedPublicationDb } from './team-trace-stopped.ts';
 
 const login = 'request=login-corrected\nresponse=old\n';
 const status = 'login verified independently\n';
@@ -208,6 +210,7 @@ export async function publicationEffectGap(f: InstalledFixture) {
   const goal = fixturePrompt('Publish checked fixture bytes without committing Git.');
   const before = f.gitState('before-physical-effect-gap');
   const marker = join(f.evidence.dir, 'publication-effect-gap.json');
+  const submission = 'handoff-interrupted-before-witness';
   const restoreLauncher = installNativeFaultPreload(f, join(import.meta.dir, 'autonomous-publication-fault.ts'));
   Object.assign(f.env, { CONDUCTOR_ACCEPTANCE_FAULT_FILE: join(f.cwd, x), CONDUCTOR_ACCEPTANCE_FAULT_MARKER: marker });
   const initial: Driver = scripted(f, {
@@ -220,7 +223,11 @@ export async function publicationEffectGap(f: InstalledFixture) {
     async *Author() {
       yield* inspectNative(x, 'author-observes-input-before-effect-gap', original);
       yield* native(marked(call('write', { path: x, content: login }), 'effect-gap-native-write'));
-      yield* run(handoff('handoff-interrupted-before-witness', 'submit', { paths: [x] }));
+      const workspace = object(readSavedBoard(f).workspace);
+      f.evidence.note('unwitnessed-publication-processes', { goalId: workspace.goalId, runEpoch: workspace.runEpoch,
+        coordinator: object(workspace.coordinator), provider: object(workspace.provider) });
+      const response = yield handoff(submission, 'submit', { paths: [x] });
+      assert.fail(`The installed handoff returned before interruption: ${response.text}`);
     },
   }, turn => actorInput(f, turn));
   try {
@@ -231,29 +238,45 @@ export async function publicationEffectGap(f: InstalledFixture) {
     delete f.env.CONDUCTOR_ACCEPTANCE_FAULT_FILE;
     delete f.env.CONDUCTOR_ACCEPTANCE_FAULT_MARKER;
   }
-  assert.equal(initial.get('handoff-interrupted-before-witness'), undefined);
+  assert.equal(initial.get(submission), undefined);
   const fault = json(readFileSync(marker, 'utf8'));
   const preloaded = json(readFileSync(`${marker}.loaded`, 'utf8'));
   assert.equal(fault.pid, preloaded.pid);
   assert.equal(fault.boundary, 'physical-write-before-witness');
+  assert.deepEqual([fault.inFlight, fault.receipts, fault.realBytes], [0, 0, login]);
   f.evidence.note('installed-process-exited-between-effect-and-receipt', fault);
-  const stopped = readSavedBoard(f);
-  const pending = object(stopped.publicationPending);
-  assert.equal(pending.batchId, fault.batchId);
-  assert.equal(pending.state, 'applying');
-  assert.deepEqual(rows(stopped.publications ?? []), []);
-  {
-    using db = new Database(join(f.cwd, '.omp', 'conductor', 'state.db'), { readonly: true, strict: true });
+  const batchId = string(fault.batchId);
+  const attemptId = string(fault.attemptId);
+  const assertUnwitnessed = (label: string, state: 'applying' | 'recovery_required') => withStoppedPublicationDb(f, db => {
+    const saved = stoppedBoard(f, label, undefined, db);
+    const pending = object(saved.board.publicationPending);
+    assert.equal(pending.batchId, batchId);
+    assert.equal(pending.state, state);
+    assert.deepEqual(rows(saved.board.publications ?? []), []);
+    assert.deepEqual(rows(saved.board.sealedBatches ?? []), []);
+    assert.equal(latestGitReport(saved.board as unknown as Board), undefined);
+    const receipts = saved.receipts.filter(row => row.kind === 'contribution');
+    assert.deepEqual(receipts.map(row => [row.attemptId, row.opKey, row.state]), [[attemptId, submission, 'pending']]);
+    const goalId = string(saved.workspace.goalId);
     const entry = db.query<{ payload: string }, [string, string]>(
       'SELECT payload FROM workspace_publication_plans WHERE goal_id=? AND batch_id=?',
-    ).get(string(object(stopped.workspace).goalId), string(fault.batchId));
+    ).get(goalId, batchId);
     assert(entry, 'Missing durable issued publication journal');
     const issued = json(entry.payload);
+    const intent = object(issued.intent);
+    assert.deepEqual([issued.id, issued.kind, issued.state, intent.attemptId, intent.opKey],
+      [batchId, 'handoff', state, attemptId, submission]);
     assert.equal(issued.inFlight, 0);
-    assert.equal(object(issued.recovery).witness, undefined, 'The interrupted write already had a durable witness');
+    assert.equal(object(issued.recovery).witness, undefined, 'The interrupted write gained an unsupported durable witness');
     assert.deepEqual(issued.receipts, []);
-    f.evidence.note('stopped-publication-had-no-durable-witness', { batchId: pending.batchId, inFlight: issued.inFlight });
-  }
+    if (state === 'recovery_required') {
+      assert.match(string(object(issued.failure).reason), /lacks durable attribution or a complete move witness/);
+      assert.equal(object(receipts[0]?.result).batchId, batchId);
+    }
+    f.evidence.note('stopped-publication-had-no-durable-witness', { label, batchId, attemptId, state, inFlight: issued.inFlight });
+    return { goalId, runEpoch: saved.workspace.runEpoch };
+  });
+  const originalScope = await assertUnwitnessed('effect-gap-issued-publication', 'applying');
   assertFiles(f, 'verified-actual-bytes-with-unverified-authorship', f.cwd, { [x]: login });
   const file = statSync(join(f.cwd, x), { bigint: true });
   const afterEffect = f.gitState('git-after-interrupted-physical-write');
@@ -265,11 +288,10 @@ export async function publicationEffectGap(f: InstalledFixture) {
     const reopen: Driver = scripted(f, {
       async *Main() {
         await commandFinished.promise;
-        const current = yield* snapshot(f, board(`board-after-effect-gap-reconcile-${n}`));
-        assert.equal(current.reportedGit, undefined);
-        assert.equal(object(current.recovery).batchId, fault.batchId);
-        assert.equal(object(current.recovery).state, 'recovery_required', 'Recovery must not certify a physical write without a witness');
-        assert.deepEqual(rows(current.handoffs), []);
+        // The crash leaves a previous owner bound; a fresh Main can query recovery without taking ownership.
+        const current = yield* snapshot(f, board(`board-after-effect-gap-reconcile-${n}`, { action: 'recovery' }));
+        assert.deepEqual([current.goalId, current.runEpoch], [originalScope.goalId, originalScope.runEpoch]);
+        assert.equal(object(current.publication).state, 'recovery_required', 'Recovery must not certify a physical write without a witness');
       },
     }, turn => actorInput(f, turn));
     try {
@@ -278,12 +300,13 @@ export async function publicationEffectGap(f: InstalledFixture) {
       } });
       if (reopen.failure) throw reopen.failure;
     } finally { reopen.stop(); }
+    assert.deepEqual(await assertUnwitnessed(`effect-gap-publication-after-reconcile-${n}`, 'recovery_required'), originalScope);
     assert.deepEqual(f.gitState(`effect-gap-untouched-index-and-ref-${n}`), afterEffect);
     assertFiles(f, `effect-gap-no-replayed-disk-write-${n}`, f.cwd, { [x]: login });
     const verified = statSync(join(f.cwd, x), { bigint: true });
     assert.equal(verified.ino, file.ino);
     assert.equal(verified.mtimeNs, file.mtimeNs);
-    recoveries.push({ pass: n, batchId: fault.batchId, head: afterEffect.head, disposition: 'still-unverified' });
+    recoveries.push({ pass: n, batchId, head: afterEffect.head, disposition: 'still-unverified' });
     writeFileSync(join(f.evidence.dir, 'upgrade.json'), JSON.stringify({ scenario: 'T-A93', fault, recoveries }, null, 2) + '\n');
   }
 }

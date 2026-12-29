@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import type { AsyncJob } from '@oh-my-pi/pi-coding-agent/async/job-manager';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import type { ExtensionContext } from '@oh-my-pi/pi-coding-agent';
@@ -37,6 +38,8 @@ export interface NativeTask {
   roleSource?: Assignment['roleSource'];
   outerCallId?: string;
   signal?: AbortSignal;
+  requestId?: string;
+  reportPreparation?: (text: string) => void;
 }
 export interface CoordinatorRoute extends BaseRoute {
   kind: 'coordinator';
@@ -50,6 +53,9 @@ export interface CoordinatorRoute extends BaseRoute {
 export interface ExpertRoute extends BaseRoute {
   kind: 'expert';
   attempt: SharedAssignment;
+  preparationId?: string;
+  preparationJob?: Pick<AsyncJob, 'id' | 'ownerId' | 'generation'>;
+  preparationStarted?: number;
   provider: string;
   jobMode: TaskPendingJobs;
   goalContext?: string;
@@ -90,12 +96,14 @@ type Options = Executor.ExecutorOptions & {
 
 interface Grant {
   route: Route;
-  terminal?: (result: SingleResult | undefined, invoked: boolean) => void;
+  terminal?: (result: SingleResult | undefined, invoked: boolean, cleanupError?: unknown) => void;
   revalidate?: () => void;
   observe?: () => void;
 }
 interface NativeCall {
   claimed: Set<number>;
+  requests?: Map<number, { member: string; id: string }>;
+  reportPreparation?: NativeTask['reportPreparation'];
   roles?: RoleSelection[];
   outerCallId?: string;
 }
@@ -107,6 +115,8 @@ interface NativeParent {
   calls: Map<string, NativeCall>;
   prepare: (task: NativeTask) => Grant | Promise<Grant>;
   captureInput?: (text: string, source: 'direct' | 'skill') => void;
+  request?: (task: NativeTask) => string;
+  registered?: (requestId: string, job: AsyncJob | undefined) => void;
   delegatedPeers?: DelegatedPeers;
 }
 type RoleSession = Pick<ToolSession, 'cwd' | 'settings' | 'taskDepth' | 'getSessionAgents' | 'getSessionSpawns' | 'effectiveExtensionRoots'>;
@@ -164,13 +174,14 @@ export function setInitializationApproval(approval: string | undefined) {
 
 export function initializationApproval() { return state.approvedInitialization; }
 
-export function registerNativeParent(ctx: ExtensionContext, prepare: NativeParent['prepare'], captureInput?: NativeParent['captureInput']) {
+export function registerNativeParent(ctx: ExtensionContext, prepare: NativeParent['prepare'], captureInput?: NativeParent['captureInput'],
+  request?: NativeParent['request'], registered?: NativeParent['registered']) {
   const sid = ctx.sessionManager.getSessionId();
   if (parents.has(sid) && (parents.get(sid) !== null || delivery.getStore()?.resumeSid !== sid)) {
     throw new Error('This native parent session is already bound.');
   }
   const parent = { generation: crypto.randomUUID(), member: ctx.agent.id, cwd: ctx.cwd, depth: ctx.agent.depth,
-    calls: new Map<string, NativeCall>(), prepare, captureInput };
+    calls: new Map<string, NativeCall>(), prepare, captureInput, request, registered };
   parents.set(sid, parent);
   return () => {
     if (parents.get(sid) !== parent) return;
@@ -308,11 +319,12 @@ export async function discoverNativeRoles(sid: string) {
 }
 
 export function pinNativeRoles(sid: string | undefined, callId: string, raw: unknown,
-  policies: readonly { agent: AgentDefinition; effectiveAgent: AgentDefinition }[]) {
+  policies: readonly { agent: AgentDefinition; effectiveAgent: AgentDefinition }[], reportPreparation?: NativeTask['reportPreparation']) {
   if (!sid || !parents.has(sid)) return;
   const parent = parents.get(sid);
   const call = parent?.calls.get(callId);
   if (!parent || !call || call.roles) throw new Error('Only the authenticated native task call may pin its role selection.');
+  if (parent.request) call.reportPreparation = reportPreparation;
   const input = raw as { tasks?: { agent?: string }[]; agent?: string } | undefined;
   const items = Array.isArray(input?.tasks) ? input.tasks : [input];
   call.roles = policies.map(({ agent, effectiveAgent }, index) => {
@@ -411,6 +423,21 @@ export function nativeTaskJobCall(sid: string | undefined, callId: string) {
   if (call) return { toolCallId: call.outerCallId ?? callId };
 }
 
+// The pinned native tool calls this after member allocation, before registering
+// its job. Only that registration can attach a native generation to the request.
+export function prepareNativeTaskJob(sid: string | undefined, callId: string, member: string, name: string | undefined,
+  itemIndex: number) {
+  const parent = sid ? parents.get(sid) : undefined;
+  if (!parent?.request || !parent.registered) return;
+  const call = parent.calls.get(callId);
+  const selection = call?.roles?.[itemIndex];
+  if (!call || !selection || call.requests?.has(itemIndex)) throw new Error('The native job has no unused authenticated task item.');
+  const id = parent.request({ member, name: name?.trim() || member.slice(parent.member.length + 1),
+    role: selection.roleSource.name, roleSource: selection.roleSource, callId, itemIndex, reportPreparation: call.reportPreparation });
+  (call.requests ??= new Map()).set(itemIndex, { member, id });
+  return (job: AsyncJob | undefined) => { parent.registered!(id, job); };
+}
+
 function routeDepth(route: Route) {
   return route.kind === 'delegated' ? route.depth : route.kind === 'coordinator' ? 1 : 2;
 }
@@ -446,10 +473,12 @@ export async function routeSubprocess(run: typeof Executor.runSubprocess, option
     throw new Error('Native task item does not belong to its current authenticated parent and call.');
   }
   items.claimed.add(options.index);
-  options.signal?.throwIfAborted();
+  const requested = items.requests?.get(options.index);
+  if (requested && requested.member !== options.id) throw new Error('The allocated native member differs from the original task request.');
+  if (!parent.request) options.signal?.throwIfAborted();
   const grant = await parent.prepare({ member: options.id, name: proof.name?.trim() || options.id.slice(parent.depth ? parent.member.length + 1 : 0),
     role: options.agent.name, roleSource: proof.selection.roleSource, callId, outerCallId: items.outerCallId,
-    itemIndex: options.index, signal: options.signal });
+    itemIndex: options.index, signal: options.signal, requestId: requested?.id, reportPreparation: items.reportPreparation });
   const { route } = grant;
   let result: SingleResult | undefined;
   let cleanup: Promise<void> | undefined;
@@ -493,7 +522,8 @@ export async function routeSubprocess(run: typeof Executor.runSubprocess, option
     // A delegated native job owns the outer expert's write window. It must
     // not report completion while its executor still owns a deferred cleanup.
     if (cleanup && route.kind === 'delegated') await cleanup;
-    else if (cleanup) void cleanup.then(() => grant.terminal?.(result, invoked), () => grant.terminal?.(undefined, invoked));
+    else if (cleanup) void cleanup.then(() => grant.terminal?.(result, invoked),
+      error => grant.terminal?.(result, invoked, error ?? new Error('Native deferred cleanup failed.')));
     else grant.terminal?.(result, invoked);
   }
 }

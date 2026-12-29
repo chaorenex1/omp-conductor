@@ -12,7 +12,8 @@ import { ReadTool } from '@oh-my-pi/pi-coding-agent/tools/read';
 import * as zod from '@oh-my-pi/omptype/zod';
 import { prepareBaseline } from '../src/baseline/baseline.ts';
 import { directoryIdentity } from '../src/baseline/baseline-git.ts';
-import { revisionTree, saveRevision } from '../src/workspace/branch-state.ts';
+import { insertRevision, prepareRevision, revisionTree } from '../src/workspace/branch-state.ts';
+import { advanceVersionRefs, readVersionRefs } from '../src/storage/version-refs.ts';
 import { getCall, ledgerTransaction, recoverGroup } from '../src/workspace/checkpoints.ts';
 import { saveCollaboration } from '../src/collaboration/collaboration.ts';
 import { beginOperation, endOperation } from '../src/collaboration/contributions.ts';
@@ -23,7 +24,8 @@ import { beginExecution } from './execution-fixture.ts';
 import { feedbackArguments, submitUserFeedback } from '../src/tools/feedback.ts';
 import { registerHandoff, SharedExpert } from '../src/tools/expert.ts';
 import { NativeJobAudit, reconcileNativeJobs } from '../src/host/jobs.ts';
-import { WorkspaceOwner } from '../src/host/dispatch.ts';
+import { bindPreparedExpert, WorkspaceOwner } from '../src/host/dispatch.ts';
+import { addHold, preparationClock, Preparations } from '../src/host/preparations.ts';
 import { connectProvider } from '../src/workspace/provider.ts';
 import { consumerWake } from '../src/host/wakes.ts';
 import { syncConsumers, syncStatus } from '../src/collaboration/sync.ts';
@@ -209,6 +211,90 @@ test('registered handoff survives a released run without reacquiring native auth
   } finally { store.close(); }
 }));
 
+test('recorded cancellation blocks delegated writes and fresh handoffs before native abort but preserves cleanup and receipt replay', () => p1Project(async root => {
+  const store = openWorkspaceStore(root, 'local');
+  try {
+    const lead = 'DeliveryLead';
+    const sid = 'expert-before-abort';
+    store.start('Preserve verified project files while the native actor unwinds.');
+    const lease = store.claimCoordinator('coordinator');
+    store.setBaseline(prepareBaseline(root), lease);
+    const rootIdentity = directoryIdentity(root);
+    const attempt = store.mutate(board => {
+      board.workspace!.coordinatorMember = lead;
+      createPlanGroup(board, 'source', { memberNames: ['Writer'] });
+      return bindAttempt(board, startAttempt(board, beginExecution(board, { name: 'Writer', parentSid: lease.session }), root, rootIdentity), sid);
+    }, lease);
+    const ctx = { cwd: root, agent: { id: attempt.member, kind: 'sub', depth: 2, name: attempt.role, parentId: lead },
+      sessionManager: { getSessionId: () => sid } } as unknown as ExtensionContext;
+    const empty = { id: 'a'.repeat(64), seq: 0, changes: [], revisions: [] };
+    const workspace: Workspace = {
+      async status() {
+        return { instance: 'delegated-cancel', epoch: lease.runEpoch, pid: process.pid, backend: workspaceBackend!,
+          mountRoot: root, rootIdentity, views: { [attempt.group]: { cwd: root, rootIdentity,
+            generation: attempt.generation!, seq: 0, writableHandles: 0 } } };
+      },
+      async checkpoint() { return empty; },
+      async capture() { return empty; },
+      async inspect(_group, paths) { return paths.map(() => null); },
+      async openView() { throw new Error('This fixture already has a bound view.'); },
+      async snapshot() { throw new Error('Cancelled work must not create a snapshot.'); },
+      async close() {},
+    };
+    const expert = new SharedExpert(store, workspace, attempt, ctx, rootIdentity);
+    const handoff = handoffTool(expert);
+    const outer = 'active-native-eval';
+    const prior = { outcome: 'ready', summary: 'Retain this in-flight receipt', evidence: ['source.txt'], paths: ['source.txt'] };
+    const intent: WorkspaceIntent = { kind: 'contribution', goalId: lease.goalId, runEpoch: lease.runEpoch, actorSid: sid,
+      attemptId: attempt.attemptId, opKey: 'prior-receipt', expectedRevision: store.view().workspace!.goalRev,
+      authRev: attempt.authRev, mountGeneration: attempt.generation, rootIdentity };
+    expect(store.beginIntent(intent, prior).created).toBe(true);
+    const receipt = await handoff.execute('prior', { ...prior, opKey: intent.opKey }, undefined, undefined, ctx);
+    expect(receipt.details).toMatchObject({ opKey: intent.opKey, state: 'pending' });
+
+    await beginOperation(store, workspace, attempt, outer, null);
+    const preparations = new Preparations(store, lease, lead, preparationClock, () => {}, error => { throw error; });
+    const row = preparations.request({ callId: 'original-native-job', member: attempt.member, itemIndex: 0, name: 'Writer', role: attempt.role }, false);
+    preparations.advance(row, record => {
+      record.phase = 'admitted';
+      record.stage = 'admitted';
+      record.attemptId = attempt.attemptId;
+      record.executionId = attempt.id;
+      record.admittedAt = Date.now();
+      addHold(record, 'child');
+    });
+    preparations.cancel(row, new Error('coordinator committed cancellation'));
+    const native = new AbortController();
+    const path = 'new-from-stale-worker.txt';
+    const writeInput = { path, content: 'unauthorized new bytes' };
+    const delegated = await expert.executeDelegated(outer, 'write', root, async () => {
+      writeFileSync(join(root, path), writeInput.content);
+      return { content: [], details: {} };
+    }, ['nested-write', writeInput, native.signal]).catch(error => error);
+    expect(delegated).toBeInstanceOf(Error);
+    expect((delegated as Error).message).toContain('CANCELLED_WORK');
+    expect(native.signal.aborted).toBe(false);
+    expect(existsSync(join(root, path))).toBe(false);
+    expect(store.read((board, db) => getCall(ledgerTransaction(board, db, attempt.group), attempt.attemptId, outer)?.phase)).toBe('running');
+
+    for (const outcome of ['ready', 'submit'] as const) {
+      const input = { ...prior, outcome, opKey: `fresh-${outcome}` };
+      const rejected = await handoff.execute(input.opKey, input, native.signal, undefined, ctx).catch(error => error);
+      expect(rejected).toBeInstanceOf(Error);
+      expect((rejected as Error).message).toContain('CANCELLED_WORK');
+      expect(store.receipt(intent, attempt.attemptId, input.opKey)).toBeNull();
+    }
+    expect(await handoff.execute('replay', { ...prior, opKey: intent.opKey }, native.signal, undefined, ctx)).toEqual(receipt);
+    expect(store.view().publications ?? []).toEqual([]);
+    expect(readFileSync(join(root, 'source.txt'), 'utf8')).toBe('input\n');
+    const settled = await endOperation(store, workspace, attempt, outer, true);
+    expect(settled.status).toBe('succeeded');
+    const blocked = await handoff.execute('blocked', { outcome: 'blocked', summary: 'Clean up after cancellation', opKey: 'blocked' },
+      native.signal, undefined, ctx);
+    expect(blocked.details).toMatchObject({ state: 'succeeded', disposition: 'blocked' });
+  } finally { store.close(); }
+}));
+
 test('the original pending key is replayed even when it appears during native admission', () => p1Project(async root => {
   const store = openWorkspaceStore(root, 'local');
   try {
@@ -313,16 +399,18 @@ test('a durable BUSY consumer wakes on branch release, without a second publicat
     const head = 'next-main';
     const bytes = Buffer.from('published input\n');
     writeFileSync(join(root, 'source.txt'), bytes);
+    const object = contributionObjects(root).write(bytes);
     store.mutate((board, db) => {
       createPlanGroup(board, 'consumer');
-      const before = revisionTree(db, baseline, baseline.tree);
-      const current = revisionTree(db, baseline, baseline.tree);
-      current.set('source.txt', { ...current.get('source.txt')!, object: contributionObjects(root).write(bytes), size: bytes.length });
-      saveRevision(db, baseline, head, current);
+      const before = revisionTree(db, baseline, baseline.tree, lease.goalId);
+      const current = new Map(before);
+      current.set('source.txt', { ...current.get('source.txt')!, object, size: bytes.length });
+      insertRevision(db, prepareRevision(baseline, head, current,
+        { goalId: lease.goalId, parent: baseline.tree, before, source: { kind: 'fixture', id: head } }));
       // Isolate the consumer wake: this fixture supplies the preceding publication journal.
       board.publications = [{ batchId: head, sourceGroup: 'source', previousRev: baseline.tree, publishedRev: head,
         treeRef: head, paths: ['source.txt'], attemptIds: [], files: treeDeltas(before, current), fragments: [], diskReceipts: [] }];
-      board.workspace!.head = head;
+      advanceVersionRefs(db, board, readVersionRefs(db, board), { shared: head });
     }, lease);
     const acquired = await acquireBranchSlot(store, 'consumer', { lease });
     expect(acquired).toBeDefined();
@@ -367,6 +455,7 @@ nativeTest('handoff waits for clean siblings and a notification during an older 
     let releaseLate: (() => void) | undefined;
     let publication: Promise<unknown> | undefined;
     let laterPass: Promise<unknown> | undefined;
+    let unwatchLate: (() => void) | undefined;
     let failure: unknown;
     try {
       for (const [itemIndex, name] of ['Author', 'CleanSibling', 'BusySibling', 'LateSibling'].entries()) {
@@ -374,7 +463,8 @@ nativeTest('handoff waits for clean siblings and a notification during an older 
       }
       const [source, clean, busy, late] = permits;
       const { route } = source!;
-      const attempt = store.mutate(board => bindAttempt(board, route.attempt, 'author-session'), lease);
+      const attempt = store.mutate(board => bindPreparedExpert(board, route, 'author-session'), lease);
+      route.attempt = attempt;
       const sid = attempt.sid!;
       const ctx = { cwd: route.cwd, agent: { id: route.member, kind: 'sub', depth: 2, parentId: member, name: route.role },
         sessionManager: { getSessionId: () => sid } } as unknown as ExtensionContext;
@@ -415,10 +505,19 @@ nativeTest('handoff waits for clean siblings and a notification during an older 
       await remote.status();
       expect(returned).toBe(false);
       expect(syncStatus(store, 'late', lease)).toMatchObject({ status: 'pending', reason: 'BUSY' });
-      laterPass = remote.notifyPublished!();
-      await remote.status();
+      const lateReady = Promise.withResolvers<void>();
+      unwatchLate = store.watchSignals(() => {
+        const board = store.view();
+        if (board.groups?.find(group => group.groupId === 'late')?.syncedRev === board.workspace?.head) lateReady.resolve();
+      });
       releaseLate();
       releaseLate = undefined;
+      laterPass = remote.notifyPublished!();
+      await Promise.race([lateReady.promise, laterPass.then(() => {
+        if (syncStatus(store, 'late', lease).status !== 'current') throw new Error('The new pass did not install the available sibling.');
+      })]);
+      expect(returned).toBe(false);
+      expect(readFileSync(join(late!.route.cwd, 'source.txt'), 'utf8')).toBe('published\n');
       switchReleased.resolve();
       expect((await handoff).details).toMatchObject({ state: 'succeeded', disposition: 'published', paths: ['source.txt'] });
       expect(readFileSync(join(root, 'source.txt'), 'utf8')).toBe('published\n');
@@ -435,6 +534,7 @@ nativeTest('handoff waits for clean siblings and a notification during an older 
       throw error;
     } finally {
       switchReleased.resolve();
+      unwatchLate?.();
       releaseBusy?.();
       releaseLate?.();
       await Promise.allSettled([publication, laterPass]);

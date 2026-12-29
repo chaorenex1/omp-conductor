@@ -84,6 +84,7 @@ export async function withUnixWorkspace(mode: Mode, seed: (root: string) => void
   const root = join(folder, 'project');
   const providers = new Set<Workspace>();
   const crashedMounts: string[] = [];
+  const failures: unknown[] = [];
   let store: WorkspaceStore | undefined;
   try {
     mkdirSync(root);
@@ -114,14 +115,19 @@ export async function withUnixWorkspace(mode: Mode, seed: (root: string) => void
         await refusal(provider.status(), 'PROVIDER_LOST');
       },
     });
-  } finally {
-    try { await Promise.all([...providers].map(provider => provider.close())); }
-    finally {
-      try { for (const root of crashedMounts) removeCrashedMount(root); }
-      finally {
-        store?.close();
-        rmSync(folder, { recursive: true, force: true });
-      }
-    }
+  } catch (error) {
+    failures.push(error);
   }
+  const closed = await Promise.allSettled([...providers].map(async provider => provider.close()));
+  for (const result of closed) if (result.status === 'rejected') failures.push(result.reason);
+  for (const root of crashedMounts) {
+    try { removeCrashedMount(root); }
+    catch (error) { failures.push(error); }
+  }
+  try { store?.close(); }
+  catch (error) { failures.push(error); }
+  try { rmSync(folder, { recursive: true, force: true }); }
+  catch (error) { failures.push(error); }
+  if (failures.length === 1) throw failures[0];
+  if (failures.length) throw new AggregateError(failures, `POSIX workspace fixture failed: ${failures.map(String).join('; ')}`);
 }

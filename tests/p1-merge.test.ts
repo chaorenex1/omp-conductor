@@ -64,6 +64,18 @@ test('conflicts expose the relevant causal chain, not a later unrelated edit', (
   expect(conflict?.contributors.map(author => [author.side, author.id])).toEqual([['ours', 'D'], ['theirs', 'A'], ['theirs', 'B']]);
 });
 
+test('a later save with no recorded ranges does not get credit for an earlier conflicting edit', () => {
+  const { objects, file, tree, add } = fixture();
+  const view = (value: string) => tree(file('x', '2', value));
+  const base = view('a=0|b=0'), first = view('a=1|b=0'), remote = view('a=1|b=2'), local = view('a=3|b=0');
+  const theirs: Fragment[] = [];
+  add(theirs, 'overlap', base, first);
+  const opaque = add(theirs, 'unrelated save', first, remote);
+  delete opaque.files[0]!.spans;
+  const result = mergeTrees(base, local, remote, objects, { theirs });
+  expect(result.conflicts[0]?.contributors.map(row => row.id)).toEqual(['overlap']);
+});
+
 test('a partially overlapping replacement reports only the provable shared byte range', () => {
   const { objects, file, tree, bytes, add } = fixture();
   const base = tree(file('x', '2', '[0123456789]'));
@@ -141,6 +153,25 @@ test('moving a baseline object uses its journal identity and requires each autho
   expect(draft.fragments.map(fragment => [fragment.member, fragment.files[0]?.path])).toEqual([['x-author', 'vendor/x'], ['y-author', 'y']]);
 });
 
+test('a proved rename keeps independently selectable byte drafts from both authors', () => {
+  const { objects, file, tree, bytes, add } = fixture();
+  const base = tree(file('x', '2', 'x=0|y=0'));
+  const first = tree(file('x', '2', 'x=1|y=0'));
+  const work = tree(file('x', '2', 'x=1|y=2'));
+  const target = tree({ ...base.get('x')!, path: 'renamed' });
+  const drafts: Fragment[] = [];
+  add(drafts, 'first', base, first);
+  add(drafts, 'second', first, work);
+  const result = rebaseDrafts(base, work, target, drafts, objects, { authorize: () => true });
+  expect(result.conflicts).toEqual([]);
+  expect(result.fragments.map(fragment => [fragment.files[0]?.path, fragment.files[0]?.spans]))
+    .toEqual(drafts.map(fragment => ['renamed', fragment.files[0]?.spans]));
+  expect(bytes(result.tree, 'renamed').toString()).toBe('x=1|y=2');
+  const selected = proveReplay(target, result.tree, result.fragments, new Set(['second']), objects);
+  expect(objects.read(selected.changes[0]!).toString()).toBe('x=0|y=2');
+  expect(selected.remainder.map(fragment => fragment.id)).toEqual(['first']);
+});
+
 test('directory moves relocate edits and insertions, while recreated directories and divergent moves conflict', () => {
   const { objects, dir, file, tree, bytes } = fixture();
   const base = tree(dir('d', '3'), file('d/x', '2', 'start'));
@@ -154,6 +185,25 @@ test('directory moves relocate edits and insertions, while recreated directories
   expect(mergeTrees(base, theirs, tree(dir('elsewhere', '3'), file('elsewhere/x', '2', 'start')), objects).conflicts[0]?.kind).toBe('move');
   const occupied = tree(base.get('d')!, base.get('d/x')!, dir('moved', '10'));
   expect(mergeTrees(base, theirs, occupied, objects).conflicts[0]?.kind).toBe('occupied');
+});
+
+test.skipIf(process.platform !== 'win32')('Windows ordinal names conflict without conflating valid distinct Unicode names', () => {
+  const { objects, file, tree, add } = fixture();
+  const base = tree();
+  const local = tree(file('Ä.txt', '2', 'local'));
+  const target = tree(file('ä.txt', '3', 'incoming'));
+  const ours: Fragment[] = [], theirs: Fragment[] = [];
+  add(ours, 'local', base, local);
+  add(theirs, 'incoming', base, target);
+  const result = mergeTrees(base, local, target, objects, { ours, theirs });
+  expect(result.conflicts).toMatchObject([{ kind: 'occupied', paths: ['Ä.txt', 'ä.txt'],
+    contributors: [{ id: 'local', paths: ['Ä.txt'] }, { id: 'incoming', paths: ['ä.txt'] }] }]);
+
+  const otherLocal = tree(file('straße.txt', '4', 'sharp s'), file('\u00e9.txt', '6', 'composed'));
+  const otherTarget = tree(file('STRASSE.txt', '5', 'plain double s'), file('e\u0301.txt', '7', 'decomposed'));
+  const distinct = mergeTrees(base, otherLocal, otherTarget, objects);
+  expect(distinct.conflicts).toEqual([]);
+  expect([...distinct.tree.keys()].sort()).toEqual([...otherLocal.keys(), ...otherTarget.keys()].sort());
 });
 
 test('independent same-byte creations, delete/recreate versus edit, and missing ancestry do not merge', () => {
@@ -326,6 +376,32 @@ test('T-A66: a late save preserves both independent edits on the same UTF-8 line
   expect(provenSpans(bytes(incoming), bytes(result.tree), draft!.files[0]!.spans!)).toBe(true);
 });
 
+test('successive comparison inputs preserve two independent same-line draft authors', () => {
+  const { objects, file, bytes, tree, add } = fixture();
+  const view = (text: string) => tree(file('x', '2', text));
+  const base = view('head=0|middle=0|tail=0\r\n');
+  const first = view('head=0|middle=1|tail=0\r\n');
+  const work = view('head=0|middle=1|tail=2\r\n');
+  const intermediate = view('head=9|middle=0|tail=0\r\n');
+  const reverted = view('head=0|middle=0|tail=0\r\n');
+  const history: Fragment[] = [];
+  const middle = add(history, 'middle', base, first);
+  const tail = add(history, 'tail', first, work);
+
+  const replay = rebaseDrafts(base, work, intermediate, history, objects, { preferTheirs: true });
+  expect(replay.conflicts).toEqual([]);
+  expect(bytes(replay.tree).toString()).toBe('head=9|middle=1|tail=2\r\n');
+  const result = rebaseDrafts(intermediate, replay.tree, reverted, replay.fragments, objects, { preferTheirs: true });
+  expect(result.conflicts).toEqual([]);
+  expect(result.superseded).toEqual([]);
+  expect(result.fragments.map(fragment => [fragment.id, fragment.attemptId]))
+    .toEqual([[middle.id, middle.attemptId], [tail.id, tail.attemptId]]);
+  expect(bytes(result.tree)).toEqual(bytes(work));
+  const selected = proveReplay(reverted, result.tree, result.fragments, new Set([tail.id]), objects);
+  expect(objects.read(selected.changes[0]!).toString()).toBe('head=0|middle=0|tail=2\r\n');
+  expect(selected.remainder.map(piece => piece.author)).toEqual([middle.attemptId]);
+});
+
 test('T-A72: user overlap clips the team replacement and preserves the original residual author', () => {
   const { objects, file, bytes, tree, add } = fixture();
   const base = tree(file('x', '2', '0123456789'));
@@ -364,7 +440,6 @@ test('T-A72: positional cuts use scalars, and adjacency and unique boundary inse
     ['a#b', 'ab', 'aY#b', 'aYb'],
     ['abcdef', 'abf', 'abcWef', 'abWf'],
     ['abcdef', 'abf', 'abcWdef', 'abWf'],
-    ['0123456789', '01🐯678!', '0123WXYZ89', '0123WXYZ8!'],
   ] as const) {
     const result = mergeTrees(view(seed), view(team), view(user), objects, { preferTheirs: true });
     expect(result.conflicts).toEqual([]);
@@ -373,14 +448,12 @@ test('T-A72: positional cuts use scalars, and adjacency and unique boundary inse
   expect(mergeTrees(view('a#b'), view('ab'), view('aY#b'), objects).conflicts).toEqual([]);
 });
 
-test('T-A68: deletion, binary replacement, and occupied destinations retain verified user objects only', () => {
+test('T-A68: proved deletion and competing names retain verified user objects only', () => {
   const { objects, file, tree, bytes, add } = fixture();
   for (const [base, work, incoming] of [
     [tree(file('x', '2', 'original')), tree(file('x', '2', 'draft')), tree()],
-    [tree(file('x', '2', Buffer.from([0, 1]))), tree(file('x', '2', Buffer.from([0, 2]))),
-      tree(file('x', '2', Buffer.from([0, 3])))],
     [tree(), tree(file('x', '2', 'team')), tree(file('x', '3', 'user'))],
-    [tree(file('x', '2', 'original')), tree(file('team', '2', 'team edit')), tree(file('user', '2', 'user edit'))],
+    [tree(file('x', '2', 'original')), tree(file('team', '2', 'original')), tree(file('user', '2', 'user edit'))],
   ] as const) {
     const history: Fragment[] = [];
     add(history, 'draft', base, work);
@@ -427,18 +500,154 @@ test('mixed lineage prefers verified input without promoting the other team edit
   expect(mergeTrees(base, ours, incoming, objects, { ...options, theirs: incomplete }).conflicts[0]?.kind).toBe('overlap');
 });
 
-test('ambiguous repeated alignment stays local and cannot silently resolve a team conflict', () => {
-  const { objects, file, tree, bytes } = fixture();
+test('a proved user deletion can supersede its own range in a mixed incoming file', () => {
+  const { objects, file, tree, bytes, add } = fixture();
+  const view = (value: string) => tree(file('x', '2', value));
+  const base = view('abc|z'), team = view('abc|T'), target = view('ac|T'), work = view('aXc|z');
+  const theirs: Fragment[] = [], drafts: Fragment[] = [];
+  add(theirs, 'team tail', base, team);
+  add(theirs, 'user deletion', team, target);
+  add(drafts, 'private replacement', base, work);
+  const result = rebaseDrafts(base, work, target, drafts, objects,
+    { theirs, preferTheirs: fragment => fragment.id === 'user deletion' });
+  expect(result.conflicts).toEqual([]);
+  expect(bytes(result.tree).toString()).toBe('ac|T');
+  expect(result.superseded).toEqual(['private replacement']);
+});
+
+test('ambiguous repeated alignment stays pending even with verified external input', () => {
+  const { objects, file, tree, bytes, add } = fixture();
   const view = (text: string) => tree(file('x', '2', text));
   const base = view('dup\ndup\nanchor\nold\n');
   const work = view('dup\nanchor\nnew\n');
   const incoming = view('override\ndup\nanchor\nold\n');
   const proof = diffSpans(bytes(base), bytes(work));
   expect(Array.isArray(proof) && provenSpans(bytes(base), bytes(work), proof)).toBe(true);
-  expect(mergeTrees(base, work, incoming, objects).conflicts[0]?.kind).toBe('ambiguous');
-  const merged = mergeTrees(base, work, incoming, objects, { preferTheirs: true });
+  const drafts: Fragment[] = [];
+  add(drafts, 'team deletion with disjoint edit', base, work);
+  const merged = rebaseDrafts(base, work, incoming, drafts, objects, { preferTheirs: true });
+  expect(merged.conflicts[0]?.kind).toBe('ambiguous');
+  expect(merged.tree).toBe(work);
+  expect(merged.fragments).toEqual(drafts);
+  expect(merged.superseded).toEqual([]);
+  expect(bytes(incoming).toString()).toBe('override\ndup\nanchor\nold\n');
+});
+
+test('verified external priority preserves both originals when the conflict cannot be cut', () => {
+  const { objects, file, tree, add } = fixture();
+  for (const [seed, local, remote, kind] of [
+    [Buffer.from([0, 1]), Buffer.from([0, 2]), Buffer.from([0, 3]), 'binary'],
+    ['0123456789', '01🐯678!', '0123WXYZ89', 'ambiguous'],
+  ] as const) {
+    const baseFile = file('x', '2', seed), localFile = file('x', '2', local), remoteFile = file('x', '2', remote);
+    const base = tree(baseFile), work = tree(localFile), incoming = tree(remoteFile);
+    const drafts: Fragment[] = [], real: Fragment[] = [];
+    add(drafts, 'team', base, work);
+    add(real, 'verified user input', base, incoming);
+    const merged = rebaseDrafts(base, work, incoming, drafts, objects,
+      { theirs: real, preferTheirs: fragment => fragment.id === 'verified user input' });
+    expect(merged.conflicts).toMatchObject([{ kind,
+      base: baseFile, ours: localFile, theirs: remoteFile,
+      contributors: [{ id: 'team', side: 'ours', paths: ['x'] }, { id: 'verified user input', side: 'theirs', paths: ['x'] }] }]);
+    if (kind === 'ambiguous') {
+      expect(merged.conflicts[0]?.coordinates).toMatchObject([
+        { ours: { start: 2, end: 6, ambiguous: true }, theirs: { start: 4, end: 8 } },
+      ]);
+    } else expect(merged.conflicts[0]?.coordinates).toBeUndefined();
+    expect(merged.files).toEqual([]);
+    expect(merged.tree).toBe(work);
+    expect(merged.fragments).toEqual(drafts);
+    expect(merged.superseded).toEqual([]);
+  }
+});
+
+test('a verified user replacement with a different length wins over the same proved old range only', () => {
+  const { objects, file, tree, bytes, add } = fixture();
+  const view = (value: string) => tree(file('x', '2', value));
+  const base = view('other: a\nanchor\nlocal: 0');
+  const work = view('other: consumer\nanchor\nlocal: 1');
+  const live = view('other: user\nanchor\nlocal: 0');
+  const drafts: Fragment[] = [];
+  add(drafts, 'local', base, work);
+  const merged = rebaseDrafts(base, work, live, drafts, objects, { preferTheirs: true });
   expect(merged.conflicts).toEqual([]);
-  expect(bytes(merged.tree).toString()).toBe('override\ndup\nanchor\nnew\n');
+  expect(bytes(merged.tree).toString()).toBe('other: user\nanchor\nlocal: 1');
+  expect(merged.fragments.map(fragment => fragment.id)).toEqual(['local']);
+  expect(merged.superseded).toEqual(['local']);
+});
+
+test('clashing bytes use only the connected provenance newer than the installed common image', () => {
+  const { objects, file, tree, add } = fixture();
+  const view = (value: string) => tree(file('x', '2', value));
+  const original = view('answer=0|tail=0'), base = view('answer=1|tail=0');
+  const work = view('answer=2|tail=0'), remote = view('answer=3|tail=0');
+  const drafts: Fragment[] = [], theirs: Fragment[] = [];
+  add(drafts, 'local', base, work);
+  add(theirs, 'old user save', original, base);
+  add(theirs, 'incoming team', base, remote);
+  const options = { theirs, preferTheirs: (fragment: Fragment) => fragment.id === 'old user save' };
+  const compared = rebaseDrafts(base, work, remote, drafts, objects, options);
+  expect(compared.conflicts[0]).toMatchObject({ base: base.get('x'), contributors: [
+    { id: 'local', paths: ['x'] }, { id: 'incoming team', paths: ['x'] },
+  ] });
+  const unrecorded = view('answer=4|tail=0');
+  expect(rebaseDrafts(base, work, unrecorded, drafts, objects, options).conflicts[0]?.contributors.map(row => row.id))
+    .toEqual(['local']);
+});
+
+test('an exact selected native preimage authorizes edits on an installed shared file without an ID', () => {
+  const { objects, file, tree, bytes, add } = fixture();
+  const input = file('x', undefined, 'one=7|two=8|three=0');
+  const base = tree(input);
+  const mounted = tree({ ...input, fileId: '2' });
+  const selected = tree(file('x', '2', 'one=7|two=8|three=2'));
+  const fragments: Fragment[] = [];
+  add(fragments, 'own surviving range', mounted, selected);
+  const authorized: string[] = [];
+  const result = mergeTrees(base, selected, base, objects, {
+    ours: fragments, authorize: fragment => { authorized.push(fragment.id); return true; },
+  });
+  expect(result.conflicts).toEqual([]);
+  expect(bytes(result.tree).toString()).toBe('one=7|two=8|three=2');
+  expect(authorized).toEqual(['own surviving range']);
+  const wrongBase = tree(file('x', '2', 'one=0|two=8|three=0'));
+  const disconnected: Fragment[] = [];
+  add(disconnected, 'different preimage', wrongBase, selected);
+  const refused = mergeTrees(base, selected, base, objects, { ours: disconnected, authorize: () => true });
+  expect(refused.conflicts).toMatchObject([{ kind: 'authority' }]);
+  expect(refused.tree).toBe(base);
+});
+
+test('unknown identity is not overridden by external priority without both proved preimages', () => {
+  const { objects, file, tree, add } = fixture();
+  const base = tree(file('x', undefined, 'answer=0'));
+  const work = tree(file('x', undefined, 'answer=1'));
+  const target = tree(file('x', undefined, 'answer=2'));
+  const drafts: Fragment[] = [];
+  add(drafts, 'draft', base, work);
+  const result = rebaseDrafts(base, work, target, drafts, objects, { preferTheirs: true });
+  expect(result.conflicts).toMatchObject([{ kind: 'identity', base: base.get('x'), ours: work.get('x'), theirs: target.get('x') }]);
+  expect(result.fragments).toEqual(drafts);
+  expect(result.tree).toBe(work);
+});
+
+test('disjoint file and namespace changes reuse recorded objects without hydrating them', () => {
+  const { objects, file, tree, add, dir } = fixture();
+  const old = file('x', '2', 'before'), draft = file('x', '2', 'after');
+  const parent = dir('vendor', '3'), child = file('vendor/dependency', '4', 'build input');
+  const base = tree(old, parent, child);
+  const work = tree(draft, parent, child);
+  const target = tree(old, { ...parent, path: 'installed' }, { ...child, path: 'installed/dependency' });
+  const history: Fragment[] = [];
+  add(history, 'draft-x', base, work);
+  const metadataOnly = {
+    read(entry: TreeEntry): never { throw new Error(`Hydrated unrelated object at ${entry.path}`); },
+    write(): never { throw new Error('Wrote unrelated object'); },
+  };
+  const merged = rebaseDrafts(base, work, target, history, metadataOnly, { authorize: () => true });
+  expect(merged.conflicts).toEqual([]);
+  expect([...merged.tree.values()]).toEqual([draft, target.get('installed')!, target.get('installed/dependency')!]);
+  expect(merged.fragments[0]?.files[0]?.spans).toEqual(history[0]!.files[0]!.spans);
 });
 
 test('same-line units still align when a full character matrix exceeds the proof budget', () => {

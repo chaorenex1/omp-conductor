@@ -72,6 +72,8 @@ function sseTap(onEvent: (event: Json) => void, onError: (error: unknown) => voi
 }
 
 export async function captureModel(f: InstalledFixture, e: LiveEvidence, route: ModelRoute, prompt: string, options: ModelRunOptions = {}) {
+  const captureId = e.traceTeam ? crypto.randomUUID() : undefined;
+  const traceRequest = (key: number) => captureId && `model/${captureId}/${key}`;
   const conversations = new Map<string, Conversation>();
   let steer: ((message: string) => void) | undefined;
   let command: UserCommand | undefined;
@@ -105,12 +107,15 @@ export async function captureModel(f: InstalledFixture, e: LiveEvidence, route: 
     const history = state.tools.begin(payload.messages);
     state.rounds = turn;
     conversations.set(id, state);
+    const requestId = traceRequest(key);
     const newActions = history.observed.map(action => {
       const observedAt = ++order;
-      e.note('model-tool-observed', { role, id, request: key, observedAt, ...action });
+      e.note('model-tool-observed', { role, id, request: key, observedAt, ...action,
+        ...(requestId && { actor: id, captureId, receivedOn: requestId }) });
       return { role, id, observedAt, action };
     });
     globalCalls.push(...newActions);
+    if (requestId) e.note('model-provider-request', { id: requestId, actor: id, role, first: turn === 1, turn });
     assert(steer && command, 'Provider requested a turn before installed RPC entered');
     await options.onRequest?.({ role, actor: id, payload, actions: globalCalls, newActions, mark, steer, command });
     return { state, history };
@@ -125,9 +130,12 @@ export async function captureModel(f: InstalledFixture, e: LiveEvidence, route: 
       recordCaptureFailure(error, key);
       e.model({ source: 'model', boundary: 'provider-request-capture-failed', request: key, payload });
     });
+    const requestId = traceRequest(key);
+    if (requestId && captured) e.note('model-relay-send', { id: requestId, actor: captured.state.id, role: captured.state.role });
     const upstream = await fetch(route.upstream, { method: 'POST', body: bytes, redirect: 'error', signal: request.signal,
       headers: { 'content-type': 'application/json', ...(route.key ? { authorization: `Bearer ${route.key}` } : {}) } });
     const contentType = upstream.headers.get('content-type') ?? '';
+    if (requestId && captured) e.note('model-relay-headers', { id: requestId, status: upstream.status });
     e.model({ source: 'model', boundary: 'provider-response', request: key, role: captured?.state.role, actor: captured?.state.id,
       status: upstream.status, contentType });
     assert(upstream.ok && upstream.body && contentType.includes('text/event-stream'), `Model transport did not provide streaming chat completions (HTTP ${upstream.status})`);
@@ -163,10 +171,12 @@ export async function captureModel(f: InstalledFixture, e: LiveEvidence, route: 
           try { args = json(call.arguments); } catch { continue; }
           const row = { role, actor: id, name: call.name, args, order: call.order };
           issuedCalls.push(row);
-          e.note('model-tool-issued', row);
+          e.note('model-tool-issued', requestId ? { ...row, captureId, requestId, wireToolCallId: call.id } : row);
         }
         issued.clear();
         if (choice.finish_reason === 'stop' && content) state.final.push({ content, order: ++order });
+        if (requestId) e.note('model-provider-response', { id: requestId, actor: id, role, finishReason: choice.finish_reason,
+          outcome: completed.length ? 'tool' : choice.finish_reason === 'stop' ? 'complete' : 'interrupted' });
         e.model({ source: 'model', boundary: 'response-choice', request: key, role, actor: id, content, toolCalls,
           finishReason: choice.finish_reason });
       }

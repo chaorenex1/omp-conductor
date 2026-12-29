@@ -1,22 +1,37 @@
 import type { Database } from 'bun:sqlite';
 import { isDeepStrictEqual } from 'node:util';
+import { readBaselineRecord } from '../baseline/baseline-capture.ts';
 import type { Baseline } from '../baseline/baseline.ts';
 import { digest, inspectRepository, optionalFile } from '../baseline/baseline-git.ts';
 import { initializationJournal } from '../baseline/baseline-init.ts';
+import { projectPreparations } from '../host/preparations.ts';
 import { assertWorktreePublicationClear } from '../publication/publication-input.ts';
-import { ContributionError, readLedger, readNativeCheckpoint, unfinished } from '../workspace/checkpoints.ts';
+import { ContributionError, readLedger, readNativeCheckpoint, settleStoppedRestore, stoppedRestoreDisposition, stoppedRestoreRequest,
+  unfinished, type LedgerTransaction } from '../workspace/checkpoints.ts';
+import { verifyMount, type StoppedRestoreProof } from '../workspace/mount-verification.ts';
 import type { Assignment, Board, Ticket } from '../planning/model.ts';
-import { closeAttempt, executions, teamMemberName } from '../planning/plan.ts';
-import { processStopped } from './process-identity.ts';
+import { closeAttempt, executions, teamMemberName, type LogicalGroup } from '../planning/plan.ts';
+import { processOwnerState } from './process-identity.ts';
 import { prompt } from '../resources/prompts.ts';
 import { stoppedWorkspaceTail, WorkspaceError, type WorkspaceTail } from '../workspace/workspace.ts';
-import type { WorkspaceLease, WorkspaceReceipt, WorkspaceStore } from './workspace-store.ts';
-import { currentGoalFormat, firstExecutionFormat, latestControlGoal } from './control-db.ts';
+import type { WorkspaceLease, WorkspaceReceipt, WorkspaceState, WorkspaceStore } from './workspace-store.ts';
+import { currentGoalFormat, firstExecutionFormat, firstGoalIntentFormat, latestControlGoal } from './control-db.ts';
+import { acquireVersionPin, releaseVersionPin } from './version-store.ts';
+import { objectMaintenanceBlocker } from './workspace-object-maintenance.ts';
 
 const branchSafePoint = 'branch-safe-point';
 
 export function initializationIntentKey(digest: string, runEpoch: number): string {
   return `initialize:${digest}:${runEpoch}`;
+}
+
+interface PendingInitializationStatus { key: string; state: 'pending'; digest: string }
+
+export function pendingInitializationStatus(db: Database, goalId: string): PendingInitializationStatus | null {
+  return db.query<PendingInitializationStatus, [string]>(`SELECT key,
+    json_extract(payload, '$.state') state, json_extract(payload, '$.payload.digest') digest FROM workspace_receipts
+    WHERE goal_id=? AND attempt_id='coordinator' AND json_extract(payload,'$.kind')='initialization'
+    AND json_extract(payload,'$.state')='pending' LIMIT 1`).get(goalId);
 }
 
 export function initializationReceiptDigest(receipt: WorkspaceReceipt): string | undefined {
@@ -140,7 +155,7 @@ export function legacyRecoveryBlocker(board: Board, db: Database, format: number
       return `${error instanceof Error ? error.message : String(error)} ${action}`;
     }
   }
-  const baseline = db.query<{ payload: string }, [string]>('SELECT payload FROM workspace_baselines WHERE goal_id=?').get(goalId);
+  const baseline = readBaselineRecord(db, goalId);
   try {
     if (baseline) assertWorktreePublicationClear(JSON.parse(baseline.payload) as Baseline);
     // Classify the original receipts before acquiring a recovery lease. A
@@ -152,7 +167,7 @@ export function legacyRecoveryBlocker(board: Board, db: Database, format: number
   }
 }
 
-/** Admission runs this under the migration's write lock as well as at dispatch preflight. */
+/** Inspect source eligibility before preparation; cutover revalidates the same source and owners. */
 export function assertLegacyUpgradeReady(board: Board, db: Database, format: number, baseline: Baseline | undefined): WorkspaceReceipt[] | undefined {
   const ws = board.workspace!;
   const unresolved = (reason: string): never => {
@@ -229,88 +244,367 @@ export function assertLegacyUpgradeReady(board: Board, db: Database, format: num
   }
 }
 
-function inspect(board: Board, db: Database, format: number, includeNative = true) {
+type OwnerState = 'none' | 'active' | 'stopped' | 'unknown';
+type RestoreSettlement = 'unchanged' | 'confirmable';
+type NativeObservation = 'not_sampled' | 'unknown' | 'absent' | 'observed';
+type CleanupEvidence = Pick<NonNullable<WorkspaceState['cleanupProgress']>, 'stage' | 'updatedAt' | 'completed' | 'blockers'>;
+
+interface RecoveryBranch {
+  groupId: string;
+  head: string;
+  workRev: number;
+  generation: number;
+  checkpointId?: string;
+  view?: LogicalGroup['view'];
+  tail: WorkspaceTail | null;
+  gap: boolean;
+}
+
+interface DiscardScope {
+  groupId: string;
+  head: string;
+  workRev: number;
+  paths: string[];
+  unknown: boolean;
+  operations: { callId: string; attemptId?: string; phase: string; paths: string[] | null }[];
+}
+
+interface BranchEvidence {
+  branch: RecoveryBranch;
+  checkpoint?: LedgerTransaction['state']['checkpoint'];
+  progress?: LedgerTransaction['state']['restoreProgress'];
+  reservation?: Pick<NonNullable<LedgerTransaction['state']['fence']>, 'kind' | 'epoch' | 'generation'>;
+  hasIssue: boolean;
+  settlement?: RestoreSettlement;
+  dispositionRecorded: boolean;
+  nativeObservation: NativeObservation;
+  restorable: boolean;
+  reasons: string[];
+  unprovenJobs: number;
+  unsettledOperations: number;
+  queued?: { waiting: number; held: number };
+  restoreWaiters?: number;
+}
+
+export interface EpochRecoveryStatus {
+  goalId: string;
+  format: number;
+  runEpoch: number;
+  coordinator?: WorkspaceState['coordinator'];
+  provider?: WorkspaceState['provider'];
+  recovering: boolean;
+  closed: boolean;
+  attempts: { attemptId?: string; member: string }[];
+  branches: RecoveryBranch[];
+  branchEvidence: BranchEvidence[];
+  blockers: string[];
+  restorationBlockers: string[];
+  discardApproval?: string;
+  discardScopes: DiscardScope[];
+  publication?: Board['publicationPending'];
+  initialization: PendingInitializationStatus | null;
+  delivery?: { state: NonNullable<Board['delivery']>['state']; stage?: string };
+  sampledAt: number;
+  owner: { state: OwnerState; retained: boolean };
+  providerOwner: { state: OwnerState; retained?: 'starting' | 'mounted' };
+  recoveryOwner: { state: OwnerState; retained: boolean };
+  legacyBlocker?: string;
+  cleanup?: CleanupEvidence;
+  realScan?: Omit<NonNullable<WorkspaceState['realScanProgress']>, keyof WorkspaceLease>;
+}
+
+function inspect(board: Board, db: Database, format: number, includeNative: boolean, verifyRestoreSource = true) {
   const workspace = board.workspace!;
   const { coordinator, provider, runEpoch, goalId } = workspace;
   const blockers: string[] = [];
   const restorationBlockers: string[] = [];
   const lineage = format < firstExecutionFormat ? board.tickets as Ticket[] : executions(board);
-  const attempts = lineage.flatMap(execution => execution.active ? [{ executionId: execution.id, ...execution.active }] : []);
+  const attempts = lineage.flatMap(({ active }) => active ? [{ attemptId: active.attemptId, member: teamMemberName(active.member) }] : []);
   if (!coordinator && attempts.length) {
     blockers.push('An active attempt has no verified coordinator. Verify the original run before resuming.');
   }
-  const choices = (board.groups ?? []).map(group => {
-    const tx = readLedger(board, db, group.groupId);
-    const state = tx?.state;
-    const operations = tx ? unfinished(tx).map(call => {
-      const { job } = call;
-      if (job ? !job.ids.length || job.ids.some(id => job.generations?.[id] === undefined || !job.terminal?.some(row => row.id === id))
-        : call.phase === 'held' || call.phase === 'running' && call.paths === null) {
-        blockers.push(`Cannot prove job termination for ${teamMemberName(call.attempt.member)}/${call.callId}.`);
+  const reservations = new Map<string, { waiting: number; held: number }>();
+  if (hasTable(db, 'workspace_operation_queue')) {
+    for (const { group, waiting, held } of db.query<{ group: string; waiting: number; held: number }, [string, number]>(`
+      SELECT group_id AS "group", sum(state IN ('waiting','offered')) AS waiting, sum(state='held') AS held
+      FROM workspace_operation_queue WHERE goal_id=? AND epoch=? AND state IN ('waiting','offered','held') GROUP BY group_id
+    `).all(goalId, runEpoch)) reservations.set(group, { waiting, held });
+  }
+  // Keep the digest's raw evidence private, and separate from the changing diagnostic fields.
+  const approvalGaps: unknown[] = [];
+  const discardScopes: DiscardScope[] = [];
+  const branches: BranchEvidence[] = (board.groups ?? []).map(group => {
+    const { groupId } = group;
+    const reasons: string[] = [];
+    let tx: LedgerTransaction | undefined;
+    const calls = (() => {
+      try {
+        tx = readLedger(board, db, groupId);
+        return tx ? unfinished(tx) : [];
+      } catch (error) {
+        if (!(error instanceof ContributionError || error instanceof SyntaxError)) throw error;
+        const reason = `The durable checkpoint or operation ledger for ${groupId} cannot be verified.`;
+        reasons.push(reason);
+        restorationBlockers.push(reason);
+        return [];
       }
-      return { attemptId: call.attempt.attemptId, ticketId: call.attempt.id, member: call.attempt.member,
-        phase: call.phase, callId: call.callId, paths: call.paths, job, start: call.start, terminalSeq: call.terminalSeq };
-    }) : [];
+    })();
+    const state = tx?.state;
+    let unprovenJobs = 0;
+    for (const { job, phase, paths } of calls) {
+      if (job ? !job.ids.length || job.ids.some(id => job.generations?.[id] === undefined || !job.terminal?.some(row => row.id === id))
+        : phase === 'held' || phase === 'running' && paths === null) unprovenJobs++;
+    }
+    if (unprovenJobs) {
+      const reason = `Cannot prove job termination for ${unprovenJobs} operation(s) in ${groupId}.`;
+      reasons.push(reason);
+      blockers.push(reason);
+    }
     const restorable = !board.closed && group.state !== 'discarded';
     let tail: WorkspaceTail | null = null;
+    let nativeObservation: NativeObservation = 'not_sampled';
+    let settlement: RestoreSettlement | undefined;
     const checkpoint = state?.checkpoint?.id ?? state?.restoreCheckpointId;
     if (includeNative && restorable && workspace.baselineId) {
       try {
-        tail = stoppedWorkspaceTail(workspace.root, workspace.baselineId, group.groupId);
+        tail = stoppedWorkspaceTail(workspace.root, workspace.baselineId, groupId);
+        nativeObservation = tail ? 'observed' : 'absent';
         if ((checkpoint && !tail) || (tail && (tail.generation > Math.max(group.mountGeneration, state?.triedGeneration ?? 0)
           || (state?.checkpoint && tail.seq < state.checkpoint.seq)))) {
-          restorationBlockers.push(`The native tail for ${group.groupId} cannot be tied to its durable recovery point.`);
-        }
+          const reason = `The native tail for ${groupId} cannot be tied to its durable recovery point.`;
+          reasons.push(reason);
+          restorationBlockers.push(reason);
+        } else if (coordinator && tx) settlement = stoppedRestoreDisposition(tx, tail, verifyRestoreSource);
       } catch (error) {
-        if (!(error instanceof WorkspaceError)) throw error;
-        restorationBlockers.push(error.message);
+        if (!(error instanceof WorkspaceError || error instanceof ContributionError ||
+              error instanceof Error && 'code' in error)) throw error;
+        if (nativeObservation === 'not_sampled') nativeObservation = 'unknown';
+        const reason = error instanceof ContributionError && error.code === 'RESTORE_SOURCE_INVALID' ? error.message
+          : `The stopped native tail or restore evidence for ${groupId} could not be read or verified.`;
+        reasons.push(reason);
+        restorationBlockers.push(reason);
       }
     }
-    return { groupId: group.groupId, head: group.head, workRev: group.workRev, generation: group.mountGeneration,
-      checkpointId: checkpoint, view: group.view, tail, operations, issue: state?.issue, fence: state?.fence,
-      gap: restorable && !!(operations.length || state?.issue || state?.fence || tail?.dirty || (tail && (checkpoint ?? '') !== tail.id)) };
+    const gap = restorable && !!(calls.length || state?.issue || state?.fence || tail?.dirty || (tail && (checkpoint ?? '') !== tail.id));
+    const approved = workspace.epochDiscards?.[groupId];
+    const dispositionRecorded = approved && approved.epoch < runEpoch &&
+      workspace.recoveries?.some(entry => entry.epoch === approved.epoch) &&
+      approved.head === group.head && approved.workRev === group.workRev && approved.generation === group.mountGeneration &&
+      (nativeObservation === 'absent' || nativeObservation === 'observed') && approved.tail === (tail?.fingerprint ?? null);
+    const position = { groupId, head: group.head, workRev: group.workRev, generation: group.mountGeneration,
+      checkpointId: checkpoint, view: group.view, tail };
+    const fence = state?.fence;
+    if (coordinator && includeNative && gap && !settlement) {
+      const operations = calls.map(call => ({ attemptId: call.attempt.attemptId, ticketId: call.attempt.id,
+        member: call.attempt.member, phase: call.phase, callId: call.callId, paths: call.paths, job: call.job,
+        start: call.start, terminalSeq: call.terminalSeq }));
+      const paths = new Set<string>();
+      for (const file of state?.issue?.files ?? []) paths.add(file.path);
+      for (const anomaly of state?.issue?.anomalies ?? []) paths.add(anomaly.path);
+      const progress = state?.restoreProgress;
+      if (fence?.kind === 'restore' && progress && progress.epoch === fence.epoch && progress.generation === fence.generation) {
+        for (const path of progress.scope?.paths ?? progress.paths ?? []) paths.add(path);
+      }
+      // Paths observed in ledgers are evidence, not a complete inventory of an
+      // unattributed native tail or of operations with an unknown scope.
+      let unknown = !!(fence || tail?.dirty || tail && tail.id !== (checkpoint ?? '') || state?.issue && !paths.size);
+      for (const call of calls) {
+        if (call.paths === null) unknown = true;
+        else for (const path of call.paths) paths.add(path);
+      }
+      const scope: DiscardScope = { groupId, head: group.head, workRev: group.workRev, paths: [...paths].sort(), unknown,
+        operations: operations.map(({ callId, attemptId, phase, paths }) => ({ callId, attemptId, phase, paths })) };
+      discardScopes.push(scope);
+      approvalGaps.push({ ...position, operations, issue: state?.issue, fence, gap, scope,
+        verifiedScope: progress?.scope && { count: progress.scope.count, digest: progress.scope.digest } });
+    }
+    return { branch: { ...position, gap }, checkpoint: state?.checkpoint, progress: state?.restoreProgress,
+      reservation: fence && { kind: fence.kind, epoch: fence.epoch, generation: fence.generation },
+      hasIssue: !!state?.issue, settlement, dispositionRecorded: !!dispositionRecorded,
+      nativeObservation, restorable, reasons, unprovenJobs, unsettledOperations: calls.length, queued: reservations.get(groupId) };
   });
-  const gaps = choices.filter(choice => choice.gap);
-  const discardApproval = coordinator && !restorationBlockers.length && includeNative && gaps.length
-    ? digest(JSON.stringify({ goalId, runEpoch, coordinator, provider, gaps })) : undefined;
-  // Bind approval to original evidence but show names, not routing IDs, in the recovery report.
-  for (const attempt of attempts) attempt.member = teamMemberName(attempt.member);
-  for (const branch of choices) for (const operation of branch.operations) {
-    operation.member = teamMemberName(operation.member);
+  if (!coordinator && (branches.some(entry => entry.branch.gap && !entry.dispositionRecorded) || reservations.size)) {
+    blockers.push('Group recovery protections remain without a verified previous owner.');
   }
-  const initialization = db.query<{ key: string; state: 'pending'; digest: string }, [string]>(`SELECT key,
-    json_extract(payload, '$.state') state, json_extract(payload, '$.payload.digest') digest FROM workspace_receipts
-    WHERE goal_id=? AND attempt_id='coordinator' AND json_extract(payload,'$.kind')='initialization'
-    AND json_extract(payload,'$.state')='pending' LIMIT 1`).get(goalId);
+  const discardApproval = !blockers.length && !restorationBlockers.length && approvalGaps.length
+    ? digest(JSON.stringify({ goalId, runEpoch, coordinator, provider, gaps: approvalGaps })) : undefined;
+  const initialization = pendingInitializationStatus(db, goalId);
   const delivery = board.delivery;
-  return { goalId, format, runEpoch, coordinator, provider, recovering: !!workspace.recovery, recoveries: workspace.recoveries ?? [],
-    closed: board.closed, attempts, branches: choices, blockers, restorationBlockers, discardApproval,
+  return { goalId, format, runEpoch, coordinator, provider, recovering: !!workspace.recovery,
+    closed: board.closed, attempts, branches: branches.map(({ branch }) => branch), branchEvidence: branches, blockers,
+    restorationBlockers, discardApproval, discardScopes: discardApproval ? discardScopes : [],
     publication: board.publicationPending, initialization, delivery: delivery && {
-      state: delivery.state, key: delivery.key, target: workspace.targetRef,
-      stage: delivery.state === 'pending' ? delivery.journal?.stage : undefined,
-      commit: delivery.state === 'pending' ? delivery.journal?.commit : delivery.state === 'not_committed' ? undefined : delivery.commit,
+      state: delivery.state, stage: delivery.state === 'pending' ? delivery.journal?.stage : undefined,
     } };
 }
 
-export function epochRecoveryStatus(store: WorkspaceStore) {
-  if (!store.view().workspace) return;
-  return store.read((current, db) => {
-    const { coordinator, provider } = current.workspace!;
+function ownerState(owner?: { pid?: number; identity?: string }): OwnerState {
+  return owner?.pid === undefined ? 'none' : processOwnerState(owner.pid, owner.identity);
+}
+
+export function epochRecoveryStatus(store: WorkspaceStore): EpochRecoveryStatus | undefined {
+  return store.readRecovery((current, db, format) => {
+    const ws = current.workspace!;
+    const owner = { state: ownerState(ws.coordinator), retained: !!ws.coordinator };
+    const providerOwner = { state: ownerState(ws.provider), retained: ws.provider?.state };
+    const recoveryOwner = { state: ownerState(ws.recovery?.owner), retained: !!ws.recovery?.owner };
     const blockers: string[] = [];
-    if (coordinator && !processStopped(coordinator.pid, coordinator.identity!)) blockers.push('The previous coordinator may still be active.');
-    if (provider?.pid !== undefined && !processStopped(provider.pid, provider.identity!)) blockers.push('The previous provider may still be active.');
-    const format = latestControlGoal(db).get()!.format;
+    for (const [name, { state }] of [['coordinator', owner], ['provider', providerOwner], ['recovery owner', recoveryOwner]] as const) {
+      if (state === 'active') blockers.push(`The previous ${name} is active.`);
+      if (state === 'unknown') blockers.push(`The previous ${name} status is unknown; it could not be verified as stopped.`);
+    }
     const legacyBlocker = legacyRecoveryBlocker(current, db, format);
     if (legacyBlocker) blockers.push(legacyBlocker);
-    if (!coordinator && format === currentGoalFormat && (current.publicationPending || current.delivery?.state === 'pending' ||
+    const objectBlocker = objectMaintenanceBlocker(db);
+    if (objectBlocker) blockers.push(objectBlocker);
+    if (!ws.coordinator && (current.publicationPending || current.delivery?.state === 'pending' ||
+        unsettledPublication(db, ws.goalId) || unsettledDraftRepair(current, db) || format >= firstGoalIntentFormat &&
         db.query(`SELECT 1 FROM workspace_receipts WHERE goal_id=?
-          AND COALESCE(json_extract(payload,'$.state'),'') NOT IN ('succeeded','aborted') LIMIT 1`).get(current.workspace!.goalId))) {
+          AND COALESCE(json_extract(payload,'$.state'),'') NOT IN ('succeeded','aborted') LIMIT 1`).get(ws.goalId))) {
       blockers.push('Pending work has no verified previous owner.');
     }
-    const status = inspect(current, db, format, blockers.length === 0);
-    if (blockers.length) status.blockers.unshift(...blockers);
-    return status;
+    const writersStopped = [owner.state, providerOwner.state, recoveryOwner.state].every(state => state === 'none' || state === 'stopped');
+    const status = inspect(current, db, format, writersStopped);
+    if (current.preparations && owner.state === 'active') {
+      const waiting = new Map<string, number>();
+      const { items } = projectPreparations(current, owner.state, row =>
+        row.runEpoch === ws.runEpoch && row.phase === 'preparing' && row.cancelRequestedAt === undefined &&
+        !row.needsVerification && row.stage.startsWith('restore:') && row.outstanding.includes('group-restore'));
+      for (const { group } of items) {
+        if (group) waiting.set(group, (waiting.get(group) ?? 0) + 1);
+      }
+      for (const entry of status.branchEvidence) entry.restoreWaiters = waiting.get(entry.branch.groupId) ?? 0;
+    }
+    if (blockers.length) {
+      status.blockers.unshift(...blockers);
+      status.discardApproval = undefined;
+      status.discardScopes = [];
+    }
+    const progress = ws.cleanupProgress;
+    const cleanup = progress && progress.goalId === ws.goalId && progress.runEpoch === ws.runEpoch &&
+      (ws.coordinator ? progress.coordinatorSession === ws.coordinator.session : progress.completed.includes('released'))
+      ? { stage: progress.stage, updatedAt: progress.updatedAt, completed: progress.completed, blockers: progress.blockers } : undefined;
+    const scan = ws.realScanProgress;
+    const realScan = scan && scan.goalId === ws.goalId && scan.runEpoch === ws.runEpoch && scan.session === ws.coordinator?.session
+      ? { stage: scan.stage, files: scan.files, bytes: scan.bytes, batches: scan.batches, errors: scan.errors,
+        watermark: scan.watermark, updatedAt: scan.updatedAt } : undefined;
+    return { ...status, sampledAt: Date.now(), owner, providerOwner, recoveryOwner, legacyBlocker, cleanup, realScan };
   });
+}
+
+export function publicRecoveryStatus(status: EpochRecoveryStatus | undefined, groupId?: string) {
+  if (!status) return { state: 'no_goal' as const, sampledAt: Date.now(), owner: { state: 'none', retained: false },
+    providerOwner: { state: 'none', retained: undefined }, recoveryOwner: { state: 'none', retained: false },
+    branches: [], blockers: [], restorationBlockers: [], nextStep: 'No recorded goal. Start a goal from this project.' };
+  const { goalId, format, runEpoch, closed, recovering, sampledAt, owner, providerOwner, recoveryOwner, cleanup, realScan, legacyBlocker,
+    blockers, restorationBlockers, branchEvidence, provider, publication, initialization, delivery, discardApproval } = status;
+  const active = [owner, providerOwner, recoveryOwner].some(evidence => evidence.state === 'active');
+  const unknown = [owner, providerOwner, recoveryOwner].some(evidence => evidence.state === 'unknown');
+  const state = active ? 'owner_active' : unknown ? 'owner_unknown'
+    : blockers.length || restorationBlockers.length ? 'recovery_required'
+    : owner.retained ? 'ready_to_reconcile' : closed ? 'closed' : 'ready_to_resume';
+  const nextStep = active ? 'Let the recorded owner and its jobs finish; recheck before attempting recovery.'
+    : unknown ? 'Verify the recorded owners and jobs have stopped. Do not take over while their state is unknown.'
+    : legacyBlocker ? `Use /reconcile under the original format ${format}.`
+    : state === 'recovery_required' ? 'Resolve the reported protections, then recheck recovery status. Do not discard or relaunch blindly.'
+    : discardApproval ? 'Review the unconfirmed tail scope in /reconcile status before choosing whether to discard it.'
+    : state === 'ready_to_reconcile' ? 'Run /reconcile to settle the stopped epoch.'
+    : closed ? 'The goal is closed; no recovery is needed.' : 'No coordinator needs takeover. Ask Main to continue the previous goal.';
+  const branches = (groupId ? branchEvidence.filter(({ branch }) => branch.groupId === groupId) : branchEvidence).map(entry => {
+    const { branch, checkpoint: confirmed, progress, reservation, hasIssue, restorable, reasons, settlement,
+      nativeObservation, dispositionRecorded, unprovenJobs, unsettledOperations, queued, restoreWaiters } = entry;
+    const { groupId, head, workRev, generation, checkpointId, view, tail, gap } = branch;
+    const currentRestore = restorable && reservation?.kind === 'restore' && reservation.epoch === runEpoch &&
+      progress && progress.epoch === reservation.epoch && progress.generation === reservation.generation ? progress : undefined;
+    const phase = !restorable ? 'inactive' : currentRestore?.phase ??
+      (gap || reasons.length || queued?.held ? 'protected' : confirmed ? 'confirmed' : 'idle');
+    const failure = progress?.failure && { effect: progress.failure.effect, reason: progress.failure.effect === 'not_issued'
+      ? 'Restore stopped before issuing a native effect.' : 'The native effect of the restore could not be established.' };
+    const protection = [
+      ...reasons,
+      ...(reservation ? [`A ${reservation.kind} reservation from run ${reservation.epoch} is retained.`] : []),
+      ...(hasIssue ? ['Unattributed draft changes are retained.'] : []),
+      ...(currentRestore && failure ? [failure.reason] : []),
+      ...(queued?.held ? [`${queued.held} write reservation(s) remain held.`] : []),
+      ...(tail && (tail.dirty || tail.id !== (checkpointId ?? '')) ? ['The stopped native tail differs from the confirmed recovery point.'] : []),
+    ];
+    const requiresDiscardReview = !!discardApproval && gap && !settlement;
+    const branchNext = reasons.length ? 'Resolve the unverified evidence before continuing.'
+      : state === 'ready_to_resume' && dispositionRecorded ? 'The previous recovery disposition is recorded. Resume through the normal coordinator path.'
+      : state === 'ready_to_reconcile' && settlement ? 'Run /reconcile to verify the stopped restore against its original reservation.'
+      : requiresDiscardReview ? 'Review this group’s exact unconfirmed tail scope in /reconcile status before deciding whether to discard it.'
+      : !restorable ? 'No group recovery is needed.' : nextStep;
+    const restore = progress && { phase: progress.phase, epoch: progress.epoch, generation: progress.generation, head: progress.head,
+      workRev: progress.workRev, lastProgressAt: progress.lastProgressAt,
+      matchesRegisteredProvider: provider ? provider.instance === progress.providerInstance : null,
+      previous: progress.previous && { id: progress.previous.id, seq: progress.previous.seq },
+      opened: progress.opened && { generation: progress.generation, seq: progress.native?.seq,
+        source: progress.native?.source && { id: progress.native.source.id, seq: progress.native.source.seq } },
+      candidate: progress.pending && { id: progress.pending.id, seq: progress.pending.seq },
+      installed: progress.installed && { id: progress.installed.id, seq: progress.installed.seq }, timingsMs: progress.timingsMs,
+      verifiedObjects: progress.verifiedObjects, verifiedPaths: progress.verifiedPaths,
+      verifiedObjectBytes: progress.verifiedObjectBytes, verifiedPathBytes: progress.verifiedPathBytes,
+      pendingSync: progress.pendingSync, failure, settled: progress.settled };
+    return { groupId, runEpoch, generation, viewEpoch: view?.epoch, head, workRev, checkpointId, phase, gap,
+      confirmed: confirmed && { id: confirmed.id, seq: confirmed.seq, epoch: confirmed.epoch, generation: confirmed.generation },
+      pending: currentRestore ? restore : undefined, lastRestore: currentRestore ? undefined : restore,
+      lastProgressAt: progress?.epoch === runEpoch ? progress.lastProgressAt : null,
+      native: { state: nativeObservation, tail: tail && { id: tail.id, seq: tail.seq, generation: tail.generation, dirty: tail.dirty } },
+      settlement, dispositionRecorded, requiresDiscardReview, protection,
+      resources: { unsettledOperations, unverifiedJobs: unprovenJobs, waitingWriteReservations: queued?.waiting ?? 0,
+        heldWriteReservations: queued?.held ?? 0, restoreWaiters: restoreWaiters ?? null }, nextStep: branchNext };
+  });
+  const publicBlockers = legacyBlocker ? blockers.map(reason => reason === legacyBlocker
+    ? `${initialization ? 'Git initialization' : delivery?.state === 'pending' ? 'Git delivery'
+      : publication ? 'Worktree publication' : 'Interrupted work'} requires /reconcile under the original format ${format}.` : reason) : blockers;
+  return { state, sampledAt, goalId, format, runEpoch, closed, recovering, owner, providerOwner, recoveryOwner, cleanup, realScan,
+    branches, activeAttempts: status.attempts.length, blockers: publicBlockers, restorationBlockers, nextStep,
+    publication: publication && { state: publication.state }, initialization: initialization && { state: initialization.state },
+    delivery: delivery && { state: delivery.state, stage: delivery.stage } };
+}
+
+function assertDiscardApproval(expected: string | undefined, supplied: string | undefined) {
+  if (expected !== supplied) {
+    const message = expected ? prompt('events/approve-recovery-discard')
+      : 'The stopped tail scope changed. Inspect /reconcile status and run /reconcile again without the old approval.';
+    throw new ContributionError('UNCONFIRMED_TAIL', message);
+  }
+}
+
+async function verifyInterruptedRestores(store: WorkspaceStore, lease: WorkspaceLease, discardApproval?: string) {
+  store.assertRecoveryLease(lease);
+  const { requests, format } = store.read((board, db, format) => {
+    const status = inspect(board, db, format, true, false);
+    if (status.blockers.length || status.restorationBlockers.length) {
+      throw new ContributionError('RECOVERY_REQUIRED', [...status.blockers, ...status.restorationBlockers].join(' '));
+    }
+    assertDiscardApproval(status.discardApproval, discardApproval);
+    return { format, requests: status.branchEvidence.flatMap(({ branch, settlement }) => {
+      if (!settlement) return [];
+      const tx = readLedger(board, db, branch.groupId);
+      if (!tx) throw new ContributionError('RECOVERY_REQUIRED', `Missing stopped restore for ${branch.groupId}.`);
+      return [stoppedRestoreRequest(tx, branch.tail)];
+    }) };
+  });
+  const proofs = new Map<string, StoppedRestoreProof>();
+  for (const request of requests) {
+    store.assertRecoveryLease(lease);
+    const { ref } = request;
+    const pin = format === currentGoalFormat ? store.read((_board, db) =>
+      acquireVersionPin(db, { tree: ref.baseline, rootIdentity: ref.rootIdentity }, ref.goalId, ref.head, { purpose: 'stopped-mount' })) : undefined;
+    try {
+      const proof = await verifyMount<StoppedRestoreProof>(request);
+      proofs.set(ref.groupId, proof);
+    } catch (error) {
+      if (error instanceof Error && 'code' in error && error.code === 'RESTORE_SOURCE_INVALID') {
+        throw new ContributionError('RECOVERY_REQUIRED', error.message, 'evidence' in error ? error.evidence : undefined);
+      }
+      throw error;
+    } finally {
+      if (pin) releaseVersionPin(ref.root, pin);
+    }
+  }
+  return proofs;
 }
 
 /** Resolve original effects under the original epoch, then atomically retire its production authority. */
@@ -320,31 +614,47 @@ export async function reconcileEpoch(store: WorkspaceStore, resolve: (lease: Wor
     const format = latestControlGoal(db).get()!.format;
     const legacyBlocker = legacyRecoveryBlocker(board, db, format);
     if (legacyBlocker) throw new ContributionError('RECOVERY_REQUIRED', legacyBlocker);
-    const status = inspect(board, db, format, false);
-    if (status.blockers.length) throw new ContributionError('RECOVERY_REQUIRED', status.blockers.join(' '), status);
+    // An ownerless run can retain a disposition for its predecessor's exact
+    // stopped tail. Validate that evidence before treating the gap as unsettled.
+    // beginEpochRecovery verifies recorded process identities before invoking this callback.
+    const status = inspect(board, db, format, !board.workspace!.coordinator || discardApproval !== undefined, false);
+    if (status.blockers.length || status.restorationBlockers.length) {
+      throw new ContributionError('RECOVERY_REQUIRED', [...status.blockers, ...status.restorationBlockers].join(' '));
+    }
+    if (discardApproval !== undefined) assertDiscardApproval(status.discardApproval, discardApproval);
   });
   if (!lease) {
     const epoch = epochRecoveryStatus(store);
     return { state: epoch?.blockers.length || epoch?.restorationBlockers.length ? 'recovery_required' : 'not_needed', epoch };
   }
   let rotated = false;
+  let result: unknown;
   try {
-    const result = await resolve(lease);
+    result = await resolve(lease);
     // A durable receipt may be present while its external guard still needs settlement.
-    if (result && typeof result === 'object' && 'state' in result && result.state === 'recovery_required') {
-      return { state: 'recovery_required', result, epoch: epochRecoveryStatus(store) };
-    }
-    rotated = store.finishEpochRecovery(lease, (board, db) => {
+    const unsettled = result && typeof result === 'object' && 'state' in result && result.state === 'recovery_required';
+    const proofs = unsettled ? undefined : await verifyInterruptedRestores(store, lease, discardApproval);
+    if (proofs) rotated = store.finishEpochRecovery(lease, (board, db) => {
       const format = latestControlGoal(db).get()!.format;
-      const status = inspect(board, db, format);
+      const status = inspect(board, db, format, true, false);
       if (status.blockers.length || status.restorationBlockers.length) {
-        throw new ContributionError('RECOVERY_REQUIRED', [...status.blockers, ...status.restorationBlockers].join(' '), status);
+        throw new ContributionError('RECOVERY_REQUIRED', [...status.blockers, ...status.restorationBlockers].join(' '));
       }
-      if (status.discardApproval && status.discardApproval !== discardApproval) {
-        throw new ContributionError('UNCONFIRMED_TAIL', prompt('events/approve-recovery-discard'), status);
+      assertDiscardApproval(status.discardApproval, discardApproval);
+      // Candidates are only observations; authenticate the original reservation
+      // and all native evidence before recording any completion in this transaction.
+      for (const { branch, settlement } of status.branchEvidence) {
+        if (!settlement) continue;
+        const tx = readLedger(board, db, branch.groupId);
+        const proof = proofs.get(branch.groupId);
+        if (!tx || !proof || !settleStoppedRestore(tx, branch.tail, proof)) {
+          throw new ContributionError('RECOVERY_REQUIRED', `The stopped restore for ${branch.groupId} could not be verified.`);
+        }
+        proofs.delete(branch.groupId);
       }
-      if (status.discardApproval) for (const branch of status.branches) {
-        if (!branch.gap) continue;
+      if (proofs.size) throw new ContributionError('RECOVERY_REQUIRED', 'The set of interrupted restores changed during verification.');
+      if (status.discardApproval) for (const { branch, settlement } of status.branchEvidence) {
+        if (!branch.gap || settlement) continue;
         (board.workspace!.epochDiscards ??= Object.create(null))[branch.groupId] = {
           epoch: lease.runEpoch, tail: branch.tail?.fingerprint ?? null, head: branch.head, workRev: branch.workRev, generation: branch.generation,
         };
@@ -385,9 +695,9 @@ export async function reconcileEpoch(store: WorkspaceStore, resolve: (lease: Wor
         }
       }
     });
-    if (rotated) return { state: 'rotated', runEpoch: lease.runEpoch + 1, result };
-    return { state: 'recovery_required', result, epoch: epochRecoveryStatus(store) };
   } finally {
     if (!rotated) store.suspendEpochRecovery(lease);
   }
+  if (rotated) return { state: 'rotated', runEpoch: lease.runEpoch + 1, result };
+  return { state: 'recovery_required', result, epoch: epochRecoveryStatus(store) };
 }

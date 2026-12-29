@@ -8,7 +8,7 @@ import { GrepTool } from '@oh-my-pi/pi-coding-agent/tools/grep';
 import type { ToolSession } from '@oh-my-pi/pi-coding-agent/tools';
 import { prepareBaseline } from '../src/baseline/baseline.ts';
 import { git } from '../src/baseline/baseline-git.ts';
-import { advanceBranch, saveRevision } from '../src/workspace/branch-state.ts';
+import { advanceBranch, insertRevision, prepareRevision, revisionTree } from '../src/workspace/branch-state.ts';
 import { ledger, recoverGroup } from '../src/workspace/checkpoints.ts';
 import { contributionObjects, describeDelta, overlayTree } from '../src/collaboration/contribution-replay.ts';
 import { acquireBranchFence, beginOperation, endOperation } from '../src/collaboration/contributions.ts';
@@ -17,6 +17,8 @@ import { assertWriteObservation, beginReadObservation, recordReadObservation } f
 import { bindAttempt, createPlanGroup, startAttempt } from '../src/planning/plan.ts';
 import { beginExecution } from './execution-fixture.ts';
 import { mountWorkspace, type Workspace } from '../src/workspace/workspace.ts';
+import { appendExternalInput } from '../src/storage/input-history.ts';
+import { advanceVersionRefs, readVersionRefs } from '../src/storage/version-refs.ts';
 import { openWorkspaceStore, type WorkspaceLease, type WorkspaceStore } from '../src/storage/workspace-store.ts';
 import { publishContribution } from '../src/publication/publication.ts';
 import { syncGroup } from '../src/collaboration/sync.ts';
@@ -206,10 +208,14 @@ for (const cutover of [false, true]) live(`a stale overwrite distinguishes ${cut
       const next = await workspace.switchView!('workers', current.generation, current.seq, [after]);
       ledger(store, 'workers', tx => {
         const revision = 'input-revision';
-        saveRevision(tx.db, baseline, revision, overlayTree(baseline.entries, [after]));
-        (tx.board.externalInputs ??= []).push({ previousRev: tx.group.head, revision, identities: {},
+        const refs = readVersionRefs(tx.db, tx.board);
+        const parent = refs.shared.revision;
+        const input = revisionTree(tx.db, baseline, parent, tx.key.goalId);
+        insertRevision(tx.db, prepareRevision(baseline, revision, overlayTree(baseline.entries, [after], input),
+          { goalId: tx.key.goalId, parent, before: input, source: { kind: cutover ? 'cutover' : 'external', id: revision } }));
+        appendExternalInput(tx.db, tx.board, { previousRev: parent, revision, identities: {},
           files: [describeDelta({ path: source, before, after }, objects)], ...(cutover && { cutover: true as const }) });
-        tx.board.workspace!.head = revision;
+        advanceVersionRefs(tx.db, tx.board, refs, { shared: revision });
         advanceBranch(tx, revision, next, [], []);
       }, lease);
     } finally { fence.release(); }

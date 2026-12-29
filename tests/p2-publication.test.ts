@@ -7,6 +7,8 @@ import { prepareBaseline } from '../src/baseline/baseline.ts';
 import { fragmentHistory, readLedger, recoverGroup } from '../src/workspace/checkpoints.ts';
 import { beginOperation, endOperation } from '../src/collaboration/contributions.ts';
 import { reconcileEpoch } from '../src/storage/epoch-recovery.ts';
+import { externalInputs, realInputs } from '../src/storage/input-history.ts';
+import { readVersionRefs } from '../src/storage/version-refs.ts';
 import { revokeChangedGoalInputs } from '../src/planning/control.ts';
 import { bindAttempt, closeAttempt, createPlanGroup, planExecution, startAttempt, type SharedAssignment } from '../src/planning/plan.ts';
 import { reconcilePublication } from '../src/publication/publication-recovery.ts';
@@ -17,7 +19,7 @@ import { mountWorkspace, type Workspace } from '../src/workspace/workspace.ts';
 import { openWorkspaceStore, type WorkspaceIntent, type WorkspaceStore } from '../src/storage/workspace-store.ts';
 import { fileURLToPath } from 'node:url';
 import { beginExecution } from './execution-fixture.ts';
-import { posixP2, waitForReleasedWriters, waitForStoppedProvider } from './p2-recovery-fixture.ts';
+import { cycleWorkspaceRefs, posixP2, waitForReleasedWriters, waitForStoppedProvider } from './p2-recovery-fixture.ts';
 
 const fixture = { 'dead.txt': 'retire this\n', 'independent.txt': 'still independent\n', 'move.txt': 'retain identity\n', 'x.txt': 'x=0\n',
   'y.txt': 'y=0\nunchanged section\nrepair=0\n', 'z.txt': 'z=0\n' };
@@ -57,7 +59,7 @@ async function crashExecutor(root: string, point: string, simple: boolean) {
   store.setBaseline(baseline, lease);
   if (point === 'user-created-witness') {
     writeFileSync(join(root, userCreated), 'externally created after baseline\n');
-    reconcileRealInputs(store, { lease, paths: [userCreated] });
+    await reconcileRealInputs(store, { lease, paths: [userCreated] });
   }
   const attempts = store.mutate(board => {
     const names = ['PrimaryWriter', 'TeammateWriter'];
@@ -115,6 +117,10 @@ async function crashExecutor(root: string, point: string, simple: boolean) {
         readFileSync(join(root, 'x.txt'), 'utf8') === 'x=1\n') process.exit(CRASHED);
       const receipt = update(...args);
       const plan = readPlan();
+      if (point === 'aba-prefix' && plan?.receipts.length === 1 && plan.inFlight === undefined) {
+        store.mutate((board, db) => cycleWorkspaceRefs(db, board, baseline), lease);
+        process.exit(CRASHED);
+      }
       if (point === 'superseded-verified' && plan?.receipts.length && plan.receipts.length === plan.items.length) {
         store.mutate(board => {
           const original = board.goalPlan!;
@@ -122,6 +128,16 @@ async function crashExecutor(root: string, point: string, simple: boolean) {
             conditions: [{ ...original.conditions[0]!, revision: 2, text: 'Superseding requirement.' }] };
           revokeChangedGoalInputs(board, 2);
         }, lease);
+        process.exit(CRASHED);
+      }
+      if (point === 'cancelled-prefix' && plan?.receipts.length === 1 && plan.inFlight === undefined) {
+        const now = Date.now();
+        store.editPreparations(lease, rows => rows.push({
+          id: 'cancelled-publication-job', goalId: lease.goalId, runEpoch: lease.runEpoch, parentSid: a.parentSid!,
+          ownerId: lease.session, member: a.member, callId: 'publication-fixture', itemIndex: 0, name: a.member,
+          role: 'expert', group: a.group, phase: 'cleaning', stage: 'draining', requestedAt: now, progressAt: now,
+          executionId: a.id, attemptId: a.attemptId, admittedAt: now, cancelRequestedAt: now, outstanding: ['child'],
+        }));
         process.exit(CRASHED);
       }
       if (plan && ((point === 'retired-verified' && plan.receipts.length === plan.items.length) ||
@@ -360,6 +376,49 @@ live('a retired expert cannot write an unissued path but verified partial effect
   });
 }, 25_000);
 
+live('an issued prefix with stale reference sequences cannot authorize more writes after restart', async () => {
+  await withCrash('aba-prefix', true, async (root, store) => {
+    const old = store.read((board, db) => readVersionRefs(db, board));
+    const lease = store.beginEpochRecovery(() => {})!;
+    const a = join(root, 'x.txt');
+    const stamp = statSync(a, { bigint: true }).mtimeNs;
+    const recovered = await reconcilePublication(store, lease);
+    expect(recovered).toMatchObject({ state: 'recovery_required', reason: expect.stringContaining('unproven workspace movement'),
+      items: [{ path: 'x.txt', state: 'applied' }, { path: 'y.txt', state: 'not_started' }] });
+    expect((await reconcilePublication(store, lease)).state).toBe('recovery_required');
+    store.read((board, db) => {
+      expect(readVersionRefs(db, board)).toEqual(old);
+      expect(board.publications).toBeUndefined();
+      expect(realInputs(db, board)).toEqual([]);
+    });
+    expect(readFileSync(a, 'utf8')).toBe('x=1\n');
+    expect(statSync(a, { bigint: true }).mtimeNs).toBe(stamp);
+    expect(readFileSync(join(root, 'y.txt'), 'utf8')).toBe(fixture['y.txt']);
+  });
+}, 25_000);
+
+live('recovery of a cancelled handoff verifies its issued write but does not issue the next one', async () => {
+  await withCrash('cancelled-prefix', true, async (root, store, intent) => {
+    const x = join(root, 'x.txt'), y = join(root, 'y.txt');
+    const stamp = statSync(x, { bigint: true }).mtimeNs;
+    const lease = store.beginEpochRecovery(() => {})!;
+    const inspected = await reconcilePublication(store, lease);
+    expect(inspected).toMatchObject({ state: 'approval_required', reason: expect.stringContaining('CANCELLED_WORK'),
+      items: [{ path: 'x.txt', state: 'applied' }, { path: 'y.txt', state: 'not_started' }] });
+    const result = await reconcilePublication(store, lease, inspected.approval);
+    expect(result).toMatchObject({ state: 'aborted_partial', receipt: { state: 'aborted', result: {
+      worktreeApplied: true, paths: ['x.txt'],
+    } } });
+    expect(store.beginIntent(intent, payload)).toEqual({ created: false, receipt: result.receipt! });
+    expect((await reconcilePublication(store, lease)).receipt).toEqual(result.receipt);
+    expect(store.read((board, db) => realInputs(db, board).flatMap(step => step.writebackId ? step.files.map(file => file.path) : [])))
+      .toEqual(['x.txt']);
+    expect(readFileSync(x, 'utf8')).toBe('x=1\n');
+    expect(statSync(x, { bigint: true }).mtimeNs).toBe(stamp);
+    expect(readFileSync(y, 'utf8')).toBe(fixture['y.txt']);
+  });
+}, 25_000);
+
 live('partial recovery uses the confirmed real preimage of a file created by a user after baseline', async () => {
   await withCrash('user-created-witness', true, async (root, store) => {
     const original = join(root, userCreated);
@@ -373,7 +432,9 @@ live('partial recovery uses the confirmed real preimage of a file created by a u
     const recovered = await reconcilePublication(store, lease, inspected.approval);
     expect(recovered).toMatchObject({ state: 'aborted_partial',
       receipt: { state: 'aborted', result: { worktreeApplied: true, paths: [userCreated] } } });
-    expect(store.view().realInputs?.flatMap(step => step.writebackId ? step.files.map(file => file.path) : [])).toEqual([userCreated]);
+    const steps = store.read((board, db) => realInputs(db, board));
+    expect(steps.flatMap(step => step.writebackId ? step.files.map(file => file.path) : [])).toEqual([userCreated]);
+    expect(steps.at(-1)).toMatchObject({ previousRev: steps.at(-2)!.revision, files: [{ path: 'y.txt' }] });
     expect(readFileSync(original, 'utf8')).toBe(userCreatedDraft);
     expect(statSync(original, { bigint: true }).mtimeNs).toBe(stamp);
     expect(readFileSync(join(root, 'y.txt'), 'utf8')).toBe(userY('external drift'));
@@ -407,7 +468,9 @@ windowsLive('a drift decision binds exact unissued bytes and never upgrades or r
     } } });
     expect(store.beginIntent(intent, payload)).toEqual({ created: false, receipt: ended.receipt! });
     expect((await reconcilePublication(store, lease, second.approval)).receipt).toEqual(ended.receipt);
-    expect(store.view().externalInputs?.at(-1)?.recovery).toMatchObject({ batchId: second.batchId, diskReceipts: [{ path: 'x.txt' }] });
+    expect(store.read((board, db) => externalInputs(db, board).at(-1)?.recovery)).toMatchObject({
+      batchId: second.batchId, diskReceipts: [{ path: 'x.txt' }],
+    });
     expect(store.view().sealedBatches).toBeUndefined();
     expect(statSync(join(root, 'x.txt'), { bigint: true }).mtimeNs).toBe(appliedStamp);
     expect(readFileSync(join(root, 'y.txt'), 'utf8')).toBe(userY('user again'));
@@ -419,7 +482,7 @@ windowsLive('a drift decision binds exact unissued bytes and never upgrades or r
     const next = store.claimCoordinator('new-epoch');
     const provider = await mountWorkspace(baseline, next.runEpoch);
     try {
-      reconcileRealInputs(store, { lease: next });
+      await reconcileRealInputs(store, { lease: next });
       const restored = await recoverGroup(store, provider, 'source');
       expect(readFileSync(join(restored.cwd, 'x.txt'), 'utf8')).toBe('x=1\n');
       expect(readFileSync(join(restored.cwd, 'y.txt'), 'utf8')).toBe(userY('user again'));

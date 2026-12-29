@@ -6,6 +6,7 @@ import type { Board } from '../planning/model.ts';
 import type { DiskItem, DiskPrecondition, DiskReceipt, PublicationDiskObservation } from './protected-disk.ts';
 import type { SubmissionCheckProof } from '../collaboration/submission-check.ts';
 import type { WorkspaceIntent, WorkspaceLease, WorkspaceStore } from '../storage/workspace-store.ts';
+import type { VersionRefs } from '../storage/version-refs.ts';
 
 export type Publication = {
   batchId: string;
@@ -37,6 +38,8 @@ export type SealedBatch = {
   attemptIds: string[];
   checks: SubmissionCheckProof[];
   outcome: 'ready' | 'submit';
+  /** Whether the issuer actually closed; absent on older batches. */
+  sealed?: boolean;
   goalRevision?: number;
   conditionRevisions?: Record<string, number>;
   issuerSuperseded?: true;
@@ -46,6 +49,10 @@ export type SealedBatch = {
   ticketVersion: number;
   receiptKey: string;
 };
+
+export function isUnsealedSubmission(batch: SealedBatch): boolean {
+  return batch.outcome === 'submit' && (batch.sealed === false || batch.sealed === undefined && batch.issuerSuperseded === true);
+}
 
 export type WritebackBatchEffect = {
   batchId: string;
@@ -81,6 +88,7 @@ export type PublicationPlan = {
   id: string;
   kind?: 'seal' | 'writeback' | 'handoff';
   realRev?: string;
+  versionRefs?: VersionRefs;
   sourceHead?: string;
   sourceTreeRef?: string;
   settlementRev?: string;
@@ -95,7 +103,7 @@ export type PublicationPlan = {
   fenceToken: string;
   attemptIds: string[];
   selected: Fragment[];
-  nextTree: TreeEntry[];
+  nextTree?: TreeEntry[];
   treeRef: string;
   remaining: Fragment[];
   checks: SubmissionCheckProof[];
@@ -154,6 +162,7 @@ declare module '../planning/model.ts' {
     sealedBatches?: SealedBatch[];
     worktreeWritebacks?: WorktreeWriteback[];
     publicationPending?: PendingPublication;
+    publicationReservationVersion?: number;
     lastPublicationSettlement?: string;
     publicationRepairs?: PublicationRepair[];
   }
@@ -196,6 +205,8 @@ export function preparePublication(board: Board, db: Database, plan: Publication
   assertNoPendingPublication(board);
   schema(db);
   db.run('INSERT INTO workspace_publication_plans VALUES (?,?,?)', [plan.intent.goalId, plan.id, JSON.stringify(plan)]);
+  // A completed or aborted reservation must still fence scans that started before it opened.
+  board.publicationReservationVersion = (board.publicationReservationVersion ?? 0) + 1;
   updateProjection(board, plan);
 }
 
@@ -217,6 +228,18 @@ export function pendingWritebackPaths(board: Board, db: Database): ReadonlySet<s
 
 export function publicationIssued(plan: PublicationPlan): boolean {
   return plan.inFlight !== undefined || plan.receipts.length !== 0 || plan.recovery?.witness !== undefined;
+}
+
+/** The durable pre-issuance observation, never reconstructed from today's reference positions. */
+export function publicationVersionRefs(board: Board, plan: PublicationPlan): VersionRefs {
+  const refs = plan.versionRefs;
+  const ws = board.workspace;
+  if (!refs || !ws || refs.goalId !== ws.goalId || refs.goalId !== plan.intent.goalId ||
+      refs.rootIdentity !== ws.rootIdentity || refs.baselineTree !== ws.baselineId ||
+      refs.shared.revision !== plan.expectedMain || refs.real.revision !== plan.realRev) {
+    throw new ContributionError('RECOVERY_REQUIRED', 'The handoff journal has no matching original workspace reference observation.');
+  }
+  return refs;
 }
 
 function updateProjection(board: Board, plan: PublicationPlan) {

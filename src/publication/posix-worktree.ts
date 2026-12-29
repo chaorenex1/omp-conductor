@@ -195,10 +195,10 @@ export class PosixWorktree {
 
   get rootFd() { return this.#last().fd; }
 
-  serialize() {
-    const fd = this.rootFd;
+  serialize(fd?: number) {
+    const root = this.rootFd;
     const errno = this.#libc.errno();
-    if (this.#libc.lock(fd, 6) !== 0) { // LOCK_EX | LOCK_NB; released on close
+    if (this.#libc.lock(fd ?? root, 6) !== 0) { // LOCK_EX | LOCK_NB; released on close
       throw new PosixProbeError(this.root, 'handle-loss', 'Cannot acquire the worktree publication lock', errno ? read.i32(errno) : undefined);
     }
   }

@@ -4,24 +4,32 @@ import type { ExtensionAPI, ExtensionContext, ToolDefinition } from '@oh-my-pi/p
 import { collaborationPage } from '../collaboration/collaboration.ts';
 import { publicRequiredChecks } from '../collaboration/submission-check.ts';
 import { historicalCommitments } from '../delivery/delivery-archive.ts';
+import { preparationOwnerState, projectPreparations } from '../host/preparations.ts';
 import { attemptSuperseded, feedbackStatus } from '../planning/control.ts';
-import type { Assignment, Board, TicketRecord, TicketRecordStatus } from '../planning/model.ts';
-import { createPlanGroup, discardPlanGroup, executions, executionStatus, logicalGroup, pausePlanGroup, PlanError, requireActiveAttempt,
+import type { Assignment, Board, RecordEntry, TicketRecord, TicketRecordStatus } from '../planning/model.ts';
+import { createPlanGroup, discardPlanGroup, effectiveGoal, executions, executionStatus, logicalGroup, pausePlanGroup, PlanError, requireActiveAttempt,
   revisePlanGroup, teamMemberName, type LogicalGroup, type SharedAssignment,
 } from '../planning/plan.ts';
 import { publicPlans, publicTodo, TodoRevisionError, todoOwner, viewTodos } from '../planning/team-todo.ts';
+import type { SealedBatch } from '../publication/publication-state.ts';
 import { prompt } from '../resources/prompts.ts';
+import { epochRecoveryStatus, publicRecoveryStatus } from '../storage/epoch-recovery.ts';
+import { readExecutionReportText } from '../storage/execution-reports.ts';
 import type { WorkspaceStore } from '../storage/workspace-store.ts';
 import { latestGitReport, publicOmpTasks, type NativeTaskRow } from '../supervision/reports.ts';
 import { toolDisplay } from '../ui/tool-renderer.ts';
 import { ContributionError } from '../workspace/checkpoints.ts';
-import { boardResponse, type BoardDetailQuery } from './board-response.ts';
+import { boardReportDetail, boardReportResponse, boardResponse } from './board-response.ts';
+import { diagnosticReportState, localDiagnostics, mainStartup } from './recovery.ts';
 import { workspaceReceiptDetails } from './receipt.ts';
 import { response } from './response.ts';
 
 interface PlanActor { actorSid: string; attempt?: SharedAssignment }
 interface PlanTools {
   store(ctx: ExtensionContext): WorkspaceStore;
+  recoveryStore?(ctx: ExtensionContext): WorkspaceStore;
+  mainStarting?(): boolean;
+  reportIssueAvailable?(ctx: ExtensionContext, board?: Board): boolean;
   authorize(ctx: ExtensionContext, access: 'read' | 'write', board: Board): PlanActor;
   authorizeTodo(ctx: ExtensionContext, board: Board): PlanActor;
   nativeTasks?(ctx: ExtensionContext, board: Board): readonly NativeTaskRow[] | undefined;
@@ -41,6 +49,18 @@ function publicAttempt(board: Board, execution: { id: string; name: string }, at
   return { executionId: id, member: teamMemberName(member), address: `agent://${member}`, role, roleSource, groupId: group,
     cwd: branchAccess ? cwd : undefined, state, attemptId, version, generation, nativeJob, goalRevision,
     conditionRevisions, revokedByGoalRevision, inputVersions, stale: attemptSuperseded(board, execution, attempt) || undefined };
+}
+
+function visibleReport(entry: RecordEntry | undefined, groupAccess: boolean) {
+  const report = entry?.report;
+  return groupAccess || report?.outcome === 'submit' ? report : undefined;
+}
+
+function batchReport(batch: SealedBatch, entry: RecordEntry | undefined) {
+  // A shared batch is not permission to read the original operation receipt.
+  if (batch.outcome === 'submit' && !batch.issuerSuperseded && entry?.batchId === batch.batchId &&
+    entry.id === batch.ticketId && entry.group === batch.sourceGroup && entry.attemptId === batch.producerAttemptId &&
+    entry.version === batch.ticketVersion && entry.report?.outcome === 'submit') return entry.report;
 }
 
 function publicGroup(group: LogicalGroup, board: Board, branchAccess: boolean) {
@@ -118,14 +138,21 @@ export function registerPlanTools(pi: ExtensionAPI, options: PlanTools, role: 'm
     detailVersion: z.string().regex(/^[0-9a-f]{64}$/).optional() };
   const pageFields = { cursor: cursor.optional(), limit: revision.max(50).optional() };
   const teamView = z.enum(['changes', 'inputs', 'conflicts']);
-  const boardActions = ['view', 'receipt', 'changes', 'inputs', 'conflicts', 'plan', 'plans', 'history'] as const;
-  const query = z.object({ action: z.enum(role === 'coordinator' ? [...boardActions, 'roles'] as const : boardActions).optional(),
-    ...planSelectors, attemptId: text.optional(), key: text.optional(), view: teamView.optional(), ...pageFields, ...detailFields }).strict();
+  const boardActions = ['view', 'receipt', 'changes', 'inputs', 'conflicts', 'plan', 'plans', 'history', 'report', 'diagnostics'] as const;
+  const query = z.object({ action: z.enum(role === 'main' ? [...boardActions, 'recovery'] as const
+    : role === 'coordinator' ? [...boardActions, 'roles'] as const : boardActions).optional(),
+    ...planSelectors, attemptId: text.optional(), batchId: text.optional(), key: text.optional(),
+    view: teamView.optional(), ...pageFields, ...detailFields }).strict();
+  const reportFields = { action: z.literal('report'), ...detailFields, detailPath: z.array(z.literal('report')).min(1).max(1).optional() };
   const boardAction = z.union([
     z.object({ action: z.literal('view').optional(), ...selectors, view: teamView.optional(), ...pageFields, ...detailFields }).strict(),
     z.object({ action: teamView, groupId, ...pageFields, ...detailFields }).strict(),
     z.object({ action: z.literal('receipt'), attemptId: text, key: text, ...detailFields }).strict(),
     z.object({ action: z.literal('history'), ...pageFields, ...detailFields }).strict(),
+    z.object({ ...reportFields, executionId: text, attemptId: text }).strict(),
+    z.object({ ...reportFields, batchId: text }).strict(),
+    z.object({ action: z.literal('recovery'), groupId, ...detailFields }).strict(),
+    z.object({ action: z.literal('diagnostics'), groupId, ...detailFields }).strict(),
     z.object({ action: z.literal('roles'), ...detailFields }).strict(),
     z.object({ action: z.literal('plan'), ...detailFields }).strict(),
     z.object({ action: z.literal('plans'), ...planSelectors, ...detailFields }).strict(),
@@ -225,30 +252,37 @@ export function registerPlanTools(pi: ExtensionAPI, options: PlanTools, role: 'm
     },
   });
 
-  function readPlans(ctx: ExtensionContext, store: WorkspaceStore, input: PlanSelectors, detail: BoardDetailQuery, single = false) {
+  function readPlans(ctx: ExtensionContext, state: Board, input: PlanSelectors, single = false) {
     const { all, id, groupId, executionId, member } = input;
     const filtered = id !== undefined || groupId !== undefined || executionId !== undefined || member !== undefined;
     if (all && filtered) throw new PlanError('Select all plans or filter by member, groupId, executionId, and ticket id.');
-    const plans = store.read(state => {
-      const main = ctx.agent.kind === 'main' && ctx.agent.depth === 0;
-      if (main) {
-        options.authorize(ctx, 'read', state);
-        if (single) return [];
-      }
-      const rows = main ? publicPlans(state) : viewTodos(state, todoOwner(state, options.authorizeTodo(ctx, state)), { all: all || filtered });
-      if (!filtered) return rows;
-      const refs = id && recordReferences(state, id);
-      return rows.filter(plan => (!groupId || plan.group === groupId) && (!executionId || plan.executionId === executionId) &&
-        (!member || plan.member === teamMemberName(member)) && (!refs || plan.executionId && refs.executionIds.has(plan.executionId) ||
-          plan.attemptId && refs.attemptIds.has(plan.attemptId) || plan.legacy && plan.ticket === id));
-    });
-    return single ? boardResponse({ plan: plans[0] ?? null }, detail, { action: 'plan' })
-      : boardResponse({ plans }, detail, { action: 'plans', ...input });
+    const main = ctx.agent.kind === 'main' && ctx.agent.depth === 0;
+    if (main && single) return [];
+    const rows = main ? publicPlans(state) : viewTodos(state, todoOwner(state, options.authorizeTodo(ctx, state)), { all: all || filtered });
+    if (!filtered) return rows;
+    const refs = id && recordReferences(state, id);
+    return rows.filter(plan => (!groupId || plan.group === groupId) && (!executionId || plan.executionId === executionId) &&
+      (!member || plan.member === teamMemberName(member)) && (!refs || plan.executionId && refs.executionIds.has(plan.executionId) ||
+        plan.attemptId && refs.attemptIds.has(plan.attemptId) || plan.legacy && plan.ticket === id));
   }
 
   const readBoard: ToolDefinition<typeof query>['execute'] = async (_call, args, signal, _update, ctx) => {
     const { detailPath, detailOffset, detailVersion, ...input } = boardAction.parse(args);
     const detail = { detailPath, detailOffset, detailVersion };
+    if (input.action === 'recovery') {
+      if (role !== 'main' || ctx.agent.kind !== 'main' || ctx.agent.depth !== 0) throw new Error('Only Main can read recovery status.');
+      try {
+        signal?.throwIfAborted();
+        if (!options.recoveryStore) throw new PlanError('The host did not admit a recovery status reader for Main.');
+        const status = epochRecoveryStatus(options.recoveryStore(ctx));
+        if (input.groupId && status && !status.branches.some(branch => branch.groupId === input.groupId)) {
+          throw new PlanError('No recorded group matches the recovery selector.');
+        }
+        const { sampledAt, ...report } = publicRecoveryStatus(status, input.groupId);
+        // The time of this read must not invalidate a continuation of unchanged evidence.
+        return boardResponse(report, detail, input, sampledAt);
+      } catch (error) { return planToolBlocker(error); }
+    }
     const store = options.store(ctx);
     if (input.action === 'roles') {
       const authorizeDiscovery = () => store.read(state => {
@@ -270,29 +304,58 @@ export function registerPlanTools(pi: ExtensionAPI, options: PlanTools, role: 'm
         return boardResponse({ roles }, detail, input);
       } catch (error) { return planToolBlocker(error); }
     }
-    if (input.action === 'history') {
-      const archived = store.read((state, db) => {
-        options.authorize(ctx, 'read', state);
-        if (!state.workspace) return { archiveId: null, format: null, commitments: [], total: 0, nextCursor: null };
-        return historicalCommitments(db, state.workspace.goalId, input.cursor, input.limit);
-      });
-      return boardResponse(archived, detail, input);
-    }
-    if (input.action === 'plans') return readPlans(ctx, store, input, detail);
-    if (input.action === 'plan') return readPlans(ctx, store, {}, detail, true);
-    const initial = store.view();
-    if (input.action === 'receipt') {
-      const actor = options.authorize(ctx, 'read', initial);
-      const ws = initial.workspace;
-      if (!ws) throw new Error('A recorded goal is required for a receipt.');
-      const { attemptId, key } = input;
-      const receipt = store.receipt({ goalId: ws.goalId, runEpoch: ws.runEpoch, actorSid: actor.actorSid }, attemptId, key);
-      return boardResponse({ receipt: receipt ? { attemptId, key, state: receipt.state, kind: receipt.kind, legacy: receipt.legacy,
-        result: workspaceReceiptDetails(store, receipt), publishedRevision: receipt.publishedRevision } : null }, detail, input);
-    }
-    const project = (state: Board, db?: Database) => {
+    signal?.throwIfAborted();
+    const isMain = ctx.agent.kind === 'main' && ctx.agent.depth === 0;
+    const reportIssueAvailable = (state?: Board) => options.reportIssueAvailable?.(ctx, state) ?? pi.getActiveTools().includes('report_issue');
+    const startup = (state?: Board) => boardResponse({ ...mainStartup(state, options.mainStarting?.(), input.action === 'diagnostics'),
+      ...(input.action === 'diagnostics' && { reportIssue: diagnosticReportState(reportIssueAvailable(state)) }) }, {}, input);
+    const project = (state: Board, db: Database) => {
       const actor = options.authorize(ctx, 'read', state);
+      if (isMain && state.hostMainSid !== actor.actorSid) return startup(state);
+      if (input.action === 'history') {
+        const archived = historicalCommitments(db, state.workspace!.goalId, input.cursor, input.limit);
+        return boardResponse(archived, detail, input);
+      }
+      if (input.action === 'plans') return boardResponse({ plans: readPlans(ctx, state, input) }, detail, input);
+      if (input.action === 'plan') return boardResponse({ plan: readPlans(ctx, state, {}, true)[0] ?? null }, detail, input);
+      if (input.action === 'receipt') {
+        const { goalId, runEpoch } = state.workspace!;
+        const { attemptId, key } = input;
+        // The store checks session and attempt lineage, including a sealed attempt's own receipts.
+        const receipt = store.receipt({ goalId, runEpoch, actorSid: actor.actorSid }, attemptId, key);
+        return boardResponse({ receipt: receipt ? { attemptId, key, state: receipt.state, kind: receipt.kind, legacy: receipt.legacy,
+          result: workspaceReceiptDetails(store, receipt, db), publishedRevision: receipt.publishedRevision } : null }, detail, input);
+      }
       const attempt = actor.attempt && requireActiveAttempt(state, actor.attempt, actor.actorSid);
+      if (input.action === 'diagnostics') {
+        if (attempt && input.groupId && input.groupId !== attempt.group) throw new Error('Diagnostics for another branch are not authorized.');
+        const groupId = attempt?.group ?? input.groupId;
+        if (groupId) logicalGroup(state, groupId);
+        return boardResponse(localDiagnostics(state, db, reportIssueAvailable(state), groupId, attempt), detail, input);
+      }
+      const visible = (scope?: string) => !attempt || attempt.group === scope;
+      const reportScope = JSON.stringify([state.workspace?.goalId, state.workspace?.runEpoch, role, ctx.agent.kind,
+        actor.actorSid, attempt?.attemptId, attempt?.authRev, attempt?.group]);
+      if (input.action === 'report') {
+        const batch = 'batchId' in input ? state.sealedBatches?.find(batch => batch.batchId === input.batchId) : undefined;
+        const executionId = 'executionId' in input ? input.executionId : batch?.ticketId;
+        const attemptId = 'attemptId' in input ? input.attemptId : batch?.producerAttemptId;
+        const execution = executionId && executions(state).find(row => row.id === executionId);
+        const entry = execution ? execution.history.find(entry => entry.attemptId === attemptId) : undefined;
+        const report = 'batchId' in input ? batch && batchReport(batch, entry) :
+          visibleReport(entry, Boolean(execution && visible(execution.groupId)));
+        if (!report || !entry || !executionId || !db) {
+          if (detailPath !== undefined || detailOffset !== undefined || detailVersion !== undefined) {
+            throw new Error('No public board detail at that path.');
+          }
+          return response({ reportAvailable: false });
+        }
+        return boardReportResponse(boardReportDetail(report, input, reportScope), detail, () => {
+          const original = readExecutionReportText(db, state, executionId, entry);
+          if (!original) throw new Error('The recorded original report is unavailable.');
+          return original;
+        });
+      }
       const groupId = input.groupId;
       if (groupId) logicalGroup(state, groupId);
       const view = input.action === 'changes' || input.action === 'inputs' || input.action === 'conflicts' ? input.action :
@@ -307,7 +370,6 @@ export function registerPlanTools(pi: ExtensionAPI, options: PlanTools, role: 'm
         return boardResponse(collaborationPage(state, db, page), detail, input);
       }
       const refs = id && recordReferences(state, id);
-      const visible = (scope?: string) => !attempt || attempt.group === scope;
       const executionRows = executions(state);
       const canSupervise = !attempt && (actor.actorSid === state.workspace?.coordinator?.session || ctx.agent.kind === 'main' && ctx.agent.depth === 0);
       const supervision = canSupervise ? state.supervision : undefined;
@@ -325,14 +387,32 @@ export function registerPlanTools(pi: ExtensionAPI, options: PlanTools, role: 'm
         return active?.state === 'active' && active.sid && active.runEpoch === state.workspace?.runEpoch &&
           !attemptSuperseded(state, row, active) ? [publicAttempt(state, row, active, visible(row.groupId))] : [];
       });
+      let handedOff: Map<string, RecordEntry> | undefined;
+      const publicExecutions = relevant.map(row => {
+        const groupAccess = visible(row.groupId);
+        return { executionId: row.id, name: row.name, groupId: row.groupId, status: executionStatus(row, state),
+          active: row.active && publicAttempt(state, row, row.active, groupAccess),
+          history: row.history.map(entry => {
+            const report = visibleReport(entry, groupAccess);
+            if (entry.batchId && report?.outcome === 'submit') (handedOff ??= new Map()).set(entry.batchId, entry);
+            const reportDetail = report && entry.attemptId && boardReportDetail(report,
+              { action: 'report', executionId: row.id, attemptId: entry.attemptId }, reportScope);
+            return { ...publicAttempt(state, row, entry, groupAccess), reason: groupAccess ? entry.reason : undefined,
+              report, batchId: entry.batchId, ...(reportDetail && { reportDetail }) };
+          }),
+        };
+      });
       const handoffs = (state.sealedBatches ?? []).filter(batch => (!groupId || batch.sourceGroup === groupId) &&
         (!selectedExecution || batch.ticketId === selectedExecution) && (!refs || refs.handoffIds.has(batch.batchId) ||
           refs.attemptIds.has(batch.producerAttemptId) || refs.executionIds.has(batch.ticketId)))
-        .map(({ batchId, sourceGroup, outcome, paths, producerAttemptId, ticketId, sharedRev, realRev, historical, goalRevision, conditionRevisions,
-          issuerSuperseded, referencedBatchId }) => ({
-          batchId, groupId: sourceGroup, outcome, paths, attemptId: producerAttemptId, executionId: ticketId, sharedRev, realRev, historical,
-          goalRevision, conditionRevisions, issuerSuperseded, referencedBatchId,
-        }));
+        .map(batch => {
+          const { batchId, sourceGroup, outcome, paths, producerAttemptId, ticketId, sharedRev, realRev, historical, goalRevision, conditionRevisions,
+            issuerSuperseded, referencedBatchId } = batch;
+          const report = batchReport(batch, handedOff?.get(batchId));
+          return { batchId, groupId: sourceGroup, outcome, paths, attemptId: producerAttemptId, executionId: ticketId, sharedRev, realRev, historical,
+            goalRevision, conditionRevisions, issuerSuperseded, referencedBatchId,
+            ...(report && { reportDetail: boardReportDetail(report, { action: 'report', batchId }, reportScope) }) };
+        });
       const selectedAttempts = selectedExecution ? new Set<string>() : undefined;
       const selectedHandoffs = selectedExecution ? new Set(handoffs.map(batch => batch.batchId)) : undefined;
       if (selectedAttempts) {
@@ -341,8 +421,14 @@ export function registerPlanTools(pi: ExtensionAPI, options: PlanTools, role: 'm
           for (const entry of row.history) if (entry.attemptId) selectedAttempts.add(entry.attemptId);
         }
       }
-      const goal = state.goalPlan?.text ?? state.goal;
-      return boardResponse({ goal, goalPlan: state.goalPlan, goalRevision: state.goalPlan?.revision,
+      const { text: goal, revision: goalRevision, source, userConditions } = effectiveGoal(state);
+      const sampledAt = canSupervise && state.preparations?.length ? Date.now() : undefined;
+      // waitMs is a recorded monotonic observation, not a clock tick on read.
+      const jobActivity = canSupervise && state.workspace ? projectPreparations(state, preparationOwnerState(state), filtered ? row =>
+        (!groupId || row.group === groupId) && (!selectedExecution || row.executionId === selectedExecution) &&
+        (!refs || !!row.executionId && refs.executionIds.has(row.executionId) || !!row.attemptId && refs.attemptIds.has(row.attemptId)) : undefined) : undefined;
+      return boardResponse({ goal, goalPlan: state.goalPlan, goalRevision, goalSource: source && { kind: source.kind, feedbackId: source.feedbackId },
+        userConditions,
         historicalOriginal: goal !== state.goal ? state.goal : undefined,
         completion: state.goalCompletions?.find(record => record.revision === state.goalPlan?.revision),
         paused: state.paused, closed: state.closed, workspace: publicWorkspace(state),
@@ -357,22 +443,19 @@ export function registerPlanTools(pi: ExtensionAPI, options: PlanTools, role: 'm
           (!selectedExecution || ticket.executionIds?.includes(selectedExecution) ||
             ticket.attemptIds?.some(attemptId => selectedAttempts?.has(attemptId)) ||
             ticket.handoffIds?.some(batchId => selectedHandoffs?.has(batchId)))).map(publicTicket),
-        executions: relevant.map(row => ({ executionId: row.id, name: row.name, groupId: row.groupId, status: executionStatus(row, state),
-          active: row.active && publicAttempt(state, row, row.active, visible(row.groupId)), history: row.history.map(entry => ({
-            ...publicAttempt(state, row, entry, visible(row.groupId)), reason: visible(row.groupId) ? entry.reason : undefined,
-            report: visible(row.groupId) || entry.report?.outcome === 'submit' ? entry.report : undefined, batchId: entry.batchId,
-          })) })),
+        executions: publicExecutions,
         plans: publicPlans(state).filter(plan => (!groupId || plan.group === groupId) &&
           (!selectedExecution || plan.executionId === selectedExecution) && (!refs ||
             plan.executionId && refs.executionIds.has(plan.executionId) || plan.attemptId && refs.attemptIds.has(plan.attemptId) ||
             plan.legacy && plan.ticket === id)),
         ompTasks: jobs && publicOmpTasks(state, jobs).filter(task => !executionIds || executionIds.has(task.executionId)),
+        jobActivity,
         handoffs, collaboration: groupId && !visible(groupId) ? undefined : collaborationPage(state, db, page),
         controlMode: state.control?.mode, feedback: canSupervise ? feedbackStatus(state) : undefined,
         recovery: canSupervise ? state.publicationPending : undefined,
-      }, detail, input);
+      }, detail, input, sampledAt);
     };
-    return initial.workspace ? store.read(project) : project(initial);
+    return isMain ? store.readRecovery(project) ?? startup() : store.read(project);
   };
 
   pi.registerTool<typeof board>({
@@ -382,7 +465,8 @@ export function registerPlanTools(pi: ExtensionAPI, options: PlanTools, role: 'm
   pi.registerTool<typeof query>({
     name: 'board_query', label: prompt('tools/board-query-label'), loadMode: 'essential', approval: 'read', strict: false, parameters: query,
     description: prompt('tools/board-query', { detailInstructions: prompt('events/board-detail-instructions') }) +
-      (role === 'coordinator' ? '\n\nDiscover OMP Agent definitions with board_query({action:"roles"}). An omitted tools list means OMP defaults.' : ''),
+      (role === 'main' ? `\n\n${prompt('tools/recovery-query')}`
+        : role === 'coordinator' ? '\n\nDiscover OMP Agent definitions with board_query({action:"roles"}). An omitted tools list means OMP defaults.' : ''),
     ...toolDisplay('board_query'), execute: readBoard,
   });
   return () => pi.registerTool<typeof todo>({
@@ -394,7 +478,7 @@ export function registerPlanTools(pi: ExtensionAPI, options: PlanTools, role: 'm
       try {
         if (!('list' in input) && !('revision' in input)) {
           const { op: _op, ...selectors } = input;
-          return readPlans(ctx, store, selectors, {});
+          return boardResponse({ plans: store.read(state => readPlans(ctx, state, selectors)) }, {}, { action: 'plans', ...selectors });
         }
         const state = store.view();
         const actor = options.authorizeTodo(ctx, state);

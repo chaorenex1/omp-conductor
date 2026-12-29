@@ -16,19 +16,23 @@ import { bindAttempt, closeAttempt, createPlanGroup, planExecution, startAttempt
 import { publicPlans, todoOwner, type TodoWrite } from '../src/planning/team-todo.ts';
 import { currentRealTree } from '../src/publication/external-input.ts';
 import { diskFingerprint, type DiskReceipt } from '../src/publication/protected-disk.ts';
-import { preparePublication, savePublicationPlan, type PublicationPlan } from '../src/publication/publication-state.ts';
+import { preparePublication, savePublicationPlan, saveRecoveredSource, type PublicationPlan } from '../src/publication/publication-state.ts';
 import { ntfsProtection } from '../src/publication/worktree-capabilities.ts';
 import { processIdentity } from '../src/storage/process-identity.ts';
 import { currentGoalFormat, openControlDb } from '../src/storage/control-db.ts';
+import { externalInputs } from '../src/storage/input-history.ts';
 import { assertWorkspaceProtocol, openWorkspaceStore } from '../src/storage/workspace-store.ts';
 import type { WorkspaceActor, WorkspaceIntent, WorkspaceLease, WorkspaceReceipt, WorkspaceStore } from '../src/storage/workspace-store.ts';
 import { recoverApprovedStartup } from '../src/tools/project.ts';
 import { reconcileWorkspace, registerRecoveryCommands } from '../src/tools/recovery.ts';
 import { issueReport, recordFeedback } from '../src/supervision/reports.ts';
-import { revisionTree, saveRevision } from '../src/workspace/branch-state.ts';
+import { saveLegacyRevision } from '../src/storage/version-legacy.ts';
+import { readVersionRefs } from '../src/storage/version-refs.ts';
+import { revisionTree } from '../src/workspace/branch-state.ts';
 import { ContributionError, fragmentHistory, ledgerTransaction, readLedger, recordCheckpoint, replaceDrafts, writeState } from '../src/workspace/checkpoints.ts';
 import { acquireBranchSlot } from '../src/workspace/operation-queue.ts';
 import { beginExecution } from './execution-fixture.ts';
+import { migrationBaseline, removeFixtureVersionRefs, retainLooseFixtureObjects } from './input-upgrade-fixture.ts';
 
 const roots: string[] = [];
 const handles = new Set<WorkspaceStore>();
@@ -96,13 +100,14 @@ test('startup preflight creates no control state and rejects unknown and malform
   using db = new Database(file);
   db.exec('CREATE TABLE goals (id INTEGER PRIMARY KEY, format INTEGER NOT NULL, snapshot TEXT NOT NULL)');
   for (const [format, snapshot] of [
-    [8, JSON.stringify({ board: oldWorkspace(root) })], [1, 'not json'], [2, '{"board":{}}'], [3, '{"board":{}}'],
-    [4, '{"board":{}}'], [5, '{"board":{}}'], [6, '{"board":{}}'], [7, '{"board":{}}'],
+    [currentGoalFormat + 1, JSON.stringify({ board: oldWorkspace(root) })], [1, 'not json'], [2, '{"board":{}}'], [3, '{"board":{}}'],
+    [4, '{"board":{}}'], [5, '{"board":{}}'], [6, '{"board":{}}'], [7, '{"board":{}}'], [8, '{"board":{}}'],
+    [currentGoalFormat, '{"board":{}}'],
   ] as const) {
     db.exec('DELETE FROM goals');
     db.run('INSERT INTO goals (format,snapshot) VALUES (?,?)', [format, snapshot]);
     const before = readFileSync(file);
-    const message = format === 8 ? 'Unsupported conductor state format: 8' : undefined;
+    const message = format > currentGoalFormat ? `Unsupported conductor state format: ${format}` : undefined;
     expect(() => assertWorkspaceProtocol(root)).toThrow(message);
     expect(() => connect(root)).toThrow(message);
     expect(readFileSync(file)).toEqual(before);
@@ -196,16 +201,20 @@ test.each(['private draft', 'unapplied direction', 'outdated completion'] as con
   'clean coordinator release preserves the goal when it still has %s', blocker => {
     const { root, store } = workspace();
     const lease = store.claimCoordinator('coordinator');
-    const object = contributionObjects(root).write(Buffer.from('private\n'));
-    const draft: Fragment = { id: 'private', revision: 1, callId: 'edit', attemptId: 'first-attempt', ticketId: 'execution',
-      member: 'Worker', specRev: 1, seq: 1, prerequisites: [], status: 'eligible',
-      files: [{ path: 'source.txt', before: null, after: { path: 'source.txt', mode: 0o100644, size: 8, object } }] };
+    let draft: Fragment | undefined;
+    if (blocker === 'private draft') {
+      store.setBaseline(migrationBaseline(root), lease);
+      const bytes = Buffer.from('private\n');
+      const object = contributionObjects(root).write(bytes);
+      draft = { id: 'private', revision: 1, callId: 'edit', attemptId: 'first-attempt', ticketId: 'execution',
+        member: 'Worker', specRev: 1, seq: 1, prerequisites: [], status: 'eligible',
+        files: [{ path: 'source.txt', before: null, after: { path: 'source.txt', mode: 0o100644, size: bytes.length, object } }] };
+    }
     store.mutate((board, db) => {
-      board.workspace!.head = 'baseline';
       board.goalPlan = { text: board.goal, revision: blocker === 'outdated completion' ? 2 : 1, conditions: [] };
       board.goalCompletions = [{ revision: 1, completedAt: 1 }];
       if (blocker === 'unapplied direction') receiveFeedback(board, { text: 'Keep the private draft.' });
-      if (blocker === 'private draft') {
+      if (draft) {
         const group = createPlanGroup(board, 'Source');
         const ledger = ledgerTransaction(board, db, group.groupId);
         replaceDrafts(ledger, [], [draft], [], group.head);
@@ -218,6 +227,7 @@ test.each(['private draft', 'unapplied direction', 'outdated completion'] as con
     const next = store.claimCoordinator('successor');
     expect(next.goalId).toBe(lease.goalId);
     if (blocker === 'private draft') {
+      if (!draft) throw new Error('The private draft fixture was not created.');
       expect(store.read((board, db) => fragmentHistory(readLedger(board, db, 'Source')!))).toEqual([draft]);
     }
   },
@@ -286,6 +296,9 @@ test('a fixed baseline survives reopen and cannot be replaced by a different wor
   expect(reopened.baseline()).toEqual(base);
   expect(reopened.view().workspace?.baselineId).toBe(base.tree);
   expect(reopened.view().workspace).not.toHaveProperty('entries');
+  expect(reopened.read((board, db) => readVersionRefs(db, board))).toMatchObject({
+    real: { revision: base.tree, seq: 0 }, shared: { revision: base.tree, seq: 0 },
+  });
   const revision = reopened.view().workspace!.goalRev;
   reopened.setBaseline(base, lease);
   expect(reopened.view().workspace!.goalRev).toBe(revision);
@@ -508,6 +521,26 @@ function insertHistoricalWorkspace(root: string, board: Board, format = 2) {
   db.run('INSERT INTO goals (format, snapshot) VALUES (?,?)', [format, JSON.stringify({ board })]);
 }
 
+function stoppedCheckpoint(baseline: Baseline, groupId: string, generation: number) {
+  const number = (value: number) => {
+    const bytes = Buffer.alloc(8);
+    bytes.writeBigUInt64LE(BigInt(value));
+    return bytes;
+  };
+  const text = (value: string) => Buffer.concat([number(Buffer.byteLength(value)), Buffer.from(value)]);
+  const seq = 0; // an unchanged native view has no records or namespace revisions
+  const manifest = Buffer.concat([Buffer.from('OMPC02'), text(baseline.tree), text(groupId),
+    number(generation), number(seq), number(baseline.entries.length + 2), number(0), number(0)]);
+  const id = digest(manifest);
+  const tail = Buffer.concat([Buffer.from('OMPT01'), number(generation), number(seq), text(id), Buffer.of(0)]);
+  const directory = join(baseline.root, '.omp', 'conductor', 'checkpoints');
+  mkdirSync(directory, { recursive: true });
+  writeFileSync(join(directory, `${id}.checkpoint`), manifest);
+  writeFileSync(join(directory, `${id}.receipt`), id);
+  writeFileSync(join(directory, `${digest(`${baseline.tree}\0${groupId}`)}.tail`), Buffer.concat([tail, Buffer.from(digest(tail))]));
+  return { id, seq, changes: [], revisions: [] };
+}
+
 function storedGoal(db: Database) {
   return db.query<{ format: number; snapshot: string }, []>('SELECT format,snapshot FROM goals ORDER BY id DESC LIMIT 1').get()!;
 }
@@ -517,14 +550,18 @@ function controlDb(root: string) {
 }
 
 function useLegacyFormat(db: Database, format: number) {
-  db.run(`UPDATE goals SET format=?, snapshot=json_set(json_remove(snapshot,'$.board.workspace.realRev','$.board.executions'),
+  retainLooseFixtureObjects(dirname(dirname(dirname(db.filename))));
+  removeFixtureVersionRefs(db);
+  db.run(`UPDATE goals SET format=?, snapshot=json_set(json_remove(
+    CASE WHEN json_extract(snapshot,'$.board.workspace.baselineId') IS NULL THEN json_remove(snapshot,'$.board.workspace.head')
+      ELSE snapshot END, '$.board.workspace.realRev','$.board.workspace.inputHistory','$.board.executions'),
     '$.board.workspace.phase','P1','$.board.workspace.p2',json('true'))`, [format]);
 }
 
 const initTodo = { op: 'init', list: [{ phase: 'Work', items: ['Read briefing'] }] } satisfies TodoWrite;
 
 test('format 6 atomically fills goal condition and host role provenance without recreating old authority', () => {
-  const { root, store, lease, expert, attempt } = recordFixture();
+  const { root, store, lease, expert, attempt } = recordFixture(true);
   const receipt = store.applyHandoff({ ...expert, attemptId: attempt.attemptId, kind: 'handoff', opKey: 'prior-report',
     authRev: attempt.authRev, mountGeneration: attempt.generation, rootIdentity: attempt.rootIdentity,
     expectedRevision: store.view().workspace!.goalRev }, {}, board => {
@@ -551,7 +588,9 @@ test('format 6 atomically fills goal condition and host role provenance without 
   }, lease);
   store.releaseCoordinator(lease);
   using db = controlDb(root);
-  db.exec(`UPDATE goals SET format=6,snapshot=json_remove(snapshot,'$.board.goalPlan.conditions[0].revision',
+  retainLooseFixtureObjects(root);
+  removeFixtureVersionRefs(db);
+  db.exec(`UPDATE goals SET format=6,snapshot=json_remove(snapshot,'$.board.workspace.inputHistory','$.board.goalPlan.conditions[0].revision',
     '$.board.goalPlan.conditions[1].revision','$.board.goalHistory[0].goalPlan.conditions[0].revision',
     '$.board.goalHistory[1].goalPlan.conditions[0].revision','$.board.goalHistory[1].goalPlan.conditions[1].revision');
     CREATE TRIGGER workspace_operation_queue_pause AFTER UPDATE OF snapshot ON goals
@@ -623,7 +662,7 @@ test.each([
   }, lease);
   store.releaseCoordinator(lease);
   using db = controlDb(root);
-  db.exec('UPDATE goals SET format=6');
+  db.exec("UPDATE goals SET format=6,snapshot=json_remove(snapshot,'$.board.workspace.inputHistory')");
   inject(db);
   const before = storedGoal(db);
   const reopened = connect(root);
@@ -643,7 +682,7 @@ test.each([6, 7] as const)('a closed format-%d Git report is historical, not a v
   }, lease);
   store.releaseCoordinator(lease);
   using db = controlDb(root);
-  db.run('UPDATE goals SET format=?', [format]);
+  db.run("UPDATE goals SET format=?,snapshot=json_remove(snapshot,'$.board.workspace.inputHistory')", [format]);
   const before = storedGoal(db);
   expect(archivedGoals(root)).toEqual([{ id: 1, format, goal: 'Workspace goal', commitId: null,
     reportedGit: { state: 'committed', commit: 'a'.repeat(40) } }]);
@@ -735,7 +774,7 @@ test('reconcile explains a released run and does not rotate or upgrade it', asyn
   expect(storedGoal(db)).toEqual(before);
 });
 
-test('format 2 is read as-is and then upgraded atomically on coordinator claim', () => {
+test('format 2 is read as-is, certifies ownerless format 7, and claims on final cutover', () => {
   const root = temporaryRoot();
   const original = oldWorkspace(root);
   const ws = original.workspace!;
@@ -768,7 +807,7 @@ test('format 2 is read as-is and then upgraded atomically on coordinator claim',
   store.assertCoordinatorAdmission();
   expect(storedGoal(db)).toEqual(before);
 
-  db.exec(`CREATE TRIGGER reject_upgrade BEFORE UPDATE OF format ON goals WHEN NEW.format=${currentGoalFormat}
+  db.exec(`CREATE TRIGGER reject_upgrade BEFORE UPDATE OF format ON goals WHEN NEW.format=7
     BEGIN SELECT RAISE(ABORT, 'interrupted upgrade'); END;`);
   expect(() => store.claimCoordinator('first-try')).toThrow('interrupted upgrade');
   expect(storedGoal(db)).toEqual(before);
@@ -781,7 +820,16 @@ test('format 2 is read as-is and then upgraded atomically on coordinator claim',
     receiveFeedback(board, { text: 'Must not be persisted.' });
     throw new Error('Identity binding failed.');
   })).toThrow('Identity binding failed.');
-  expect(storedGoal(db)).toEqual(before);
+  const stable = storedGoal(db);
+  expect(stable.format).toBe(7);
+  const staged = JSON.parse(stable.snapshot).board;
+  expect(staged.workspace).toMatchObject({ goalId: ws.goalId, mode: ws.mode, runEpoch: ws.runEpoch, goalRev: ws.goalRev });
+  expect(staged.workspace.coordinator).toBeUndefined();
+  expect(staged.workspace.inputHistory).toBeUndefined();
+  expect(staged.hostMainSid).toBeUndefined();
+  expect(staged.control?.feedback ?? []).toEqual([]);
+  expect(store.view()).toEqual(staged);
+  expect(storedGoal(db)).toEqual(stable);
   const lease = store.claimCoordinator('successor', board => {
     expect(planExecution(board, ticket.id).history[0].attemptId).toBe(attempt.attemptId);
     expect(board.workspace?.coordinator?.session).toBe('successor');
@@ -877,23 +925,27 @@ test.each([undefined, 'Do not commit to Git'] as const)(
       board.sealedBatches = [{ batchId, sourceGroup: group.groupId, baseRev: baseline.tree, previousRev: baseline.tree, treeRef: batchId,
         sharedRev: batchId, outcome: 'submit', producerAttemptId: attempt.attemptId, receiptKey: receipt.opKey, ticketId: ticket.id,
         ticketVersion: ticket.version, paths: [entry.path], files, attemptIds: [attempt.attemptId], fragments: [], checks: [] }];
-      saveRevision(db, baseline, batchId, overlayTree(baseline.entries, [virtual]));
+      saveLegacyRevision(db, baseline, batchId, overlayTree(baseline.entries, [virtual]));
       const ledger = ledgerTransaction(board, db, group.groupId);
       replaceDrafts(ledger, [], [draft], [], batchId);
       writeState(ledger);
+      saveRecoveredSource(board, db, group.groupId, { head: group.head, workRev: group.workRev, changes: [draft.files[0].after!],
+        operationRefs: [`${draft.attemptId}/${draft.callId}`] });
       db.exec('CREATE TABLE workspace_collab_disputes (goal_id TEXT, id TEXT, state TEXT)');
       db.run('INSERT INTO workspace_collab_disputes VALUES (?,?,?)', [prior.goalId, 'retired-approval', 'awaiting-decision']);
       db.run('INSERT INTO workspace_receipts VALUES (?,?,?,?)', [prior.goalId, attempt.attemptId, receipt.opKey, JSON.stringify(receipt)]);
     }, prior);
     store.releaseCoordinator(prior);
     using db = controlDb(root);
-    db.exec('UPDATE goals SET format=5');
+    retainLooseFixtureObjects(root);
+    removeFixtureVersionRefs(db);
+    db.exec("UPDATE goals SET format=5,snapshot=json_remove(snapshot,'$.board.workspace.inputHistory')");
     const before = storedGoal(db);
     const reopened = connect(root);
     expect(reopened.view().workspace?.head).toBe(batchId);
     reopened.assertCoordinatorAdmission();
     expect(storedGoal(db)).toEqual(before);
-    db.exec(`CREATE TRIGGER reject_cutover BEFORE UPDATE OF format ON goals WHEN NEW.format=${currentGoalFormat}
+    db.exec(`CREATE TRIGGER reject_cutover BEFORE UPDATE OF format ON goals WHEN NEW.format=7
       BEGIN SELECT RAISE(ABORT, 'interrupted cutover'); END;`);
     expect(() => reopened.claimCoordinator('interrupted')).toThrow('interrupted cutover');
     expect(storedGoal(db)).toEqual(before);
@@ -922,9 +974,10 @@ test.each([undefined, 'Do not commit to Git'] as const)(
       { name: 'bound-check', scope: 'development', definitionDigest: originalCheck },
     ]);
     expect(active.groups?.[0]).toMatchObject({ head: batchId, syncedRev: batchId, view: { rootIdentity: attempt.rootIdentity } });
-    expect(active.externalInputs?.at(-1)).toMatchObject({ previousRev: batchId, revision: active.workspace?.head, cutover: true });
-    expect(objects.read(revisionTree(db, baseline, batchId).get(entry.path)!)).toEqual(content);
-    expect(objects.read(revisionTree(db, baseline, active.workspace!.head!).get(entry.path)!).toString()).toBe('physical input\n');
+    expect(reopened.read((board, database) => externalInputs(database, board).at(-1)))
+      .toMatchObject({ previousRev: batchId, revision: active.workspace?.head, cutover: true });
+    expect(objects.read(revisionTree(db, baseline, batchId, next.goalId).get(entry.path)!)).toEqual(content);
+    expect(objects.read(revisionTree(db, baseline, active.workspace!.head!, next.goalId).get(entry.path)!).toString()).toBe('physical input\n');
     expect(reopened.read((board, database) => fragmentHistory(readLedger(board, database, attempt.group)!))).toEqual([draft]);
     expect(objects.read(draft.files[0].after!)).toEqual(privateBytes);
     expect(reopened.receipt({ ...next, actorSid: next.session }, attempt.attemptId, receipt.opKey)).toEqual(receipt);
@@ -954,8 +1007,11 @@ test.each([undefined, 'Do not commit to Git'] as const)(
 
 test.each([2, 3] as const)('format %d archives old supervision, quality and scheduling without granting authority', async format => {
   const root = temporaryRoot();
+  const baseline = migrationBaseline(root);
+  const store = connect(root);
   const original = oldWorkspace(root);
   const ws = original.workspace!;
+  Object.assign(ws, { baselineId: baseline.tree, head: baseline.tree, repository: baseline.repository, targetRef: baseline.targetRef });
   const prior = { goalId: ws.goalId, runEpoch: ws.runEpoch, session: 'old-coordinator' };
   const { ticket, attempt } = ticketFixture(prior, 'produce', 'work');
   const { ticket: successor, attempt: succeeded } = ticketFixture(prior, 'inspect', 'work', 2);
@@ -968,8 +1024,8 @@ test.each([2, 3] as const)('format %d archives old supervision, quality and sche
   const oldTicket = { ...ticket, status: 'escalated', reason: generatedReason, failures: 3, readySeq: 6 };
   Object.assign(successor, { status: 'submitted', successorOf: ticket.id });
   Object.assign(original, { tickets: [oldTicket, successor], planSeq: 27 });
-  const group = { groupId: 'source', name: 'Source', head: 'original', syncedRev: 'original', workRev: 2, mountGeneration: 3,
-    charterRev: 1, planRev: 1, source: { branch: 'main', head: 'original' }, state: 'active' as const, members: [],
+  const group = { groupId: 'source', name: 'Source', head: baseline.tree, syncedRev: baseline.tree, workRev: 2, mountGeneration: 3,
+    charterRev: 1, planRev: 1, source: { branch: 'main', head: baseline.tree }, state: 'active' as const, members: [],
     lastScheduled: 18 };
   original.groups = [group];
   const candidate = { id: 'passed-candidate', groupId: group.groupId, ticketId: successor.id, ticketVersion: successor.version,
@@ -996,13 +1052,14 @@ test.each([2, 3] as const)('format %d archives old supervision, quality and sche
     review: { ticketId: successor.id, snapshotId: 'freeze-prior', commands, checks: [{ exitCode: 1 }], result: { outcome: 'reject' } },
     failure: { code: 'CANDIDATE_CHECK_FAILED', reason: 'private failed check' } } });
   using db = openControlDb(root, () => {}).db;
-  ws.head = group.head;
   ws.coordinator = { session: prior.session, pid: process.pid, identity: processIdentity(process.pid) };
-  const checkpointId = 'd'.repeat(64);
-  recordCheckpoint(ledgerTransaction(original, db, group.groupId), { id: checkpointId, seq: 1, changes: [], revisions: [] }, false, []);
+  const point = stoppedCheckpoint(baseline, group.groupId, group.mountGeneration);
+  const checkpointId = point.id;
+  recordCheckpoint(ledgerTransaction(original, db, group.groupId), point, false, []);
   delete ws.coordinator;
+  retainLooseFixtureObjects(root);
+  db.run('INSERT INTO workspace_baselines VALUES (?,?)', [ws.goalId, JSON.stringify(baseline)]);
   db.run('INSERT INTO goals (format,snapshot) VALUES (?,?)', [format, JSON.stringify({ board: original })]);
-  const store = connect(root);
   const previous = storedGoal(db);
   const oldReceipt = { goalId: ws.goalId, runEpoch: ws.runEpoch, actorSid: attempt.sid, attemptId: attempt.attemptId,
     opKey: 'prior-check', kind: 'contribution', state: 'aborted', expectedRevision: 6, payload: { summary: 'Legacy attempt' },
@@ -1013,7 +1070,7 @@ test.each([2, 3] as const)('format %d archives old supervision, quality and sche
     kind: 'plan', result: { diagnoses: control.diagnoses }, publishedRevision: 7 };
   db.run('INSERT INTO workspace_receipts VALUES (?,?,?,?)', [ws.goalId, oldPlan.attemptId, oldPlan.opKey, JSON.stringify(oldPlan)]);
   db.exec(`CREATE TABLE workspace_group_runs (goal_id TEXT, attempt_id TEXT, evidence_ref TEXT, payload TEXT);
-    CREATE TRIGGER reject_upgrade BEFORE UPDATE OF format ON goals WHEN NEW.format=${currentGoalFormat}
+    CREATE TRIGGER reject_upgrade BEFORE UPDATE OF format ON goals WHEN NEW.format=7
     BEGIN SELECT RAISE(ABORT, 'interrupted quality migration'); END;`);
   db.run('INSERT INTO workspace_group_runs VALUES (?,?,?,?)', [ws.goalId, attempt.attemptId!, 'old-proof', 'private output']);
 
@@ -1257,7 +1314,7 @@ test.each([true, false])('format-4 publication preserves real input without inve
     for (const group of [sourceGroup, recipient]) group.head = group.syncedRev = publishedRev;
     board.tickets.push(ticket, revisedCoauthor);
     board.workspace!.head = publishedRev;
-    saveRevision(db, baseline, publishedRev, candidate);
+    saveLegacyRevision(db, baseline, publishedRev, candidate);
     board.publications = [{ batchId, sourceGroup: groupId, previousRev: baseline.tree, publishedRev, treeRef: publishedRev,
       attemptIds, paths: [path], files: [delta], fragments, diskReceipts: [diskReceipt] }];
     const checkedGitTree = baseline.headTree.tree;
@@ -1292,9 +1349,10 @@ test.each([true, false])('format-4 publication preserves real input without inve
   try {
     checkRegistry.current = { typecheck: checkArgs, 'unbound-development': checkArgs };
     store.claimCoordinator('successor');
-    const reopened = connect(root).view();
+    const reader = connect(root);
+    const reopened = reader.view();
     expect(reopened.workspace).toMatchObject({ head: publishedRev, realRev: publishedRev });
-    expect(objects.read(currentRealTree(reopened, baseline).get(path)!)).toEqual(content);
+    expect(reader.read((board, database) => objects.read(currentRealTree(database, board, baseline).get(path)!))).toEqual(content);
     expect(reopened.worktreeWritebacks).toBeUndefined();
     expect(repoGit(root, ['rev-parse', 'HEAD']).text()).toBe(baseline.head);
     if (verified) {
@@ -1367,6 +1425,7 @@ test.each([2, 3, 4, 5] as const)('closed format-%d delivery exports its original
   original.delivery = { state: 'no_change', key: 'old-finish', freezeId: 'existing-freeze', commit: base.head, parent: base.head,
     tree: base.headTree.tree, startingCommit: base.head, targetRef: base.targetRef, repository: root, pushed: false,
     input: { action: 'finish', message: 'Original delivery' } };
+  retainLooseFixtureObjects(root);
   insertHistoricalWorkspace(root, original, format);
   using db = controlDb(root);
   const before = storedGoal(db);
@@ -1398,7 +1457,7 @@ test.each([2, 5] as const)('format-%d pre-journal initialization without a start
   const old = exitedCoordinator(root, { initialize: approval });
   using db = controlDb(root);
   if (format === 2) useLegacyFormat(db, format);
-  else db.exec('UPDATE goals SET format=5');
+  else db.exec("UPDATE goals SET format=5,snapshot=json_remove(snapshot,'$.board.workspace.inputHistory')");
   const store = connect(root);
   const before = storedGoal(db);
   const receipt = db.query<{ payload: string }, [string, string]>('SELECT payload FROM workspace_receipts WHERE goal_id=? AND key=?');
@@ -1547,7 +1606,7 @@ test.each(['before', 'after'] as const)('format-2 aborts an unprepared contribut
     store.assertCoordinatorAdmission();
     expect(rawReceipt()).toEqual(unsettled);
     expect(storedGoal(db)).toEqual(snapshot);
-    db.exec(`CREATE TRIGGER reject_recovered_upgrade BEFORE UPDATE OF format ON goals WHEN NEW.format=${currentGoalFormat}
+    db.exec(`CREATE TRIGGER reject_recovered_upgrade BEFORE UPDATE OF format ON goals WHEN NEW.format=7
       BEGIN SELECT RAISE(ABORT, 'interrupted recovered upgrade'); END;`);
     expect(() => store.claimCoordinator('interrupted')).toThrow('interrupted recovered upgrade');
     expect(rawReceipt()).toEqual(unsettled);
@@ -1600,12 +1659,13 @@ test.each(['receipt progress', 'publication journal', 'worktree guard'] as const
 
 test.each(['binding', 'restore manifest'] as const)('format-2 admission verifies the durable checkpoint %s before upgrading', damaged => {
   const { root, store } = workspace();
+  const baseline = migrationBaseline(root);
+  store.setBaseline(baseline);
   const old = store.claimCoordinator('first');
   store.mutate((board, db) => {
-    board.workspace!.head = 'base';
-    createPlanGroup(board, 'source');
-    const tx = ledgerTransaction(board, db, 'source');
-    const point = { id: 'c'.repeat(64), seq: 1, changes: [], revisions: [] };
+    const group = createPlanGroup(board, 'source');
+    const tx = ledgerTransaction(board, db, group.groupId);
+    const point = stoppedCheckpoint(baseline, group.groupId, group.mountGeneration);
     recordCheckpoint(tx, point, false, []);
     if (damaged === 'restore manifest') {
       delete tx.group.checkpointId;
@@ -1631,8 +1691,9 @@ test.each(['binding', 'restore manifest'] as const)('format-2 admission verifies
   expect(storedGoal(db).format).toBe(currentGoalFormat);
 });
 
-function recordFixture() {
+function recordFixture(withBaseline = false) {
   const { root, store } = workspace();
+  if (withBaseline) store.setBaseline(migrationBaseline(root));
   const lease = store.claimCoordinator('coordinator');
   const actor = { ...lease, actorSid: lease.session };
   store.mutate(board => {
@@ -1881,13 +1942,24 @@ test('publication synchronization preserves the verified receipt and cannot be d
   const original = store.updateContribution(intent, payload, true, (board, db) => {
     persistTestSeal(board, db, intent, attempt, 'effect', { file, receipt: disk });
     closeAttempt(board, attempt, 'submit', 'Reported work', [path]);
+    board.workspace!.head = 'effect';
+    // A stale fully-synced label alone does not prove installation.
+    ledgerTransaction(board, db, attempt.group!).group.syncedRev = 'effect';
     return { state: 'succeeded', result: { batchId: 'effect', paths: [path], synchronization: { status: 'pending' } } };
   });
-  const revision = store.view().workspace!.goalRev;
   const peer = connect(root);
   expect(() => peer.recordPublicationSync({ ...original, actorSid: 'another' }, { status: 'synchronized' })).toThrow(/access denied/);
   expect(() => peer.recordPublicationSync({ ...original, rootIdentity: 'different' }, { status: 'synchronized' }))
     .toThrow(/original successful handoff/);
+  expect(store.recordPublicationSync(original, { status: 'synchronized' }).result)
+    .toMatchObject({ synchronization: { status: 'pending', groups: [attempt.group] } });
+  store.mutate((board, db) => {
+    const tx = ledgerTransaction(board, db, attempt.group!);
+    tx.group.head = 'effect';
+    recordCheckpoint(tx, { id: 'c'.repeat(64), seq: 1, changes: [{ ...file.after!, fileId: '2', revision: '1' }],
+      revisions: [{ path, revision: '1' }] }, true, []);
+  }, lease);
+  const revision = store.view().workspace!.goalRev;
   const completed = store.recordPublicationSync(original, { status: 'synchronized' });
   expect(completed.result).toMatchObject({ batchId: 'effect', paths: [path], synchronization: { status: 'synchronized' } });
   expect(peer.recordPublicationSync(original, { status: 'failed', code: 'SYNC_FAILED', reason: 'Stale observer' })).toEqual(completed);

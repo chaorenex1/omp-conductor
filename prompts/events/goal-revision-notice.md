@@ -1,0 +1,1 @@
+The effective goal is now revision {{revision}}. Re-read `project({action:"view"})` before planning or dispatching. Compare current user conditions with the old assignments; notify only affected live members and verify whether their attempts and evidence remain current. This change notice is not authorization.

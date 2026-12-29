@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { git } from '../src/baseline/baseline-git.ts';
 import { prepareBaseline, type Baseline } from '../src/baseline/baseline.ts';
-import { advanceBranch, revisionTree, saveRevision } from '../src/workspace/branch-state.ts';
+import { advanceBranch, insertRevision, prepareRevision, revisionTree } from '../src/workspace/branch-state.ts';
+import { advanceVersionRefs, readVersionRefs } from '../src/storage/version-refs.ts';
 import { fragmentHistory, ledger, readLedger, recordCheckpoint, recoverGroup, unfinished, workspaceSaves } from '../src/workspace/checkpoints.ts';
 import { saveCollaboration } from '../src/collaboration/collaboration.ts';
 import { contributionObjects, overlayTree, treeHash, type Fragment } from '../src/collaboration/contribution-replay.ts';
@@ -109,13 +110,16 @@ test('immutable published revisions preserve the baseline and distinguish equal 
     const initial = overlayTree(baseline.entries, []);
     const changed = overlayTree(baseline.entries, [entry]);
     store.mutate((_board, db) => {
-      saveRevision(db, baseline, 'batch-1', changed);
-      saveRevision(db, baseline, 'batch-2', changed);
-      expect(() => saveRevision(db, baseline, 'batch-1', initial)).toThrow('REVISION_REUSED');
-      expect(() => revisionTree(db, baseline, 'missing')).toThrow('UNKNOWN_REVISION');
-      expect(objects.read(revisionTree(db, baseline, baseline.tree).get('source.txt')!).toString()).toBe('source.txt: original\n');
+      const { goalId } = lease;
+      const one = { goalId, parent: baseline.tree, before: initial, source: { kind: 'fixture', id: 'batch-1' } };
+      insertRevision(db, prepareRevision(baseline, 'batch-1', changed, one));
+      insertRevision(db, prepareRevision(baseline, 'batch-2', changed,
+        { goalId, parent: 'batch-1', before: changed, source: { kind: 'fixture', id: 'batch-2' } }));
+      expect(() => insertRevision(db, prepareRevision(baseline, 'batch-1', initial, one))).toThrow('REVISION_REUSED');
+      expect(() => revisionTree(db, baseline, 'missing', goalId)).toThrow('UNKNOWN_REVISION');
+      expect(objects.read(revisionTree(db, baseline, baseline.tree, goalId).get('source.txt')!).toString()).toBe('source.txt: original\n');
       for (const rev of ['batch-1', 'batch-2']) {
-        const latest = revisionTree(db, baseline, rev).get('source.txt')!;
+        const latest = revisionTree(db, baseline, rev, goalId).get('source.txt')!;
         expect(objects.read(latest).toString()).toBe('next');
         expect(latest.fileId).toBe(entry.fileId);
       }
@@ -178,8 +182,10 @@ liveTest('late branch installs published bytes, then restores the same checkpoin
     const born = 'published-before-attach';
     store.mutate((board, db) => {
       createPlanGroup(board, 'late');
-      saveRevision(db, baseline, born, overlayTree(baseline.entries, [entry]));
-      board.workspace!.head = born;
+      const { goalId } = lease;
+      insertRevision(db, prepareRevision(baseline, born, overlayTree(baseline.entries, [entry]),
+        { goalId, parent: baseline.tree, before: revisionTree(db, baseline, baseline.tree, goalId), source: { kind: 'fixture', id: born } }));
+      advanceVersionRefs(db, board, readVersionRefs(db, board), { shared: born });
     }, lease);
     ledger(store, 'late', tx => advanceBranch(tx, born, undefined, [], []), lease);
     workspace = await mountWorkspace(baseline, lease.runEpoch);
@@ -204,9 +210,12 @@ liveTest('late branch installs published bytes, then restores the same checkpoin
     store.releaseCoordinator(lease);
     lease = store.claimCoordinator('offline-advance');
     const next = 'published-while-offline';
+    const offlineEntry = { ...entry, object: objects.write(Buffer.from('second')), size: 6 };
     ledger(store, 'late', tx => {
-      saveRevision(tx.db, baseline, next, overlayTree(baseline.entries, [{ ...entry, object: objects.write(Buffer.from('second')), size: 6 }]));
-      tx.board.workspace!.head = next;
+      const before = revisionTree(tx.db, baseline, born, lease.goalId);
+      insertRevision(tx.db, prepareRevision(baseline, next, overlayTree(baseline.entries, [offlineEntry]),
+        { goalId: lease.goalId, parent: born, before, source: { kind: 'fixture', id: next } }));
+      advanceVersionRefs(tx.db, tx.board, readVersionRefs(tx.db, tx.board), { shared: next });
       advanceBranch(tx, next, undefined, [], []);
     }, lease);
     workspace = await mountWorkspace(baseline, lease.runEpoch);
@@ -231,8 +240,10 @@ liveTest('publication transition consumes only settled fragments; selection uses
   const fence = await acquireBranchFence(store, workspace, 'workers');
   try {
     ledger(store, 'workers', tx => {
-      saveRevision(tx.db, baseline, revision, overlayTree(baseline.entries, first.changes));
-      tx.board.workspace!.head = revision;
+      const { goalId } = lease;
+      insertRevision(tx.db, prepareRevision(baseline, revision, overlayTree(baseline.entries, first.changes),
+        { goalId, parent: baseline.tree, before: revisionTree(tx.db, baseline, baseline.tree, goalId), source: { kind: 'fixture', id: revision } }));
+      advanceVersionRefs(tx.db, tx.board, readVersionRefs(tx.db, tx.board), { shared: revision });
       advanceBranch(tx, revision, fence.checkpoint!, [remaining], [selected.id]);
     }, lease);
   } finally { fence.release(); }
@@ -255,11 +266,14 @@ liveTest('publication transition consumes only settled fragments; selection uses
   assertSelectionSnapshot(store, 'workers', b.attemptId, next.id, next.changes);
   expect(() => assertSelectionSnapshot(store, 'workers', b.attemptId, next.id, first.changes)).toThrow('INVALID_SELECTION');
   expect(() => assertSelectionSnapshot(store, 'workers', a.attemptId, next.id, next.changes)).toThrow('INVALID_SELECTION');
+  const carry = contributionObjects(baseline.root).write(Buffer.from('new'));
   store.mutate((board, db) => {
-    const tree = revisionTree(db, baseline, revision);
-    tree.set('carry.txt', { ...tree.get('carry.txt')!, object: contributionObjects(baseline.root).write(Buffer.from('new')), size: 3 });
-    saveRevision(db, baseline, 'main-moved', tree);
-    board.workspace!.head = 'main-moved';
+    const before = revisionTree(db, baseline, revision, lease.goalId);
+    const tree = overlayTree([...before.values()], [], before);
+    tree.set('carry.txt', { ...tree.get('carry.txt')!, object: carry, size: 3 });
+    insertRevision(db, prepareRevision(baseline, 'main-moved', tree,
+      { goalId: lease.goalId, parent: revision, before, source: { kind: 'fixture', id: 'main-moved' } }));
+    advanceVersionRefs(db, board, readVersionRefs(db, board), { shared: 'main-moved' });
   }, lease);
   const source = await selectContribution(store, workspace, b, ['other.txt']);
   expect(source).toMatchObject({ head: revision, main: 'main-moved' });
@@ -389,8 +403,11 @@ liveTest('related churn spends a shared retry budget once and returns a durable 
   try {
     ledger(store, 'workers', tx => {
       const revision = 'churn-base';
-      saveRevision(tx.db, input.baseline, revision, overlayTree(input.baseline.entries, initial.changes));
-      tx.board.workspace!.head = revision;
+      const { baseline } = input;
+      const { goalId } = tx.key;
+      insertRevision(tx.db, prepareRevision(baseline, revision, overlayTree(baseline.entries, initial.changes),
+        { goalId, parent: baseline.tree, before: revisionTree(tx.db, baseline, baseline.tree, goalId), source: { kind: 'fixture', id: revision } }));
+      advanceVersionRefs(tx.db, tx.board, readVersionRefs(tx.db, tx.board), { shared: revision });
       advanceBranch(tx, revision, fence.checkpoint!, [], [before.id]);
     });
   } finally { fence.release(); }

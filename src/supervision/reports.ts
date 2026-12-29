@@ -1,8 +1,9 @@
 import { agentProgress, type AsyncJob } from '@oh-my-pi/pi-coding-agent/async/job-manager';
+import { preparationOwnerState, projectPreparations, type PreparationProjection, type PreparationView } from '../host/preparations.ts';
 import { attemptSuperseded } from '../planning/control.ts';
 import type { Assignment, Board } from '../planning/model.ts';
 import { publicPlans } from '../planning/team-todo.ts';
-import { executions, executionStatus } from '../planning/plan.ts';
+import { executions, executionStatus, goalSource, type GoalSource } from '../planning/plan.ts';
 
 export type ReportedGit = { state: 'committed'; commit: string } | { state: 'no_change' | 'not_committed' | 'blocked' };
 export interface Statement { summary: string; evidence: string[]; next: string; git?: ReportedGit }
@@ -73,6 +74,28 @@ function boundedOmpTasks(board: Board, jobs?: readonly NativeTaskRow[]) {
   return { ompTasks, ompTasksOmitted: activity.length - ompTasks.length };
 }
 
+type ReportJobActivity = PreparationProjection & { itemsOmitted?: number; blockersOmitted?: number };
+
+function boundedJobActivity(board: Board): ReportJobActivity {
+  const activity = projectPreparations(board, preparationOwnerState(board));
+  const limit = 12;
+  const { items, blockers, counts } = activity;
+  if (items.length <= limit && blockers.length <= limit) return activity;
+  const shown: PreparationView[] = [];
+  const priority = (row: PreparationView) => row.phase === 'settled' ? 2 : row.blocker || row.needsVerification ? 0 : 1;
+  for (let level = 0; level < 3 && shown.length < limit; level++) {
+    for (let i = items.length - 1; i >= 0 && shown.length < limit; i--) {
+      if (priority(items[i]!) === level) shown.push(items[i]!);
+    }
+  }
+  return { counts,
+    items: shown,
+    blockers: blockers.slice(-limit),
+    ...(items.length > limit ? { itemsOmitted: items.length - limit } : {}),
+    ...(blockers.length > limit ? { blockersOmitted: blockers.length - limit } : {}),
+  };
+}
+
 export interface ProgressReport extends Statement {
   id: number;
   epoch: number;
@@ -87,6 +110,7 @@ export interface ProgressReport extends Statement {
   feedback?: ReportFeedback[];
   ompTasks?: (OmpTaskActivity | (Omit<OmpTaskActivity, 'executionId'> & { ticketId: string }))[];
   ompTasksOmitted?: number;
+  jobActivity?: ReportJobActivity;
 }
 export interface SupervisionState {
   current?: ProgressReport;
@@ -112,9 +136,14 @@ export function issueReport(board: Board, reason: Reason, statement: Statement, 
   const state: SupervisionState = board.supervision ??= { history: [] };
   if (state.current) state.history.push(state.current);
   const report: ProgressReport = { ...statement, id: (state.history.at(-1)?.id ?? 0) + 1, epoch: ws.runEpoch, coordinator: ws.coordinatorMember,
-    at: now, reason, revision: ws.goalRev, goalRevision: board.goalPlan?.revision, mainRev: ws.head, ...boundedOmpTasks(board, jobs) };
+    at: now, reason, revision: ws.goalRev, goalRevision: board.goalPlan?.revision, mainRev: ws.head,
+    jobActivity: boundedJobActivity(board), ...boundedOmpTasks(board, jobs) };
   state.current = report;
   return report;
+}
+
+function sourceReference(source: GoalSource | undefined) {
+  if (source) return { kind: source.kind, feedbackId: source.feedbackId };
 }
 
 type ReportReference = { goalId: string; reportId: number };
@@ -139,12 +168,18 @@ export function inspectReport(board: Board, reference: ReportReference, jobs?: r
   const completion = board.goalCompletions?.find(item => item.revision === currentGoal?.revision);
   const groups = board.groups ?? [];
   const plans = publicPlans(board);
+  const jobActivity = boundedJobActivity(board);
+  const reportGoalSource = report.goalRevision === undefined ? undefined : sourceReference(goalSource(board, report.goalRevision));
   return {
     goalId: ws.goalId, report, revision: ws.goalRev, mainRev: ws.head,
-    changedSinceReport: report.epoch !== ws.runEpoch || report.revision !== ws.goalRev || report.goalRevision !== currentGoal?.revision,
+    changedSinceReport: report.epoch !== ws.runEpoch || report.revision !== ws.goalRev || report.goalRevision !== currentGoal?.revision ||
+      !!report.jobActivity && JSON.stringify(report.jobActivity) !== JSON.stringify(jobActivity),
     ...boundedOmpTasks(board, jobs),
+    jobActivity,
     goal: (currentGoal?.text ?? board.goal).slice(0, 500),
     goalRevision: currentGoal?.revision,
+    goalSource: sourceReference(goalSource(board)),
+    reportGoalSource,
     goalConditions: currentGoal?.conditions.slice(0, 12).map(condition => ({ ...condition, text: condition.text.slice(0, 180) })),
     completion, control: board.control?.mode, closed: board.closed,
     totalTickets: tickets.length,
@@ -161,12 +196,13 @@ export function inspectReport(board: Board, reference: ReportReference, jobs?: r
     executions: members.slice(-12).map(e => {
       const last = e.history.at(-1);
       const facts = e.active ?? last;
+      const evidence = last?.report?.evidence.slice(0, 2).map(line => line.slice(0, 160));
       return { executionId: e.id, name: e.name, groupId: e.groupId, status: executionStatus(e, board), reason: e.reason?.slice(0, 180),
         active: e.active?.member, activeState: e.active?.state, activeAttempt: e.active?.attemptId,
         attempt: last?.attemptId, attemptState: last?.state, outcome: last?.report?.outcome,
         roleSource: facts?.roleSource, goalRevision: facts?.goalRevision, conditionRevisions: facts?.conditionRevisions,
         revokedByGoalRevision: facts?.revokedByGoalRevision,
-        evidence: last?.report?.evidence.slice(0, 2).map(line => line.slice(0, 160)) };
+        ...(last?.report?.detail ? { evidencePreview: evidence } : { evidence }) };
     }),
     handoffs: batches.slice(-3).map(b => ({ batch: b.batchId, executionId: b.ticketId, attemptId: b.producerAttemptId, outcome: b.outcome,
       realRev: b.realRev, sharedRev: b.sharedRev, goalRevision: b.goalRevision, conditionRevisions: b.conditionRevisions,

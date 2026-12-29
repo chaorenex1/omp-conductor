@@ -4,13 +4,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from '@oh-my-pi/pi-coding-agent';
 import * as zod from '@oh-my-pi/omptype/zod';
+import { persistExecutionReport } from '../src/storage/execution-reports.ts';
 import { openWorkspaceStore, type WorkspaceLease } from '../src/storage/workspace-store.ts';
+import { epochRecoveryStatus, publicRecoveryStatus } from '../src/storage/epoch-recovery.ts';
+import { registerProjectTool } from '../src/tools/project.ts';
 import { registerSupervision } from '../src/tools/supervise.ts';
 import { coordinatorMonitor } from '../src/supervision/monitor.ts';
 import { latestGitReport, type NativeTaskRow } from '../src/supervision/reports.ts';
-import { bindAttempt, closeAttempt, planExecution, startAttempt } from '../src/planning/plan.ts';
+import { bindAttempt, closeAttempt, createPlanGroup, planExecution, startAttempt } from '../src/planning/plan.ts';
 import { applyTodo, todoOwner } from '../src/planning/team-todo.ts';
-import { confirmControlStopped, revokeChangedGoalInputs } from '../src/planning/control.ts';
+import { confirmControlStopped } from '../src/planning/control.ts';
 import { submitUserFeedback } from '../src/tools/feedback.ts';
 import { beginExecution } from './execution-fixture.ts';
 
@@ -24,7 +27,8 @@ function toolRunner(register: (pi: ExtensionAPI) => void) {
   let tool: Tool;
   const pi = { zod, registerTool(item: Tool) { tool = item; } } as unknown as ExtensionAPI;
   register(pi);
-  return async (input: unknown) => (await tool.execute('fixture', tool.parameters.parse(input), undefined, undefined, {} as ExtensionContext)).details;
+  return async (input: unknown, callId = 'fixture') =>
+    (await tool.execute(callId, tool.parameters.parse(input), undefined, undefined, {} as ExtensionContext)).details;
 }
 function fixture(nativeTasks?: () => readonly NativeTaskRow[]) {
   const root = mkdtempSync(join(tmpdir(), 'conductor-supervision-'));
@@ -49,11 +53,13 @@ test('periodic and milestone reports keep flowing with a silent Main and coalesc
   const notices: number[] = [];
   const watch = coordinatorMonitor(store, lease, id => notices.push(id), start);
   const initial = store.view();
+  expect(watch.nextDueAt(initial)).toBe(start + 180000);
   watch(initial, start + 179999);
   expect(store.view().supervision).toBeUndefined();
   watch(initial, start + 180000);
   watch(initial, start + 180000);
   expect(mainStore.view().supervision?.current).toMatchObject({ id: 1, reason: 'interval', coordinator: 'SearchLead' });
+  expect(watch.nextDueAt(initial)).toBe(start + 360000);
   expect(store.view().workspace!.goalRev).toBe(initial.workspace!.goalRev);
   store.mutate(board => {
     applyTodo(board, todoOwner(board, { actorSid: lease.session }), { op: 'init', list: [{ phase: 'Read', items: ['Inspect evidence'] }] });
@@ -66,6 +72,7 @@ test('periodic and milestone reports keep flowing with a silent Main and coalesc
     board.goalCompletions = [{ revision: 1, completedAt: start + 180002 }];
   }, lease);
   watch(store.view(), start + 180002);
+  expect(watch.nextDueAt(store.view())).toBe(start + 360002);
   watch(store.view(), start + 180003);
   watch(store.view(), start + 360002);
   expect(notices).toEqual([1, 2, 3]);
@@ -85,6 +92,32 @@ test('periodic and milestone reports keep flowing with a silent Main and coalesc
   expect(notices).toEqual([1, 2, 3, 4]);
   expect(mainStore.view().supervision?.current).toMatchObject({ reason: 'blocker',
     evidence: expect.arrayContaining(['Search: Cannot run browser offline']) });
+  expect(watch.nextDueAt(store.view())).toBe(start + 540003);
+  store.releaseCoordinator(lease);
+  expect(watch.nextDueAt(store.view())).toBeUndefined();
+});
+
+test('supervision labels an oversized handoff as a preview without presenting its full evidence', async () => {
+  using f = fixture();
+  const { store, lease, main, inputs: { inspect } } = f;
+  const watch = coordinatorMonitor(store, lease, () => {});
+  const preview = ['Browser unavailable', 'Offline environment'];
+  const omitted = 'Original third evidence entry: ' + '汉字😀'.repeat(2_000);
+  store.mutate((board, db) => {
+    board.workspace!.head = 'head';
+    const reserved = beginExecution(board, { name: 'Search', parentSid: lease.session });
+    const attempt = bindAttempt(board, startAttempt(board, reserved, 'view', 'root'), 'blocked-expert');
+    const execution = closeAttempt(board, attempt, 'blocked', 'Cannot run browser offline', [...preview, omitted]);
+    persistExecutionReport(db, board, execution, execution.history.at(-1)!);
+  }, lease);
+  watch(store.view());
+  const result = await main(inspect);
+  expect(result).toMatchObject({
+    report: { reason: 'blocker', evidence: expect.arrayContaining(['Search: Handoff report preview: Cannot run browser offline']) },
+    executions: [expect.objectContaining({ outcome: 'blocked', evidencePreview: preview })],
+  });
+  expect(result).not.toMatchObject({ executions: [expect.objectContaining({ evidence: preview })] });
+  expect(JSON.stringify(result)).not.toContain('Original third evidence entry');
 });
 
 test('supervision reports keep OMP activity, plans and ticket records separate from actual handoff', async () => {
@@ -142,12 +175,13 @@ test('supervision reports keep OMP activity, plans and ticket records separate f
 test('supervision separates stale authorization from current requirements and OMP job activity', async () => {
   const jobs: NativeTaskRow[] = [];
   using f = fixture(() => jobs);
-  const { store, lease, main, coordinator, inputs: { inspect } } = f;
+  const { root, store, lease, main, mainStore, coordinator, inputs: { inspect } } = f;
+  const project = toolRunner(pi => registerProjectTool(pi, () => ({ root, store, lease })));
   const nativeJob = { id: 'running-task', generation: 1 };
+  expect(await project({ action: 'create', text: store.view().goal, source: 'startup',
+    conditions: [{ id: 'input', text: 'Check cached data' }] }, 'startup')).toMatchObject({ state: 'accepted' });
   const active = store.mutate(board => {
     board.workspace!.head = 'head';
-    board.goalPlan = { text: 'Research the behavior', revision: 1,
-      conditions: [{ id: 'input', text: 'Check cached data', revision: 1 }] };
     const claim = beginExecution(board, { name: 'Lookup', parentSid: lease.session });
     const attempt = bindAttempt(board, startAttempt(board, claim, 'view', 'root'), 'expert');
     planExecution(board, attempt.id).active!.nativeJob = nativeJob;
@@ -157,14 +191,13 @@ test('supervision separates stale authorization from current requirements and OM
   await coordinator(report);
   const notices: number[] = [];
   const monitor = coordinatorMonitor(store, lease, id => notices.push(id), 1000, 5000, () => jobs);
-  store.mutate(board => {
-    board.goalPlan = { text: 'Implement the fix', revision: 2, intentRevision: 2,
-      conditions: [{ id: 'input', text: 'Check fresh data', revision: 2 }] };
-    revokeChangedGoalInputs(board, 2);
-  }, lease);
+  const { feedbackId } = submitUserFeedback(mainStore, 'main', 'Implement the fix and check fresh data.');
+  expect(await project({ action: 'update', revision: 1, text: 'Implement the fix', source: `feedback:${feedbackId}`,
+    conditions: [{ id: 'input', text: 'Check fresh data' }] }, 'direction')).toMatchObject({ state: 'accepted' });
   monitor(store.view(), 1001);
   const data = await main(inspect);
   expect(data).toMatchObject({ goal: 'Implement the fix', goalRevision: 2,
+    goalSource: { kind: 'feedback', feedbackId }, reportGoalSource: { kind: 'startup' },
     goalConditions: [{ id: 'input', text: 'Check fresh data', revision: 2 }],
     report: { goalRevision: 1, ompTasks: [{ status: 'running' }] },
     ompTasks: [{ status: 'running', stale: true }],
@@ -186,6 +219,105 @@ test('supervision separates stale authorization from current requirements and OM
     report: { reason: 'milestone', summary: 'No open expert attempts. No recorded execution blockers.' },
     executions: [{ status: 'stale', attemptState: 'interrupted' }, { status: 'done', outcome: 'submit' }],
   });
+});
+
+test('preparation diagnostics trigger supervision without a goal revision or execution attempt', async () => {
+  using f = fixture();
+  const { store, lease, main, inputs: { inspect } } = f;
+  const start = Date.now();
+  const notices: number[] = [];
+  const watch = coordinatorMonitor(store, lease, id => notices.push(id), start, 60_000);
+  const goalRevision = store.view().workspace!.goalRev;
+  store.editPreparations(lease, rows => rows.push({
+    id: 'before-admission', goalId: lease.goalId, runEpoch: lease.runEpoch, parentSid: lease.session, ownerId: 'SearchLead',
+    callId: 'original-task', member: 'SearchLead.Peer', itemIndex: 0, name: 'Peer', role: 'expert', group: 'Search',
+    phase: 'preparing', stage: 'restore:opening', requestedAt: start, progressAt: start,
+    native: { id: 'native-peer', ownerId: 'SearchLead', generation: 2, status: 'running' },
+    outstanding: ['native-job', 'waiter', 'group-restore'],
+  }));
+  watch(store.view(), start + 4999);
+  expect(store.view().supervision).toBeUndefined();
+  store.editPreparations(lease, ([job]) => {
+    job!.waitMs = 30_000;
+    job!.blocker = { kind: 'timeout', reason: 'Restore has not advanced.', next: 'Inspect the original native job.', at: start + 30_000 };
+  });
+  watch(store.view(), start + 30_000);
+  watch(store.view(), start + 30_001);
+  expect(notices).toEqual([1]);
+  expect(store.view().workspace!.goalRev).toBe(goalRevision);
+  const waiting = await main(inspect);
+  expect(waiting).toMatchObject({
+    totalExecutions: 0, executions: [], changedSinceReport: false,
+    report: { reason: 'blocker', next: 'Inspect the original native job.',
+      evidence: expect.arrayContaining(['Peer: Restore has not advanced.']),
+      jobActivity: { counts: { preparing: 1, admitted: 0 }, items: [{ phase: 'preparing', waitMs: 30_000 }] } },
+    jobActivity: { counts: { preparing: 1, admitted: 0 }, items: [{ native: { id: 'native-peer', generation: 2 } }] },
+  });
+  expect(JSON.stringify(waiting)).not.toContain('No recorded execution blockers.');
+  store.editPreparations(lease, ([job]) => {
+    job!.phase = 'cleaning';
+    job!.stage = 'draining';
+    job!.cancelRequestedAt = start + 30_001;
+    job!.outstanding = ['native-job', 'group-restore'];
+  });
+  watch(store.view(), start + 30_001);
+  expect(store.view().supervision?.current?.next).toBe('Wait for the exact native job to confirm its terminal result.');
+  store.editPreparations(lease, ([job]) => {
+    job!.native = { ...job!.native!, status: 'cancelled', endTime: start + 30_002 };
+    job!.outstanding = ['group-restore'];
+  });
+  watch(store.view(), start + 30_002);
+  expect(notices).toEqual([1, 2, 3]);
+  expect(await main(inspect)).toMatchObject({
+    totalExecutions: 0, changedSinceReport: true, report: { jobActivity: { items: [{ phase: 'preparing' }] } },
+    jobActivity: { counts: { cleaning: 1, admitted: 0 }, blockers: [],
+      items: [{ phase: 'cleaning', outstanding: ['group-restore'] }] },
+  });
+  expect(store.view().supervision?.current?.next).toBe('Wait for the remaining resources to drain.');
+  store.editPreparations(lease, ([job]) => {
+    job!.phase = 'settled';
+    job!.stage = 'settled';
+    job!.settledAt = start + 30_003;
+    job!.outstanding = [];
+  });
+  watch(store.view(), start + 30_003);
+  expect(store.view().supervision?.current).toMatchObject({ id: 4, jobActivity: {
+    counts: { preparing: 0, admitted: 0, cancelPending: 0, cleaning: 0 }, blockers: [], items: [{ phase: 'settled' }],
+  } });
+});
+
+test('the read-only recovery view counts attached restore waiters rather than all preparing jobs', () => {
+  using f = fixture();
+  const { store, lease, mainStore } = f;
+  const now = Date.now();
+  store.mutate(board => {
+    board.workspace!.head = 'head';
+    createPlanGroup(board, 'Search');
+    createPlanGroup(board, 'Other');
+  }, lease);
+  const read = () => publicRecoveryStatus(epochRecoveryStatus(mainStore));
+  expect(read().branches.find(branch => branch.groupId === 'Search')?.resources.restoreWaiters).toBeNull();
+  store.editPreparations(lease, rows => {
+    for (const [index, group, stage] of [
+      [1, 'Search', 'restore:opening'], [2, 'Search', 'restore:opening'], [3, 'Search', 'provider-startup'], [4, 'Other', 'restore:opening'],
+    ] as const) {
+      rows.push({
+        id: `prepare-${index}`, goalId: lease.goalId, runEpoch: lease.runEpoch, parentSid: lease.session, ownerId: 'SearchLead',
+        callId: `call-${index}`, member: `SearchLead.Peer${index}`, name: `Peer${index}`, group, itemIndex: 0, role: 'expert',
+        phase: 'preparing', stage, requestedAt: now, progressAt: now,
+        outstanding: stage === 'provider-startup' ? ['provider-startup'] : ['group-restore', 'waiter'],
+      });
+    }
+  });
+  const waiters = () => read().branches.map(branch => [branch.groupId, branch.resources.restoreWaiters]);
+  expect(waiters()).toEqual(expect.arrayContaining([['Search', 2], ['Other', 1]]));
+  store.editPreparations(lease, ([job]) => {
+    job!.cancelRequestedAt = now + 1;
+    job!.phase = 'cleaning';
+    job!.stage = 'draining';
+    job!.outstanding = ['group-restore'];
+  });
+  expect(waiters()).toEqual(expect.arrayContaining([['Search', 1], ['Other', 1]]));
 });
 
 test('bounded reports retain long-running OMP activity and disclose omitted jobs', async () => {
@@ -269,7 +401,12 @@ test('old report IDs keep their original author and remain readable after run re
     watch(store.view());
     expect(notices).toEqual([]);
     expect(await f.tools('next-owner', next)(report)).toMatchObject({ report: { id: 9, epoch: next.runEpoch, coordinator: 'SearchRecovery' } });
-    expect(await read(inspect)).toMatchObject({ report: { id: 1, coordinator: 'SearchLead', feedback: [{ decision: 'adjust' }] } });
+    expect(await main(inspect)).toMatchObject({ changedSinceReport: true,
+      report: { id: 1, coordinator: 'SearchLead', feedback: [{ decision: 'adjust' }] } });
+    store.mutate(board => { board.hostMainSid = 'rebound-main'; }, next);
+    await expect(main(inspect)).rejects.toThrow(/current Main/);
+    expect(await f.tools('rebound-main', undefined, f.mainStore)(inspect)).toMatchObject({ changedSinceReport: true,
+      report: { id: 1, coordinator: 'SearchLead' } });
     await expect(coordinator(report)).rejects.toThrow();
   } finally { reopened.close(); }
 });

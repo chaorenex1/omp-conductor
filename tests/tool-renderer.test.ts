@@ -32,7 +32,7 @@ test('a narrow board separates ticket records, executions and native jobs, safel
     const short = plain(view.render(48));
     expect(plain(call.render(48))).toContain('团队看板  api');
     expect(short).toMatch(/T1.*完成.*验证接口/);
-    expect(short).toMatch(/实际执行.*Api.*尚未确认启动/);
+    expect(short).toMatch(/Api[\s\S]*执行状态.*尚未确认启动/);
     expect(short).toMatch(/OMP 作业.*Review.*执行中/);
     expect(short).toContain('另有 1 条');
     expect(short).not.toContain('final-proof');
@@ -86,6 +86,105 @@ test('detached transcripts show compact team receipts and expand text-only repla
   }
 });
 
+test('collapsed Main recovery cards show ownership, blockage and next steps even in compacted text-only results', () => {
+  const display = toolDisplay('board_query');
+  const cases = [
+    { state: 'owner_active', owner: 'active', status: '所有者仍活跃', observed: '仍活跃',
+      blocker: 'The previous coordinator is active.', next: 'Wait for the coordinator to finish.' },
+    { state: 'owner_unknown', owner: 'unknown', status: '所有者状态未知', observed: '未知',
+      blocker: 'The coordinator could not be verified as stopped.', next: 'Verify the original owner before taking over.' },
+    { state: 'recovery_required', owner: 'stopped', status: '需要恢复', observed: '已证实停止',
+      blocker: 'The stopped native manifest could not be verified.', next: 'Resolve the protected restore before resuming.' },
+  ] as const;
+  for (const entry of cases) {
+    const blocked = entry.state === 'recovery_required';
+    const reply = boardResponse({
+      state: entry.state, runEpoch: 2, owner: { state: entry.owner, retained: true },
+      blockers: blocked ? [] : [entry.blocker], restorationBlockers: blocked ? [entry.blocker] : [],
+      nextStep: entry.next,
+      branches: blocked ? [{ groupId: 'Team', phase: 'protected', resources: { restoreWaiters: 2 },
+        evidence: 'Large recovery details '.repeat(1200) }] : [],
+    }, {}, { action: 'recovery' }, 42);
+    const card = plain(display.renderResult({ content: reply.content }, compact, theme).render(78));
+    expect(card).toContain('恢复状态');
+    expect(card).toContain(entry.status);
+    expect(card).toContain(`协调者：${entry.observed}`);
+    expect(card).toContain(`阻塞：${entry.blocker}`);
+    expect(card).toContain(`下一步：${entry.next}`);
+    expect(card).not.toContain('0 条记录');
+    if (blocked) {
+      expect(card).toContain('详情需分页读取');
+      expect(card).toMatch(/Team.*恢复等待者：2/);
+    }
+  }
+});
+
+test('compact diagnostic cards preserve the local evidence and unsent status within the wire budget', () => {
+  const diagnostics = boardResponse({
+    state: 'local_diagnostics', stage: 'verifying_content', runEpoch: 5, mountGeneration: 3, lastProgressAt: 1_700_000_000_000,
+    blocker: { category: 'PROTECTED_RESTORE', reason: 'Native restore effect unknown.' },
+    nextStep: 'Verify the retained restore reservation.', evidence: { path: '.omp/conductor/state.db' },
+    reportIssue: { available: false, sent: false }, groups: [{ groupId: 'Shared', detail: '独立证据🌍'.repeat(4000) }],
+  }, {}, { action: 'diagnostics' });
+  expect(Buffer.byteLength(diagnostics.content[0]!.text)).toBeLessThanOrEqual(24 * 1024);
+  const card = plain(toolDisplay('board_query').renderResult({ content: diagnostics.content }, compact, theme).render(78));
+  expect(card).toContain('本地诊断');
+  expect(card).toContain('verifying_content');
+  expect(card).toContain('挂载代数 3');
+  expect(card).toContain('Native restore effect unknown.');
+  expect(card).toContain('.omp/conductor/state.db');
+  expect(card).toContain('没有上报');
+  expect(card).toContain('Verify the retained restore reservation.');
+});
+
+test('compact board cards keep waiting, admitted, cancellation and cleanup distinct without inferring execution', () => {
+  const blocker = { reason: 'Restore has not advanced.', next: 'Inspect the original job.' };
+  const hold = { id: 'prep', name: 'Waiting', phase: 'preparing', stage: 'restore:opening', requestedAt: 1_000_000,
+    waitMs: 5000, blocker, next: blocker.next };
+  const activity = { items: [hold,
+    { id: 'a', name: 'Admitted', phase: 'admitted', stage: 'admitted' },
+    { id: 'c', name: 'Cancelling', phase: 'cleaning', cancelRequestedAt: 2000, cancelPending: true },
+    { id: 'd', name: 'Draining', phase: 'cleaning', native: { status: 'cancelled' } },
+  ], counts: { preparing: 1, admitted: 1, cancelPending: 1, cleaning: 1 }, blockers: [hold] };
+  const projection = { executions: [], jobActivity: activity, plans: [{ evidence: 'Large unrelated evidence '.repeat(1200) }] };
+  const first = boardResponse(projection, {}, { action: 'view' }, 31_000);
+  const card = plain(toolDisplay('board_query').renderResult({ content: first.content }, compact, theme).render(84));
+  expect(card).toMatch(/准备 1.*已入会 1.*待取消 1.*待清理 1/);
+  expect(card).toMatch(/Waiting.*准备中，尚未入会.*已记录等待 5 秒/);
+  expect(card).toMatch(/阻塞：Restore has not advanced\.[\s\S]*下一步：Inspect the original job\./);
+  expect(card).toMatch(/Admitted.*已确认入会/);
+  expect(card).toMatch(/Cancelling.*取消待确认/);
+  expect(card).toMatch(/Draining.*正在清理.*cancelled/);
+  expect(card).not.toContain('实际执行');
+  const { next } = (first.details.continuation as { next: { detailVersion: string } });
+  const later = boardResponse(projection, { detailPath: ['jobActivity'], detailVersion: next.detailVersion }, { action: 'view' }, 2_000_000);
+  expect(later.details).toMatchObject({ sampledAt: 2_000_000, value: activity });
+});
+
+test('board and supervision cards identify the warm cancellation target before and after terminal confirmation', () => {
+  const native = { id: 'original-spawn', generation: 2, ownerId: 'Lead', status: 'completed', endTime: 10 };
+  for (const terminal of [false, true]) {
+    const cancelledJob = { id: 'warm-turn', generation: 7, ownerId: 'Lead',
+      status: terminal ? 'cancelled' : 'running', ...(terminal ? { endTime: 40 } : {}) };
+    const row = { id: 'original-request', name: 'Woken', phase: 'cleaning', stage: 'draining', cancelRequestedAt: 20,
+      native, cancelledJob, cancelPending: !terminal, outstanding: terminal ? ['child'] : ['child', 'native-job'] };
+    const activity = { counts: { preparing: 0, admitted: 0, cancelPending: terminal ? 0 : 1, cleaning: terminal ? 1 : 0 },
+      items: [row], blockers: [] };
+    const paged = boardResponse({ jobActivity: activity, goal: 'long goal '.repeat(3000) }, {}, { action: 'view' });
+    expect(paged.details.jobActivity).toMatchObject({ items: [{ native, cancelledJob }] });
+    for (const [name, result] of [
+      ['board', response({ jobActivity: activity })],
+      ['board_query', { content: paged.content }],
+      ['supervise', response({ jobActivity: activity, report: { id: 3 } })],
+    ] as const) {
+      const card = plain(toolDisplay(name).renderResult(result, compact, theme).render(96));
+      expect(card).toMatch(terminal ? /Woken.*正在清理.*cancelled/ : /Woken.*取消待确认.*running/);
+      expect(card).toMatch(/原始作业.*original-spawn.*代次 2.*completed/);
+      expect(card).toMatch(terminal ? /取消目标.*warm-turn.*代次 7.*cancelled/ : /取消目标.*warm-turn.*代次 7.*running/);
+    }
+  }
+});
+
 test('plan receipts show their own revision and preserve paging and execution identity', () => {
   const display = toolDisplay('team_todo');
   const result = response({ plan: { member: 'PageLead', revision: 4, runEpoch: 2, historical: false, executionId: 'real-execution',
@@ -94,7 +193,8 @@ test('plan receipts show their own revision and preserve paging and execution id
   expect(plain(call.render(52))).toMatch(/团队待办.*撤销.*r3/);
   const summary = plain(display.renderResult(result, compact, theme).render(68));
   expect(summary).toMatch(/计划 r4[\s\S]*当前.*PageLead.*real-execution/);
-  expect(summary).not.toMatch(/Inspect proof|已登记目标完成/);
+  expect(summary).toMatch(/Check result.*0\/1[\s\S]*已撤销.*Inspect proof/);
+  expect(summary).not.toContain('已登记目标完成');
   expect(plain(display.renderResult(result, expanded, theme).render(42))).toContain('Inspect proof');
   const paged = response({ plans: [{ member: 'PageLead', revision: 4, historical: true, runEpoch: 0 }],
     continuation: { fields: ['plans'], next: { action: 'plans', detailPath: [], detailVersion: 'plan-snapshot-version' } } });
@@ -111,7 +211,7 @@ test('a completed ticket and compact admission state are not execution completio
   const paged = response({ tickets: [ticket], executions: [{ executionId: 'real', name: 'Expert', status: 'accepted' }],
     continuation: { fields: ['tickets', 'executions'] } });
   const board = plain(toolDisplay('board_query').renderResult(paged, compact, theme).render(72));
-  expect(board).toMatch(/实际执行.*Expert.*原生任务已受理，尚未确认入会/);
+  expect(board).toMatch(/Expert.*已受理，尚未确认入会/);
   expect(board).not.toContain('执行中');
 });
 
@@ -132,6 +232,33 @@ test('a paginated board card preserves the real attempt source and pins without 
   expect(Buffer.byteLength(summary.content[0]!.text)).toBeLessThanOrEqual(24 * 1024);
   const detail = boardResponse(projection, { detailPath: ['executions', 0, 'history', 0] });
   expect(detail.details).toEqual(expect.objectContaining({ value: attempt, next: null }));
+});
+
+test('historical report references and unavailable originals render as reads, not publication or empty lists', () => {
+  const display = toolDisplay('board_query');
+  const reportDetail = { action: 'report', executionId: 'old-execution', attemptId: 'old-attempt',
+    detailPath: ['report'], detailOffset: 0, detailVersion: 'old-version' };
+  const call = plain(display.renderCall(reportDetail, compact, theme).render(84));
+  expect(call).toMatch(/读取原报告.*old-execution.*old-attempt/);
+  expect(call).not.toContain('发布报告');
+  const result = response({ reportDetail });
+  const available = plain(display.renderResult({ content: result.content }, compact, theme).render(64));
+  expect(available).toContain('可读取原报告');
+  expect(available).toContain('展开查看 reportDetail');
+  expect(available).not.toContain('0 条记录');
+  expect(plain(display.renderResult(result, expanded, theme).render(64))).toContain('old-version');
+  const unavailable = plain(display.renderResult(response({ reportAvailable: false }), compact, theme).render(64));
+  expect(unavailable).toContain('无可读原报告');
+  expect(unavailable).not.toContain('0 条记录');
+  const outline = boardResponse({ goal: 'unrelated board text '.repeat(1600), executions: [{
+    executionId: 'old-execution', name: 'Author', status: 'running', active: { attemptId: 'new-attempt' },
+    history: [{ attemptId: 'old-attempt', reportDetail }, { attemptId: 'no-report' }],
+  }], handoffs: [{ batchId: 'published-batch', reportDetail: { action: 'report', batchId: 'published-batch',
+    detailPath: ['report'], detailOffset: 0, detailVersion: 'batch-version' } }] }, {});
+  const card = plain(display.renderResult({ content: outline.content }, compact, theme).render(84));
+  expect(card).toContain('详情需分页读取');
+  expect(card).toMatch(/可读取历史原报告.*old-attempt/);
+  expect(card).toMatch(/可读取交件原报告.*published-batch/);
 });
 
 test('current project cards label feedback, scoped conditions and historical startup text separately', () => {
@@ -208,4 +335,113 @@ test('goal completion can be displayed alongside a coordinator-reported Git bloc
   const report = toolDisplay('supervise').renderResult(response({ report: { id: 9, git: blocked, summary: 'Native tool not available' } }), compact, theme);
   expect(plain(report.render(72))).toContain('Conductor 未独立核验');
   expect(plain(report.render(72))).not.toMatch(/本地提交|报告无净变更/);
+});
+
+test('checklists count actual completion and remain legible when ASCII symbols are empty', () => {
+  const palette = { symbols: new ThemeSymbols({ preset: 'ascii', overrides: {
+    'tool.todo': '', 'status.info': '', 'status.success': '', 'status.running': '', 'status.shadowed': '',
+    'progress.filled': '', 'progress.empty': '', 'tree.branch': '', 'tree.last': '', 'sep.dot': '',
+    'checkbox.checked': '', 'checkbox.unchecked': '', 'status.disabled': '',
+  } }), style: theme.style.bind(theme) };
+  const plan = { member: 'Reporter', revision: 2, runEpoch: 1, list: [{ phase: '修复', items: [
+    { itemId: 'a', task: '旧结果清理', status: 'completed' }, { itemId: 'b', task: '中断覆盖', status: 'in_progress' },
+    { itemId: 'c', task: '非法替代', status: 'abandoned' }, { itemId: 'd', task: '连续输入', status: 'pending' },
+    { itemId: 'e', task: '指定步骤', status: 'pending' },
+  ] }] };
+  const display = toolDisplay('team_todo');
+  const call = plain(display.renderCall({ op: 'start', itemId: 'e' }, { ...compact, isPartial: true }, palette).render(48));
+  expect(call).toStartWith('团队待办');
+  expect(call).toContain('调用中');
+  expect(call).not.toMatch(/\[(?:\+|~|\/|=| )\]|->/);
+  const selected = display.renderResult(response({ plan }), compact, palette, { op: 'start', itemId: 'e' });
+  const selectedText = plain(selected.render(60));
+  expect(selectedText).toStartWith('计划 r2');
+  expect(selectedText).toMatch(/1\/5.*计划进度[\s\S]*修复.*1\/5[\s\S]*完成.*旧结果清理[\s\S]*执行中.*中断覆盖/);
+  expect(selectedText).toContain('指定步骤');
+  expect(selectedText).not.toContain('连续输入');
+  expect(selectedText).not.toMatch(/\[(?:\+|~|\/|=| )\]/);
+  const all = display.renderResult(response({ plans: [plan, { member: 'Outline', historical: true, revision: 1 }] }),
+    compact, palette, { op: 'view', all: true });
+  expect(plain(all.render(60))).toMatch(/Reporter.*r2.*1\/5[\s\S]*Outline.*r1.*历史.*未提供/);
+  expect(plain(all.render(27))).toMatch(/Reporter[\s\S]*完成步骤 1\/5/);
+});
+
+test('board tables join only the current attempt to its observed current tool', () => {
+  const board = response({ workspace: { mode: 'local' }, groups: [{ groupId: 'g', name: '搜索组' }], executions: [
+    { executionId: 'A', name: 'Writer', groupId: 'g', status: 'running', active: { attemptId: 'a2' } },
+    { executionId: 'B', name: 'Reviewer', groupId: 'g', status: 'accepted', active: { attemptId: 'b2' } },
+  ], ompTasks: [
+    { executionId: 'A', attemptId: 'a1', member: 'Writer', status: 'running', stale: true, currentTool: 'legacy' },
+    { executionId: 'A', attemptId: 'a2', member: 'Writer', status: 'running', currentTool: 'edit' },
+    { executionId: 'B', attemptId: 'b1', member: 'Reviewer', status: 'running', currentTool: 'bash' },
+  ] });
+  const view = toolDisplay('board').renderResult(board, compact, theme, { groupId: 'g' });
+  expect(plain(view.render(90))).toMatch(/Writer.*搜索组.*执行中.*edit[\s\S]*Reviewer.*尚未确认入会.*未记录/);
+  expect(plain(view.render(32))).toMatch(/Reviewer[\s\S]*执行状态.*已受理[\s\S]*当前工具 未记录/);
+});
+
+test('change pages, recovery receipts and original report fragments keep distinct evidence', () => {
+  const query = toolDisplay('board_query');
+  const page = { items: [
+    { seq: 1, kind: 'saved', groupId: 'g', paths: ['src/two  spaces.ts'], summary: 'Draft saved' },
+    { seq: 2, kind: 'conflict', groupId: 'g', paths: ['src/失败.ts'], conflict: { reason: 'Overlapping byte ranges', spans: [{ start: 7, end: 12 }] } },
+  ], nextCursor: 2 };
+  const result = response(page);
+  const args = { action: 'changes', groupId: 'g' };
+  const card = plain(query.renderResult(result, compact, theme, args).render(90));
+  expect(card).toMatch(/文件变更.*2 个路径.*游标 2[\s\S]*src\/two  spaces\.ts.*草稿[\s\S]*src\/失败\.ts.*内容冲突.*Overlapping/);
+  expect(plain(query.renderResult(result, expanded, theme, args).render(48))).toMatch(/spans:[\s\S]*start: 7/);
+  const continued = boardResponse(page, { detailPath: ['items'] }, args);
+  const next = plain(query.renderResult({ content: continued.content }, compact, theme, { ...args, detailPath: ['items'] }).render(90));
+  expect(next).toMatch(/文件变更.*2 个路径[\s\S]*src\/失败\.ts.*内容冲突/);
+  const pending = response({ receipt: { state: 'pending', kind: 'contribution', result: {
+    disposition: 'recovery_required', items: [{ index: 0, path: 'old.txt', state: 'receipted' },
+      { index: 1, path: 'new.txt', state: 'unknown', reason: 'File guard retained' }],
+  } } });
+  const receipt = plain(query.renderResult(pending, compact, theme, { action: 'receipt' }).render(80));
+  expect(receipt).toMatch(/需要恢复[\s\S]*old\.txt.*已记录回执[\s\S]*new\.txt.*结果待核实/);
+  expect(receipt).not.toContain('文件已写入真实工作树');
+  const report = response({ format: 'json', offset: 300, chunk: 'partial\\n\x1b]52;c;HIDE\x07fragment', next: { detailOffset: 377 } });
+  const original = plain(query.renderResult(report, expanded, theme, { action: 'report' }).render(70));
+  expect(original).toMatch(/原报告分块.*下一偏移 377[\s\S]*fragment/);
+  expect(original).not.toMatch(/HIDE|发布报告/);
+});
+
+test('record, group, project and supervision cards distinguish changed records and reported facts', () => {
+  const render = (name: 'ticket' | 'group' | 'project' | 'supervise' | 'handoff', data: object, args: object) =>
+    plain(toolDisplay(name).renderResult(response(data), compact, theme, args).render(90));
+  const ticket = render('ticket', { state: 'accepted', ticket: { id: 'T', title: '空状态', assignee: 'Ada', groupId: 'g', depends: ['T0'],
+    recordStatus: 'cancelled', recordRev: 2, reason: '已并入 T0' } }, { action: 'cancel', expectedRecordRev: 1 });
+  expect(ticket).toMatch(/负责人：Ada[\s\S]*依赖：T0[\s\S]*取消原因：已并入 T0[\s\S]*不代表原生作业已取消[\s\S]*r1 至 r2/);
+  const group = render('group', { state: 'accepted', group: { groupId: 'g', purpose: '补测', memberNames: ['Ada'], state: 'paused', planRev: 3 } },
+    { action: 'pause', planRev: 2 });
+  expect(group).toMatch(/已暂停.*r3[\s\S]*目的：补测[\s\S]*成员配置：Ada/);
+  const project = render('project', { state: 'accepted', goalPlan: { revision: 4, text: '新目标', constraints: ['仅修改搜索'] },
+    source: { kind: 'feedback', feedbackId: 5 } }, { action: 'update', revision: 3, removeConditions: ['old-scope'] });
+  expect(project).toMatch(/目标已更新.*r4[\s\S]*新目标[\s\S]*#5[\s\S]*r3 至 r4[\s\S]*全局约束：仅修改搜索[\s\S]*移除条件：old-scope/);
+  const supervise = render('supervise', { changedSinceReport: true, report: { id: 5, revision: 2, summary: '旧快照',
+    evidence: ['B07'], next: '补测试', feedback: [{ decision: 'adjust', summary: '查看失败日志', evidence: ['CHROME_MISSING'] }] },
+    ompTasks: [{ member: 'Ada', currentTool: 'read', status: 'running' }] }, { action: 'inspect', reportId: 5 });
+  expect(supervise).toMatch(/报告后有变更[\s\S]*Main 建议（不阻塞）[\s\S]*报告时的下一步：补测试[\s\S]*B07[\s\S]*CHROME_MISSING[\s\S]*Ada.*read/);
+  const handoff = render('handoff', { state: 'succeeded', disposition: 'blocked', outcome: 'blocked' },
+    { outcome: 'blocked', summary: '无法启动浏览器', evidence: ['Chromium 不存在'] });
+  expect(handoff).toMatch(/阻塞报告已记录 · 未写入工作树[\s\S]*无法启动浏览器[\s\S]*Chromium 不存在/);
+});
+
+test('detached boxes apply call selectors to wire-only results and keep text diagnostics alongside details', () => {
+  const state = { ...compact, argsComplete: true, executionStarted: true };
+  const presenter = toolPresenter('board_query')!;
+  const reply = { content: response({ value: { summary: 'Source report', evidence: ['Observed request'] }, version: 'aaa', next: null }).content };
+  const view = presenter.result!(reply, state, { action: 'report', batchId: 'old-batch', detailPath: ['report'] })!;
+  const parts = view.term?.parts as { render(width: number): string[] }[];
+  expect(view.term?.boxed).toBe(true);
+  expect(plain(parts.flatMap(part => part.render(80)))).toMatch(/读取原报告.*old-batch[\s\S]*原报告已读取[\s\S]*Observed request/);
+  const display = toolDisplay('board_query');
+  const failed = display.renderResult({ details: { code: 'READ_BLOCKED' }, isError: true, content: [
+    { type: 'image' }, { type: 'text', text: 'Blocked by ownership check.\x1b[2J' },
+  ] }, expanded, theme);
+  expect(plain(failed.render(60))).toMatch(/执行失败.*READ_BLOCKED[\s\S]*Blocked by ownership check\./);
+  const partial = display.renderResult({ content: [{ type: 'text', text: '{"receipt":"unfinished' }] },
+    { ...compact, isPartial: true }, theme);
+  expect(plain(partial.render(60))).not.toContain('unfinished');
 });

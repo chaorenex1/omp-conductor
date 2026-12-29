@@ -1,0 +1,1 @@
+Your current attempt's goal inputs were revoked at revision {{revision}}. Do not start new writes or submit results under this attempt. Settle work already issued through the host and leave unsubmitted drafts intact. If still available, `project({action:"view"})` shows the effective goal and current conditions; it does not reopen this attempt.

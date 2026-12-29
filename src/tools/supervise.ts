@@ -7,8 +7,9 @@ import { toolDisplay } from '../ui/tool-renderer.ts';
 import { response } from './response.ts';
 
 type Authority = { store: WorkspaceStore; sid: string; lease?: WorkspaceLease };
+type SupervisionAction = 'inspect' | 'feedback' | 'report';
 
-export function registerSupervision(pi: ExtensionAPI, authority: (ctx: ExtensionContext) => Authority,
+export function registerSupervision(pi: ExtensionAPI, authority: (ctx: ExtensionContext, action: SupervisionAction) => Authority,
   nativeTasks?: (ctx: ExtensionContext, board: Board) => readonly NativeTaskRow[] | undefined) {
   const z = pi.zod;
   const target = { goalId: z.string().min(1), reportId: z.number().int().positive() };
@@ -33,13 +34,16 @@ export function registerSupervision(pi: ExtensionAPI, authority: (ctx: Extension
     description: prompt('tools/supervise'), ...toolDisplay('supervise'),
     async execute(_call, args, _signal, _update, ctx) {
       const input = action.parse(args);
-      const { store, sid, lease } = authority(ctx);
+      const { store, sid, lease } = authority(ctx, input.action);
       if (input.action === 'inspect') {
         if (lease) throw new Error('Only Main investigates coordinator reports.');
-        return store.read(board => {
-          if (board.hostMainSid !== sid) throw new Error('Not the current Main session.');
-          return response(inspectReport(board, input, nativeTasks?.(ctx, board)));
+        // Main can retain its read connection across runs; bind the lookup to the requested goal, not that connection's old epoch.
+        const inspection = store.readRecovery(board => {
+          if (board.hostMainSid !== sid) throw new Error('Not the current Main session. Read board for binding or recovery guidance.');
+          return inspectReport(board, input, nativeTasks?.(ctx, board));
         });
+        if (!inspection) throw new Error('There is no coordinator report to inspect yet. Read board for launch and recovery guidance.');
+        return response(inspection);
       }
       if (input.action === 'feedback') {
         if (lease) throw new Error('Only Main can give supervision feedback.');

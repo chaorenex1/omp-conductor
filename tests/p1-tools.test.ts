@@ -15,15 +15,16 @@ import { recordCollaborationInput } from '../src/collaboration/collaboration.ts'
 import { beginOperation, endOperation } from '../src/collaboration/contributions.ts';
 import { WorkspaceOwner } from '../src/host/dispatch.ts';
 import type { Board } from '../src/planning/model.ts';
-import { bindAttempt, executions, logicalGroup, planExecution, requireActiveAttempt, startAttempt, type SharedAssignment } from '../src/planning/plan.ts';
-import { openWorkspaceStore, type WorkspaceLease, type WorkspaceStore } from '../src/storage/workspace-store.ts';
+import { bindAttempt, closeAttempt, executions, logicalGroup, planExecution, requireActiveAttempt, startAttempt, type SharedAssignment } from '../src/planning/plan.ts';
+import { preparePublication } from '../src/publication/publication-state.ts';
+import { openWorkspaceStore, type WorkspaceIntent, type WorkspaceLease, type WorkspaceStore } from '../src/storage/workspace-store.ts';
 import { issueReport } from '../src/supervision/reports.ts';
 import { registerHandoff, SharedExpert } from '../src/tools/expert.ts';
 import { deliverFeedbackProgress, submitUserFeedback } from '../src/tools/feedback.ts';
 import { registerPlanTools } from '../src/tools/plan-tools.ts';
 import { prepareStartupBaseline, registerProjectTool } from '../src/tools/project.ts';
 import { registerRecoveryCommands } from '../src/tools/recovery.ts';
-import { fragmentHistory, ledger, recoverGroup } from '../src/workspace/checkpoints.ts';
+import { fragmentHistory, ledger, ledgerTransaction, recoverGroup, writeState } from '../src/workspace/checkpoints.ts';
 import type { Workspace } from '../src/workspace/workspace.ts';
 import { beginExecution } from './execution-fixture.ts';
 
@@ -76,7 +77,7 @@ async function fixture(run: (input: ReturnType<typeof registerFixture>) => Promi
 
 function registry() {
   const tools = new Map<string, Tool>();
-  return { tools, pi: { zod, registerTool(tool: Tool) { tools.set(tool.name, tool); } } as unknown as ExtensionAPI };
+  return { tools, pi: { zod, getActiveTools: () => [...tools.keys()], registerTool(tool: Tool) { tools.set(tool.name, tool); } } as unknown as ExtensionAPI };
 }
 
 function registerFixture(root: string, store: WorkspaceStore, lease: WorkspaceLease, workspace?: Workspace) {
@@ -362,6 +363,7 @@ test('board preserves attempt identity while a sourced goal update revokes stale
   expect(await execute('project', 'expert-view', { action: 'view' }, author.sid)).toMatchObject({ goalPlan: { revision: 2 } });
   const board = await execute('board', 'current-board', {});
   expect(board).toMatchObject({ closed: false, goal: update.text, historicalOriginal: goal, goalPlan: { revision: 2 },
+    goalSource: { kind: 'feedback', feedbackId }, userConditions: { constraints: ['Do not commit', 'Verify absent input'], exclusions: ['vendor'] },
     executions: [{ status: 'stale', active: { attemptId: author.attemptId, state: 'active', goalRevision: 1, stale: true } }],
     members: { experts: [] }, plans: [{ executionId: author.id, revision: 1 }],
     feedback: [{ feedbackId, executed: true, replied: false }] });
@@ -401,6 +403,95 @@ test('board lists peer addresses without disclosing another branch root or input
     .toMatchObject({ items: [{ summary: 'alpha input 2' }] });
   await expect(execute('board_query', 'other-inputs', { action: 'inputs', groupId: 'beta' }, reader.sid)).rejects.toThrow(/another branch/);
 }));
+
+test('local diagnostics reports recorded restore progress without disclosing a different group or sending a report', () => fixture(async ({
+  execute, group, start, store, lease, root,
+}) => {
+  await group('alpha', ['AlphaRead']);
+  await group('beta');
+  const author = start('AlphaRead');
+  const progressAt = Date.now() - 1000;
+  const secret = 'private-reservation-token';
+  store.mutate((board, db) => {
+    for (const groupId of ['alpha', 'beta']) {
+      const tx = ledgerTransaction(board, db, groupId);
+      tx.state.fence = { kind: 'restore', token: secret, generation: 3, epoch: lease.runEpoch };
+      tx.state.restoreProgress = { phase: 'verifying_content', epoch: lease.runEpoch, generation: 3,
+        providerInstance: 'private-provider-instance', head: tx.group.head, workRev: tx.group.workRev,
+        verifiedPaths: 7, verifiedPathBytes: 873, lastProgressAt: progressAt,
+        failure: { code: 'RESTORE_PROOF_LOST', effect: 'unknown', message: 'Private native failure' } };
+      writeState(tx);
+    }
+  }, lease);
+  const before = store.view();
+  const scoped = await execute('board_query', 'scoped-diagnostics', { action: 'diagnostics' }, author.sid);
+  expect(scoped).toMatchObject({ state: 'local_diagnostics', scope: 'attempt', stage: 'verifying_content', runEpoch: lease.runEpoch,
+    lastProgressAt: progressAt, blocker: { category: 'RESTORE_PROOF_LOST' },
+    groups: [{ groupId: 'alpha', progress: { generation: 3, verifiedPaths: 7, verifiedPathBytes: 873 } }],
+    nextStep: expect.stringContaining('Ask Main'), evidence: { path: '.omp/conductor/state.db', goalId: lease.goalId },
+    reportIssue: { sent: false, available: false, message: expect.stringContaining('No report was sent') } });
+  expect(JSON.stringify(scoped)).not.toMatch(/beta|private-reservation-token|private-provider-instance|Private native failure/);
+  expect(readFileSync(join(root, '.omp', 'conductor', 'state.db')).subarray(0, 15).toString()).toBe('SQLite format 3');
+  await expect(execute('board_query', 'foreign-diagnostics', { action: 'diagnostics', groupId: 'beta' }, author.sid))
+    .rejects.toThrow(/another branch/);
+  const bound = await execute('board_query', 'main-diagnostics', { action: 'diagnostics' }, main);
+  expect(bound).toMatchObject({ scope: 'goal', groups: [{ groupId: 'alpha' }, { groupId: 'beta' }] });
+  expect(store.view()).toEqual(before);
+}));
+
+test('bound Main reads a pending publication receipt in its current run despite opening the store in a prior run', () => fixture(async ({
+  store, lease, root,
+}) => {
+  const prior = openWorkspaceStore(root, 'local');
+  try {
+    store.releaseCoordinator(lease);
+    const run = store.claimCoordinator(lead, board => {
+      board.workspace!.coordinatorMember = member;
+      board.hostMainSid = main;
+    });
+    const attempt = store.mutate(board => {
+      const claim = beginExecution(board, { name: 'PrepareReceipt', parentSid: run.session });
+      return bindAttempt(board, startAttempt(board, claim, root, directoryIdentity(root)), 'receipt-author');
+    }, run);
+    const workspace = store.view().workspace!;
+    const intent: WorkspaceIntent = { goalId: run.goalId, runEpoch: run.runEpoch, actorSid: attempt.sid!, kind: 'contribution',
+      attemptId: attempt.attemptId!, opKey: 'waiting-publish', expectedRevision: workspace.goalRev, authRev: attempt.authRev,
+      mountGeneration: attempt.generation, rootIdentity: attempt.rootIdentity };
+    store.beginIntent(intent, {});
+    const id = 'prepared-batch';
+    store.updateContribution(intent, {}, true, (board, db) => {
+      preparePublication(board, db, { kind: 'handoff', id, intent, sourceGroup: attempt.group,
+        executor: { pid: process.pid, providerInstance: 'preparation-test' }, expectedMain: workspace.head!, treeRef: workspace.head!,
+        workRev: 0, checkpointId: 'checkpoint', durableSeq: 1, fenceToken: 'internal-token',
+        attemptIds: [intent.attemptId], selected: [], nextTree: [], remaining: [], checks: [], git: null, items: [], receipts: [], state: 'prepared' });
+      return { result: { batchId: id } };
+    });
+    expect(() => prior.read(board => board.goal)).toThrow('Workspace goal or run epoch changed.');
+
+    const { pi, tools } = registry();
+    const authorize = (ctx: ExtensionContext) => ({ actorSid: ctx.sessionManager.getSessionId() });
+    registerPlanTools(pi, { store: () => prior, authorize, authorizeTodo: authorize }, 'main');
+    const tool = tools.get('board_query')!;
+    const query = tool.parameters.parse({ action: 'receipt', attemptId: intent.attemptId, key: intent.opKey });
+    const read = (sid: string) => tool.execute('receipt-query', query, undefined, undefined, {
+      agent: { kind: 'main', depth: 0 }, sessionManager: { getSessionId: () => sid },
+    } as ExtensionContext);
+    expect((await read(main)).details).toMatchObject({ receipt: { state: 'pending',
+      result: { batchId: id, disposition: 'prepared', items: [] } } });
+    expect((await read('foreign-main')).details).toMatchObject({ state: 'main_unbound' });
+  } finally { prior.close(); }
+}));
+
+test('coordinator and expert board_query schemas reject the Main-only recovery action', () => {
+  for (const role of ['coordinator', 'expert'] as const) {
+    const { tools, pi } = registry();
+    const noAuthority = (): never => { throw new Error('Schema admission must not reach workspace authority.'); };
+    registerPlanTools(pi, { store: noAuthority, authorize: noAuthority, authorizeTodo: noAuthority }, role);
+    const query = tools.get('board_query')!.parameters;
+    expect(query.parse({ action: 'view' })).toEqual({ action: 'view' });
+    expect(() => query.parse({ action: 'recovery' })).toThrow(/action.*was "recovery"/);
+  }
+});
 
 test('board and recovery command read archived commitments without writing live business state', () => fixture(async ({
   execute, start, store, lease, root,
@@ -540,6 +631,114 @@ test('oversized board and scoped continuations preserve exact evidence and rejec
   expect(await readLongDetail(read, path, version)).toBe(summary);
   store.mutate((board, db) => recordCollaborationInput(board, db, { kind: 'blocked', groupId: 'consumer', key: 'after', summary: 'New input', targetRev: head }), lease);
   await expect(read({ detailPath: path, detailVersion: version })).rejects.toThrow(/Board detail changed/);
+}));
+
+const reportRef = zod.object({
+  action: zod.literal('report'), executionId: zod.string(), attemptId: zod.string(),
+  detailPath: zod.array(zod.literal('report')).min(1).max(1), detailOffset: zod.number(), detailVersion: zod.string(),
+}).strict();
+const reportPreview = zod.object({ executions: zod.array(zod.object({ history: zod.array(zod.object({
+  attemptId: zod.string(), reportDetail: reportRef.optional(),
+})) })) });
+const reportPage = zod.object({ version: zod.string(), format: zod.literal('json'), offset: zod.number(), chunk: zod.string(),
+  next: reportRef.nullable() });
+
+test('historical report pages survive heartbeat changes and reconstruct an oversized authorized original byte for byte', () => fixture(async ({
+  group, start, run, store, lease,
+}) => {
+  await group('source', ['Author', 'Peer', 'Verifier']);
+  await group('elsewhere', ['Outsider']);
+  const author = start('Author');
+  const peer = start('Peer');
+  const verifier = start('Verifier');
+  const outsider = start('Outsider');
+  const original = { outcome: 'blocked' as const, summary: `Private finding 证据😀"\\\n\t\u0000${'隐私😀"\\\n'.repeat(25_000)}`,
+    evidence: ['证据𠮷', '\\u0000', 'Exact terminal text\n'] };
+  const exact = JSON.stringify(original);
+  expect(Buffer.byteLength(exact)).toBeGreaterThan(256 * 1024);
+  const ws = store.view().workspace!;
+  store.applyHandoff({ goalId: ws.goalId, runEpoch: ws.runEpoch, actorSid: author.sid, attemptId: author.attemptId, kind: 'handoff',
+    opKey: 'large-report', expectedRevision: ws.goalRev, authRev: author.authRev, mountGeneration: author.generation, rootIdentity: author.rootIdentity },
+  original, board => {
+    closeAttempt(board, author, 'blocked', original.summary, original.evidence);
+    return { state: 'recorded' };
+  });
+  const snapshot = store.read((_board, db) => db.query<{ size: number }, []>(
+    'SELECT length(CAST(snapshot AS BLOB)) AS size FROM goals ORDER BY id DESC LIMIT 1').get()!);
+  expect(snapshot.size).toBeLessThan(256 * 1024);
+  const selection = { executionId: author.id };
+  const selector = { action: 'report' as const, executionId: author.id, attemptId: author.attemptId };
+  const read = async (args: object, actor = peer.sid) => boardWire(await run('board_query', 'execution-report', args, actor));
+  const boardPayload = boardWire(await run('board', 'initial-report-board', selection, peer.sid));
+  expect(boardPayload).toMatchObject({ executions: [{ history: [{ report: { outcome: 'blocked', detail: { digest: expect.any(String) } } }] }] });
+  const firstLink = reportPreview.parse(boardPayload).executions[0]!.history[0]!.reportDetail!;
+  const { detailVersion, ...reportSelector } = firstLink;
+  expect(detailVersion).toMatch(/^[a-f0-9]{64}$/);
+  expect(reportSelector).toEqual({ ...selector, detailPath: ['report'], detailOffset: 0 });
+  expect(await read(selector)).toEqual({ reportDetail: firstLink });
+  expect(await read(selector, outsider.sid)).toEqual({ reportAvailable: false });
+  expect(await read({ ...selector, executionId: outsider.id, attemptId: outsider.attemptId })).toEqual({ reportAvailable: false });
+  expect(await read({ ...selector, executionId: outsider.id })).toEqual({ reportAvailable: false });
+  for (const detailPath of [[], ['report', 'report'], ['executions', 0, 'history']]) {
+    await expect(read({ ...firstLink, detailPath })).rejects.toThrow();
+  }
+  const first = reportPage.parse(await read(firstLink));
+  expect(first.offset).toBe(0);
+  expect(first.chunk.isWellFormed()).toBe(true);
+  const next = first.next!;
+  await expect(read(next, outsider.sid)).rejects.toThrow(/No public board detail/);
+  // This reader is authorized for a fresh report read, but not another role/attempt's in-progress page.
+  for (const actor of [main, verifier.sid]) {
+    const replay = await run('board_query', 'foreign-report-page', next, actor);
+    expect(replay.isError).toBe(true);
+    expect(boardWire(replay)).toMatchObject({ code: 'BOARD_DETAIL_CHANGED', restart: { ...selector, detailPath: ['report'], detailOffset: 0 } });
+    expect(replay.details).not.toHaveProperty('chunk');
+  }
+  expect(await read(selector, main)).toHaveProperty('reportDetail');
+  const verifierLink = reportRef.parse((await read(selector, verifier.sid) as { reportDetail: unknown }).reportDetail);
+  const verifierPage = reportPage.parse(await read(verifierLink, verifier.sid));
+  store.mutate(board => { closeAttempt(board, verifier, 'interrupt'); }, lease);
+  await expect(read(verifierPage.next!, verifier.sid)).rejects.toThrow(/active|attempt/i);
+  const { detailVersion: _version, ...unguarded } = next;
+  await expect(read(unguarded)).rejects.toThrow(/requires its returned version/);
+  const pair = exact.indexOf('😀');
+  await expect(read({ ...next, detailOffset: pair + 1 })).rejects.toThrow(/splits a UTF-16 surrogate pair/);
+  const head = ws.head!;
+  store.mutate((board, db) => {
+    issueReport(board, 'interval', { summary: 'Unrelated progress heartbeat', evidence: [], next: 'Wait' });
+    recordCollaborationInput(board, db, { kind: 'ready', groupId: 'source', key: 'large-preview',
+      summary: 'Another unrelated observation '.repeat(1000), targetRev: head });
+  }, lease);
+  const outline = boardWire(await run('board', 'compact-report-board', selection, peer.sid));
+  expect(outline).toHaveProperty('continuation');
+  expect(reportPreview.parse(outline).executions[0]!.history[0]!.reportDetail).toEqual(firstLink);
+  const scoped = boardWire(await run('board_query', 'scoped-report-board', { action: 'view', ...selection }, peer.sid));
+  expect(reportPreview.parse(scoped).executions[0]!.history[0]!.reportDetail).toEqual(firstLink);
+  const chunks = [first.chunk];
+  let offset = first.chunk.length;
+  let cursor = first.next;
+  while (cursor) {
+    expect(cursor).toEqual({ ...firstLink, detailOffset: offset });
+    const page = reportPage.parse(await read(cursor));
+    expect(page.version).toBe(first.version);
+    expect(page.offset).toBe(offset);
+    expect(page.chunk.isWellFormed()).toBe(true);
+    expect(page.chunk.length).toBeGreaterThan(0);
+    chunks.push(page.chunk);
+    offset += page.chunk.length;
+    cursor = page.next;
+  }
+  expect(chunks.length).toBeGreaterThan(2);
+  expect(Buffer.from(chunks.join(''))).toEqual(Buffer.from(exact));
+  // Simulate restoring a control snapshot with different visible report content for the same selector.
+  const replacement = { outcome: 'blocked' as const, summary: 'Restored report', evidence: ['Original to this snapshot'] };
+  store.mutate(board => { planExecution(board, author.id).history[0]!.report = replacement; }, lease);
+  const stale = await run('board_query', 'stale-report-page', next, peer.sid);
+  expect(stale.isError).toBe(true);
+  const restart = { ...selector, detailPath: ['report'], detailOffset: 0 };
+  expect(boardWire(stale)).toMatchObject({ code: 'BOARD_DETAIL_CHANGED', restart });
+  expect(stale.details).not.toHaveProperty('chunk');
+  expect(await read(restart)).toMatchObject({ value: replacement, next: null });
 }));
 
 test('plan ownership and read selectors resolve explicit record references, not labels', () => fixture(async ({

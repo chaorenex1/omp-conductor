@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test';
 import type { AsyncJobSnapshot, ExtensionAPI, ExtensionCommandContext } from '@oh-my-pi/pi-coding-agent';
+import { currentTheme } from '@oh-my-pi/pi-tui/theme/runtime';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,6 +12,8 @@ import { beginNativeAttempt, bindAttempt, closeAttempt, createPlanGroup, planExe
 import { todoOwner } from '../src/planning/team-todo.ts';
 import { preparePublication, savePublicationPlan, type PublicationPlan, type SealedBatch } from '../src/publication/publication-state.ts';
 import { ntfsProtection } from '../src/publication/worktree-capabilities.ts';
+import { persistExecutionReport } from '../src/storage/execution-reports.ts';
+import { appendRealInput } from '../src/storage/input-history.ts';
 import { openWorkspaceStore, type WorkspaceStore } from '../src/storage/workspace-store.ts';
 import { issueReport, publicOmpTasks, recordFeedback, type NativeTaskRow } from '../src/supervision/reports.ts';
 import { createSharedPanelData } from '../src/ui/panel-data.ts';
@@ -47,7 +50,7 @@ function terminal(store: WorkspaceStore, jobs: () => AsyncJobSnapshot | null = (
   const size = { columns: 130, rows: 26 };
   const source = sharedPanelSource(store, tasks ? board => publicOmpTasks(board, tasks()) : undefined);
   const view = createPanelRenderer(source, { size: () => size, requestRender() {} },
-    { style: (_style, text) => text }, () => {}, jobs, callback => { refresh = callback; return () => {}; });
+    () => ({ style: (_style, text) => text, symbols: currentTheme().symbols }), () => {}, jobs, callback => { refresh = callback; return () => {}; });
   return { size, key: (raw: string) => view.handleInput!(raw), screen: () => view.render(size.columns).join('\n'),
     refresh: () => refresh(Date.now()), dispose: () => view.dispose!() };
 }
@@ -70,26 +73,28 @@ test('tickets link only to recorded references, and a ticket cannot claim native
   const before = reader.view();
   const term = terminal(reader, undefined, () => [native]);
   try {
-    term.key('4');
+    const tasks = () => reader.read((board, db) => createSharedPanelData(board, db)(1)!.rows);
+    const [ticket, execution, group] = tasks();
+    expect([ticket!.group, execution!.group, group!.group]).toEqual(['工单', '实际执行', '小组']);
+    expect(ticket!.ref).toBe(execution!.ref);
+    expect(ticket!.key).not.toBe(execution!.key);
+    expect(ticket!.links?.()).not.toContainEqual(expect.objectContaining({ key: execution!.key }));
+    term.key('2');
+    term.key('\r');
     expect(term.screen()).toContain('Record status: completed');
     expect(term.screen()).toContain('Execution references: None recorded');
     expect(term.screen()).not.toContain('OMP activity: running');
-    term.key('5');
-    expect(term.screen()).toContain('Native task accepted · Admission not confirmed');
-    expect(term.screen()).not.toContain('Execution status: running');
+    expect(execution!.detail()).toContain('Native task accepted · Admission not confirmed');
+    expect(execution!.status).toBe('原生任务已接收');
     expect(reader.view()).toEqual(before);
     writer.mutate(board => bindAttempt(board, attempt, 'private-expert-session'));
-    term.refresh();
-    expect(term.screen()).toContain('Expert admission confirmed');
-    expect(term.screen()).toContain('Execution status: running');
-    expect(term.screen()).not.toContain('private-expert-session');
-    term.key('3');
-    expect(term.screen()).toContain('OMP activity: running · read · 1 tool call');
-    const page = reader.read((board, db) => createSharedPanelData(board, db)(3)!);
-    expect(page.rows[0]!.links?.()).not.toContainEqual(expect.objectContaining({ tab: 4 }));
+    expect(tasks().find(row => row.key === execution!.key)?.detail()).toContain('Expert admission confirmed');
     writer.mutate(board => { board.tickets[0]!.executionIds = [attempt.id]; });
-    const linked = reader.read((board, db) => createSharedPanelData(board, db)(3)!);
-    expect(linked.rows[0]!.links?.()).toContainEqual(expect.objectContaining({ tab: 4, key: attempt.id }));
+    expect(tasks().find(row => row.key === ticket!.key)?.links?.()).toContainEqual(expect.objectContaining({ tab: 1, key: execution!.key }));
+    const members = sharedPanelSource(reader, board => publicOmpTasks(board, [native])).sample()!.data(0)!.rows;
+    const expert = members.find(row => row.title === 'ResultExpert');
+    expect(expert?.preview?.()).toContainEqual(expect.objectContaining({ text: expect.stringContaining('当前工具 read') }));
+    expect(expert?.detail().join('\n')).not.toContain('private-expert-session');
   } finally { term.dispose(); }
 }));
 
@@ -119,17 +124,78 @@ test('narrow Members show the real attempt plan and leave a same-name historical
       latestDetails: { progress: [{ id: attempt.member, status: 'running', currentTool, toolCount: 1 }] } }]);
   try {
     Object.assign(term.size, { columns: 64, rows: 27 });
-    term.key('3');
-    term.key('\x1b[B');
+    const rows = sharedPanelSource(reader).sample()!.data(0)!.rows;
+    const [lead, live, past] = rows;
+    expect(lead!.title).toBe('TerminalLead');
+    expect(live!.group).toBe(past!.group!);
+    expect(live!.preferred).toBe(true);
+    expect(past!.preview?.()).toContainEqual(expect.objectContaining({ kind: 'completed', text: 'Only the earlier attempt' }));
+    expect(live!.preview?.()).toContainEqual(expect.objectContaining({ progress: { done: 0, total: 1 } }));
     term.key('\r');
     expect(term.screen()).toContain('Read actual result');
-    expect(term.screen()).toContain('OMP activity: running · read · 1 tool call');
+    expect(term.screen()).toContain('当前工具 read');
     expect(term.screen()).not.toContain('Only the earlier attempt');
     currentTool = 'grep';
     term.refresh();
-    expect(term.screen()).toContain('OMP activity: running · grep · 1 tool call');
+    expect(term.screen()).toContain('当前工具 grep');
     expect(term.screen().split('\n').every(line => Bun.stringWidth(line) <= 64)).toBe(true);
   } finally { term.dispose(); }
+}));
+
+test('explicit filtering finds evidence in an oversized historical handoff before opening it', () => fixture(({ writer, reader }) => {
+  const summary = 'Original investigation report';
+  const lastLine = 'Original evidence ends here';
+  const evidence = ['First finding', 'Second finding', '汉字😀\\quoted\n'.repeat(1_800), lastLine];
+  const historicalId = writer.mutate((board, db) => {
+    const ws = board.workspace!;
+    ws.coordinatorMember = 'TerminalLead';
+    const claim = beginExecution(board, { name: 'ResultExpert', parentSid: ws.coordinator!.session });
+    const attempt = bindAttempt(board, startAttempt(board, claim, ws.root, ws.rootIdentity), 'older');
+    const execution = closeAttempt(board, attempt, 'submit', summary, evidence);
+    persistExecutionReport(db, board, execution, execution.history.at(-1)!);
+    const newer = beginExecution(board, { name: 'InlineExpert', parentSid: ws.coordinator!.session });
+    const current = bindAttempt(board, startAttempt(board, newer, ws.root, ws.rootIdentity), 'newer');
+    closeAttempt(board, current, 'submit', 'Later inline report', ['Later evidence']);
+    return attempt.attemptId;
+  });
+  const evidenceRows = sharedPanelSource(reader).sample()!.data(4)!.rows;
+  const historical = evidenceRows.find(row => row.detail().some(line => line.includes(`Attempt: ${historicalId}`)))!;
+  expect(historical.detail()).toContain('Handoff report preview; open details for full evidence.');
+  expect(historical.detail()).not.toContain(lastLine);
+  expect(historical.expandedDetail?.().slice(1)).toEqual([summary, ...evidence]);
+
+  const term = terminal(reader);
+  try {
+    term.key('5');
+    const unfiltered = term.screen();
+    expect(unfiltered).toContain('交件报告 · InlineExpert');
+    expect(unfiltered).toContain('交件报告 · ResultExpert');
+    expect(unfiltered).not.toContain(lastLine);
+    term.key('/');
+    term.key('\x1b[200~ENDS HERE\x1b[201~');
+    expect(term.screen()).not.toContain('交件报告 · ResultExpert');
+    term.key('\r');
+    const filtered = term.screen();
+    expect(filtered).toContain('1 条');
+    expect(filtered).toContain('交件报告 · ResultExpert');
+    expect(filtered).toContain('展开详情查看完整交件证据');
+    expect(filtered).not.toContain('交件报告 · InlineExpert');
+    term.key('\r');
+    term.key('\x1b[F');
+    expect(term.screen()).toContain(lastLine);
+    expect(term.screen()).not.toContain('Handoff report preview');
+  } finally { term.dispose(); }
+
+  const retiring = openWorkspaceStore(writer.view().workspace!.root, 'isolated');
+  const retiredRows = (() => {
+    try { return sharedPanelSource(retiring).sample()!.data(4)!.rows; }
+    finally { retiring.close(); }
+  })();
+  const retained = retiredRows.find(row => row.detail().some(line => line.includes(`Attempt: ${historicalId}`)))!;
+  expect(retained.expandedDetail?.()).toEqual(expect.arrayContaining([
+    'Full handoff report unavailable; showing preview.',
+    'To retrieve an available original, copy the matching reportDetail from board into board_query.',
+  ]));
 }));
 
 test('a scoped goal revision distinguishes a stale named expert from an unaffected temporary attempt', () => fixture(({ writer, reader }) => {
@@ -155,29 +221,20 @@ test('a scoped goal revision distinguishes a stale named expert from an unaffect
     ];
     board.goalPlan = goalPlan;
   });
-  const term = terminal(reader);
-  try {
-    Object.assign(term.size, { columns: 66, rows: 28 });
-    term.key('\r');
-    expect(term.screen()).toContain('Review both inputs');
-    expect(term.screen()).toContain('Goal source: feedback #2');
-    expect(term.screen()).toContain('Condition cases r3 · Alice: Review the new edge case');
-    expect(term.screen()).toContain('Condition source r1 · All members: Read the fixture');
-    expect(term.screen()).toContain('Historical startup goal:');
-    term.key('5');
-    term.key('\r');
-    expect(term.screen()).toContain('Expert source: OMP Agent · Reviewer · user');
-    expect(term.screen()).toContain('Attempt goal: r2');
-    expect(term.screen()).toContain('Condition revisions: source r1, cases r2');
-    expect(term.screen()).toContain('Superseded: not evidence for the current requirements.');
-    term.key('\r');
-    term.key('\x1b[B');
-    term.key('\r');
-    expect(term.screen()).toContain('Expert source: Temporary task');
-    expect(term.screen()).toContain('Condition revisions: source r1');
-    expect(term.screen()).not.toContain('Superseded');
-    expect(term.screen()).not.toContain('Reviewer');
-  } finally { term.dispose(); }
+  const data = sharedPanelSource(reader).sample()!.data;
+  const goal = data(4)!.rows.find(row => row.title === '当前目标');
+  expect(goal?.preview?.()).toContainEqual(expect.objectContaining({ text: 'Alice：Review the new edge case' }));
+  expect(goal?.detail()).toEqual(expect.arrayContaining(['Goal source: feedback #2',
+    'Condition cases r3 · Alice: Review the new edge case', 'Condition source r1 · All members: Read the fixture']));
+  expect(goal?.detail().join('\n')).toContain('Historical startup goal:');
+  const actual = data(1)!.rows.filter(row => row.group === '实际执行');
+  const alice = actual.find(row => row.title === 'Alice');
+  const bob = actual.find(row => row.title === 'Bob');
+  expect(alice?.status).toBe('已过期');
+  expect(alice?.detail()).toEqual(expect.arrayContaining(['Expert source: OMP Agent · Reviewer · user',
+    'Attempt goal: r2', 'Condition revisions: source r1, cases r2', 'Superseded: not evidence for the current requirements.']));
+  expect(bob?.detail()).toEqual(expect.arrayContaining(['Expert source: Temporary task', 'Condition revisions: source r1']));
+  expect(bob?.detail().join('\n')).not.toMatch(/Superseded|Reviewer|cases r2/);
 }));
 
 test('goal completion, pending disk work and a reported Git blocker can coexist without Git verification', () => fixture(({ writer, reader, start }) => {
@@ -187,8 +244,8 @@ test('goal completion, pending disk work and a reported Git blocker can coexist 
     board.goalCompletions = [{ revision: 2, completedAt: 1 }];
   });
   const read = () => reader.read((board, db) => createSharedPanelData(board, db, start));
-  expect(read()(0)!.rows[0]!.detail()).toContain('Goal status: Complete');
-  expect(read()(7)!.rows[0]!.subtitle).toBe('Git delivery not reported');
+  expect(read()(4)!.rows.find(row => row.title === '当前目标')?.detail()).toContain('Goal status: Complete');
+  expect(read()(3)!.rows.find(row => row.title === 'Git 交付')?.status).toBe('未报告');
   writer.mutate((board, db) => {
     const ws = board.workspace!;
     issueReport(board, 'manual', { summary: 'Native shell unavailable', evidence: ['Host did not enable bash'], next: 'Inform the user', git: { state: 'blocked' } }, 2);
@@ -204,53 +261,90 @@ test('goal completion, pending disk work and a reported Git blocker can coexist 
     preparePublication(board, db, pending);
   });
   const view = read();
-  expect(view(0)!.rows[0]!.detail()).toContain('Goal status: Complete');
-  const [gitReport, , pending] = view(7)!.rows;
-  expect(gitReport?.subtitle).toBe('Coordinator reports: blocked');
+  expect(view(4)!.rows.find(row => row.title === '当前目标')?.status).toBe('已完成');
+  const delivery = view(3)!.rows;
+  const gitReport = delivery.find(row => row.title === 'Git 交付');
+  const pending = delivery.find(row => row.ref === 'in-flight');
+  expect(gitReport?.status).toBe('受阻');
   expect(gitReport?.detail()).toContain('Host did not enable bash');
   expect(gitReport?.detail().join('\n')).toContain('does not independently verify');
   expect(pending?.detail()).toContain('result.txt · replace · unknown');
   expect(pending?.detail().join('\n')).not.toMatch(/parent-identity|not-displayed|private-proof/);
   writer.mutate(board => { board.goalPlan = { text: 'New directions', revision: 3, conditions: [] }; });
   const revised = read();
-  expect(revised(0)!.rows[0]!.detail()).toContain('Goal status: Not marked complete');
-  expect(revised(7)!.rows[0]!.detail()).toContain('This report is for an earlier goal version.');
+  expect(revised(4)!.rows.find(row => row.title === '当前目标')?.status).toBe('未标记完成');
+  expect(revised(3)!.rows.find(row => row.title === 'Git 交付')?.detail()).toContain('This report is for an earlier goal version.');
 }));
 
 test('disk receipt proof is shown separately from snapshot checks and an external move', () => fixture(({ writer, reader }) => {
   writer.mutate((board, db) => {
     const ws = board.workspace!;
-    const group = createPlanGroup(board, 'Backend');
+    const group = createPlanGroup(board, 'Backend', { memberNames: ['Author'] });
+    const claim = beginExecution(board, { name: 'Author', parentSid: ws.coordinator!.session });
+    const author = bindAttempt(board, startAttempt(board, claim, ws.root, ws.rootIdentity), 'published-attempt');
+    closeAttempt(board, author, 'submit', 'Published the result', ['Reviewed the result file.']);
+    const successor = beginExecution(board, { name: 'Author', parentSid: ws.coordinator!.session });
+    bindAttempt(board, startAttempt(board, successor, ws.root, ws.rootIdentity), 'same-name-new-attempt');
     const file = { path: 'result.txt', before: null, after: { path: 'result.txt', mode: 0o100644, size: 1, object: 'opaque-hash', fileId: '1' } };
+    const fragments: SealedBatch['fragments'] = [{ id: 'landed-fragment', revision: 1, callId: 'save',
+      attemptId: author.attemptId!, ticketId: author.id, member: author.member, specRev: 1, seq: 1, status: 'eligible',
+      files: [file, { path: 'net-unchanged.txt', before: null, after: { ...file.after, path: 'net-unchanged.txt', fileId: '2' } }],
+      prerequisites: [],
+    }];
     const disk = { index: 0, operation: 'replace' as const, path: file.path, parentPath: '', parentIdentity: 'parent', beforeIdentity: null,
       afterIdentity: 'file', beforeFingerprint: 'before', afterFingerprint: 'after', temporary: null, movePeer: null,
       mechanism: ntfsProtection.replace, volumeSerial: 'volume' };
     const checks = [{ name: 'suite', outcome: 'passed' as const, definitionDigest: 'bound', candidateTree: 'checked-tree' }];
     const prior = ws.head!;
     const batch: SealedBatch = { batchId: 'landed', sourceGroup: group.groupId, previousRev: prior, baseRev: prior,
-      treeRef: 'landed-tree', sharedRev: 'landed-tree', realRev: 'landed-tree', paths: [file.path], files: [file], fragments: [],
-      attemptIds: ['a1'], checks, outcome: 'ready', producerAttemptId: 'a1', ticketId: 'execution', ticketVersion: 1, receiptKey: 'landed-key' };
+      treeRef: 'landed-tree', sharedRev: 'landed-tree', realRev: 'landed-tree', paths: [file.path], files: [file], fragments,
+      attemptIds: [author.attemptId!], checks, outcome: 'ready', producerAttemptId: author.attemptId!, ticketId: author.id, ticketVersion: 1, receiptKey: 'landed-key' };
     board.sealedBatches = [batch];
     board.publications = [{ batchId: batch.batchId, publishedRev: 'landed-tree', treeRef: 'landed-tree', previousRev: prior,
-      sourceGroup: group.groupId, paths: batch.paths, attemptIds: batch.attemptIds, files: batch.files, fragments: [], diskReceipts: [disk] }];
+      sourceGroup: group.groupId, paths: batch.paths, attemptIds: batch.attemptIds, files: batch.files, fragments, diskReceipts: [disk] }];
     const journal: PublicationPlan = { kind: 'handoff', id: batch.batchId, intent: { goalId: ws.goalId, runEpoch: ws.runEpoch,
-      actorSid: 'fixture', attemptId: 'a1', kind: 'contribution', opKey: 'landed-key', expectedRevision: ws.goalRev }, sourceGroup: group.groupId,
+      actorSid: 'fixture', attemptId: author.attemptId!, kind: 'contribution', opKey: 'landed-key', expectedRevision: ws.goalRev }, sourceGroup: group.groupId,
       executor: { pid: 1, providerInstance: 'fixture' }, expectedMain: prior, workRev: 1, checkpointId: 'checkpoint', durableSeq: 1,
       fenceToken: 'private', attemptIds: batch.attemptIds, selected: [], nextTree: [], treeRef: 'landed-tree', remaining: [], checks, git: null,
       items: [{ ...disk, beforeIdentity: 'previous' }], receipts: [], state: 'prepared' };
     preparePublication(board, db, journal);
     savePublicationPlan(board, db, { ...journal, receipts: [disk], verified: true, state: 'published' });
-    ws.realRev = 'external-tree';
-    board.realInputs = [{ previousRev: 'landed-tree', revision: 'external-tree', files: [
+    appendRealInput(db, board, { previousRev: prior, revision: 'landed-tree', writebackId: batch.batchId, files: [file] });
+    ws.realRev = 'landed-tree';
+    appendRealInput(db, board, { previousRev: ws.realRev, revision: 'external-tree', files: [
       { path: 'from.txt', before: { ...file.after, path: 'from.txt' }, after: { ...file.after, path: 'to.txt' } },
-    ] }];
+    ] });
+    ws.realRev = 'external-tree';
   });
-  const data = reader.read((board, db) => createSharedPanelData(board, db));
-  const changes = data(5)!.rows;
-  expect(changes.find(item => item.title === 'Verified worktree handoff')?.detail()).toContain('Verified disk receipts: 1');
-  expect(changes.find(item => item.title === 'External worktree change')?.detail()).toContain('Paths: from.txt, to.txt');
-  expect(data(6)!.rows.find(item => item.title.startsWith('Handoff checks'))?.detail()).toContain('suite: passed · Checked tree checked-tree');
-  expect(data(7)!.rows[0]!.subtitle).toBe('Git delivery not reported');
+  const source = sharedPanelSource(reader);
+  const data = source.sample()!.data;
+  const changes = data(2)!.rows;
+  const external = (rows: typeof changes) => rows.filter(item => item.status === '外部变更').map(item => item.detail());
+  const moved = ['Paths: from.txt, to.txt', 'Real worktree: landed-tree → external-tree'];
+  const delivery = data(3)!.rows;
+  const batch = delivery.find(item => item.title === 'landed' && item.group === '交件批次');
+  const fileChange = changes.find(item => item.title === 'result.txt');
+  expect(fileChange?.preview?.()).toContainEqual(expect.objectContaining({ text: 'result.txt', kind: 'file', meta: '已落盘' }));
+  expect(fileChange?.links?.()).toContainEqual(expect.objectContaining({ tab: 3, key: batch?.key }));
+  expect(batch?.detail()).toContain('Verified disk receipts: 1');
+  const [live, historical] = data(0)!.rows.filter(item => item.title === 'Author');
+  expect(live?.preview?.().filter(item => item.kind === 'file')).toEqual([]);
+  expect(historical?.preview?.().filter(item => item.kind === 'file')).toEqual([
+    expect.objectContaining({ text: 'result.txt', meta: '已落盘' }),
+  ]);
+  expect(external(changes)).toEqual([moved]);
+  expect(delivery.find(item => item.title === '批次检查 · landed')?.detail()).toContain('suite: passed · Checked tree checked-tree');
+  expect(delivery.find(item => item.title === 'Git 交付')?.status).toBe('未报告');
+
+  writer.mutate((board, db) => {
+    appendRealInput(db, board, { previousRev: 'external-tree', revision: 'next-external-tree', files: [
+      { path: 'to.txt', before: { path: 'to.txt', mode: 0o100644, size: 1, object: 'opaque-hash', fileId: '1' }, after: null },
+    ] });
+    board.workspace!.realRev = 'next-external-tree';
+  });
+  const updated = source.sample()!.data;
+  expect(external(updated(2)!.rows)).toEqual([['Paths: to.txt', 'Real worktree: external-tree → next-external-tree'], moved]);
+  expect(external(changes)).toEqual([moved]);
 }));
 
 test('historical virtual sharing and check evidence remain distinct from physical delivery', () => fixture(({ writer, reader }) => {
@@ -268,15 +362,17 @@ test('historical virtual sharing and check evidence remain distinct from physica
     ];
   });
   const data = reader.read((board, db) => createSharedPanelData(board, db));
-  const [share] = data(5)!.rows;
-  expect(share?.title).toBe('Historical virtual share');
+  const evidence = data(3)!.rows;
+  const share = evidence.find(item => item.title === 'historical-share');
+  const onlyVirtual = data(2)!.rows.find(item => item.title === 'virtual.txt');
+  expect(onlyVirtual?.preview?.()).toContainEqual(expect.objectContaining({ kind: 'file', meta: '历史虚拟共享' }));
   expect(share?.detail()).toContain('Virtual revision: virtual-tree');
   expect(share?.detail().join('\n')).not.toContain('Verified disk receipts');
-  const evidence = data(6)!.rows;
-  expect(evidence.find(item => item.title === 'Required check · old-suite')?.subtitle).toBe('Only historical evidence recorded');
-  expect(evidence.find(item => item.title === 'Required check · new-suite')?.subtitle).toBe('No recorded evidence');
-  const shipcheck = evidence.find(item => item.title === 'Required check · shipcheck');
-  expect(shipcheck?.subtitle).toBe('Missing bound definition');
+  expect(share?.preview?.()[0]?.text).toBe('最终交件');
+  expect(evidence.find(item => item.title === 'old-suite')?.status).toBe('仅有历史证据');
+  expect(evidence.find(item => item.title === 'new-suite')?.status).toBe('未记录证据');
+  const shipcheck = evidence.find(item => item.title === 'shipcheck');
+  expect(shipcheck?.status).toBe('缺少检查定义');
   expect(shipcheck?.detail()).toContain('Scope: Final delivery input');
 }));
 
@@ -297,13 +393,16 @@ test('a compared file conflict is visible without implying a decision or complet
   });
   const before = reader.view();
   const data = reader.read((board, db) => createSharedPanelData(board, db));
-  const change = data(5)!.rows.find(item => item.title.startsWith('conflict #'));
+  const change = data(2)!.rows.find(item => item.status === '冲突');
+  expect(change?.title).toBe('.env');
   expect(change?.detail()).toContain('Paths: .env');
   expect(change?.detail()).toContain('Local bytes: [1, 3) → [1, 4)');
   expect(change?.detail().join('\n')).toContain('Conflict sync/overlap: Two edits touch the same bytes');
-  expect(data(1)!.rows[0]!.subtitle).toBe('Pending synchronization');
-  expect(data(1)!.rows[0]!.detail()).toContain('Waiting for the write window');
-  expect(data(8)!.rows).toEqual([]);
+  const group = data(1)!.rows.find(row => row.group === '小组');
+  expect(group?.status).toBe('待同步');
+  expect(group?.detail()).toContain('Waiting for the write window');
+  expect(change?.links?.()).toContainEqual(expect.objectContaining({ tab: 1, key: group?.key }));
+  expect(data(4)!.rows.some(row => row.group === '协调者汇报')).toBe(false);
   expect(reader.view()).toEqual(before);
 }));
 
@@ -319,13 +418,13 @@ test('report history separates advice from user instructions and is read-only', 
   const before = reader.view();
   const term = terminal(reader);
   try {
-    term.key('9');
-    expect(term.screen()).toContain('Report #2 · Latest');
-    expect(term.screen()).toContain('User instruction #1');
+    term.key('5');
+    expect(term.screen()).toContain('报告 #2');
+    expect(term.screen()).toContain('用户要求 #1');
     expect(term.screen()).not.toContain('Consider switching approaches');
     term.key('\x1b[B');
-    expect(term.screen()).toContain('Report #1 · Historical');
-    expect(term.screen()).toContain('Main advice (nonblocking)');
+    expect(term.screen()).toContain('报告 #1');
+    expect(term.screen()).toContain('主会话建议（不阻塞）');
     expect(term.screen()).toContain('Consider switching approaches');
     expect(reader.view()).toEqual(before);
   } finally { term.dispose(); }
@@ -340,12 +439,30 @@ test('archived advice remains readable without becoming a current Git report', (
     board.closed = true;
   });
   const data = reader.read((board, db) => createSharedPanelData(board, db));
-  const [report] = data(8)!.rows;
-  expect(report?.title).toBe('Report #4 · Historical');
+  const report = data(4)!.rows.find(row => row.title === '报告 #4');
+  expect(report?.status).toBe('历史记录');
   expect(report?.detail().join('\n')).toContain('Main advice (nonblocking)');
   expect(report?.detail()).toContain('Review old inputs');
   expect(report?.detail()).toContain('Pre-upgrade report status: adjust');
-  expect(data(7)!.rows[0]!.subtitle).toBe('Git delivery not reported');
+  expect(data(3)!.rows.find(row => row.title === 'Git 交付')?.status).toBe('未报告');
+}));
+
+test('the open panel shows startup guidance until this exact Main is bound and hides evidence when replaced', () => fixture(({ writer, reader }) => {
+  writer.mutate(board => {
+    board.hostMainSid = 'original-main';
+    board.tickets.push({ id: 'private-ticket', name: 'PrivateTicket', title: 'Original Main evidence', brief: 'Do not expose to a foreign Main.', depends: [] });
+  });
+  const original = sharedPanelSource(reader, undefined, { mainSid: 'original-main', reportIssueAvailable: false });
+  const successor = sharedPanelSource(reader, undefined, { mainSid: 'successor-main', reportIssueAvailable: false });
+  expect(original.sample()!.data(1)!.rows[0]!.title).toContain('Original Main evidence');
+  expect(successor.sample()!.data(0)!.rows[0]!.detail().join(' ')).toContain('check retained ownership');
+  expect(successor.sample()).toBeUndefined();
+
+  writer.mutate(board => { board.hostMainSid = 'successor-main'; });
+  expect(original.sample()!.data(1)!.rows).toEqual([]);
+  const bound = successor.sample()!;
+  expect(bound.data(1)!.rows[0]!.title).toContain('Original Main evidence');
+  expect(bound.data(4)!.rows.find(row => row.title === '本地诊断')?.detail()).toContain('Local evidence: .omp/conductor/state.db');
 }));
 
 test('routed experts and non-interactive Main cannot even read the panel store', async () => {

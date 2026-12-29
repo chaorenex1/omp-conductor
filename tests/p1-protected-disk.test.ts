@@ -4,10 +4,12 @@ import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { prepareBaseline, type Baseline } from '../src/baseline/baseline.ts';
-import { directoryMode, fileMode, objectWriter } from '../src/baseline/baseline-files.ts';
+import { directoryMode, fileMode } from '../src/baseline/baseline-files.ts';
 import { digest, git, inspectRepository } from '../src/baseline/baseline-git.ts';
 import type { FileDelta } from '../src/collaboration/contribution-replay.ts';
 import { inspectDisk, protectDisk } from '../src/publication/protected-disk.ts';
+import { readContent, writeContent } from '../src/storage/content-objects.ts';
+import { posixP2 } from './p2-recovery-fixture.ts';
 
 const windows = test.skipIf(process.platform !== 'win32' || process.arch !== 'x64');
 
@@ -28,7 +30,7 @@ async function fixture(run: (baseline: Baseline) => Promise<void>) {
 function delta(baseline: Baseline, path: string, content: string | null): FileDelta {
   const before = baseline.entries.find(row => row.path === path) ?? null;
   return { path, before, after: content === null ? null :
-    { path, object: objectWriter(baseline.root)(Buffer.from(content)), mode: fileMode, size: Buffer.byteLength(content) } };
+    { path, object: writeContent(baseline.root, Buffer.from(content)), mode: fileMode, size: Buffer.byteLength(content) } };
 }
 
 function outside(root: string, body: string) {
@@ -44,7 +46,8 @@ function outside(root: string, body: string) {
 windows('holds existing, created and delete-pending names through verification on the original NTFS volume', () => fixture(async baseline => {
   const { root } = baseline;
   const index = readFileSync(baseline.repository.indexPath);
-  const changes = [delta(baseline, '新/nested/c.txt', 'created'), delta(baseline, 'a.txt', 'replacement'), delta(baseline, 'parent/b.txt', null),
+  const replacement = 'r'.repeat(256 * 1024 + 1);
+  const changes = [delta(baseline, '新/nested/c.txt', 'created'), delta(baseline, 'a.txt', replacement), delta(baseline, 'parent/b.txt', null),
     { path: '新', before: null, after: { path: '新', size: 0, mode: directoryMode, object: null } },
     { path: '新/nested', before: null, after: { path: '新/nested', size: 0, mode: directoryMode, object: null } }];
   using state = new Database(join(root, '.omp/conductor/test-settlement.sqlite'));
@@ -75,7 +78,7 @@ windows('holds existing, created and delete-pending names through verification o
     }).immediate();
   } finally { await disk.close(); }
   expect(state.query('SELECT revision FROM publication').get()).toEqual({ revision: 1 });
-  expect(readFileSync(join(root, 'a.txt'), 'utf8')).toBe('replacement');
+  expect(readFileSync(join(root, 'a.txt'), 'utf8')).toBe(replacement);
   expect(readFileSync(join(root, '新/nested/c.txt'), 'utf8')).toBe('created');
   expect(() => readFileSync(join(root, 'parent/b.txt'))).toThrow(/ENOENT/);
   const retired = disk.items.find(item => item.path === 'parent/b.txt')!.temporary!;
@@ -84,6 +87,61 @@ windows('holds existing, created and delete-pending names through verification o
   expect(git(root, ['rev-parse', 'HEAD']).text()).toBe(baseline.head);
   expect(readFileSync(baseline.repository.indexPath)).toEqual(index);
 }));
+
+windows('revalidates the catalog BLOB before creating a protected worktree path', () => fixture(async baseline => {
+  const { root } = baseline;
+  const path = join(root, 'new.txt');
+  const change = delta(baseline, 'new.txt', 'planned');
+  const disk = await protectDisk(baseline, [change]);
+  try {
+    using catalog = new Database(join(root, '.omp/conductor/objects.db'), { readwrite: true, strict: true });
+    const { object, size } = change.after!;
+    expect(catalog.run('UPDATE content_objects SET body=? WHERE digest=? AND kind=1', [Buffer.alloc(size, 0x78), object]).changes).toBe(1);
+    await expect(disk.apply(0, undefined, () => { throw new Error('Unexpected permission to start the disk write'); }))
+      .rejects.toMatchObject({ code: 'PROTECTION_LOST', message: expect.stringContaining(object!) });
+    expect(lstatSync(path, { throwIfNoEntry: false })).toBeUndefined();
+  } finally { await disk.close(); }
+}));
+
+test.skipIf(!posixP2 && !(process.platform === 'win32' && process.arch === 'x64'))(
+  'publication cannot use a BLOB corrupted or removed as writer confirmation completes', () => fixture(async baseline => {
+    const { root } = baseline;
+    const index = readFileSync(baseline.repository.indexPath);
+    using catalog = new Database(join(root, '.omp', 'conductor', 'objects.db'), { readwrite: true, strict: true });
+    for (const [path, damage] of [['new.txt', 'corrupt'], ['a.txt', 'delete']] as const) {
+      const change = delta(baseline, path, `planned ${damage}`);
+      const { object, size } = change.after!;
+      const disk = await protectDisk(baseline, [change]);
+      const entered = Promise.withResolvers<void>(), confirmed = Promise.withResolvers<void>();
+      let receipts = 0, writeStarts = 0;
+      const apply = disk.apply(0, () => { receipts++; }, () => { writeStarts++; }, {
+        confirmWriters() {
+          entered.resolve();
+          return confirmed.promise;
+        },
+      });
+      try {
+        await Promise.race([entered.promise, apply]);
+        confirmed.resolve();
+        // Confirmation has succeeded, but apply cannot resume before this external SQL commit.
+        const changed = damage === 'corrupt'
+          ? catalog.run('UPDATE content_objects SET body=? WHERE digest=? AND kind=1', [Buffer.alloc(size, 0x78), object]).changes
+          : catalog.run('DELETE FROM content_objects WHERE digest=? AND kind=1', [object]).changes;
+        expect(changed).toBe(1);
+        await expect(apply).rejects.toMatchObject({ code: 'PROTECTION_LOST', message: expect.stringContaining(object!) });
+        expect(writeStarts).toBe(0);
+        expect(receipts).toBe(0);
+      } finally {
+        confirmed.resolve();
+        await Promise.allSettled([apply]);
+        await disk.close();
+      }
+      expect(lstatSync(join(root, 'new.txt'), { throwIfNoEntry: false })).toBeUndefined();
+      expect(readFileSync(join(root, 'a.txt'), 'utf8')).toBe('before');
+    }
+    expect(git(root, ['rev-parse', 'HEAD']).text()).toBe(baseline.head);
+    expect(readFileSync(baseline.repository.indexPath)).toEqual(index);
+  }));
 
 windows('refuses same-byte object and parent substitution before any planned write', () => fixture(async baseline => {
   const { root } = baseline;
@@ -351,20 +409,22 @@ windows('protected inspection stores same-object external content and excludes e
   writeFileSync(join(root, 'a.txt'), 'unselected user bytes');
   const inspection = await inspectDisk(baseline, changes);
   const object = digest(actual);
-  const file = join(root, '.omp/conductor/objects', object);
+  const catalogPath = join(root, '.omp/conductor/objects.db');
   try {
     expect([...inspection.entries.keys()]).toEqual([path, untracked]);
     expect(inspection.entries.get(path)).toEqual({
       identity: baseline.diskIdentities![path], entry: { ...before, size: Buffer.byteLength(actual), object },
     });
     expect(inspection.entries.get(untracked)).toEqual({ identity: null, entry: null });
-    expect(readFileSync(file, 'utf8')).toBe(actual);
-    expect(() => readFileSync(join(root, '.omp/conductor/objects', digest('unselected user bytes')))).toThrow(/ENOENT/);
+    expect(readContent(root, object, Buffer.byteLength(actual)).toString('utf8')).toBe(actual);
+    using catalog = new Database(catalogPath, { readonly: true, strict: true });
+    expect(catalog.query('SELECT kind FROM content_objects WHERE digest=?').get(object)).toEqual({ kind: 1 });
+    expect(catalog.query('SELECT kind FROM content_objects WHERE digest=?').get(digest('unselected user bytes'))).toBeNull();
     expect(outside(root, `
       const actions = [
         () => writeFileSync('parent/b.txt', 'cannot race'),
         () => renameSync('parent', 'old-parent'),
-        () => writeFileSync(${JSON.stringify(file)}, 'cannot modify captured bytes'),
+        () => renameSync(${JSON.stringify(catalogPath)}, 'replacement-catalog'),
       ];
       console.log(JSON.stringify(actions.map(action => { try { action(); return true; } catch { return false; } })));
     `)).toEqual([false, false, false]);
@@ -411,7 +471,7 @@ windows('protected inspection captures actual bytes, not control paths or juncti
   const inspection = await inspectDisk(baseline, changes);
   try {
     expect(inspection.entries.get(path)?.entry?.object).toBe(digest(secret));
-    expect(readFileSync(join(root, '.omp/conductor/objects', digest(secret)), 'utf8')).toBe(secret);
+    expect(readContent(root, digest(secret), Buffer.byteLength(secret)).toString('utf8')).toBe(secret);
   } finally { await inspection.close(); }
   const local = await inspectDisk(baseline, [delta(baseline, '.env', 'fixture')]);
   try { expect(local.entries.get('.env')).toEqual({ entry: null, identity: null }); }

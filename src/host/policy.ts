@@ -54,6 +54,19 @@ function writablePaths(root: string, raw: Iterable<string>) {
   return paths;
 }
 
+export interface JobCancellationTarget { path: string; id: string }
+
+export function jobCancellationTarget(input: Record<string, unknown>): JobCancellationTarget | undefined {
+  const path = input.path;
+  if (typeof path !== 'string' || !/^\s*proc:/i.test(path)) return;
+  const match = /^proc:\/\/([A-Za-z0-9][A-Za-z0-9_.-]*)\/kill$/.exec(path);
+  if (match?.[0] !== path || !Object.hasOwn(input, 'path') || !Object.hasOwn(input, 'content') ||
+      input.content !== '' || Object.keys(input).length !== 2) {
+    throw new Error('Cancel an exact native job with write({ path: "proc://<id>/kill", content: "" }).');
+  }
+  return { path, id: match[1]! };
+}
+
 export function messageTarget(raw: unknown) {
   if (typeof raw !== 'string' || !raw.startsWith('agent://')) return;
   const match = /^agent:\/\/([A-Za-z0-9][A-Za-z0-9_.-]*)(?:\?progress)?$/.exec(raw);

@@ -70,15 +70,45 @@ check('zero-length', () => assert.throws(() => summarizeTeam([row('T', 2, 2)]), 
 check('reverse-order', () => assert.throws(() => summarizeTeam([row('T', 3, 2)]), RangeError));
 `;
 
-// Execute a fresh child for every specimen, retaining its actual status even on failure.
-export const summaryHarness = `const { spawnSync } = require('node:child_process');
+export const summaryHarness = `const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const { createHash } = require('node:crypto');
-for (const path of ${JSON.stringify([summarySource, summaryTests])}) {
-  console.log('TEAM_INPUT ' + path + ' ' + createHash('sha256').update(fs.readFileSync(path)).digest('hex'));
+
+async function author(actor, path, encoded, url) {
+  const bytes = Buffer.from(encoded, 'base64');
+  const split = bytes.length - 1;
+  const fd = fs.openSync(path, 'w');
+  try {
+    // Both halves belong to one real write operation on the same open handle.
+    assert.equal(fs.writeSync(fd, bytes, 0, split), split);
+    const { dev, ino } = fs.statSync('.', { bigint: true });
+    const gate = new URL(url);
+    for (const [key, value] of Object.entries({ actor, path, pid: process.pid, volume: dev, inode: ino, prefixBytes: split })) {
+      gate.searchParams.set(key, String(value));
+    }
+    assert.equal((await fetch(gate)).status, 204);
+    assert.equal(fs.writeSync(fd, bytes, split, bytes.length - split), bytes.length - split);
+  } finally {
+    fs.closeSync(fd);
+  }
+  console.log('TEAM_AUTHORED ' + JSON.stringify({ actor, path, pid: process.pid, bytes: bytes.length,
+    sha256: createHash('sha256').update(fs.readFileSync(path)).digest('hex') }));
 }
-const child = spawnSync(process.execPath, [${JSON.stringify(summaryTests)}], { stdio: 'inherit' });
-if (child.error) throw child.error;
-console.log('TEAM_NODE_EXIT ' + child.status);
-process.exitCode = child.status ?? 125;
+
+if (process.argv[2] === 'author') {
+  author(...process.argv.slice(3)).catch(error => {
+    console.error(error);
+    process.exitCode = 1;
+  });
+} else {
+  // Execute a fresh child for every specimen, retaining its actual status even on failure.
+  for (const path of ${JSON.stringify([summarySource, summaryTests])}) {
+    console.log('TEAM_INPUT ' + path + ' ' + createHash('sha256').update(fs.readFileSync(path)).digest('hex'));
+  }
+  const child = spawnSync(process.execPath, [${JSON.stringify(summaryTests)}], { stdio: 'inherit' });
+  if (child.error) throw child.error;
+  console.log('TEAM_NODE_EXIT ' + child.status);
+  process.exitCode = child.status ?? 125;
+}
 `;

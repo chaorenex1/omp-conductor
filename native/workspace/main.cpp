@@ -6,10 +6,14 @@
 #include "mount.hpp"
 #include "posix-control.hpp"
 #endif
+#include "core-storage.hpp"
+#include "capture.hpp"
+#include "discovery.hpp"
 #include <array>
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <optional>
 
 namespace {
 using namespace workspace;
@@ -23,12 +27,13 @@ constexpr auto backend = "macfuse";
 constexpr auto backend = "fuse3";
 #endif
 
-constexpr uint32_t protocol = 5;
+constexpr uint32_t protocol = 10;
 constexpr uint32_t maxFrame = 128 * 1024 * 1024;
 constexpr size_t envelopeSize = 17;
 constexpr uint32_t maxInspectPaths = 256;
+constexpr uint64_t maxControlInteger = (uint64_t{1} << 53) - 1;
 enum class Command : uint8_t { hello = 1, open, status, checkpoint, snapshot, close, capture, inspect, switchView,
-    snapshotStatus, inspectSnapshot };
+    snapshotStatus, inspectSnapshot, stats, restoreBaseIds, releaseRestore };
 
 struct ProtocolError : Failure {
     explicit ProtocolError(const char* detail) : Failure("WORKSPACE_PROTOCOL", detail) {}
@@ -43,8 +48,9 @@ public:
         for (size_t i = 0; i < sizeof(T); ++i) result |= T(bytes_[offset_++]) << (8 * i);
         return result;
     }
-    std::string text() {
+    std::string text(uint32_t limit = maxFrame) {
         const auto length = number<uint32_t>();
+        if (length > limit) throw ProtocolError("Workspace control text exceeds its limit.");
         require(length);
         std::string result(reinterpret_cast<const char*>(bytes_.data() + offset_), length);
         offset_ += length;
@@ -87,8 +93,8 @@ private:
 
 class Output {
 public:
-    Output(uint32_t request, uint64_t epoch, bool ok) {
-        number<uint32_t>(protocol);
+    Output(uint32_t request, uint64_t epoch, bool ok, uint32_t version = protocol) {
+        number(version);
         number(request);
         number(epoch);
         number<uint8_t>(ok ? 0 : 1);
@@ -209,10 +215,10 @@ File acquireLease(const std::filesystem::path& path) {
 
 class Pipe : private ControlPipe {
 public:
-    bool receive(std::vector<uint8_t>& frame) const {
+    bool receive(std::vector<uint8_t>& frame, uint32_t limit = maxFrame) const {
         uint32_t bytes;
         if (!read(&bytes, sizeof bytes, true)) return false;
-        if (bytes < envelopeSize || bytes > maxFrame) throw ProtocolError("Invalid workspace control frame length.");
+        if (bytes < envelopeSize || bytes > limit) throw ProtocolError("Invalid workspace control frame length.");
         frame.resize(bytes);
         read(frame.data(), bytes, false);
         return true;
@@ -224,12 +230,248 @@ public:
     }
 };
 
+void checkCredential(Input& input) {
+#ifdef _WIN32
+    std::array<wchar_t, 80> credential{};
+    const auto length = GetEnvironmentVariableW(L"OMP_WORKSPACE_PIPE_KEY", credential.data(), static_cast<DWORD>(credential.size()));
+    SetEnvironmentVariableW(L"OMP_WORKSPACE_PIPE_KEY", nullptr);
+    if (length != 36 || input.text() != narrow({credential.data(), length}))
+#else
+    const char* env = std::getenv("OMP_WORKSPACE_PIPE_KEY");
+    const std::string credential = env ? env : "";
+    if (unsetenv("OMP_WORKSPACE_PIPE_KEY") || credential.size() != 36 || input.text() != credential)
+#endif
+        throw ProtocolError("Workspace control credential does not match.");
+}
+
+constexpr uint32_t collectProtocol = 2, collectMaxFrame = 1024 * 1024;
+constexpr uint64_t collectEpoch = 1;
+enum class CollectCommand : uint8_t { hello = 1, list, read, flush, close, cancel };
+enum class CollectReply : uint8_t { ack, page, directory, files, itemError, closed, progress, heartbeat };
+
+#ifdef __APPLE__
+constexpr auto componentCapability = "content-objects+collect-v2+discovery-fence-v0+mapping-attestation-v2+retained-sources-v1";
+#else
+constexpr auto componentCapability = "content-objects+collect-v2+discovery-fence-v1+mapping-attestation-v2+retained-sources-v1";
+#endif
+
+Output collectReply(uint32_t request, CollectReply kind) {
+    Output response(request, collectEpoch, true, collectProtocol);
+    response.number(static_cast<uint8_t>(kind));
+    return response;
+}
+
+std::string_view collectDiagnostic(std::string_view message) {
+    size_t end = 4096;
+    if (message.size() <= end) return message;
+    while ((static_cast<unsigned char>(message[end]) & 0xc0) == 0x80) --end;
+    return message.substr(0, end);
+}
+
+void collectFailure(const Pipe& pipe, uint32_t request, std::string_view code, std::string_view message) {
+    Output response(request, collectEpoch, false, collectProtocol);
+    response.text(code);
+    response.text(collectDiagnostic(message));
+    pipe.send(response);
+}
+
+void collectStamp(Output& response, const capture::Stamp& stamp) {
+    response.text(stamp.identity);
+    response.text(stamp.version);
+    response.number(stamp.size);
+    response.number(stamp.mode);
+    response.number<uint8_t>(stamp.writeExcluded);
+}
+
+int runCollect() {
+    using capture::Ticket;
+    const Pipe pipe;
+    const capture::Sink sink{
+        [&](Ticket ticket, uint32_t sequence, const std::vector<capture::DirEntry>& entries) {
+            auto reply = collectReply(ticket.request, CollectReply::page);
+            reply.number(ticket.index);
+            reply.number(sequence);
+            reply.number(static_cast<uint32_t>(entries.size()));
+            for (const auto& entry : entries) { reply.text(entry.name); collectStamp(reply, entry.stamp); }
+            pipe.send(reply);
+        },
+        [&](Ticket ticket, uint32_t pages, uint64_t total, const capture::Directory& directory) {
+            auto reply = collectReply(ticket.request, CollectReply::directory);
+            reply.number(ticket.index);
+            reply.number(pages);
+            reply.number(total);
+            collectStamp(reply, directory.stamp);
+            reply.number<uint8_t>(directory.nested);
+            pipe.send(reply);
+        },
+        [&](const capture::FileResult* files, size_t count) {
+            // Readers may finish out of order. Group adjacent results for the same request.
+            for (size_t first = 0; first < count;) {
+                const auto request = files[first].ticket.request;
+                auto last = first + 1;
+                while (last < count && files[last].ticket.request == request) ++last;
+                auto reply = collectReply(request, CollectReply::files);
+                reply.number(static_cast<uint32_t>(last - first));
+                for (; first < last; ++first) {
+                    const auto& file = files[first];
+                    reply.number(file.ticket.index);
+                    collectStamp(reply, file.stamp);
+                    reply.text(file.object);
+                    reply.number<uint8_t>(file.reusedPrior);
+                }
+                pipe.send(reply);
+            }
+        },
+        [&](Ticket ticket, const std::string& code, const std::string& message) {
+            auto reply = collectReply(ticket.request, CollectReply::itemError);
+            reply.number(ticket.index);
+            reply.text(code);
+            reply.text(collectDiagnostic(message));
+            pipe.send(reply);
+        },
+        [&](uint32_t request) { pipe.send(collectReply(request, CollectReply::ack)); },
+        [&](const std::string& message) { collectFailure(pipe, 0, "PROVIDER_LOST", message); },
+        [&](Ticket ticket, uint64_t bytes) {
+            auto reply = collectReply(ticket.request, CollectReply::progress);
+            reply.number(ticket.index);
+            reply.number(bytes);
+            pipe.send(reply);
+        },
+        [&] { pipe.send(collectReply(0, CollectReply::heartbeat)); },
+    };
+    std::unique_ptr<capture::Pipeline> collector;
+    uint32_t last = 0;
+    std::vector<uint8_t> frame;
+    try {
+        while (pipe.receive(frame, collectMaxFrame)) {
+            Input input(frame);
+            const auto version = input.number<uint32_t>();
+            const auto id = input.number<uint32_t>();
+            const auto epoch = input.number<uint64_t>();
+            const auto command = static_cast<CollectCommand>(input.number<uint8_t>());
+            if (version != collectProtocol || id == 0 || id != last + 1 || epoch != collectEpoch ||
+                (!collector && command != CollectCommand::hello))
+                throw ProtocolError("Native collection protocol or sequence does not match.");
+            last = id;
+            switch (command) {
+            case CollectCommand::hello: {
+                if (collector) throw ProtocolError("Native collection already initialized.");
+                checkCredential(input);
+                const auto root = std::filesystem::u8path(input.text());
+                const auto rootIdentity = input.text();
+                const auto database = std::filesystem::u8path(input.text());
+                const auto databaseIdentity = input.text();
+                const auto operation = input.text();
+                const auto ownershipIdentity = input.text();
+                const auto readers = input.number<uint8_t>();
+                const auto flags = input.number<uint8_t>();
+                input.done();
+                if (!root.is_absolute() || rootIdentity.empty() || !database.is_absolute() || database.filename() != "objects.db" ||
+                    ownershipIdentity.empty() ||
+                    (readers != 1 && readers != 2 && readers != 4 && readers != 8) || flags > 3)
+                    throw ProtocolError("Invalid native collection options.");
+                collector = std::make_unique<capture::Pipeline>(root, rootIdentity, database.parent_path(), databaseIdentity,
+                    operation, ownershipIdentity, readers, (flags & 1) != 0, (flags & 2) != 0, sink);
+                pipe.send(collectReply(id, CollectReply::ack));
+                break;
+            }
+            case CollectCommand::list:
+            case CollectCommand::read: {
+                const auto milliseconds = input.number<uint32_t>();
+                const auto count = input.number<uint32_t>();
+                if (!milliseconds || milliseconds > 300000 || !count || count > capture::maxItems)
+                    throw ProtocolError("Invalid native collection batch.");
+                std::vector<capture::Target> targets;
+                targets.reserve(count);
+                for (uint32_t i = 0; i < count; ++i) {
+                    capture::Target target{input.text(), input.text(), input.text(), {}, 0};
+                    if (command == CollectCommand::read) {
+                        target.prior = input.text();
+                        target.priorSize = input.number<uint64_t>();
+                    }
+                    targets.push_back(std::move(target));
+                }
+                input.done();
+                collector->submit(id, command == CollectCommand::list, std::move(targets), capture::Milliseconds(milliseconds));
+                break;
+            }
+            case CollectCommand::flush:
+                input.done();
+                collector->flush(id);
+                break;
+            case CollectCommand::close: {
+                input.done();
+                const auto stats = collector->close();
+                collector.reset();
+                auto reply = collectReply(id, CollectReply::closed);
+                reply.number(stats.writer.busyRetries);
+                reply.number(stats.writer.blockedFrames);
+                reply.number(stats.writer.walPeakBytes);
+                reply.number(stats.writer.batches);
+                reply.number(static_cast<uint64_t>(stats.writer.checkpointMs * 1000));
+                reply.number(static_cast<uint64_t>(stats.writer.drainMs * 1000));
+                reply.number(static_cast<uint64_t>(stats.writer.writeMs * 1000));
+                reply.number(stats.peakPayloadBytes);
+                reply.number(stats.peakPendingEntries);
+                reply.number(stats.peakStreams);
+                reply.number(stats.priorObjects + stats.writer.objectsReused);
+                reply.number(stats.priorBytes + stats.writer.bytesReused);
+                reply.number(stats.writer.objectsWritten);
+                reply.number(stats.writer.bytesWritten);
+                reply.number(stats.writer.bytesVerifiedInCas);
+                pipe.send(reply);
+                return 0;
+            }
+            case CollectCommand::cancel:
+                input.done();
+                collector.reset();
+                return 0;
+            default: throw ProtocolError("Unsupported native collection command.");
+            }
+        }
+        return 0;
+    } catch (const capture::CaptureError& error) {
+        collector.reset();
+        collectFailure(pipe, last, error.code, error.what());
+    } catch (const Failure& error) {
+        collector.reset();
+        collectFailure(pipe, last, error.code, error.what());
+    } catch (const std::exception& error) {
+        collector.reset();
+        collectFailure(pipe, last, "WORKSPACE_OBJECT_STORE", error.what());
+    }
+    return 2;
+}
+
+std::string readRestoreToken(Input& input) {
+    auto token = input.text(36);
+    if (token.empty()) return token;
+    if (token.size() != 36) throw ProtocolError("Invalid workspace restore token.");
+    for (size_t i = 0; i < token.size(); ++i) {
+        const auto c = token[i];
+        if ((i == 8 || i == 13 || i == 18 || i == 23) ? c != '-' :
+                !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+            throw ProtocolError("Invalid workspace restore token.");
+    }
+    return token;
+}
+
+struct RestoreRelease {
+    uint64_t seq;
+    std::string checkpointId;
+};
 struct MountedView {
     uint64_t generation;
     std::string restore;
     bool discardUnconfirmed;
     std::shared_ptr<View> view;
     Root root;
+    std::string token;
+    uint64_t openSeq;
+    std::optional<std::array<uint8_t, 32>> seed;
+    std::optional<RestoreRelease> released;
+
+    bool held() const { return !token.empty() && !released; }
 };
 struct FrozenView {
     std::array<uint8_t, 32> manifest;
@@ -261,9 +503,9 @@ public:
         verifyControl();
         engine_ = std::make_unique<Engine>(objects, checkpoints, std::move(baseline), entries, project);
 #ifdef _WIN32
-        mount_ = std::make_unique<Mount>(instance_);
+        mount_ = std::make_unique<Mount>(instance_, &engine_->buffers());
 #else
-        mount_ = std::make_unique<Mount>(instance_, engine_->caseSensitiveNames());
+        mount_ = std::make_unique<Mount>(instance_, engine_->caseSensitiveNames(), &engine_->buffers());
 #endif
     }
     void verifyControl() const {
@@ -279,36 +521,72 @@ public:
         response.number(static_cast<uint32_t>(groups_.size()));
         for (const auto& [id, view] : groups_) {
             mount_->verify(view.root);
+            const auto seq = view.view->sequence();
+            const auto writers = view.view->writableHandles();
+            const auto fault = view.root.fault();
             response.text(id);
             response.root(view.root);
             response.number(view.generation);
-            response.number(view.view->sequence());
-            response.number(static_cast<uint64_t>(view.view->usage().writableHandles));
-            response.fault(view.root.fault());
+            response.number(seq);
+            response.number(static_cast<uint64_t>(writers));
+            response.fault(fault);
+            writeAttestation(response, id, view, seq, !writers && !fault.seq, false);
+            response.text(view.token);
+            if (!view.token.empty()) {
+                response.number<uint8_t>(view.released.has_value());
+                if (view.released) {
+                    response.number(view.released->seq);
+                    response.text(view.released->checkpointId);
+                }
+            }
         }
+    }
+    void stats(Output& response) const {
+        mount_->verify(mount_->root());
+        const auto cache = engine_->stats();
+        const auto handles = mount_->handles();
+        const uint64_t fields[] = {
+            cache.cleanBudgetBytes, cache.cleanBytes, cache.cleanPeakBytes, cache.wholeBytes, cache.rangeBytes,
+            cache.directoryBytes, cache.negativeBytes, cache.cleanHits, cache.cleanMisses, cache.cleanEvictions,
+            cache.directReads, cache.indexBytes, cache.indexPeakBytes, cache.dirtyBytes, cache.dirtyPeakBytes,
+            cache.bufferBytes, cache.bufferPeakBytes, cache.objectHandles, cache.objectHandlesPeak,
+            handles.open, handles.openPeak, cache.sqliteBytes, cache.sqlitePeakBytes, handles.vnodes, handles.vnodePeak,
+            cache.validatedObjectBytes, cache.validatedObjects, cache.mappingAttestationNs,
+            cache.sharedObjectWaits, cache.retainedObjectLoads
+        };
+        for (const auto value : fields) response.number(value);
     }
     void open(Input& input, Output& response) {
         const auto group = input.text();
         const auto generation = input.number<uint64_t>();
         const auto restore = input.text();
         const auto discard = input.number<uint8_t>();
+        auto token = readRestoreToken(input);
         if (discard > 1) throw ProtocolError("Invalid workspace recovery flag.");
+        if (!generation || generation > maxControlInteger) throw Error(Code::invalidPath, "Invalid workspace generation.");
         input.done();
         const auto existing = groups_.find(group);
         if (existing != groups_.end()) {
             const auto& view = existing->second;
-            if (view.generation != generation || (discard && !view.discardUnconfirmed))
-                throw Error(Code::staleGeneration, "Mounted branch generation or restore checkpoint does not match; close the old provider before recovery.");
+            if (view.generation != generation || (discard && !view.discardUnconfirmed) ||
+                (!token.empty() && (view.token != token || view.restore != restore || view.discardUnconfirmed != (discard != 0))))
+                throw Error(Code::staleGeneration, "Mounted branch generation or restore intent does not match; close the old provider before recovery.");
+            if (!token.empty() && (!view.held() || view.seed || view.view->sequence() != view.openSeq))
+                throw Error(Code::stale, "The opened restore intent was superseded.");
             requireHealthy(view.root);
-            if (!restore.empty() && view.restore != restore)
+            if (token.empty() && !restore.empty() && view.restore != restore)
                 engine_->openView(group, generation, restore);
-            response.root(view.root);
+            writeOpened(response, existing->first, view, !token.empty());
             return;
         }
-        auto view = engine_->openView(group, generation, restore, discard != 0);
-        const auto root = mount_->add(view);
-        auto result = groups_.emplace(group, MountedView{generation, restore, discard != 0, std::move(view), root});
-        response.root(result.first->second.root);
+        auto view = engine_->openView(group, generation, restore, discard != 0, token);
+        const auto seq = view->sequence();
+        auto root = mount_->add(view);
+        const auto attested = !token.empty();
+        const auto result = groups_.emplace(group, MountedView{generation, restore, discard != 0, std::move(view),
+            std::move(root), std::move(token), seq, {}, {}});
+        if (attested) requireHealthy(result.first->second.root);
+        writeOpened(response, result.first->first, result.first->second, attested);
     }
     void checkpoint(Input& input, Output& response, bool durable) {
         const auto group = input.text();
@@ -326,15 +604,40 @@ public:
         const auto group = input.text();
         const auto generation = input.number<uint64_t>();
         const auto sequence = input.number<uint64_t>();
-        const auto changes = input.entries();
-        input.done();
+        const auto token = readRestoreToken(input);
+        const auto proofOnly = input.number<uint8_t>();
+        if (proofOnly > 1 || (proofOnly && token.empty())) throw ProtocolError("Invalid workspace installation reply mode.");
         const auto found = groups_.find(group);
         if (found == groups_.end()) throw Error(Code::notFound, "No mounted workspace matches this group.");
         auto& live = found->second;
+        if (generation != live.generation || (live.held() ? token != live.token : !token.empty()))
+            throw Error(Code::staleGeneration, "Workspace generation or restore intent changed before installation.");
+        if (sequence >= maxControlInteger) throw Error(Code::resource, "Workspace sequence space is exhausted.");
         requireHealthy(live.root);
-        auto switched = mount_->switchView(live.root, *engine_, group, generation, sequence, changes);
+        std::optional<std::array<uint8_t, 32>> seed;
+        if (!token.empty()) {
+            if (sequence != live.openSeq)
+                throw Error(Code::stale, "Native installation does not start at the opened restore sequence.");
+            seed = input.digestRemaining();
+            if (live.seed) {
+                if (live.seed != seed || live.view->sequence() != sequence + 1)
+                    throw Error(Code::stale, "The original installation intent or its effect has changed.");
+                if (!proofOnly) throw Error(Code::stale, "This restore was already installed; capture its current effect.");
+                writeOpened(response, found->first, live, true);
+                return;
+            }
+        }
+        const auto changes = input.entries();
+        input.done();
+        auto switched = mount_->switchView(live.root, *engine_, group, generation, sequence, changes, token);
         live.view = std::move(switched.first);
-        writeCheckpoint(response, switched.second);
+        live.seed = seed;
+        if (!proofOnly) {
+            writeCheckpoint(response, switched.second);
+        } else {
+            requireHealthy(live.root);
+            writeOpened(response, found->first, live, true);
+        }
     }
     void inspect(Input& input, Output& response, bool frozen) const {
         const auto id = input.text();
@@ -358,6 +661,57 @@ public:
             }
         }
         input.done();
+    }
+    void restoreBaseIds(Input& input, Output& response) const {
+        const auto group = input.text(1024);
+        const auto generation = input.number<uint64_t>();
+        const auto seq = input.number<uint64_t>();
+        const auto token = readRestoreToken(input);
+        const auto checkpointId = input.text(64);
+        const auto mapping = input.text(64);
+        const auto rootIdentity = input.text(128);
+        const auto count = input.number<uint32_t>();
+        if (count > maxInspectPaths) throw Error(Code::resource, "Too many paths requested for workspace restore origins.");
+        const auto found = groups_.find(group);
+        if (found == groups_.end() || token.empty() || generation != found->second.generation ||
+            token != found->second.token || rootIdentity != found->second.root.identity || seq > maxControlInteger)
+            throw Error(Code::stale, "Workspace restore origin lookup is not bound to the current view.");
+        const auto& live = found->second;
+        mount_->verify(mount_->root());
+        requireHealthy(live.root);
+        std::vector<std::string> paths;
+        paths.reserve(count);
+        for (uint32_t i = 0; i < count; ++i) paths.push_back(input.text());
+        input.done();
+        const auto ids = live.view->baselineFileIds(checkpointId, mapping, seq, paths);
+        if (live.root.fault().seq)
+            throw Failure("WORKSPACE_IO_FAULT", "The mounted branch reported an I/O fault during restore origin lookup.");
+        response.number(static_cast<uint32_t>(ids.size()));
+        for (const auto id : ids) response.number(id);
+    }
+    void releaseRestore(Input& input) {
+        const auto group = input.text(1024);
+        const auto generation = input.number<uint64_t>();
+        const auto seq = input.number<uint64_t>();
+        const auto token = readRestoreToken(input);
+        auto checkpointId = input.text(64);
+        const auto rootIdentity = input.text(128);
+        input.done();
+        const auto found = groups_.find(group);
+        if (found == groups_.end() || token.empty() || token != found->second.token ||
+            generation != found->second.generation || rootIdentity != found->second.root.identity || seq > maxControlInteger)
+            throw Error(Code::stale, "Workspace restore release is not bound to the mounted installation.");
+        auto& live = found->second;
+        mount_->verify(mount_->root());
+        if (live.released) {
+            mount_->verify(live.root);
+            if (live.released->seq != seq || live.released->checkpointId != checkpointId)
+                throw Error(Code::stale, "Workspace restore release does not match the settled installation.");
+            return;
+        }
+        requireHealthy(live.root);
+        live.view->finishRestore(token, generation, seq, checkpointId);
+        live.released = RestoreRelease{seq, std::move(checkpointId)};
     }
     void snapshot(Input& input, Output& response) {
         const auto id = input.text();
@@ -383,6 +737,34 @@ public:
     }
     void close() { mount_->close(); }
 private:
+    void writeOpened(Output& response, const std::string& group, const MountedView& view, bool attested) const {
+        response.root(view.root);
+        writeAttestation(response, group, view, view.view->sequence(),
+            attested && !view.view->writableHandles(), true);
+    }
+    void writeAttestation(Output& response, const std::string& group, const MountedView& view,
+                          uint64_t seq, bool eligible, bool standalone) const {
+        const auto proof = eligible && !view.token.empty() ? view.view->mappingAttestation() : std::nullopt;
+        if (!proof || seq != proof->seq) {
+            response.number<uint8_t>(0);
+            return;
+        }
+        response.number<uint8_t>(1);
+        if (standalone) {
+            // Status already carries this context. Open/install replies bind it
+            // explicitly using the registered mount and view, not the request.
+            mount_->verify(mount_->root());
+            response.text(instance_);
+            response.root(mount_->root());
+            response.text(group);
+            response.number(view.generation);
+            response.number(proof->seq);
+        }
+        response.text(view.token);
+        response.text(proof->checkpointId);
+        response.text(proof->mapping);
+        response.text(proof->allocations);
+    }
     static void writeCheckpoint(Output& response, const Checkpoint& checkpoint) {
         response.text(checkpoint.id);
         response.number(checkpoint.seq);
@@ -437,6 +819,53 @@ const char* coreCode(Code code) {
     return "WORKSPACE_ERROR";
 }
 
+struct ProbeDirectory {
+    const std::filesystem::path path;
+
+    ProbeDirectory() : path(create()) {}
+    ~ProbeDirectory() {
+        std::error_code ignored;
+        std::filesystem::remove_all(path, ignored);
+    }
+private:
+    static std::filesystem::path create() {
+        const auto base = std::filesystem::temp_directory_path();
+#ifdef _WIN32
+        for (;;) {
+            std::array<unsigned char, 32> token;
+            if (BCryptGenRandom(nullptr, token.data(), static_cast<ULONG>(token.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
+                detail::fail(Code::io, "could not generate a private workspace probe name");
+            const auto path = base / ("omp-workspace-probe-" + detail::hexDigest(token));
+            if (CreateDirectoryW(path.c_str(), nullptr)) return path;
+            if (GetLastError() != ERROR_ALREADY_EXISTS) detail::systemFailure("creating workspace probe directory");
+        }
+#else
+        auto path = (base / "omp-workspace-probe-XXXXXX").string();
+        if (!mkdtemp(path.data())) detail::systemFailure("creating workspace probe directory");
+        return path;
+#endif
+    }
+};
+
+void probeCatalog() {
+    try {
+        detail::captureSqlite();
+        const ProbeDirectory probe;
+        const auto directory = probe.path / "objects";
+        std::filesystem::create_directory(directory);
+        { detail::ContentCatalog initialize(probe.path, true); }
+        detail::Objects objects(directory);
+        const auto id = objects.persist(3, [](uint64_t, unsigned char* out, size_t count) {
+            std::memcpy(out, "omp", count);
+        });
+        char byte = 0;
+        objects.read(id, 3, 1, &byte, 1);
+        if (byte != 'm') detail::fail(Code::corrupt, "workspace catalog probe returned the wrong bytes");
+    } catch (const std::exception& error) {
+        throw Failure("WORKSPACE_OBJECT_STORE", error.what());
+    }
+}
+
 int run() {
     const Pipe pipe;
     std::unique_ptr<Provider> provider;
@@ -465,23 +894,15 @@ int run() {
             switch (command) {
             case Command::hello: {
                 if (provider) throw ProtocolError("Workspace control already initialized.");
-#ifdef _WIN32
-                std::array<wchar_t, 80> credential{};
-                const auto length = GetEnvironmentVariableW(L"OMP_WORKSPACE_PIPE_KEY", credential.data(), static_cast<DWORD>(credential.size()));
-                SetEnvironmentVariableW(L"OMP_WORKSPACE_PIPE_KEY", nullptr);
-                if (length != 36 || input.text() != narrow({credential.data(), length}))
-#else
-                const char* env = std::getenv("OMP_WORKSPACE_PIPE_KEY");
-                const std::string credential = env ? env : "";
-                if (unsetenv("OMP_WORKSPACE_PIPE_KEY") || credential.size() != 36 || input.text() != credential)
-#endif
-                    throw ProtocolError("Workspace control credential does not match.");
+                checkCredential(input);
                 const auto instance = input.text();
                 if (instance.size() != 36) throw ProtocolError("Invalid workspace instance identifier.");
                 const auto project = std::filesystem::u8path(input.text());
                 const auto baseline = input.text();
                 const auto entries = input.entries();
                 input.done();
+                // Keep malformed protocol/CLI errors ahead of OS dependency checks.
+                detail::sqlite();
                 epoch = requestEpoch;
                 provider = std::make_unique<Provider>(project, baseline, entries, instance);
                 provider->status(response);
@@ -496,6 +917,9 @@ int run() {
             case Command::switchView: provider->switchView(input, response); break;
             case Command::snapshotStatus: provider->snapshotStatus(input, response); break;
             case Command::inspectSnapshot: provider->inspect(input, response, true); break;
+            case Command::stats: input.done(); provider->stats(response); break;
+            case Command::restoreBaseIds: provider->restoreBaseIds(input, response); break;
+            case Command::releaseRestore: provider->releaseRestore(input); break;
             case Command::close:
                 input.done();
                 provider->close();
@@ -523,9 +947,12 @@ int run() {
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::strcmp(argv[1], "--discover") == 0) return discovery::run();
+        if (argc == 2 && std::strcmp(argv[1], "--collect") == 0) return runCollect();
         if (argc == 2 && std::strcmp(argv[1], "--probe") == 0) {
+            probeCatalog();
             const auto version = probe();
-            std::printf("OMP-WORKSPACE %u %s %u\n", protocol, backend, version);
+            std::printf("OMP-WORKSPACE %u %s %u %s\n", protocol, backend, version, componentCapability);
             return 0;
         }
         if (argc != 1) throw ProtocolError("Unknown workspace provider argument.");

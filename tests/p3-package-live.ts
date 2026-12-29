@@ -73,6 +73,7 @@ function install(staging: string, evidence: string): Install {
   copyFileSync(tarball, join(evidence, packed.filename));
   const members = new Set(packed.files.map(file => file.path));
   for (const file of [launcherPath, 'bin/bootstrap.ts', 'bin/shared-hooks.ts', 'src/host/extension.ts', 'src/resources/prompts.ts',
+    'src/workspace/mount-verification-worker.ts', 'src/workspace/mount-mapping.ts',
     'prompts/main.md', 'prompts/coordinator.md', 'prompts/expert.md', 'prompts/coordinator/workspace.md',
     ...['assignments', 'communication', 'conflicts', 'coordination', 'delivery', 'handoff', 'planning', 'principles', 'supervision', 'workspace']
       .map(name => `prompts/collaboration/${name}.md`),
@@ -126,8 +127,13 @@ function install(staging: string, evidence: string): Install {
   const executable = join(pkg, dist, filename);
   const manifest = join(pkg, dist, 'manifest.json');
   const metadata = JSON.parse(readFileSync(manifest, 'utf8'));
-  assert.deepEqual(metadata, { platform, arch, backend, protocol: 5, sha256: sha256(readFileSync(executable)), enabled: true });
+  const capability = `content-objects+collect-v2+discovery-fence-v${platform === 'darwin' ? 0 : 1}+mapping-attestation-v2+retained-sources-v1`;
+  assert.deepEqual(metadata, { platform, arch, backend, protocol: 10, capability,
+    sha256: sha256(readFileSync(executable)), enabled: true });
   if (!windows) assert(lstatSync(executable).mode & 0o111, 'npm stripped provider execute permission');
+  const probe = execFileSync(executable, ['--probe'], { cwd: consumer, encoding: 'utf8', timeout: 5_000 });
+  const reported = /^OMP-WORKSPACE (\d+) (\w+) [1-9]\d* ([\w+-]+)$/.exec(probe.trim());
+  assert.deepEqual(reported?.slice(1), ['10', backend, capability]);
   dump(join(evidence, 'installed.json'), { packageName, target, launcher, manifest: metadata, executable, dependencies });
   return { launcher, executable, manifest };
 }
@@ -135,6 +141,7 @@ function install(staging: string, evidence: string): Install {
 async function componentRefusals(root: string, mode: Evidence['mode'], staged: Install) {
   const { launcher, executable, manifest } = staged;
   const expected = readFileSync(manifest);
+  const metadata = JSON.parse(expected.toString());
   const program = readFileSync(executable);
   const reject = (name: string, reason: RegExp) => refused(root, name, mode, launcher, reason);
   for (const [name, path] of [['missing-provider', executable], ['missing-manifest', manifest]] as const) {
@@ -151,15 +158,25 @@ async function componentRefusals(root: string, mode: Evidence['mode'], staged: I
     else if (platform === 'linux') wrongMachine.writeUInt16LE(arch === 'x64' ? 183 : 62, 18);
     else wrongMachine.writeUInt32LE(arch === 'x64' ? 0x0100000c : 0x01000007, 4);
     writeFileSync(executable, wrongMachine);
-    dump(manifest, { ...JSON.parse(expected.toString()), sha256: sha256(wrongMachine) });
+    dump(manifest, { ...metadata, sha256: sha256(wrongMachine) });
     await reject('wrong-binary-architecture', /Wrong workspace binary architecture or file format/i);
+    const oldProvider = Buffer.from(program);
+    const marker = Buffer.from(metadata.capability + '\0', 'ascii');
+    assert(oldProvider.includes(marker), 'Missing the compiled probe capability');
+    for (let at = oldProvider.indexOf(marker); at >= 0; at = oldProvider.indexOf(marker, at + marker.length)) {
+      oldProvider[at + marker.length - 2] = 0x30; // Advertise a provider without retained source support.
+    }
+    writeFileSync(executable, oldProvider);
+    dump(manifest, { ...metadata, sha256: sha256(oldProvider) });
+    await reject('old-binary-capability', /Workspace component capability mismatch/i);
   } finally {
     writeFileSync(executable, program);
     writeFileSync(manifest, expected);
   }
-  for (const [field, value] of [['arch', arch === 'x64' ? 'arm64' : 'x64'], ['protocol', 6],
-    ['backend', backend === 'winfsp' ? 'fuse3' : 'winfsp'], ['enabled', false]] as const) {
-    dump(manifest, { ...JSON.parse(expected.toString()), [field]: value });
+  for (const [field, value] of [['arch', arch === 'x64' ? 'arm64' : 'x64'], ['protocol', 9],
+    ['backend', backend === 'winfsp' ? 'fuse3' : 'winfsp'],
+    ['capability', metadata.capability.replace(/\+retained-sources-v1$/, '')], ['enabled', false]] as const) {
+    dump(manifest, { ...metadata, [field]: value });
     try { await reject(`wrong-manifest-${field}`, new RegExp(`Workspace component ${field} mismatch`, 'i')); }
     finally { writeFileSync(manifest, expected); }
   }

@@ -34,7 +34,9 @@ test('dispatch uses native task inputs, and restricted IRC is reported without a
   expect(main).toContain('tasks:[{name:"SearchLead",task:');
   expect(main).toContain('solutionSpace:');
   expect(coordinator).toContain('Give the recipient its own task, not a ticket ID');
-  expect(coordinator).toContain('an accepted job is not confirmed admission');
+  expect(coordinator).toContain('an unverified request is not acceptance');
+  expect(coordinator).toContain('an accepted job preparing its view is not an admitted expert');
+  expect(coordinator).toContain('Preparation does not create an execution attempt or grant workspace access');
   expect(coordinator).toContain('not resend it');
   expect(coordinator).toContain('Ticket status, dependencies and cancellation neither launch nor stop native jobs');
   expect(coordinator).toContain('Decide which to ignore, combine or pass on, to whom and when');
@@ -64,7 +66,12 @@ test('goal origin, file persistence, Git reporting and initialization are indepe
   expect(coordinator).toContain('records only completion of the current goal version');
   expect(prompt('tools/handoff')).toContain('choose `paths` or `changeIds`, not both');
   expect(prompt('tools/handoff')).toContain('with `batchId` and no file selectors');
-  expect(prompt('tools/board-query', { detailInstructions: prompt('events/board-detail-instructions') })).toContain('No `detailVersion` is needed to start at offset 0');
+  const boardQuery = prompt('tools/board-query', { detailInstructions: prompt('events/board-detail-instructions') });
+  expect(boardQuery).toContain('No `detailVersion` is needed to start at offset 0');
+  expect(boardQuery).toContain('The `action:"report"` selector is exact');
+  expect(boardQuery).toContain('not execution or handoff report history');
+  expect(boardQuery).toContain('copy each entire `next` request');
+  expect(boardQuery).toContain('use the returned `restart` request');
 });
 
 test('role instructions and goal tool keep native member scopes separate from native capability', () => {
@@ -78,6 +85,13 @@ test('role instructions and goal tool keep native member scopes separate from na
   expect(project).toContain('`memberNames` uses exact native task `name` values');
   expect(project).toContain('`removeConditions:[id]` only for explicitly superseded conditions');
   expect(project).toContain('`historicalOriginal` is superseded startup text');
+  expect(coordinator).toContain('an earlier proposal to write no files is not a user restriction');
+  expect(coordinator).toContain('Keep unaffected explicit user constraints');
+  expect(coordinator).toContain('Re-read `project({action:"view"})` after applying a scope change');
+  expect(coordinator).toContain('notify only affected live members');
+  expect(expert).toContain('reading the new goal or receiving a notice does not reopen the attempt');
+  expect(prompt('events/goal-revision-notice', { revision: '19' })).toContain('effective goal is now revision 19');
+  expect(prompt('events/expert-goal-revision-notice', { revision: '19' })).toContain("attempt's goal inputs were revoked at revision 19");
 });
 
 test('Main can inspect a specific report without turning advice into an approval gate', () => {
@@ -91,4 +105,6 @@ test('Main can inspect a specific report without turning advice into an approval
   expect(notice).toContain('report #19');
   expect(notice).toContain('not a user instruction or authorization');
   expect(prompt('tools/supervise')).toContain('Feedback does not require a prior inspection.');
+  expect(main).toContain('board_query({action:"diagnostics"})');
+  expect(coordinator).toContain('If `report_issue` is not available, say no issue was reported');
 });

@@ -6,6 +6,7 @@ import { mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isolateDaemonForSmokeTest } from '@oh-my-pi/pi-coding-agent/daemon/client';
+import { cancelNativePreparation } from './autonomous-drain.live.ts';
 import { InstalledFixture, LiveEvidence } from './autonomous-team-evidence.ts';
 import { currentGoalFormat } from '../src/storage/control-db.ts';
 import { call, json, original, read, rpc, shell, write, x, type Driver, type Json, type Step, type ToolResult, type Turn } from './p0-driver.ts';
@@ -47,7 +48,7 @@ function inTree(parent: string, candidate: string) {
 }
 
 type Exercise = (f: InstalledFixture, e: LiveEvidence) => Promise<void>;
-type SupervisionCase = { id: string; run: Exercise; noHistory?: boolean; verify?: (state: Json) => void };
+type SupervisionCase = { id: string; run: Exercise; verify?: (state: Json) => void };
 export async function supervisionCases(cases: readonly SupervisionCase[]) {
   assert.equal(process.env.OMP_CONDUCTOR_LIVE, '1', 'Opt in with OMP_CONDUCTOR_LIVE=1');
   const [, , launcherArg, rootArg, mode, selection] = process.argv;
@@ -70,7 +71,7 @@ export async function supervisionCases(cases: readonly SupervisionCase[]) {
   outside(root);
 
   const errors: Error[] = [];
-  for (const { id, run: test, noHistory, verify } of selected) {
+  for (const { id, run: test, verify } of selected) {
     const e: LiveEvidence = new LiveEvidence(join(root, 'R2'), id, mode, launcher);
     e.note('installed-package', { version: pkg.version, arch: process.arch, component,
       launcherSha256: createHash('sha256').update(readFileSync(launcher)).digest('hex'), source: 'scripted' });
@@ -79,7 +80,8 @@ export async function supervisionCases(cases: readonly SupervisionCase[]) {
       const stopDaemon = await isolateDaemonForSmokeTest();
       let f: InstalledFixture | undefined;
       try {
-        f = new InstalledFixture(e, { isolated: mode === 'isolated', dirty: false, history: !noHistory });
+        // Use the installed fixture's default Git history, as the native-prepare suite does.
+        f = new InstalledFixture(e, { isolated: mode === 'isolated', dirty: false });
         assert(inTree(resolve(pkgDir, '..', '..'), f.installedCli) && !inTree(checkout, f.installedCli), 'OMP must resolve from the installation');
         f.env.OMP_DAEMON_DIR = process.env.OMP_DAEMON_DIR!;
         await test(f, e);
@@ -324,4 +326,6 @@ function noDurableUserFeedback(state: Json) {
 if (import.meta.main) await supervisionCases([
   { id: 'T-A16-T-A75-silent-main', run: (f, e) => exercise(f, e, false), verify: noDurableUserFeedback },
   { id: 'T-A17-T-A75-main-advice', run: (f, e) => exercise(f, e, true), verify: noDurableUserFeedback },
+  { id: 'step8-cancel-shared-waiter', run: f => cancelNativePreparation(f, false) },
+  { id: 'step8-cancel-last-waiter', run: f => cancelNativePreparation(f, true) },
 ]);

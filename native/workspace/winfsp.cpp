@@ -7,11 +7,14 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <map>
 #include <mutex>
 #include <shared_mutex>
+#include <type_traits>
 
 namespace workspace::mount {
 class BranchHealth {
@@ -211,6 +214,8 @@ struct Open {
     std::shared_ptr<View> view; // Keep the exact tree opened, not the current branch contents.
     Handle file;
     uint64_t fileId = 0;
+    std::mutex cursor;
+    uint64_t directoryRevision = std::numeric_limits<uint64_t>::max();
 };
 
 Open& opened(void* context) { return *static_cast<Open*>(context); }
@@ -266,7 +271,7 @@ std::string narrow(std::wstring_view text) {
     return result;
 }
 
-uint32_t probe() {
+static uint32_t preflight() {
     uint32_t version;
     check(api().FspVersion(&version), "WINFSP_ABI", "Cannot read WinFsp runtime version");
     if ((version >> 16) != 2) throw Failure("WINFSP_ABI", "This provider requires a WinFsp 2.x runtime.");
@@ -279,7 +284,12 @@ struct Mount::State {
     FSP_FILE_SYSTEM* fs = nullptr;
     bool started = false;
     std::atomic_bool stopped{false};
-    std::atomic_size_t handles{0};
+    detail::MemoryCounter handles, probeBuffers;
+    detail::MemoryCounter& buffers;
+    const bool probing;
+    std::mutex releaseLock;
+    std::condition_variable released;
+    const uint32_t driverVersion;
     WinHandle driveLink{INVALID_HANDLE_VALUE};
     bool closing = false;
     std::shared_mutex lock;
@@ -291,7 +301,8 @@ struct Mount::State {
     uint64_t time;
     LocalMemory acl{securityDescriptor()};
 
-    explicit State(std::string instance) : instance(std::move(instance)) {
+    State(std::string instance, bool probing, detail::MemoryCounter* buffers)
+        : buffers(buffers ? *buffers : probeBuffers), probing(probing), driverVersion(preflight()), instance(std::move(instance)) {
         serial = static_cast<uint32_t>(std::hash<std::string>{}(this->instance));
         if (!serial) serial = 1;
         FILETIME now;
@@ -445,8 +456,21 @@ struct Mount::State {
             const auto normalized = normalizedName(path, *handle, openInfo);
             if (!NT_SUCCESS(normalized)) return normalized;
             handle->fileId = out->IndexNumber & ((uint64_t(1) << viewBits) - 1);
+            const auto disposition = options >> 24;
+            if (!create && !directory && !out->FileSize && (access & FILE_READ_DATA) &&
+                disposition != FILE_SUPERSEDE && disposition != FILE_OVERWRITE && disposition != FILE_OVERWRITE_IF) {
+                // WinFsp may complete EOF before dispatching a read. A separate
+                // overwrite callback replaces the file without consuming it.
+                const auto status = attempt([&]() -> NTSTATUS {
+                    handle->view->verifyEmpty(handle->file);
+                    return STATUS_SUCCESS;
+                });
+                if (ioError(status) || status == STATUS_INSUFFICIENT_RESOURCES)
+                    handle->branch->health.record(IoOperation::read, status, handle->fileId);
+                if (!NT_SUCCESS(status)) return status;
+            }
             if (options & FILE_DELETE_ON_CLOSE) handle->view->prepareDelete(handle->file, path.inner, true);
-            ++state.handles;
+            state.handles.add(1);
             *context = handle.release();
             return STATUS_SUCCESS;
         });
@@ -478,7 +502,14 @@ struct Mount::State {
     }
     static VOID close(FSP_FILE_SYSTEM* fs, PVOID context) noexcept {
         delete static_cast<Open*>(context);
-        --get(fs).handles;
+        auto& state = get(fs);
+        if (state.probing) {
+            std::lock_guard lock(state.releaseLock);
+            state.handles.subtract(1);
+            if (!state.handles.current.load()) state.released.notify_one();
+        } else {
+            state.handles.subtract(1);
+        }
     }
     static NTSTATUS read(FSP_FILE_SYSTEM*, PVOID context, PVOID bytes, UINT64 offset, ULONG length, PULONG count) noexcept {
         *count = 0;
@@ -585,19 +616,32 @@ struct Mount::State {
     static NTSTATUS getSecurity(FSP_FILE_SYSTEM* fs, PVOID, PSECURITY_DESCRIPTOR sd, SIZE_T* size) noexcept {
         return get(fs).security(sd, size);
     }
+    static constexpr int directoryNameLimit = 255;
+    static constexpr size_t directoryInfoBytes = sizeof(FSP_FSCTL_DIR_INFO) + directoryNameLimit * sizeof(wchar_t);
+
     static NTSTATUS readDirectory(FSP_FILE_SYSTEM* fs, PVOID context, PWSTR pattern, PWSTR marker,
             PVOID buffer, ULONG length, PULONG count) noexcept {
         *count = 0;
         return attempt([&]() -> NTSTATUS {
             auto& state = get(fs);
             auto& open = opened(context);
-            const auto emit = [&](std::wstring_view name, const Info& info, uint64_t prefix, bool readonly) {
-                alignas(FSP_FSCTL_DIR_INFO) std::byte bytes[sizeof(FSP_FSCTL_DIR_INFO) + 255 * sizeof(wchar_t)]{};
+            const detail::MemoryCharge charge(state.buffers, directoryInfoBytes);
+            const auto emit = [&](const auto& name, const Info& info, uint64_t prefix, bool readonly) {
+                alignas(FSP_FSCTL_DIR_INFO) std::byte bytes[directoryInfoBytes]{};
                 auto* entry = reinterpret_cast<FSP_FSCTL_DIR_INFO*>(bytes);
-                if (name.size() > 255) throw Error(Code::corrupt, "Workspace directory entry has an invalid length.");
-                entry->Size = static_cast<UINT16>(sizeof(FSP_FSCTL_DIR_INFO) + name.size() * sizeof(wchar_t));
+                size_t chars;
+                if constexpr (std::is_same_v<std::decay_t<decltype(name)>, std::string_view>) {
+                    chars = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name.data(), static_cast<int>(name.size()),
+                                               entry->FileNameBuf, directoryNameLimit);
+                    if (!chars) throw Error(Code::corrupt, "Workspace directory entry has an invalid name.");
+                } else {
+                    const std::wstring_view wide(name);
+                    chars = wide.size();
+                    if (chars > directoryNameLimit) throw Error(Code::corrupt, "Workspace directory entry has an invalid length.");
+                    std::memcpy(entry->FileNameBuf, wide.data(), chars * sizeof(wchar_t));
+                }
+                entry->Size = static_cast<UINT16>(sizeof(FSP_FSCTL_DIR_INFO) + chars * sizeof(wchar_t));
                 state.attributes(info, prefix, readonly, &entry->FileInfo);
-                std::memcpy(entry->FileNameBuf, name.data(), name.size() * sizeof(wchar_t));
                 return api().FspFileSystemAddDirInfo(entry, buffer, length, count) != FALSE;
             };
             if (!open.branch) {
@@ -612,26 +656,28 @@ struct Mount::State {
                     }
                 }
             } else {
+                std::lock_guard cursor(open.cursor);
                 const auto parent = info(open);
                 if (parent.mode != directoryMode) return STATUS_NOT_A_DIRECTORY;
                 const bool readonly = open.view->readOnly();
                 const auto prefix = open.branch->prefix;
                 const std::wstring_view after = marker ? marker : L"";
+                if (after.empty() || open.directoryRevision == std::numeric_limits<uint64_t>::max())
+                    open.directoryRevision = parent.revision;
                 if (after.empty() && !emit(L".", parent, prefix, readonly)) return STATUS_SUCCESS;
                 if (after.empty() || same(after, L".")) {
                     const bool branchRoot = parent.fileId == rootFileId;
                     const auto ancestor = branchRoot ? synthetic() : open.view->parent(open.file);
                     if (!emit(L"..", ancestor, branchRoot ? 0 : prefix, !branchRoot && readonly)) return STATUS_SUCCESS;
                 }
-                auto last = after.empty() || same(after, L".") || same(after, L"..") ? std::string{} : narrow(after);
-                constexpr size_t pageSize = 64;
-                for (;;) {
-                    auto page = open.view->list(open.file, last, pageSize);
-                    for (const auto& entry : page)
-                        if (!emit(widen(entry.name), entry, prefix, readonly)) return STATUS_SUCCESS;
-                    if (page.size() < pageSize) break;
-                    last = std::move(page.back().name);
-                }
+                const auto last = after.empty() || same(after, L".") || same(after, L"..") ? std::string{} : narrow(after);
+                bool full = false;
+                const auto emitChild = [&](std::string_view name, const Info& info) {
+                    full = !emit(name, info, prefix, readonly);
+                    return !full;
+                };
+                open.view->enumerate(open.file, last, open.directoryRevision, std::cref(emitChild));
+                if (full) return STATUS_SUCCESS;
             }
             api().FspFileSystemAddDirInfo(nullptr, buffer, length, count);
             return STATUS_SUCCESS;
@@ -668,8 +714,9 @@ const FSP_FILE_SYSTEM_INTERFACE& Mount::State::callbacks() {
     return table;
 }
 
-Mount::Mount(std::string instance) : state_(std::make_unique<State>(std::move(instance))) {
-    probe();
+Mount::Mount(std::string instance, detail::MemoryCounter* buffers) : Mount(std::move(instance), false, buffers) {}
+Mount::Mount(std::string instance, bool probing, detail::MemoryCounter* buffers)
+    : state_(std::make_unique<State>(std::move(instance), probing, buffers)) {
     auto& state = *state_;
     FSP_FSCTL_VOLUME_PARAMS params{};
     params.Version = sizeof params;
@@ -697,6 +744,11 @@ Mount::Mount(std::string instance) : state_(std::make_unique<State>(std::move(in
 Mount::~Mount() = default;
 const Root& Mount::root() const { return state_->mounted; }
 
+HandleStats Mount::handles() const {
+    const auto count = state_->handles.current.load();
+    return {count, std::max(count, state_->handles.peak.load())};
+}
+
 void Mount::verify(const Root& root) const {
     if (state_->identity(widen(root.cwd)) != root.identity)
         throw Failure("PROVIDER_LOST", "Mounted workspace root identity changed.");
@@ -719,7 +771,7 @@ Root Mount::add(std::shared_ptr<View> view) {
 }
 
 std::pair<std::shared_ptr<View>, Checkpoint> Mount::switchView(const Root& root, Engine& engine, std::string_view group,
-        uint64_t generation, uint64_t expectedSeq, const std::vector<Entry>& changes) {
+        uint64_t generation, uint64_t expectedSeq, const std::vector<Entry>& changes, std::string_view restoreToken) {
     auto& state = *state_;
     std::shared_ptr<BranchRoot> branch;
     {
@@ -729,7 +781,7 @@ std::pair<std::shared_ptr<View>, Checkpoint> Mount::switchView(const Root& root,
         if (found == state.branches.end()) throw Failure("PROVIDER_LOST", "The mounted root no longer exists.");
         branch = found->second;
     }
-    auto result = engine.switchView(group, generation, expectedSeq, changes);
+    auto result = engine.switchView(group, generation, expectedSeq, changes, restoreToken);
     branch->install(result.first);
     return result;
 }
@@ -739,13 +791,27 @@ void Mount::close() {
     state.operational();
     {
         std::unique_lock lock(state.lock);
-        if (const auto open = state.handles.load()) throw Failure("VIEWS_BUSY",
+        if (const auto open = state.handles.current.load()) throw Failure("VIEWS_BUSY",
             "Workspace still has " + std::to_string(open) + " open handles or active mappings; leave it mounted until they release.");
         for (const auto& [_, branch] : state.branches)
             check(State::flushBranch(*branch, *branch->current(), 0), "WORKSPACE_IO_FAULT", "Cannot flush workspace before unmount");
         state.closing = true;
     }
     state.unmount();
+}
+
+uint32_t probe() {
+    Mount mount("probe", true, nullptr);
+    auto& state = *mount.state_;
+    {
+        // The mount's root-identity check closes its Win32 handle synchronously,
+        // but WinFsp can deliver the corresponding Close callback later.
+        std::unique_lock lock(state.releaseLock);
+        if (!state.released.wait_for(lock, std::chrono::seconds(2), [&] { return state.handles.current.load() == 0; }))
+            throw Failure("VIEWS_BUSY", "WinFsp did not release the probe mount's open handles before its deadline.");
+    }
+    mount.close(); // Still refuses any handle opened after the release observation.
+    return state.driverVersion;
 }
 
 } // namespace workspace::mount

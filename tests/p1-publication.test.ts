@@ -11,14 +11,22 @@ import { submissionCheckDefinition } from '../src/collaboration/submission-check
 import { revokeChangedGoalInputs } from '../src/planning/control.ts';
 import type { Board } from '../src/planning/model.ts';
 import { bindAttempt, createPlanGroup, planExecution, startAttempt, type SharedAssignment } from '../src/planning/plan.ts';
+import { reconcileRealInputs } from '../src/publication/external-input.ts';
+import { publicationPlan } from '../src/publication/publication-state.ts';
 import { assertWorktreePublicationClear, publishContribution, type PublicationPayload } from '../src/publication/publication.ts';
+import { readExecutionReport } from '../src/storage/execution-reports.ts';
+import { realInputs } from '../src/storage/input-history.ts';
+import { realIndexPaths } from '../src/storage/real-index.ts';
+import { readVersionRefs } from '../src/storage/version-refs.ts';
 import { openWorkspaceStore, type WorkspaceIntent, type WorkspaceLease, type WorkspaceStore } from '../src/storage/workspace-store.ts';
+import { coordinatorMonitor } from '../src/supervision/monitor.ts';
 import { applyExpertReport } from '../src/tools/expert.ts';
+import { createSharedPanelData } from '../src/ui/panel-data.ts';
 import { revisionTree } from '../src/workspace/branch-state.ts';
 import { fragmentHistory, ledger, recoverGroup } from '../src/workspace/checkpoints.ts';
 import { mountWorkspace, WorkspaceError, type Workspace } from '../src/workspace/workspace.ts';
 import { beginExecution } from './execution-fixture.ts';
-import { posixP2, waitForReleasedWriters } from './p2-recovery-fixture.ts';
+import { cycleWorkspaceRefs, posixP2, waitForReleasedWriters } from './p2-recovery-fixture.ts';
 
 const live = test.skipIf((process.platform !== 'win32' && !posixP2) || process.env.OMP_CONDUCTOR_LIVE !== '1');
 const timeout = 20_000;
@@ -33,6 +41,7 @@ async function mounted(groups: readonly [string, string], run: (fixture: Fixture
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'conductor-p1-publication-')));
   let store: WorkspaceStore | undefined;
   let workspace: Workspace | undefined;
+  let failed: { error: unknown } | undefined;
   try {
     git(root, ['init', '-b', 'fixture']).check();
     for (const [path, value] of Object.entries(before)) writeFileSync(join(root, path), value);
@@ -58,9 +67,21 @@ async function mounted(groups: readonly [string, string], run: (fixture: Fixture
       return bindAttempt(board, startAttempt(board, attempt, mounted.cwd, mounted.rootIdentity), `fixture-${attempt.id}`);
     }), lease);
     await run({ baseline, store: control, workspace, lease, a: a!, b: b! });
+  } catch (error) {
+    failed = { error };
+    throw error;
   } finally {
-    try { await workspace?.close(); }
-    finally { store?.close(); rmSync(root, { recursive: true, force: true }); }
+    const errors: unknown[] = [];
+    try { await workspace?.close(); } catch (error) { errors.push(error); }
+    try { store?.close(); } catch (error) { errors.push(error); }
+    // Do not remove the directory if a resource could still own it.
+    if (!errors.length) {
+      try { rmSync(root, { recursive: true, force: true }); } catch (error) { errors.push(error); }
+    }
+    if (errors.length) {
+      if (failed) errors.unshift(failed.error);
+      throw new AggregateError(errors, `Publication fixture cleanup failed: ${root}`);
+    }
   }
 }
 
@@ -109,11 +130,15 @@ live('ready and submit land selected bytes immediately, retaining unsubmitted sa
     expect(bytes(root, 'other.txt')).toBe(before['other.txt']);
     expect(bytes(a.cwd!, 'other.txt')).toBe('unselected teammate\n');
     expect(await publishContribution(store, workspace, a, intent, ready)).toEqual(response);
+    const differentScope = { ...a, authRev: a.authRev + 1 };
+    await expect(publishContribution(store, workspace, differentScope, { ...intent, authRev: differentScope.authRev }, ready))
+      .rejects.toThrow('does not belong to this attempt and mount');
     expect(store.view().publications?.[0]?.diskReceipts).toMatchObject([{ path: 'first.txt', afterIdentity: expect.any(String) }]);
     expect(planExecution(store.view(), a.id).active?.attemptId).toBe(a.attemptId);
 
     expect(await publishContribution(store, workspace, a, intentFor(store, a), { ...payload, outcome: 'submit' }))
       .toMatchObject({ state: 'succeeded', result: { disposition: 'published', paths: ['second.txt'], sealed: true } });
+    expect(store.view().sealedBatches?.at(-1)).toMatchObject({ outcome: 'submit', sealed: true });
     expect(bytes(root, 'second.txt')).toBe('second landed\n');
     expect(bytes(root, 'other.txt')).toBe(before['other.txt']);
     expect(ledger(store, a.group, tx => fragmentHistory(tx)).map(({ id, attemptId }) => ({ id, attemptId })))
@@ -162,12 +187,18 @@ live('three-way handoff protects overlapping user bytes and keeps the separate t
   await mounted(['team', 'consumer'], async fixture => {
     const { baseline, store, workspace, a, b } = fixture;
     const original = before['first.txt'];
-    await save(fixture, a, 'first.txt', original.replace('one=0', 'one=3').replace('three=0', 'three=2'));
+    const draft = await save(fixture, a, 'first.txt', original.replace('one=0', 'one=3').replace('three=0', 'three=2'));
     writeFileSync(join(baseline.root, 'first.txt'), original.replace('one=0', 'one=7').replace('two=0', 'two=8'));
     expect(await publishContribution(store, workspace, a, intentFor(store, a), { ...payload, outcome: 'submit' }))
       .toMatchObject({ state: 'succeeded', result: { disposition: 'published', paths: ['first.txt'] } });
     for (const root of [baseline.root, a.cwd!, b.cwd!]) expect(bytes(root, 'first.txt')).toBe('one=7; two=8; three=2\n');
-    expect(store.view().realInputs?.map(step => Boolean(step.writebackId))).toEqual([false, true]);
+    const landed = store.view().publications![0]!;
+    expect(landed.fragments).toMatchObject([{ id: draft.id, attemptId: a.attemptId }]);
+    expect(landed.diskReceipts).toMatchObject([{ path: 'first.txt', operation: 'replace' }]);
+    const [file] = landed.files;
+    expect(file?.before?.fileId).toEqual(expect.any(String));
+    expect(file?.after?.fileId).toBe(file?.before?.fileId);
+    expect(store.read((board, db) => realInputs(db, board).map(step => Boolean(step.writebackId)))).toEqual([false, true]);
   });
 }, timeout);
 
@@ -179,10 +210,17 @@ live('a no-change final handoff records a report without a disk receipt or chang
       .toMatchObject({ state: 'aborted', result: { code: 'NO_CHANGES' } });
     expect(store.view().sealedBatches).toBeUndefined();
     expect(planExecution(store.view(), a.id).active?.attemptId).toBe(a.attemptId);
-    const result = await publishContribution(store, workspace, a, intentFor(store, a), { ...payload, outcome: 'submit' });
+    const report = { ...payload, outcome: 'submit' as const, evidence: ['审查原文😀\\\n'.repeat(3000)] };
+    const result = await publishContribution(store, workspace, a, intentFor(store, a), report);
     expect(result).toMatchObject({ state: 'succeeded', result: { disposition: 'no_change', paths: [], sealed: true } });
     expect(store.view().publications).toBeUndefined();
-    expect(planExecution(store.view(), a.id).status).toBe('done');
+    store.read((board, db) => {
+      const execution = planExecution(board, a.id);
+      expect(execution.status).toBe('done');
+      const entry = execution.history.find(row => row.attemptId === a.attemptId)!;
+      expect(entry.report?.detail?.digest).toMatch(/^[a-f0-9]{64}$/);
+      expect(readExecutionReport(db, board, execution.id, entry)).toEqual(report);
+    });
     expect(statSync(path, { bigint: true }).mtimeNs).toBe(stamp);
   });
 }, timeout);
@@ -219,12 +257,13 @@ live('a report cannot hide an unknown write, but reporting the blocker does not 
     await waitForReleasedWriters(workspace, a.group);
     const empty = { ...payload, paths: [] };
     expect(await publishContribution(store, workspace, a, intentFor(store, a), empty))
-      .toMatchObject({ state: 'aborted', result: { code: 'AUDIT_UNKNOWN' } });
+      .toMatchObject({ state: 'aborted', result: { code: 'AUDIT_UNKNOWN', evidence: { paths: ['first.txt'] } } });
     // Reconciliation must retain the real input and still report the actual
     // unknown path, rather than treating the source as a healthy empty draft.
     writeFileSync(join(baseline.root, 'second.txt'), 'external input\n');
     expect(await publishContribution(store, workspace, a, intentFor(store, a), { ...empty, outcome: 'submit' }))
       .toMatchObject({ state: 'aborted', result: { code: 'AUDIT_UNKNOWN', evidence: { paths: ['first.txt'] } } });
+    expect(store.read((board, db) => realInputs(db, board).flatMap(step => step.files.map(file => file.path)))).toEqual(['second.txt']);
     const receipt = applyExpertReport(store, { ...intentFor(store, a), kind: 'handoff' }, a, {
       outcome: 'blocked', summary: 'Cannot verify who wrote the draft.', evidence: [],
     });
@@ -297,7 +336,12 @@ live('an unscoped native write can land both endpoints of a move while another a
 
 live('an eligible check failure leaves real bytes and the active author draft intact', async () => {
   const prior = checkRegistry.current;
-  const registry = { 'physical-input-check': [process.execPath, '--no-env-file', '--eval', 'process.exit(9)'] };
+  const registry = { 'physical-input-check': [process.execPath, '--no-env-file', '--eval', `
+    let content;
+    try { content = require('node:fs').readFileSync('first.txt', 'utf8'); }
+    finally { process.chdir(${JSON.stringify(tmpdir())}); }
+    process.exitCode = content === 'unverified change\\n' ? 9 : 8;
+  `] };
   checkRegistry.current = registry;
   try {
     await mounted(['team', 'consumer'], async fixture => {
@@ -313,8 +357,10 @@ live('an eligible check failure leaves real bytes and the active author draft in
       expect(await publishContribution(store, workspace, a, intentFor(store, a), { ...payload, paths: ['second.txt'] }))
         .toMatchObject({ state: 'aborted', result: { code: 'NO_CHANGES' } });
       checkRegistry.current = registry;
-      const result = await publishContribution(store, workspace, a, intentFor(store, a), payload);
+      const intent = intentFor(store, a);
+      const result = await publishContribution(store, workspace, a, intent, payload);
       expect(result).toMatchObject({ state: 'aborted', result: { code: 'CHECK_FAILED', reason: expect.stringContaining('status 9') } });
+      expect(await publishContribution(store, workspace, a, intent, payload)).toEqual(result);
       expect(bytes(baseline.root, 'first.txt')).toBe(before['first.txt']);
       expect(bytes(a.cwd!, 'first.txt')).toBe('unverified change\n');
       expect(ledger(store, a.group, tx => fragmentHistory(tx).map(fragment => fragment.id))).toEqual([draft.id]);
@@ -357,7 +403,7 @@ live('a same-key replay during selection cannot publish twice or claim a differe
 
 live('same-key replay resumes failed and busy consumer sync without rewriting the verified worktree', async () => {
   await mounted(['producer', 'consumer'], async fixture => {
-    const { baseline, store, workspace, a, b } = fixture;
+    const { baseline, store, workspace, lease, a, b } = fixture;
     const original = join(baseline.root, 'first.txt');
     const landed = 'landed before views synchronize\n';
     await save(fixture, a, 'first.txt', landed);
@@ -377,13 +423,26 @@ live('same-key replay resumes failed and busy consumer sync without rewriting th
 
     workspace.notifyPublished = undefined;
     const busy = await acquireBranchFence(store, workspace, b.group);
+    let previous: string | undefined;
     try {
+      previous = store.mutate(board => {
+        const consumer = board.groups!.find(group => group.groupId === b.group)!;
+        const before = consumer.syncedRev;
+        consumer.syncedRev = publication.publishedRev;
+        return before;
+      }, lease);
       const waiting = await publishContribution(store, workspace, a, intent, final);
       expect(waiting).toMatchObject({ state: 'succeeded', result: { batchId: publication.batchId,
         synchronization: { status: 'pending', groups: [b.group] } } });
       expect(bytes(b.cwd!, 'first.txt')).toBe(before['first.txt']);
       expect(statSync(original, { bigint: true }).mtimeNs).toBe(stamp);
-    } finally { busy.release(); }
+    } finally {
+      if (previous !== undefined) {
+        const restored = previous;
+        store.mutate(board => { board.groups!.find(group => group.groupId === b.group)!.syncedRev = restored; }, lease);
+      }
+      busy.release();
+    }
 
     const replay = await publishContribution(store, workspace, a, intent, final);
     expect(replay).toMatchObject({ state: 'succeeded', result: { batchId: publication.batchId,
@@ -401,7 +460,8 @@ live('a delayed receipt remains bound to its original revision after another aut
     await save(fixture, a, 'first.txt', before['first.txt'].replace('one=0', 'one=1'));
     await save(fixture, b, 'first.txt', before['first.txt'].replace('two=0', 'two=2'));
     const received = Promise.withResolvers<void>(), reply = Promise.withResolvers<void>();
-    workspace.notifyPublished = async () => { received.resolve(); await reply.promise; };
+    let notifications = 0;
+    workspace.notifyPublished = async () => { notifications++; received.resolve(); await reply.promise; };
     const final = { ...payload, outcome: 'submit' } satisfies PublicationPayload;
     const intent = intentFor(store, a);
     const first = publishContribution(store, workspace, a, intent, final);
@@ -410,6 +470,7 @@ live('a delayed receipt remains bound to its original revision after another aut
         throw new Error(`No verified publication wake: ${JSON.stringify(receipt.result)}`);
       })]);
       const firstRev = store.view().workspace!.head!;
+      const replay = publishContribution(store, workspace, a, intent, final);
       workspace.notifyPublished = undefined;
       expect(await publishContribution(store, workspace, b, intentFor(store, b), payload))
         .toMatchObject({ state: 'succeeded', result: { previousRev: firstRev, paths: ['first.txt'] } });
@@ -420,7 +481,9 @@ live('a delayed receipt remains bound to its original revision after another aut
       reply.resolve();
       const receipt = await first;
       expect(receipt).toMatchObject({ state: 'succeeded', result: { publishedRev: firstRev, paths: ['first.txt'], sealed: true } });
+      expect(await replay).toEqual(receipt);
       expect(await publishContribution(store, workspace, a, intent, final)).toEqual(receipt);
+      expect(notifications).toBe(1);
       expect(store.view().publications).toHaveLength(2);
     } finally { reply.resolve(); await first; }
   });
@@ -458,7 +521,147 @@ live('a real input change after preview is reconciled before any worktree write'
     expect(await publishContribution(store, workspace, a, intentFor(store, a), payload)).toMatchObject({ state: 'succeeded' });
     expect(injected).toBe(true);
     expect(bytes(baseline.root, 'first.txt')).toBe('one=7; two=0; three=2\n');
-    expect(store.view().realInputs?.map(step => Boolean(step.writebackId))).toEqual([false, true]);
+    expect(store.read((board, db) => realInputs(db, board).map(step => Boolean(step.writebackId)))).toEqual([false, true]);
+  });
+}, timeout);
+
+live('a disjoint input during final verification is composed without reapplying the handoff', async () => {
+  await mounted(['team', 'consumer'], async fixture => {
+    const { baseline, store, workspace, lease, a, b } = fixture;
+    const shared = 'published once\n';
+    const external = 'independent external edit\n';
+    await save(fixture, a, 'first.txt', shared);
+    const other = openWorkspaceStore(baseline.root, mode);
+    const status = workspace.status.bind(workspace);
+    let observed: { inputHead: string; appliedStamp: bigint } | undefined;
+    try {
+      workspace.status = async () => {
+        if (!observed) {
+          const plan = store.read((board, db) => {
+            const pending = board.publicationPending;
+            return pending && publicationPlan(db, lease.goalId, pending.batchId);
+          });
+          if (plan?.receipts.length === 1) {
+            const appliedStamp = statSync(join(baseline.root, 'first.txt'), { bigint: true }).mtimeNs;
+            writeFileSync(join(baseline.root, 'other.txt'), external);
+            await reconcileRealInputs(other, { lease, paths: ['other.txt'] });
+            const inputHead = other.view().workspace?.head;
+            if (!inputHead) throw new Error('The independent store did not confirm a mainline revision.');
+            observed = { inputHead, appliedStamp };
+          }
+        }
+        return status();
+      };
+      const receipt = await publishContribution(store, workspace, a, intentFor(store, a), payload);
+      if (!observed) throw new Error('No independent input was observed after the handoff write.');
+      const { inputHead, appliedStamp } = observed;
+      expect(receipt).toMatchObject({ state: 'succeeded', result: { previousRev: inputHead, paths: ['first.txt'] } });
+      store.read((board, db) => {
+        const landed = board.publications![0]!;
+        expect(landed).toMatchObject({ previousRev: inputHead, diskReceipts: [{ path: 'first.txt' }] });
+        expect(realIndexPaths(db, board, ['first.txt'])[0]).toMatchObject({
+          path: 'first.txt', entry: landed.files[0]!.after, identity: landed.diskReceipts[0]!.afterIdentity,
+        });
+        const steps = realInputs(db, board);
+        expect(steps.map(step => step.files.map(file => file.path))).toEqual([['other.txt'], ['first.txt']]);
+        const original = publicationPlan(db, lease.goalId, landed.batchId).versionRefs!;
+        expect(readVersionRefs(db, board)).toMatchObject({
+          shared: { revision: landed.publishedRev, seq: original.shared.seq + 2 },
+          real: { revision: landed.batchId, seq: original.real.seq + 2 },
+        });
+      });
+      expect(statSync(join(baseline.root, 'first.txt'), { bigint: true }).mtimeNs).toBe(appliedStamp);
+      for (const root of [baseline.root, a.cwd!, b.cwd!]) {
+        expect(bytes(root, 'first.txt')).toBe(shared);
+        expect(bytes(root, 'other.txt')).toBe(external);
+      }
+    } finally {
+      workspace.status = status;
+      other.close();
+    }
+  });
+}, timeout);
+
+live('a check required after issuance does not unverify the worktree effect or seal the report', async () => {
+  await mounted(['producer', 'consumer'], async fixture => {
+    const { baseline, store, workspace, lease, a, b } = fixture;
+    const content = 'applied under the original check requirements\n';
+    await save(fixture, a, 'first.txt', content);
+    const monitor = coordinatorMonitor(store, lease, () => {});
+    const status = workspace.status.bind(workspace);
+    let added = false;
+    workspace.status = async () => {
+      if (!added && store.read((board, db) => {
+        const pending = board.publicationPending;
+        return pending && publicationPlan(db, lease.goalId, pending.batchId).receipts.length === 1;
+      })) {
+        added = true;
+        store.mutate(board => {
+          board.requiredChecks = [{ name: 'newly-required', scope: 'development', ticketId: a.id, awaitingDefinition: true }];
+        }, lease);
+      }
+      return status();
+    };
+    const intent = intentFor(store, a);
+    const report = { ...payload, outcome: 'submit' } satisfies PublicationPayload;
+    const receipt = await publishContribution(store, workspace, a, intent, report);
+    expect(receipt).toMatchObject({ state: 'succeeded', result: {
+      disposition: 'published', worktreeApplied: true, sealed: false, checksSuperseded: true,
+    } });
+    for (const root of [baseline.root, a.cwd!, b.cwd!]) expect(bytes(root, 'first.txt')).toBe(content);
+    const board = store.view();
+    expect(planExecution(board, a.id).active?.attemptId).toBe(a.attemptId);
+    const batch = board.sealedBatches![0]!;
+    expect(batch).toMatchObject({ outcome: 'submit', sealed: false });
+    const panel = store.read((board, db) => createSharedPanelData(board, db)(3)!.rows.find(row => row.title === batch.batchId));
+    expect(panel?.status).toBe('已落盘');
+    expect(panel?.preview?.()[0]?.text).toBe('提交未封存');
+    expect(panel?.detail()).toContain('Submission did not seal the issuing attempt.');
+    monitor(board);
+    expect(store.view().supervision?.current?.evidence).toContain(`${a.id}: unsealed submission ${batch.batchId}`);
+    expect(await publishContribution(store, workspace, a, intent, report)).toEqual(receipt);
+    expect(store.view().publications).toHaveLength(1);
+  });
+}, timeout);
+
+live('a reference ABA after the protected write does not seal the handoff or repeat the write', async () => {
+  await mounted(['team', 'consumer'], async fixture => {
+    const { baseline, store, workspace, lease, a, b } = fixture;
+    await save(fixture, a, 'first.txt', 'already applied\n');
+    const status = workspace.status.bind(workspace);
+    let stamp: bigint | undefined;
+    try {
+      workspace.status = async () => {
+        if (stamp === undefined && store.read((board, db) => {
+          const pending = board.publicationPending;
+          return pending && publicationPlan(db, lease.goalId, pending.batchId).receipts.length === 1;
+        })) {
+          stamp = statSync(join(baseline.root, 'first.txt'), { bigint: true }).mtimeNs;
+          store.mutate((board, db) => cycleWorkspaceRefs(db, board, baseline), lease);
+        }
+        return status();
+      };
+      const intent = intentFor(store, a);
+      const result = await publishContribution(store, workspace, a, intent, payload);
+      if (stamp === undefined) throw new Error('The ABA fixture did not observe the protected write.');
+      expect(result).toMatchObject({ state: 'pending', result: { disposition: 'recovery_required',
+        items: [{ path: 'first.txt', state: 'receipted' }] } });
+      expect(await publishContribution(store, workspace, a, intent, payload)).toEqual(result);
+      await expect(publishContribution(store, workspace, a, intent, { ...payload, summary: 'Different after write' }))
+        .rejects.toThrow('KEY_REUSED');
+      store.read((board, db) => {
+        const plan = publicationPlan(db, lease.goalId, board.publicationPending!.batchId);
+        expect(board.publications).toBeUndefined();
+        expect(realInputs(db, board)).toEqual([]);
+        expect(readVersionRefs(db, board)).toMatchObject({
+          shared: { revision: plan.expectedMain, seq: plan.versionRefs!.shared.seq + 2 },
+          real: { revision: plan.realRev, seq: plan.versionRefs!.real.seq + 2 },
+        });
+      });
+      expect(statSync(join(baseline.root, 'first.txt'), { bigint: true }).mtimeNs).toBe(stamp);
+      expect(bytes(baseline.root, 'first.txt')).toBe('already applied\n');
+      expect(bytes(b.cwd!, 'first.txt')).toBe(before['first.txt']);
+    } finally { workspace.status = status; }
   });
 }, timeout);
 
@@ -471,8 +674,13 @@ live('a conflicting path stays private while an independently selected path can 
     await save(fixture, b, 'first.txt', waiting);
     await save(fixture, b, 'second.txt', 'independent authored change\n');
     expect(await publishContribution(store, workspace, a, intentFor(store, a), payload)).toMatchObject({ state: 'succeeded' });
+    const publishedRev = store.view().workspace!.head!;
     expect(await publishContribution(store, workspace, b, intentFor(store, b), { ...payload, paths: ['first.txt'] }))
-      .toMatchObject({ state: 'aborted', result: { code: 'MERGE_CONFLICT', evidence: { paths: ['first.txt'] } } });
+      .toMatchObject({ state: 'aborted', result: { code: 'MERGE_CONFLICT', evidence: { paths: ['first.txt'] },
+        conflicts: [{ targetRev: publishedRev, contributors: [
+          { attemptId: b.attemptId, groupId: b.group, origin: 'draft', side: 'ours' },
+          { attemptId: a.attemptId, groupId: a.group, origin: 'published', side: 'theirs', revision: publishedRev },
+        ] }] } });
     expect(bytes(baseline.root, 'first.txt')).toBe(winner);
     expect(bytes(baseline.root, 'second.txt')).toBe(before['second.txt']);
     expect(await publishContribution(store, workspace, b, intentFor(store, b), { ...payload, paths: ['second.txt'] }))

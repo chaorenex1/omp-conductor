@@ -1,14 +1,14 @@
-import type { AsyncJobSnapshot, ExtensionRows, ExtensionTheme, ExtensionUiHost } from '@oh-my-pi/pi-coding-agent';
+import type { AsyncJobSnapshot, ExtensionRows, ExtensionUiHost } from '@oh-my-pi/pi-coding-agent';
 import { decodeInput } from '@oh-my-pi/pi-tui/driver/input/decoder';
 import { padTo, truncate, wrap } from '@oh-my-pi/pi-tui/text/width';
+import { detailHeading, listLines, listWindow, pair, previewLines, tabBar, type PanelTheme } from './panel-layout.ts';
 import { clean, jobBelongsTo, safeText } from './text.ts';
 import type { PanelLink, PanelPage, PanelRow, Tone } from './types.ts';
 
-const pollMs = 180;
 const heartbeatMs = 1000;
 const filterLimit = 120;
 const graphemes = new Intl.Segmenter();
-type Observe = (refresh: (now: number) => void) => () => void;
+type Observe = (refresh: (now: number, nativeOnly?: boolean) => void) => () => void;
 type Jobs = () => AsyncJobSnapshot | null;
 
 interface Navigation {
@@ -20,12 +20,6 @@ interface Navigation {
   focus: 'list' | 'detail';
 }
 
-function poll(refresh: (now: number) => void): () => void {
-  // One sample per window collapses bursts across local and other SQLite connections.
-  const timer = setInterval(() => refresh(Date.now()), pollMs);
-  return () => clearInterval(timer);
-}
-
 function elapsed(seconds: number): string {
   const minutes = Math.floor(seconds / 60);
   return minutes >= 60 ? `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分`
@@ -34,11 +28,11 @@ function elapsed(seconds: number): string {
 
 function layout(width: number, height: number, filterMode: boolean) {
   const split = width >= 90;
-  const left = split ? Math.min(45, Math.floor(width * 0.38)) : width;
+  const left = split ? Math.min(44, Math.floor(width * 0.34)) : width;
   const right = split ? width - left - 3 : width;
-  const extraHelp = !filterMode && !split && height >= 9;
+  const extraHelp = !filterMode && width < 65 && height >= 11;
   const liveFooter = height >= 10;
-  const chrome = (height >= 7 ? 5 : 3) + Number(extraHelp) + Number(liveFooter);
+  const chrome = (height >= 7 ? 4 : 3) + Number(extraHelp) + Number(liveFooter);
   return { split, left, right, extraHelp, liveFooter, viewport: Math.max(0, height - chrome) };
 }
 
@@ -46,23 +40,25 @@ type Snapshot = {
   data: (tab: number) => PanelPage;
   members: string[];
   goal: string;
+  revision?: number;
   state: { text: string; tone: Tone };
 };
 type PanelSource = {
   tabs: readonly string[];
   drillDown?: boolean;
-  sample(): Snapshot | undefined;
+  sample(nativeOnly?: boolean): Snapshot | undefined;
 };
 
 export function createPanelRenderer(
   source: PanelSource,
   host: Pick<ExtensionUiHost, 'size' | 'requestRender'>,
-  theme: Pick<ExtensionTheme, 'style'>,
+  getTheme: () => PanelTheme,
   done: () => void,
   jobs: Jobs,
-  observe: Observe = poll,
+  observe: Observe,
+  lifetime?: AbortSignal,
 ): ExtensionRows {
-  let snapshot = source.sample()!;
+  let snapshot: Snapshot;
   const { tabs, drillDown } = source;
   const trail: { tab: number; nav: Navigation }[] = [];
   let picker: { links: PanelLink[]; index: number } | undefined;
@@ -70,8 +66,10 @@ export function createPanelRenderer(
   let disposed = false;
   let tab = 0;
   let filterMode = false;
-  let listCache: { page: PanelPage; query: string; rows: PanelRow[] } | undefined;
-  let wrappedCache: { row: PanelRow; width: number; lines: string[] } | undefined;
+  let listCache: { page: PanelPage; query: string; includeOriginal: boolean; rows: PanelRow[]; unavailable: boolean } | undefined;
+  let reportSearch: { tab: number; query: string; matches: Map<string, boolean | null> } | undefined;
+  let wrappedCache: { row: PanelRow; width: number; theme: PanelTheme; focused: boolean; lines: string[] } | undefined;
+  let reportCache: { fields: string[]; width: number; lines: string[] } | undefined;
   const linkKeys = new Map<number, Set<string>>();
   const pages: Navigation[] = tabs.map(() => ({ query: '', index: 0, top: 0, detailTop: 0, focus: 'list' }));
 
@@ -87,17 +85,36 @@ export function createPanelRenderer(
       count++;
       if (job.startTime < start) start = job.startTime;
     }
-    return count ? `本会话活跃作业 ${count} / 最长 ${elapsed(Math.floor((now - start) / 1000))}` : '本会话未检测到团队活跃作业';
+    return count ? `本会话活跃作业 ${count} / 最长 ${elapsed(Math.floor((now - start) / 1000))}` : '本会话未观测到成员运行';
   }
 
-  const openedAt = Date.now();
-  let active = activity(openedAt);
-  let nextHeartbeat = openedAt + heartbeatMs;
-  const unsubscribe = observe(now => {
-    if (disposed) return;
+  let active = '';
+  let nextHeartbeat = 0;
+  let heartbeat: ReturnType<typeof setInterval> | undefined;
+  function updateActivity(now: number) {
+    if (now < nextHeartbeat) return false;
+    nextHeartbeat = now + heartbeatMs;
+    if (snapshot.members.length && !heartbeat) {
+      heartbeat = setInterval(() => {
+        if (!disposed && updateActivity(Date.now())) host.requestRender();
+      }, heartbeatMs);
+      heartbeat.unref();
+    } else if (!snapshot.members.length && heartbeat) {
+      clearInterval(heartbeat);
+      heartbeat = undefined;
+    }
+    const label = activity(now);
+    if (active === label) return false;
+    active = label;
+    return true;
+  }
+
+  // Subscribe before sampling; synchronous callbacks run before the initial snapshot.
+  const unsubscribe = observe((now, nativeOnly) => {
+    if (disposed || !snapshot) return;
     let changed = false;
     try {
-      const next = source.sample();
+      const next = source.sample(nativeOnly);
       if (next) {
         snapshot = next;
         linkKeys.clear();
@@ -114,25 +131,44 @@ export function createPanelRenderer(
     } catch {
       if (!readFailed) { readFailed = true; changed = true; }
     }
-    if (now >= nextHeartbeat) {
-      nextHeartbeat = now + heartbeatMs;
-      const label = activity(now);
-      if (active !== label) { active = label; changed = true; }
-    }
-    if (changed) host.requestRender();
+    if (updateActivity(now) || changed) host.requestRender();
   });
+  try {
+    snapshot = source.sample()!;
+    updateActivity(Date.now());
+  } catch (error) {
+    unsubscribe();
+    throw error;
+  }
+  if (lifetime?.aborted) dispose();
+  else lifetime?.addEventListener('abort', dispose, { once: true });
 
   function list(): PanelRow[] {
     const page = snapshot.data(tab);
     const nav = pages[tab];
     const query = nav.query.trim().toLowerCase();
-    if (listCache?.page === page && listCache.query === query) return listCache.rows;
-    const rows = query ? page.rows.filter(row =>
-      row.title.toLowerCase().includes(query) || row.subtitle?.toLowerCase().includes(query) ||
-      row.detail().some(text => clean(text).toLowerCase().includes(query)),
-    ) : page.rows;
-    listCache = { page, query, rows };
-    const index = nav.selected === undefined ? -1 : rows.findIndex(row => row.key === nav.selected);
+    const includeOriginal = !!query && !filterMode;
+    if (listCache?.page === page && listCache.query === query && listCache.includeOriginal === includeOriginal) return listCache.rows;
+    const prior = reportSearch?.tab === tab && reportSearch.query === query ? reportSearch.matches : undefined;
+    let matches: Map<string, boolean | null> | undefined;
+    let unavailable = false;
+    const matchesText = (text?: string) => !!text && clean(text).toLowerCase().includes(query);
+    const rows = query ? page.rows.filter(row => {
+      if (matchesText(row.title) || matchesText(row.subtitle) || matchesText(row.group) || matchesText(row.ref) ||
+        matchesText(row.status) || row.preview?.().some(line => matchesText(line.text) || matchesText(line.meta)) ||
+        row.detail().some(matchesText)) return true;
+      if (!includeOriginal || !row.searchDetail) return false;
+      const { version, matches: find } = row.searchDetail;
+      const cached = prior?.get(version);
+      const found = cached === undefined ? find(query) : cached;
+      (matches ??= new Map()).set(version, found);
+      if (found === null) unavailable = true;
+      return found === true;
+    }) : page.rows;
+    // Retain only the current query's outcomes for visible immutable references, not report bodies.
+    if (includeOriginal || !query) reportSearch = matches && { tab, query, matches };
+    listCache = { page, query, includeOriginal, rows, unavailable };
+    const index = nav.selected === undefined ? rows.findIndex(row => row.preferred) : rows.findIndex(row => row.key === nav.selected);
     nav.index = index === -1 ? Math.max(0, Math.min(nav.index, rows.length - 1)) : index;
     if (rows[nav.index]?.key !== nav.selected) nav.detailTop = 0;
     nav.selected = rows[nav.index]?.key;
@@ -150,98 +186,101 @@ export function createPanelRenderer(
     }) ?? [];
   }
 
-  function details(row: PanelRow, width: number): string[] {
-    if (wrappedCache?.row === row && wrappedCache.width === width) return wrappedCache.lines;
-    const lines = [row.title, '', ...row.detail()].flatMap(field =>
-      safeText(field).split('\n').flatMap(line => wrap(line, Math.max(2, width))),
-    );
-    wrappedCache = { row, width, lines };
+  function details(row: PanelRow, width: number, focused: boolean, theme: PanelTheme): string[] {
+    if (wrappedCache?.row === row && wrappedCache.width === width && wrappedCache.theme === theme &&
+      wrappedCache.focused === focused) return wrappedCache.lines;
+    const lines = row.preview ? previewLines(theme, row.preview(), width) : [];
+    if (focused) lines.unshift(detailHeading(theme, row, width));
+    if (row.preview || row.expandedDetail) {
+      const icon = theme.symbols.symbol(focused ? 'nav.collapse' : 'nav.expand');
+      lines.push(theme.style('muted', `${icon} ${focused ? '详细记录' : 'Enter 展开详情'}`));
+    }
+    if (focused || !row.preview) {
+      const full = focused && row.expandedDetail;
+      const fields = (full || row.detail)();
+      // Preserve wrapped originals across board updates, not colors or symbols.
+      const prior = full && reportCache?.width === width ? reportCache : undefined;
+      const text = prior && prior.fields.length === fields.length && fields.every((field, i) => field === prior.fields[i])
+        ? prior.lines : fields.flatMap(field => safeText(field).split('\n').flatMap(line => wrap(line, Math.max(2, width))));
+      if (full) reportCache = { fields, width, lines: text };
+      for (const line of text) lines.push(line);
+    }
+    wrappedCache = { row, width, theme, focused, lines };
     return lines;
   }
 
   function render(width: number): string[] {
     const height = host.size().rows;
     if (height <= 0 || width <= 0) return [];
+    const theme = getTheme();
+    const { symbols } = theme;
+    const style = (tokens: string, value: string) => theme.style(tokens, value);
     const nav = pages[tab];
     const rows = list();
     const selected = rows[nav.index];
-    const style = (tokens: string, value: string) => theme.style(tokens, value);
-    const heading = style('strong accent', truncate(`团队面板  /  ${tabs[tab]}`, width));
+    const { state, revision } = snapshot;
+    const status = (revision ? `目标 r${revision}  ` : '') + clean(state.text);
+    const heading = pair(style('strong accent', '/team') + '  ' + clean(snapshot.goal), style(state.tone, status), width);
     if (height < 4) return [heading, style('muted', truncate('Esc 关闭', width))].slice(0, height);
 
     if (picker) {
       const count = height - 3;
       const start = Math.min(Math.floor(picker.index / count) * count, Math.max(0, picker.links.length - count));
-      return [heading, style('accent', truncate('关联项 / Related', width)),
-        ...picker.links.slice(start, start + count).map((link, i) =>
-          truncate(`${i + start === picker!.index ? '› ' : '  '}${clean(link.label)}`, width)),
-        style('muted', truncate('↑↓ 选择  Enter 打开  Backspace 返回', width))];
+      return [heading, style('accent', truncate('关联项', width)),
+        ...picker.links.slice(start, start + count).map((link, i) => {
+          const on = start + i === picker!.index;
+          const cursor = on ? symbols.symbol('nav.cursor') : '';
+          return style(on ? 'selectedBg strong accent' : 'text', truncate(`${cursor} ${clean(link.label)}`, width, '…', on));
+        }),
+        style('muted', truncate('↑↓ 选择  Enter 打开  Esc 返回', width))];
     }
 
-    const header = [heading];
-    if (height >= 7) {
-      const { state } = snapshot;
-      const goal = clean(snapshot.goal);
-      if (width >= 75) {
-        header.push(tabs.map((label, index) => style(index === tab ? 'strong accent underline' : 'muted',
-          truncate(`${index + 1} ${label}`, Math.floor((width - (tabs.length - 1) * 2) / tabs.length)))).join('  '));
-      } else {
-        header.push(style('muted', truncate(`← → 切页  /  ${tab + 1} / ${tabs.length}  /  数字键直达`, width)));
-      }
-      header.push(style(state.tone, truncate(`${state.text}${goal ? `  |  ${goal}` : ''}`, width)));
-    }
     const { split, left, right, extraHelp, liveFooter, viewport } = layout(width, height, filterMode);
-    const help = filterMode ? 'Esc 关闭  Enter 确定  Ctrl+U 清空' : drillDown
-      ? 'Esc 关闭  L 关联项  Backspace 返回  / 筛选'
-      : split
-      ? 'Esc 关闭   / 筛选   ←→ / 1–9 切页   ↑↓ 选择/滚动   Tab / Enter 列表与详情'
-      : 'Esc 关闭  / 筛选  1–9 切页';
-    const footer = [style('muted', truncate(help, width))];
-    if (extraHelp) {
-      footer.push(style('muted', truncate('↑↓ 选择/滚动  Enter / Tab 详情', width)));
-    }
-    if (liveFooter) {
-      footer.unshift(style(readFailed ? 'warning' : 'muted', truncate(
-        `只读  /  ${readFailed ? '暂时读不到最新状态，保留上次快照' : active || '共享状态'}`, width,
-      )));
-    }
-
-    nav.top = Math.min(Math.max(0, rows.length - viewport), Math.max(0, Math.min(nav.index, Math.max(nav.top, nav.index - viewport + 1))));
-    const showDetail = selected && (split || nav.focus === 'detail');
-    const full = showDetail ? details(selected, right) : [];
-    if (showDetail) nav.detailTop = Math.min(nav.detailTop, Math.max(0, full.length - viewport));
-
-    const listTitle = filterMode ? `筛选 › ${nav.query}▏` : nav.query ? `筛选：${nav.query} / ${rows.length} 条`
-      : `${rows.length ? nav.index + 1 : 0} / ${rows.length} 项${nav.focus === 'list' ? '  ▸ 列表' : '  列表'}`;
-    const detailTitle = nav.focus === 'detail' ? `▸ 详情${full.length ? `  ${nav.detailTop + 1}–${Math.min(full.length, nav.detailTop + viewport)} / ${full.length} 行` : ''}`
-      : '详情  [Enter 展开]';
-    const section = (text: string, cells: number, focused: boolean) => style(focused ? 'accent strong' : 'muted', padTo(text, cells));
-    const divider = split ? style('muted', ' │ ') : '';
-    const detailsVisible = nav.focus === 'detail' && !filterMode && selected;
-    header.push(split ? section(listTitle, left, nav.focus === 'list' || filterMode) + divider + section(detailTitle, right, !!detailsVisible)
-      : detailsVisible ? section(detailTitle, width, true) : section(listTitle, width, true));
+    const header = [heading];
+    if (height >= 7) header.push(tabBar(theme, tabs, tab, width));
+    const focused = nav.focus === 'detail' && !!selected;
+    const full = selected && (split || focused) ? details(selected, right, focused, theme) : [];
+    nav.detailTop = focused ? Math.min(nav.detailTop, Math.max(0, full.length - viewport)) : 0;
+    const count = `${rows.length ? nav.index + 1 : 0} / ${rows.length}`;
+    const filter = filterMode ? `筛选：${nav.query}▏` : nav.query ? `筛选：${nav.query} / ${rows.length} 条` : `筛选${tabs[tab]}`;
+    const listTitle = pair(`${symbols.icon('icon.search')} ${filter}`, nav.query || filterMode ? '' : count, left);
+    const detailTitle = focused ? pair(`${symbols.symbol('nav.collapse')} 详情`, `${nav.detailTop + 1}–${Math.min(full.length, nav.detailTop + viewport)} / ${full.length}`, right)
+      : selected ? detailHeading(theme, selected, right) : '';
+    const section = (text: string, cells: number, on: boolean) => style(on ? 'accent strong' : 'muted', padTo(text, cells));
+    const divider = split ? style('dim', ` ${symbols.box.vertical} `) : '';
+    header.push(split ? section(listTitle, left, !focused) + divider + (focused ? section(detailTitle, right, true) : detailTitle)
+      : focused ? section(detailTitle, width, true) : section(listTitle, width, true));
 
     const empty = nav.query ? '没有匹配项。按 / 编辑，Ctrl+U 清空。' : snapshot.data(tab).empty;
-    for (let i = 0; i < viewport; i++) {
-      const item = rows[nav.top + i];
-      const isSelected = item !== undefined && item === selected;
-      const listLine = item ? `${isSelected ? '› ' : '  '}${item.title}${item.subtitle ? `  ·  ${item.subtitle}` : ''}`
-        : (!rows.length && i === 0 ? empty : '');
-      const content = full[nav.detailTop + i] ?? (i === 0 && !selected ? '没有可查看的详情。' : '');
-      if (split || !detailsVisible) {
-        const tokens = isSelected ? 'accent strong selectedBg' : (item?.tone ?? (item ? undefined : 'muted'));
-        const clipped = truncate(listLine, left);
-        const text = split || isSelected ? padTo(clipped, left) : clipped;
-        header.push(style(tokens ?? '', text) + divider + (split ? truncate(content, right) : ''));
-      } else header.push(truncate(content, width));
+    let visible: string[] = [];
+    if (split || !focused) {
+      const window = listWindow(rows, nav.index, nav.top, viewport);
+      nav.top = window.top;
+      visible = listLines(theme, rows, nav.index, window, left, viewport, empty);
     }
-    header.push(...footer);
+    for (let i = 0; i < viewport; i++) {
+      const item = visible[i] ?? '';
+      const content = truncate(full[nav.detailTop + i] ?? '', right);
+      header.push(split ? padTo(item, left) + divider + content : focused ? content : item);
+    }
+    if (liveFooter) {
+      const warning = readFailed ? '暂时读不到最新状态，保留上次快照' : listCache?.unavailable ? '部分原文不可读' : '';
+      header.push(style(warning ? 'warning' : 'muted', pair(warning || active, '只读', width)));
+    }
+    const escape = focused || trail.length ? 'Esc 返回' : nav.query ? 'Esc 清除筛选' : 'Esc 关闭';
+    const help = filterMode ? 'Esc 取消  Enter 搜索原文  Ctrl+U 清空'
+      : `${escape}  ${focused ? '↑↓ 滚动  Enter 列表' : '↑↓ 选择  Enter 详情'}`;
+    const more = `←→ 切换视图  / 筛选${drillDown ? '  L 关联项' : ''}`;
+    header.push(style('muted', truncate(!filterMode && !extraHelp ? `${help}  ${more}` : help, width)));
+    if (extraHelp) header.push(style('muted', truncate(more, width)));
     return header;
   }
 
   function dispose(): void {
     if (disposed) return;
     disposed = true;
+    clearInterval(heartbeat);
+    lifetime?.removeEventListener('abort', dispose);
     unsubscribe();
   }
 
@@ -261,7 +300,19 @@ export function createPanelRenderer(
         }
         if (event.type !== 'key' || event.key.kind === 'release') continue;
         const { id, text } = event.key;
-        if (id === 'escape') { dispose(); done(); return; }
+        if (id === 'escape') {
+          if (filterMode) { filterMode = false; nav.query = ''; }
+          else if (picker) picker = undefined;
+          else if (trail.length) {
+            const from = trail.pop()!;
+            tab = from.tab;
+            pages[tab] = from.nav;
+            listCache = undefined;
+          } else if (nav.focus === 'detail') nav.focus = 'list';
+          else if (nav.query) nav.query = '';
+          else { dispose(); done(); return; }
+          continue;
+        }
         if (filterMode) {
           if (id === 'enter' || id === 'tab') filterMode = false;
           else if (id === 'ctrl+u') nav.query = '';
@@ -291,15 +342,15 @@ export function createPanelRenderer(
           if (from) { tab = from.tab; pages[tab] = from.nav; listCache = undefined; }
           continue;
         }
-        if (/^[1-9]$/.test(id) && Number(id) <= tabs.length) {
-          tab = Number(id) - 1; trail.length = 0; continue;
-        }
-        if (id === 'left' || id === 'right') {
-          tab = (tab + (id === 'left' ? -1 : 1) + tabs.length) % tabs.length;
+        const direct = /^[1-9]$/.test(id) && Number(id) <= tabs.length;
+        if (direct || id === 'left' || id === 'right') {
+          tab = direct ? Number(id) - 1 : (tab + (id === 'left' ? -1 : 1) + tabs.length) % tabs.length;
+          pages[tab].focus = 'list';
+          pages[tab].detailTop = 0;
           trail.length = 0;
           continue;
         }
-        if (id === '/' || id === 'f') { filterMode = true; nav.focus = 'list'; continue; }
+        if (id === '/' || id === 'f') { filterMode = true; nav.focus = 'list'; wrappedCache = undefined; continue; }
         const rows = list();
         if (drillDown && id === 'l') {
           const links = availableLinks();
@@ -308,6 +359,7 @@ export function createPanelRenderer(
         }
         if ((id === 'tab' || id === 'shift+tab' || id === 'enter') && rows.length) {
           nav.focus = nav.focus === 'list' ? 'detail' : 'list';
+          nav.detailTop = 0;
           continue;
         }
         if (!['down', 'up', 'pageDown', 'pageUp', 'home', 'end'].includes(id)) continue;
@@ -315,7 +367,7 @@ export function createPanelRenderer(
         const { right, viewport } = layout(columns, height, filterMode);
         const step = id === 'down' ? 1 : id === 'up' ? -1 : id === 'pageDown' ? viewport : -viewport;
         if (nav.focus === 'detail' && rows[nav.index]) {
-          const limit = Math.max(0, details(rows[nav.index], right).length - viewport);
+          const limit = Math.max(0, details(rows[nav.index], right, true, getTheme()).length - viewport);
           nav.detailTop = id === 'home' ? 0 : id === 'end' ? limit : Math.max(0, Math.min(limit, nav.detailTop + step));
         } else if (rows.length) {
           const index = id === 'home' ? 0 : id === 'end' ? rows.length - 1 : Math.max(0, Math.min(rows.length - 1, nav.index + step));

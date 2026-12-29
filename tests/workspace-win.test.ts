@@ -1,22 +1,24 @@
 import { test, expect } from 'bun:test';
+import { Database } from 'bun:sqlite';
 import { dlopen, ptr } from 'bun:ffi';
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { grep } from '@oh-my-pi/pi-natives';
+import { protocol } from '../bin/workspace-component.mjs';
 import { prepareBaseline, type Baseline } from '../src/baseline/baseline.ts';
 import { git } from '../src/baseline/baseline-git.ts';
 import { assertWorkspaceAvailable, mountWorkspace, type Workspace } from '../src/workspace/workspace.ts';
 
 const live = test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_LIVE !== '1');
 
-function fixture() {
+function fixture(sharedText = 'original') {
   const root = mkdtempSync(join(tmpdir(), 'conductor-winfsp-'));
   try {
     const directories = ['cold', 'hot', 'nested/changed', 'nested/深い'];
     for (const dir of directories) mkdirSync(join(root, dir), { recursive: true });
     for (const dir of directories) writeFileSync(join(root, dir, 'input.txt'), `baseline ${dir} needle-7397\n`);
-    writeFileSync(join(root, 'shared.txt'), 'original');
+    writeFileSync(join(root, 'shared.txt'), sharedText);
     writeFileSync(join(root, 'replace.txt'), 'old destination');
     writeFileSync(join(root, 'mapped.bin'), Buffer.alloc(4096, 0x61));
     git(root, ['init', '-q']).check();
@@ -29,9 +31,9 @@ function fixture() {
   }
 }
 
-async function withWorkspace(run: (workspace: Workspace, baseline: Baseline) => Promise<void>) {
+async function withWorkspace(run: (workspace: Workspace, baseline: Baseline) => Promise<void>, sharedText?: string) {
   await assertWorkspaceAvailable();
-  const baseline = fixture();
+  const baseline = fixture(sharedText);
   let workspace: Workspace | undefined;
   try {
     workspace = await mountWorkspace(baseline, 1);
@@ -198,6 +200,54 @@ live('mounts one real WinFsp volume with independent shared roots and stable dir
   });
 }, 20_000);
 
+live('keeps shared switched directories independent across WinFsp handles and restart', async () => {
+  await withWorkspace(async (workspace, baseline) => {
+    const ids = ['shared-a', 'shared-b'];
+    const [a, b] = await Promise.all(ids.map(id => workspace.openView(id, 1)));
+    const [hot, input] = await workspace.inspect(ids[0], ['hot', 'hot/input.txt']);
+    const peer = baseline.entries.find(entry => entry.path === 'shared.txt')!;
+    const changes = [
+      { path: 'hot/input.txt', mode: 0, object: null, size: 0 },
+      { path: 'hot', mode: 0, object: null, size: 0 },
+      { path: 'HOT', mode: 0o40000, object: null, size: 0, fileId: hot!.fileId },
+      { ...peer, path: 'HOT/Input.txt', fileId: input!.fileId },
+    ];
+    const hotPath = join(a.cwd, 'HOT'), movedPath = join(a.cwd, 'Moved');
+    const reader = openSync(join(a.cwd, 'hot/input.txt'), 'r');
+    try {
+      for (const id of ids) await workspace.switchView!(id, 1, 0, changes);
+      expect(readFileSync(reader, 'utf8')).toBe('baseline hot needle-7397\n');
+      expect(readFileSync(join(a.cwd, 'hot/input.txt'), 'utf8')).toBe('original');
+      expect(readdirSync(join(b.cwd, 'hot'))).toEqual(['Input.txt']);
+      // WinFsp denies directory renames while any descendant handle is open.
+      expect(() => renameSync(hotPath, movedPath)).toThrow();
+    } finally { closeSync(reader); }
+
+    renameSync(hotPath, movedPath);
+    mkdirSync(join(a.cwd, 'hot'));
+    expect(readdirSync(join(a.cwd, 'hot'))).toEqual([]);
+    expect(readdirSync(movedPath)).toEqual(['Input.txt']);
+    expect(existsSync(join(b.cwd, 'Moved'))).toBe(false);
+    expect(readdirSync(join(b.cwd, 'HOT'))).toEqual(['Input.txt']);
+    expect(readFileSync(join(b.cwd, 'hot/Input.txt'), 'utf8')).toBe('original');
+
+    const [left, right] = await Promise.all(ids.map(id => workspace.checkpoint(id)));
+    await workspace.close();
+    const restored = await mountWorkspace(baseline, 2);
+    try {
+      const leftRoot = await restored.openView(ids[0], 2, left.id);
+      const rightRoot = await restored.openView(ids[1], 2, right.id);
+      expect(readdirSync(join(leftRoot.cwd, 'hot'))).toEqual([]);
+      expect(readFileSync(join(leftRoot.cwd, 'Moved/input.txt'), 'utf8')).toBe('original');
+      expect((await restored.inspect(ids[0], ['moved/INPUT.TXT']))[0]).toMatchObject({
+        basename: 'Input.txt', fileId: input!.fileId,
+      });
+      expect(readdirSync(join(rightRoot.cwd, 'hot'))).toEqual(['Input.txt']);
+      expect(existsSync(join(rightRoot.cwd, 'Moved'))).toBe(false);
+    } finally { await restored.close(); }
+  });
+}, 20_000);
+
 live('opens the temporary drive from Node and refuses to unmount a held directory', async () => {
   await withWorkspace(async workspace => {
     const view = await workspace.openView('group-a', 1);
@@ -259,25 +309,64 @@ live('honors native exclusive shares and refuses checkpoint or unmount while ret
 
 live('records an immutable read failure against only the affected branch and rejects later proof', async () => {
   await withWorkspace(async (workspace, baseline) => {
-    const a = await workspace.openView('group-a', 1);
+    const a = await workspace.openView('group-a', 1, undefined, false, crypto.randomUUID());
     const b = await workspace.openView('group-b', 1);
     const [before] = await workspace.inspect('group-a', ['shared.txt']);
     const source = baseline.entries.find(entry => entry.path === 'shared.txt')!;
-    unlinkSync(join(baseline.root, '.omp', 'conductor', 'objects', source.object!));
+    const db = new Database(join(baseline.root, '.omp', 'conductor', 'objects.db'), { create: false });
+    try {
+      expect(db.query('DELETE FROM content_objects WHERE digest = ? AND kind = 1').run(source.object!).changes).toBe(1);
+    } finally { db.close(); }
 
-    const incomplete = await grep({ path: a.cwd, pattern: 'needle-7397|original', gitignore: false, hidden: true, followLinks: false });
-    expect(incomplete.matches).toHaveLength(4);
-    expect(incomplete.matches.some(match => match.path === 'shared.txt')).toBe(false);
+    expect(readdirSync(a.cwd)).toContain('shared.txt');
+    const ready = (await workspace.status()).views['group-a'];
+    expect(ready.proof).toMatchObject({ group: 'group-a', checkpointId: a.proof?.checkpointId });
+    expect(ready.ioFault).toBeUndefined();
+    expect(() => readFileSync(join(a.cwd, 'shared.txt'))).toThrow();
     const status = await workspace.status();
     const fault = status.views['group-a'].ioFault;
     expect(fault).toMatchObject({ operation: 'read', fileId: before!.fileId, offset: '0' });
     expect(fault!.seq).toBeGreaterThan(0);
-    expect(fault!.length).toBeGreaterThan(0);
+    expect(fault!.length).toBeGreaterThanOrEqual(source.size);
+    expect(status.views['group-a'].proof).toBeUndefined();
     expect(status.views['group-b'].ioFault).toBeUndefined();
+
+    const incomplete = await grep({ path: a.cwd, pattern: 'needle-7397|original', gitignore: false, hidden: true, followLinks: false });
+    expect(incomplete.matches).toHaveLength(4);
+    expect(incomplete.matches.some(match => match.path === 'shared.txt')).toBe(false);
     await expectRefusal(workspace.inspect('group-a', ['hot/input.txt']), 'WORKSPACE_IO_FAULT');
     await expectRefusal(workspace.checkpoint('group-a'), 'WORKSPACE_IO_FAULT');
     expect(await childRead(b.cwd, 'hot/input.txt')).toContain('needle-7397');
   });
+}, 20_000);
+
+live('an attested empty file with a missing sealed body fails its first WinFsp readable open', async () => {
+  await withWorkspace(async (workspace, baseline) => {
+    const name = 'shared.txt';
+    const { object } = baseline.entries.find(entry => entry.path === name)!;
+    {
+      using catalog = new Database(join(baseline.root, '.omp', 'conductor', 'objects.db'), { readwrite: true, strict: true });
+      expect(catalog.run('DELETE FROM content_objects WHERE digest=? AND kind=1 AND size=0', [object!]).changes).toBe(1);
+    }
+    const opened = await workspace.openView('empty', 1, undefined, false, crypto.randomUUID());
+    const [entry] = await workspace.inspect('empty', [name]);
+    expect(entry).toMatchObject({ size: 0 });
+    expect(opened.proof).toMatchObject({ group: 'empty', generation: 1, seq: 0 });
+    expect(readdirSync(opened.cwd)).toContain(name);
+    const before = (await workspace.status()).views.empty;
+    expect(before.proof).toEqual(opened.proof);
+    expect(before.ioFault).toBeUndefined();
+
+    expect(() => {
+      const fd = openSync(join(opened.cwd, name), 'r');
+      try { readSync(fd, Buffer.alloc(1), 0, 1, 0); } finally { closeSync(fd); }
+    }).toThrow();
+    const status = await workspace.status();
+    const fault = status.views.empty.ioFault;
+    expect(fault).toMatchObject({ operation: 'read', fileId: entry!.fileId, offset: '0', length: 0 });
+    expect(fault!.seq).toBeGreaterThan(0);
+    expect(status.views.empty.proof).toBeUndefined();
+  }, '');
 }, 20_000);
 
 live('rejects a stale Win32 delete disposition and preserves legacy delete through another handle cleanup', async () => {
@@ -341,11 +430,58 @@ live('rejects a stale Win32 delete disposition and preserves legacy delete throu
   });
 }, 20_000);
 
+live('shares native cache bytes and refreshes catalog and directory identities independently', async () => {
+  await withWorkspace(async (workspace, baseline) => {
+    const a = await workspace.openView('cache-a', 1);
+    const b = await workspace.openView('cache-b', 1);
+    const initial = await workspace.stats!();
+    expect(initial.cleanBytes).toBe(0);
+    expect(initial.indexBytes).toBeGreaterThan(0);
+    expect(initial.sqliteBytes).toBeGreaterThan(0);
+
+    expect(await childRead(a.cwd, 'shared.txt')).toBe('original');
+    const warm = await workspace.stats!();
+    expect(warm.wholeBytes).toBe(8);
+    const data = Buffer.from('original');
+    const digest = baseline.entries.find(entry => entry.path === 'shared.txt')!.object!;
+    const db = new Database(join(baseline.root, '.omp', 'conductor', 'objects.db'), { create: false });
+    try {
+      db.transaction(() => {
+        expect(db.query('DELETE FROM content_objects WHERE digest=?').run(digest).changes).toBe(1);
+        db.query(`INSERT INTO content_objects(id,digest,size,kind,body)
+          SELECT MAX(id)+2,?, ?,1,? FROM content_objects`).run(digest, data.length, data);
+      })();
+    } finally { db.close(); }
+    expect(await childRead(b.cwd, 'shared.txt')).toBe('original');
+    const shared = await workspace.stats!();
+    expect(shared.cleanBytes).toBe(warm.cleanBytes);
+    expect(shared.cleanHits).toBeGreaterThan(warm.cleanHits);
+    expect(shared.cleanPeakBytes).toBeLessThanOrEqual(shared.cleanBudgetBytes);
+    expect(shared.rangeBytes).toBe(0);
+    expect(shared.sqlitePeakBytes).toBeGreaterThanOrEqual(shared.sqliteBytes);
+
+    const dir = join(a.cwd, 'hot');
+    expect(readdirSync(dir)).toEqual(['input.txt']);
+    expect(existsSync(join(dir, 'new.txt'))).toBe(false);
+    renameSync(dir, join(a.cwd, 'previous-hot'));
+    mkdirSync(dir);
+    writeFileSync(join(dir, 'new.txt'), 'reinstalled directory');
+    expect(readdirSync(dir)).toEqual(['new.txt']);
+    expect(readFileSync(join(dir, 'new.txt'), 'utf8')).toBe('reinstalled directory');
+    expect(readdirSync(join(b.cwd, 'hot'))).toEqual(['input.txt']);
+    const after = await workspace.stats!();
+    expect(after.directoryBytes).toBe(0);
+    expect(after.negativeBytes).toBe(0);
+    expect(after.viewHandlesPeak).toBeGreaterThan(0);
+    expect(after.bufferPeakBytes).toBeGreaterThan(0);
+  });
+}, 20_000);
+
 live('rejects an incompatible control header before touching a project', async () => {
   const exe = join(import.meta.dir, '..', 'native', 'workspace', 'build', 'omp-workspace.exe');
   const input = Buffer.alloc(21);
   input.writeUInt32LE(17, 0);
-  input.writeUInt32LE(0xffffffff, 4);
+  input.writeUInt32LE(protocol - 1, 4);
   input.writeUInt32LE(1, 8);
   input.writeBigUInt64LE(1n, 12);
   input.writeUInt8(1, 20);
@@ -353,6 +489,7 @@ live('rejects an incompatible control header before touching a project', async (
   const [exit, frame] = await Promise.all([child.exited, new Response(child.stdout).arrayBuffer()]);
   expect(exit).toBe(2);
   const reply = Buffer.from(frame);
+  expect(reply.readUInt32LE(4)).toBe(protocol);
   expect(reply.readUInt8(20)).toBe(1);
   expect(reply.toString('utf8', 25, 25 + reply.readUInt32LE(21))).toBe('WORKSPACE_PROTOCOL');
 });

@@ -34,7 +34,6 @@ namespace {
 
 constexpr uint64_t rootFileId = 1;
 constexpr uint64_t idMask = (uint64_t(1) << identityBits) - 1;
-constexpr size_t pageSize = 64;
 constexpr size_t maxVnodes = 1 << 20;
 constexpr size_t maxHandles = 1 << 16;
 constexpr auto releaseGrace = std::chrono::milliseconds(75);
@@ -123,6 +122,7 @@ struct Open {
     std::mutex cursor;
     off_t next = 0;
     std::string marker;
+    uint64_t directoryRevision = std::numeric_limits<uint64_t>::max();
 
     View& view() const { return *epoch->view; }
     uint64_t fileId() const { return node->fileId; }
@@ -186,13 +186,18 @@ struct Mount::State {
     bool closing = false;
     std::mutex nodesLock;
     std::unordered_map<fuse_ino_t, std::shared_ptr<Node>> nodes;
+    size_t vnodePeak = 0;
     std::map<std::string, std::shared_ptr<Node>, std::less<>> branches;
     uint64_t nextEpoch = 1;
     std::mutex handlesLock;
     std::condition_variable handlesChanged;
     std::unordered_map<uint64_t, std::unique_ptr<Open>> handles;
+    size_t handlePeak = 0;
+    detail::MemoryCounter probeBuffers;
+    detail::MemoryCounter& buffers;
 
-    State(std::string id, bool caseSensitive) : instance(std::move(id)), caseSensitive(caseSensitive) {}
+    State(std::string id, bool caseSensitive, detail::MemoryCounter* buffers)
+        : instance(std::move(id)), caseSensitive(caseSensitive), buffers(buffers ? *buffers : probeBuffers) {}
     ~State() { stop(); point.remove(); }
     static const fuse_lowlevel_ops& operations();
     static State& get(fuse_req_t request) { return *static_cast<State*>(fuse_req_userdata(request)); }
@@ -281,6 +286,7 @@ struct Mount::State {
         if (it == nodes.end()) {
             require(nodes.size() < maxVnodes, ENFILE);
             it = nodes.emplace(ino, std::make_shared<Node>(branch, epoch, std::move(file), info.fileId)).first;
+            vnodePeak = std::max(vnodePeak, nodes.size());
         }
         ++it->second->lookups;
         return it->second;
@@ -296,6 +302,7 @@ struct Mount::State {
         std::lock_guard lock(handlesLock);
         require(handles.size() < maxHandles, ENFILE);
         handles.emplace(id, std::move(handle));
+        handlePeak = std::max(handlePeak, handles.size());
         fi.fh = id;
         return id;
     }
@@ -466,6 +473,9 @@ struct Mount::State {
                     require(!directory, EISDIR);
                     journal(*node.branch->health, IoOperation::write, node.fileId, [&] { view.truncate(open->file, 0); });
                     if (!writable(fi->flags)) open->file.releaseWriter();
+                } else if (!directory && !info.size && (fi->flags & O_ACCMODE) != O_WRONLY) {
+                    // Buffered reads can return EOF without a FUSE read request.
+                    journal(*node.branch->health, IoOperation::read, node.fileId, [&] { view.verifyEmpty(open->file); });
                 }
             } else require(directory, EISDIR);
             // Cached data belongs to an inode in this tree, never to a path in another epoch.
@@ -606,10 +616,11 @@ struct Mount::State {
     static void symlink(fuse_req_t request, const char*, fuse_ino_t, const char*) noexcept { fuse_reply_err(request, EOPNOTSUPP); }
 
     static void read(fuse_req_t request, fuse_ino_t, size_t size, off_t offset, fuse_file_info* fi) noexcept {
-        serve(request, [&](State&) {
+        serve(request, [&](State& state) {
             require(offset >= 0 && size <= UINT32_MAX, EINVAL);
             auto& open = opened(*fi);
             journal(*open.node->branch->health, IoOperation::read, open.fileId(), [&] {
+                const detail::MemoryCharge charge(state.buffers, size);
                 std::unique_ptr<char[]> buffer(size ? new char[size] : nullptr);
                 const auto bytes = open.view().read(open.file, static_cast<uint64_t>(offset), buffer.get(), size);
                 fuse_reply_buf(request, buffer.get(), bytes);
@@ -649,6 +660,7 @@ struct Mount::State {
             if (!size) { fuse_reply_buf(request, nullptr, 0); return; }
             auto& open = opened(*fi);
             std::lock_guard lock(open.cursor);
+            const detail::MemoryCharge charge(state.buffers, size);
             std::unique_ptr<char[]> buffer(new char[size]);
             size_t used = 0;
             const auto emit = [&](const char* name, fuse_ino_t child, const Info& info, bool readonly, off_t next) {
@@ -664,7 +676,12 @@ struct Mount::State {
             const bool readonly = !node || open.view().readOnly();
             if (offset == 0) {
                 const auto self = node ? open.view().stat(open.file) : synthetic();
+                open.directoryRevision = self.revision;
+                open.next = 0;
+                open.marker.clear();
                 if (!emit(".", ino, self, readonly, ++offset)) { fuse_reply_buf(request, nullptr, 0); return; }
+            } else if (node && open.directoryRevision == std::numeric_limits<uint64_t>::max()) {
+                open.directoryRevision = open.view().stat(open.file).revision;
             }
             if (offset == 1) {
                 const bool volumeParent = !node || !node->epoch;
@@ -676,19 +693,14 @@ struct Mount::State {
                 // Most calls resume the previous page. Seek/telldir can also use any previously returned index.
                 auto last = offset == open.next ? std::move(open.marker) : std::string{};
                 off_t position = offset == open.next ? offset : 2;
-                bool full = false;
-                do {
-                    auto page = open.view().list(open.file, last, pageSize);
-                    for (auto& info : page) {
-                        if (position >= offset && !emit(info.name.c_str(), open.epoch->inode(info.fileId), info, readonly, position + 1)) {
-                            full = true;
-                            break;
-                        }
-                        ++position;
-                        last = std::move(info.name);
-                    }
-                    if (page.size() < pageSize) break;
-                } while (!full);
+                const auto emitChild = [&](std::string_view name, const Info& info) {
+                    if (position >= offset && !emit(name.data(), open.epoch->inode(info.fileId), info, readonly, position + 1))
+                        return false;
+                    ++position;
+                    last.assign(name);
+                    return true;
+                };
+                open.view().enumerate(open.file, last, open.directoryRevision, std::cref(emitChild));
                 open.next = position;
                 open.marker = std::move(last);
             }
@@ -846,17 +858,23 @@ void Mount::State::stop() noexcept {
     attached = false;
 }
 
-Mount::Mount(std::string instance, bool caseSensitiveNames)
-    : state_(std::make_unique<State>(std::move(instance), caseSensitiveNames)) { state_->start(); }
+Mount::Mount(std::string instance, bool caseSensitiveNames, detail::MemoryCounter* buffers)
+    : state_(std::make_unique<State>(std::move(instance), caseSensitiveNames, buffers)) { state_->start(); }
 
 Mount::~Mount() = default;
 const Root& Mount::root() const { return state_->mounted; }
+
+HandleStats Mount::handles() const {
+    auto& state = *state_;
+    std::scoped_lock lock(state.handlesLock, state.nodesLock);
+    return {state.handles.size(), state.handlePeak, state.nodes.size(), state.vnodePeak};
+}
 
 void Mount::drainWriters(const View& view) const {
     auto& state = *state_;
     state.operational();
     std::unique_lock lock(state.handlesLock);
-    state.handlesChanged.wait_for(lock, releaseGrace, [&] { return state.stopped || !view.usage().writableHandles; });
+    state.handlesChanged.wait_for(lock, releaseGrace, [&] { return state.stopped || !view.writableHandles(); });
     state.operational();
 }
 
@@ -892,7 +910,10 @@ Root Mount::add(std::shared_ptr<View> view) {
         std::lock_guard lock(state.nodesLock);
         if (state.nodes.size() >= maxVnodes || !state.branches.emplace(label, node).second)
             throw Failure("WORKSPACE_RESOURCE", "Cannot assign a unique workspace root.");
-        try { state.nodes.emplace(branch->inode, node); }
+        try {
+            state.nodes.emplace(branch->inode, node);
+            state.vnodePeak = std::max(state.vnodePeak, state.nodes.size());
+        }
         catch (...) { state.branches.erase(label); throw; }
     }
     ++state.nextEpoch;
@@ -907,7 +928,7 @@ Root Mount::add(std::shared_ptr<View> view) {
 }
 
 std::pair<std::shared_ptr<View>, Checkpoint> Mount::switchView(const Root& root, Engine& engine, std::string_view group,
-        uint64_t generation, uint64_t expectedSeq, const std::vector<Entry>& changes) {
+        uint64_t generation, uint64_t expectedSeq, const std::vector<Entry>& changes, std::string_view restoreToken) {
     auto& state = *state_;
     verify(root);
     if (!root.health) throw Failure("PROVIDER_LOST", "The mount root is not a branch capability.");
@@ -923,7 +944,7 @@ std::pair<std::shared_ptr<View>, Checkpoint> Mount::switchView(const Root& root,
     drainWriters(*previous);
     auto next = std::make_shared<Epoch>(Epoch{state.nextEpoch << identityBits, nullptr});
     std::unique_lock lock(node->branch->names);
-    auto result = engine.switchView(group, generation, expectedSeq, changes);
+    auto result = engine.switchView(group, generation, expectedSeq, changes, restoreToken);
     next->view = result.first;
     // Publish only after durability. New lookups get a new inode/cache domain;
     // the existing root/cwd and read descriptors into the sealed tree remain valid.

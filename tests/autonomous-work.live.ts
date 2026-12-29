@@ -1,17 +1,22 @@
 import { strict as assert } from 'node:assert';
 import { createHash } from 'node:crypto';
-import { closeSync, openSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { Database } from 'bun:sqlite';
 import { join } from 'node:path';
+import type { Board } from '../src/planning/model.ts';
+import { readContent } from '../src/storage/content-objects.ts';
+import { realInputs } from '../src/storage/input-history.ts';
+import { realVersionId } from '../src/storage/version-refs.ts';
+import { revisionEntry } from '../src/storage/version-store.ts';
 import { stoppedBoard, type InstalledFixture } from './autonomous-team-evidence.ts';
 import { liveRpc } from './autonomous-team-rpc.ts';
 import { actorInput, assertPublished, expertRow, finishPlan, fixturePrompt, initializeGoal, initPlan, inspectNative, installNativeFaultPreload,
-  lead, makeGroup, report, sharedContext } from './autonomous-team-scripted.ts';
+  lead, makeGroup, mountedWriters, report, sharedContext } from './autonomous-team-scripted.ts';
 import { halfOpen, joinedFirst, summaryAssertions, summaryHarness, summaryImplementation, summaryRunner, summarySource,
   summaryTests } from './autonomous-work-summary.ts';
 import { call, edit, json, original, outside, rpc, shell, write, x, y, type Driver, type Json, type ToolResult } from './p0-driver.ts';
 import { arrived, assertFiles, board, execution, finished, handoff, marked, native, object, project, publication, rejected,
-  reportOnly, result, rows, run, scripted, snapshot, string, unchangedGit, wait } from './p1-live-driver.ts';
+  reportOnly, result, rows, run, scripted, snapshot, string, unchangedGit, wait, workspaceProvider } from './p1-live-driver.ts';
 
 const noCommit = 'Do not commit to Git.';
 const readOnly = 'Do not modify files while investigating.';
@@ -130,9 +135,15 @@ async function goalRedirectionReopen(f: InstalledFixture) {
   const recovered = fixturePrompt('Resume the current goal and verify the actual final handoff.');
   const r: Driver = scripted(f, {
     async *Main() {
+      const startup = yield* snapshot(f, board('main-resume-before-binding'));
+      assert.equal(startup.state, 'main_unbound');
+      assert.equal(startup.stage, 'awaiting_authorized_resume');
+      assert.equal(startup.runEpoch, oldWorkspace.runEpoch);
+      assert.equal(startup.goalPlan, undefined);
+      yield* native(lead('successor-coordinator', 'SuccessorLead'));
+      await arrived(r, 'successor-startup-board');
       const state = yield* snapshot(f, board('main-resumes-current-goal'));
       assertCurrent(state, replacement, 2, initialDirection);
-      yield* native(lead('successor-coordinator', 'SuccessorLead'));
       await finished(r, 'Coordinator');
       yield* drain('wait-successor-lead');
       const final = yield* snapshot(f, board('scripted-main-verifies-terminal-board'));
@@ -180,10 +191,16 @@ async function goalRedirectionReopen(f: InstalledFixture) {
     },
   }, turn => {
     actorInput(f, turn);
-    if (turn.index !== 0) return;
-    const input = [...turn.wire.instructions, turn.text].join('\n');
-    assert(input.includes(replacement) && input.includes('Current team goal (revision 2)'), `${turn.actor}: did not receive the effective goal and revision`);
-    assert(!input.includes(initialDirection) && !input.includes(readOnly), `${turn.actor}: old intent returned as current input`);
+    const system = turn.wire.instructions.join('\n');
+    if (turn.actor === 'Main') {
+      if (turn.index === 0) {
+        assert(!system.includes(replacement), 'Unbound Main received the retained goal');
+        return;
+      }
+      if (turn.previous?.label !== 'main-resumes-current-goal') return;
+    } else if (turn.index !== 0) return;
+    assert(system.includes(replacement) && system.includes('Current team goal (revision 2)'), `${turn.actor}: did not receive the effective goal and revision`);
+    assert(!system.includes(initialDirection) && !system.includes(readOnly), `${turn.actor}: old intent returned as current input`);
   });
   try { await rpc(r, recovered); } finally { r.stop(); }
   const resumed = stoppedBoard(f, 'goal-reopen-and-terminal-history');
@@ -330,7 +347,8 @@ async function selectiveGoalConditions(f: InstalledFixture) {
   const image = object(file.after);
   const sha256 = createHash('sha256').update(aliceDraft).digest('hex');
   assert.equal(image.object, sha256);
-  const bytes = readFileSync(join(f.cwd, '.omp', 'conductor', 'objects', sha256));
+  const size = Number(image.size);
+  const bytes = readContent(f.cwd, sha256, size);
   assert.equal(bytes.length, image.size);
   const text = bytes.toString('utf8');
   assert.equal(text, aliceDraft);
@@ -671,10 +689,11 @@ require('node:http').get(gate, response => {
   };
   try { await rpc(d, goal); } finally { releaseCommand.resolve(); d.stop(); }
   const observed = stoppedBoard(f, 'independent-user-file-attribution');
-  const inputs = rows(observed.board.realInputs);
-  const user = inputs.find(entry => entry.writebackId === undefined && rows(entry.files).some(file => file.path === independent));
+  using db = new Database(join(f.cwd, '.omp', 'conductor', 'state.db'), { readonly: true, strict: true });
+  const inputs = realInputs(db, observed.board as unknown as Board);
+  const user = inputs.find(entry => entry.writebackId === undefined && entry.files.some(file => file.path === independent));
   assert(user?.revision, 'No verified external input recorded the independent user file');
-  assert(inputs.every(entry => entry.writebackId === undefined || rows(entry.files).every(file => file.path !== independent)));
+  assert(inputs.every(entry => entry.writebackId === undefined || entry.files.every(file => file.path !== independent)));
   f.evidence.note('verified-user-input-revision', { path: independent, revision: user.revision });
 }
 
@@ -753,12 +772,16 @@ async function managedPathBoundaries(f: InstalledFixture) {
   assertFiles(f, 'valid-unlisted-edit-landed-after-refusals', f.cwd, { [x]: original, [outside]: changed, [control]: null });
 }
 
+const summaryHash = (value: string) => createHash('sha256').update(value).digest('hex');
+const integrationCommand = (command: string) =>
+  shell(`${command}; status=$?; printf 'TEAM_SHELL_EXIT %s\\n' "$status"; (exit "$status")`);
+
 function verifySummaryRun(answer: ToolResult, source: string, faulty: boolean) {
-  const hash = (value: string) => createHash('sha256').update(value).digest('hex');
-  assert(answer.text.includes(`TEAM_INPUT ${summarySource} ${hash(source)}`), answer.text);
-  assert(answer.text.includes(`TEAM_INPUT ${summaryTests} ${hash(summaryAssertions)}`), answer.text);
+  assert(answer.text.includes(`TEAM_INPUT ${summarySource} ${summaryHash(source)}`), answer.text);
+  assert(answer.text.includes(`TEAM_INPUT ${summaryTests} ${summaryHash(summaryAssertions)}`), answer.text);
   const statuses = [...answer.text.matchAll(/^TEAM_NODE_EXIT (\d+)\s*$/gm)].map(match => Number(match[1]));
   assert.deepEqual(statuses, [faulty ? 1 : 0], answer.text);
+  assert.match(answer.text, new RegExp(`^TEAM_SHELL_EXIT ${statuses[0]}\\s*$`, 'm'));
   const count = [...answer.text.matchAll(/^TEAM_ASSERT_PASS ([a-z0-9-]+)\s*$/gim)];
   const labels = new Set(count.map(match => match[1]));
   assert.equal(count.length, faulty ? 2 : 30, answer.text);
@@ -781,12 +804,35 @@ function verifySummaryRun(answer: ToolResult, source: string, faulty: boolean) {
 
 async function threePersonIntegration(f: InstalledFixture) {
   const goal = fixturePrompt('Implement summarizeTeam, produce independent strict assertions, execute original, broken, and restored inputs, then commit only the verified result.');
-  const deliberatelyBroken = summaryImplementation.replace(halfOpen, joinedFirst);
-  assert.notEqual(deliberatelyBroken, summaryImplementation);
+  const originalNote = '// Maintainer note: initial fixture.\n\n';
+  const changedNote = '// Maintainer note: edited in the real worktree.\n\n';
+  const placeholder = '// Implement summarizeTeam here.\n';
+  const baselineSource = originalNote + placeholder;
+  const userSource = changedNote + placeholder;
+  const authoredSource = originalNote + summaryImplementation;
+  const landedSource = changedNote + summaryImplementation;
+  const deliberatelyBroken = landedSource.replace(halfOpen, joinedFirst);
+  assert.notEqual(deliberatelyBroken, landedSource);
+  writeFileSync(join(f.cwd, summarySource), baselineSource);
   writeFileSync(join(f.cwd, summaryRunner), summaryHarness);
-  f.git('add', '--', summaryRunner);
+  f.git('add', '--', summaryRunner, summarySource);
   f.git('commit', '-qm', 'Prepare integration command harness');
   const before = f.gitState('three-person-integration-base');
+
+  const authors = {
+    Implementation: { path: summarySource, bytes: authoredSource, label: 'implementation-authored-source' },
+    Assertions: { path: summaryTests, bytes: summaryAssertions, label: 'assertions-authored-spec' },
+  };
+  const handoffs = [
+    ['Implementation', 'integration-implementation-submit', [summarySource]],
+    ['Assertions', 'integration-assertions-submit', [summaryTests]],
+    ['Verification', 'integration-verification-no-write-report', []],
+  ] as const;
+  const writers = mountedWriters(f, summaryRunner, authors);
+  const attempts = new Map<string, { executionId: string; attemptId: string; groupId: string; cwd: string; nativeJob: Json }>();
+  let userEditObserved = false;
+  let firstLandingObserved = false;
+  let deliveredGit: typeof before | undefined;
   const d: Driver = scripted(f, {
     async *Main() {
       yield* native(lead());
@@ -799,85 +845,159 @@ async function threePersonIntegration(f: InstalledFixture) {
     async *Coordinator() {
       const plan = yield* initPlan('integration-lead', 'Verify two independent authors, three executions, and the final Git tree.');
       const { revision } = yield* initializeGoal(f, goal);
-      yield* run(makeGroup('ImplementationView', ['Implementation']));
+      yield* run(makeGroup('ImplementationView', ['Implementation', 'Verification']));
       yield* run(makeGroup('SpecificationView', ['Assertions']));
-      yield* run(makeGroup('VerificationView', ['Verification']));
-      yield* native(temporaryBatch('three-person-real-task', [
+      const spawn = yield* native(temporaryBatch('three-person-real-task', [
         ['Implementation', `Implement summarizeTeam at ${summarySource}. Use nonnegative safe integer endpoints, half-open intervals, one contribution per row, and no input mutation.`],
         ['Assertions', `Based only on the summarizeTeam contract, write 30 independent strict Node assertions at ${summaryTests}. Do not inspect the implementation.`],
-        ['Verification', 'Run the original, introduce the intentional tie-order regression, confirm the negative result, restore, and run again.'],
+        ['Verification', 'Observe the private source in your group. Once both handoffs land, run the result, introduce the intentional tie-order regression, confirm the negative result, restore, and run again.'],
       ]));
-      await arrived(d, 'implementation-authored-source');
-      await arrived(d, 'assertions-authored-spec');
+      const accepted = new Map(Array.from(spawn.matchAll(/`([^`]+)` \(job `([^`]+)`\)/g), match => [match[1], match[2]]));
+      assert.equal(accepted.size, handoffs.length, spawn);
+      await arrived(d, 'integration-implementation-start');
+      await arrived(d, 'integration-assertions-start');
+      await arrived(d, 'verification-baseline-source');
       const concurrent = yield* snapshot(f, board('three-person-live-overlap'));
-      const implementation = expertRow(concurrent, 'Implementation'), assertions = expertRow(concurrent, 'Assertions');
-      const verification = expertRow(concurrent, 'Verification');
-      assert.equal(new Set([implementation.attemptId, assertions.attemptId, verification.attemptId]).size, 3);
-      assert.equal(new Set([implementation.cwd, assertions.cwd, verification.cwd]).size, 3);
-      assertFiles(f, 'implementation-wrote-without-test-input', string(implementation.cwd), { [summarySource]: summaryImplementation, [summaryTests]: null });
-      assertFiles(f, 'assertions-wrote-without-implementation-input', string(assertions.cwd), { [summaryTests]: summaryAssertions, [summarySource]: null });
-      const barrier = f.evidence.trace.findIndex(row => row.event === 'tool-issued' && row.label === 'three-person-live-overlap');
-      for (const [actor, label] of [['Implementation', 'implementation-authored-source'], ['Assertions', 'assertions-authored-spec']]) {
-        const joined = f.evidence.trace.findIndex(row => row.event === 'actor-entered' && row.actor === actor);
-        const issued = f.evidence.trace.findIndex(row => row.event === 'tool-issued' && row.label === label);
-        const authored = f.evidence.trace.findIndex(row => row.event === 'tool-result' && row.label === label);
-        assert(joined >= 0 && joined < issued && issued < authored && authored < barrier, `${actor}: no completed write inside the overlap`);
-        assert(!f.evidence.trace.slice(0, barrier).some(row => row.actor === actor && row.event === 'actor-completion-sent'));
+      const running = rows(object(concurrent.jobActivity).items);
+      const workspace = object(concurrent.workspace);
+      assert.equal(workspace.mode, f.evidence.mode);
+      for (const [actor] of handoffs) {
+        const member = expertRow(concurrent, actor);
+        const { executionId, attemptId, groupId, cwd } = member;
+        const job = object(running.find(row => row.name === actor));
+        const native = object(job.native);
+        assert.equal(job.phase, 'admitted');
+        assert.equal(job.runEpoch, workspace.runEpoch);
+        assert.equal(job.executionId, executionId);
+        assert.equal(job.attemptId, attemptId);
+        assert.equal(job.group, groupId);
+        assert.equal(native.id, accepted.get(string(job.member)));
+        assert(Number.isSafeInteger(native.generation));
+        const nativeJob = { id: string(native.id), generation: native.generation };
+        assert.deepEqual(object(member.nativeJob), nativeJob);
+        const bound = { executionId: string(executionId), attemptId: string(attemptId), groupId: string(groupId), cwd: string(cwd), nativeJob };
+        attempts.set(actor, bound);
+        f.evidence.note('integration-admitted-job', { actor, ...bound, runEpoch: workspace.runEpoch });
       }
-      yield* snapshot(f, board('independent-source-and-spec-captured'));
+      const [implementation, assertions, verification] = [...attempts.values()];
+      assert(implementation && assertions && verification);
+      for (const key of ['executionId', 'attemptId'] as const) assert.equal(new Set([...attempts.values()].map(row => row[key])).size, 3);
+      assert.equal(new Set([...attempts.values()].map(row => row.nativeJob.id)).size, 3);
+      assert.equal(implementation.cwd, verification.cwd);
+      assert.equal(implementation.groupId, verification.groupId);
+      assert.notEqual(implementation.cwd, assertions.cwd);
+      assert.notEqual(implementation.groupId, assertions.groupId);
+      workspaceProvider(f, 'three-person-mounted-provider');
+
+      await writers.observeOverlap(d, attempts, () => {
+        assertFiles(f, 'implementation-view-during-overlapping-writes', implementation.cwd, {
+          [summarySource]: authoredSource.slice(0, -1), [summaryTests]: null,
+        });
+        assertFiles(f, 'assertion-view-during-overlapping-writes', assertions.cwd, {
+          [summarySource]: baselineSource, [summaryTests]: summaryAssertions.slice(0, -1),
+        });
+        assertFiles(f, 'no-private-writes-in-real-tree', f.cwd, { [summarySource]: baselineSource, [summaryTests]: null });
+      });
+
+      await arrived(d, 'verification-reads-same-group-private-source');
+      assertFiles(f, 'same-group-completed-private-source', verification.cwd, { [summarySource]: authoredSource, [summaryTests]: null });
+      assertFiles(f, 'separate-group-completed-private-test', assertions.cwd, { [summarySource]: baselineSource, [summaryTests]: summaryAssertions });
+      const args = ['-e', `require('node:fs').writeFileSync(${JSON.stringify(summarySource)}, ${JSON.stringify(userSource)}); console.log(process.pid);`];
+      const userEdit = Bun.spawnSync([f.node, ...args], { cwd: f.cwd, env: f.env, stdout: 'pipe', stderr: 'pipe' });
+      f.evidence.note('integration-external-user-edit', { command: [f.node, ...args], exitCode: userEdit.exitCode,
+        stdout: userEdit.stdout.toString(), stderr: userEdit.stderr.toString() });
+      assert.equal(userEdit.exitCode, 0, userEdit.stderr.toString());
+      assertFiles(f, 'real-user-edit-before-either-handoff', f.cwd, { [summarySource]: userSource, [summaryTests]: null });
+      userEditObserved = true;
+      d.signal();
+
+      await arrived(d, 'integration-implementation-submit');
+      assertFiles(f, 'first-real-landing-preserves-user-edit', f.cwd, { [summarySource]: landedSource, [summaryTests]: null });
+      firstLandingObserved = true;
+      d.signal();
       await arrived(d, 'checks-restored-node');
       await finished(d, 'Verification');
       yield* drain('wait-integration-experts');
-      const landed = yield* snapshot(f, board('three-person-terminal-receipts'));
-      const batches = rows(landed.handoffs);
-      assert.deepEqual(batches.map(b => [b.attemptId, b.paths]), [
-        [implementation.attemptId, [summarySource]], [assertions.attemptId, [summaryTests]], [verification.attemptId, []],
-      ]);
-      assertFiles(f, 'real-integration-tree-before-git', f.cwd, { [summarySource]: summaryImplementation, [summaryTests]: summaryAssertions });
-      const worktree = f.gitState('integration-verified-worktree-before-commit');
-      assert.equal(worktree.head, before.head);
-      assert.equal(worktree.indexBytes, before.indexBytes);
-      yield* native(marked(shell(`git add -- ${summarySource} ${summaryTests} && git commit -m \"Deliver verified team summary\"`), 'integration-native-commit'));
+      // The compact board lists batch identities but deliberately omits their paths.
+      const landed = yield* snapshot(f, board('three-person-terminal-receipts', { action: 'view', detailPath: ['handoffs'] }));
+      assert.match(string(landed.version), /^[0-9a-f]{64}$/);
+      assert.equal(landed.next, null);
+      const batches = rows(landed.value);
+      assert.equal(batches.length, handoffs.length);
+      for (const [i, [actor, label, paths]] of handoffs.entries()) {
+        const batch = batches[i]!;
+        const attempt = attempts.get(actor)!;
+        const receipt = result(d, label);
+        assert.deepEqual(batch.paths, paths);
+        assert.equal(batch.batchId, receipt.batchId);
+        assert.equal(batch.attemptId, attempt.attemptId);
+        assert.equal(receipt.attemptId, attempt.attemptId);
+        assert.equal(batch.executionId, attempt.executionId);
+        assert.equal(batch.groupId, attempt.groupId);
+        assert.equal(batch.sharedRev, receipt.treeRef);
+        if (paths.length) {
+          assert.deepEqual(receipt.attemptIds, [attempt.attemptId]);
+          assert(Array.isArray(receipt.selectedIds) && receipt.selectedIds.length > 0);
+        }
+      }
+      assertFiles(f, 'real-integration-tree-before-git', f.cwd, { [summarySource]: landedSource, [summaryTests]: summaryAssertions });
+      unchangedGit(f, 'integration-verified-worktree-before-commit', { ...before, untracked: [summaryTests] });
+      const commitOutput = yield* native(marked(integrationCommand(
+        `git add -- ${summarySource} ${summaryTests} && git commit -m "Deliver verified team summary"`), 'integration-native-commit'));
+      assert.match(commitOutput, /^TEAM_SHELL_EXIT 0\s*$/m);
       const commit = f.gitState('integration-real-commit');
+      deliveredGit = commit;
+      assert.equal(commit.ref, before.ref);
       assert.equal(commit.ancestry?.[0], `${commit.head} ${before.head}`);
-      const verifiedCommit = yield* native(marked(shell('git log -1 --format=\"%H %P\"'), 'integration-native-verification'));
+      const verifiedCommit = yield* native(marked(integrationCommand('git log -1 --format="%H %P"'), 'integration-native-verification'));
+      assert.match(verifiedCommit, /^TEAM_SHELL_EXIT 0\s*$/m);
       assert(verifiedCommit.includes(`${commit.head} ${before.head}`));
-      assert.equal(f.git('show', `HEAD:${summarySource}`), summaryImplementation);
+      assert.equal(f.git('show', `HEAD:${summarySource}`), landedSource);
       assert.equal(f.git('show', `HEAD:${summaryTests}`), summaryAssertions);
       assert.deepEqual(f.git('diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD').trim().split(/\r?\n/).sort(),
         [summarySource, summaryTests].sort());
+      assert.equal(commit.staged, '');
+      assert.equal(commit.unstaged, '');
+      assert.deepEqual(commit.untracked, []);
       yield* finishPlan('integration-lead', plan);
       yield* run(project('complete', { revision }));
       yield* run(report('committed', string(commit.head)));
     },
     async *Implementation() {
       const plan = yield* initPlan('integration-implementation', 'Independently implement the half-open interval contract.');
-      await arrived(d, 'integration-assertions-start');
-      yield* native(marked(write(summarySource, summaryImplementation), 'implementation-authored-source'));
-      await arrived(d, 'independent-source-and-spec-captured');
+      await arrived(d, 'three-person-live-overlap');
+      yield* writers.write(d, 'Implementation');
+      await d.until('real user edit before source submit', () => userEditObserved || undefined);
       yield* finishPlan('integration-implementation', plan);
       publication(yield* run(handoff('integration-implementation-submit', 'submit', { paths: [summarySource] })), [summarySource], true);
     },
     async *Assertions() {
       const plan = yield* initPlan('integration-assertions', 'Independently author 30 strict assertions from the contract.');
-      await arrived(d, 'integration-implementation-start');
-      yield* native(marked(write(summaryTests, summaryAssertions), 'assertions-authored-spec'));
-      await arrived(d, 'integration-implementation-submit');
+      await arrived(d, 'three-person-live-overlap');
+      yield* writers.write(d, 'Assertions');
+      await d.until('first landing before test submit', () => firstLandingObserved || undefined);
       yield* finishPlan('integration-assertions', plan);
       publication(yield* run(handoff('integration-assertions-submit', 'submit', { paths: [summaryTests] })), [summaryTests], true);
     },
     async *Verification() {
       const plan = yield* initPlan('integration-verification', 'Execute and distinguish original, faulty, and restored specimens.');
+      yield* inspectNative(summarySource, 'verification-baseline-source', baselineSource);
+      await arrived(d, 'implementation-authored-source');
+      await arrived(d, 'assertions-authored-spec');
+      yield* inspectNative(summarySource, 'verification-reads-same-group-private-source', authoredSource);
       await arrived(d, 'integration-assertions-submit');
-      const roster = result(d, 'three-person-live-overlap');
-      const cwd = string(expertRow(roster, 'Verification').cwd);
+      const { cwd, groupId, executionId, attemptId, nativeJob } = attempts.get('Verification')!;
+      const second = result(d, 'integration-assertions-submit');
+      const published = string(second.treeRef);
+      yield* waitForMoveInputs(f, 'verification-confirms-handed-off-version', [groupId], head => head === published);
       const search = yield* native(call('grep', { pattern: 'same-sequence-handoff', path: summaryTests }, 'verification-native-search'));
       assert.match(search, /same-sequence-handoff/);
       yield* inspectNative(summaryTests, 'verification-reads-independent-assertions', 'same-sequence-handoff');
       yield* inspectNative(summaryRunner, 'verification-reads-node-harness', 'TEAM_NODE_EXIT');
-      for (const [phase, source] of [['original', summaryImplementation], ['broken', deliberatelyBroken], ['restored', summaryImplementation]] as const) {
+      const command = `node ${summaryRunner}`;
+      for (const [phase, source] of [['original', landedSource], ['broken', deliberatelyBroken], ['restored', landedSource]] as const) {
         if (phase === 'broken') {
-          yield* inspectNative(summarySource, 'verification-rereads-original-after-node', summaryImplementation);
+          yield* inspectNative(summarySource, 'verification-rereads-original-after-node', landedSource);
           yield* native(marked(edit(summarySource, halfOpen, joinedFirst), 'checks-introduce-only-tie-order-fault'));
         }
         if (phase === 'restored') {
@@ -886,10 +1006,14 @@ async function threePersonIntegration(f: InstalledFixture) {
         }
         yield* inspectNative(summarySource, `verification-reads-${phase}-node-input`, source);
         assertFiles(f, `verification-${phase}-exact-node-input`, cwd, { [summarySource]: source, [summaryTests]: summaryAssertions });
-        const actual = yield marked(shell(`node ${summaryRunner}`), `checks-${phase}-node`);
+        const actual = yield marked(integrationCommand(command), `checks-${phase}-node`);
         const observedStatus = verifySummaryRun(actual, source, phase === 'broken');
-        f.evidence.note('verified-integration-node-result', { phase, command: `node ${summaryRunner}`, toolCallId: actual.id,
-          observedStatus, monotonic: performance.now() });
+        f.evidence.note('verified-integration-node-result', { phase, command, toolCallId: actual.id, executionId, attemptId, nativeJob,
+          observedStatus, sourceSha256: summaryHash(source), testsSha256: summaryHash(summaryAssertions),
+          inputBatches: handoffs.slice(0, 2).map(([, label]) => {
+            const input = result(d, label);
+            return { batchId: input.batchId, treeRef: input.treeRef, attemptId: input.attemptId };
+          }), derivedVariant: phase === 'broken' });
       }
       yield* finishPlan('integration-verification', plan);
       reportOnly(yield* run(handoff('integration-verification-no-write-report', 'submit', {
@@ -897,7 +1021,74 @@ async function threePersonIntegration(f: InstalledFixture) {
       })));
     },
   }, turn => actorInput(f, turn));
-  try { await rpc(d, goal); } finally { d.stop(); }
+  writers.attach(d);
+  try { await rpc(d, goal); }
+  finally { writers.release(); d.stop(); }
+
+  const stopped = stoppedBoard(f, 'three-person-integration-after-exit');
+  const workspace = stopped.workspace;
+  const cleanup = object(workspace.cleanupProgress);
+  f.evidence.note('integration-cleanup-after-exit', { cleanup, coordinator: workspace.coordinator, provider: workspace.provider,
+    preparation: stopped.board.preparations, views: [...new Set([...attempts.values()].map(attempt => attempt.cwd))].map(cwd => ({ cwd, exists: existsSync(cwd) })) });
+  assert.equal(workspace.coordinator, undefined);
+  assert.equal(workspace.provider, undefined);
+  assert.equal(cleanup.stage, 'released');
+  assert.equal(stopped.board.closed, true);
+  const preparations = rows(stopped.board.preparations).filter(row => attempts.has(string(row.name)));
+  assert.equal(preparations.length, handoffs.length);
+  for (const [actor, label] of handoffs) {
+    const expected = attempts.get(actor)!;
+    assert(!existsSync(expected.cwd), `Mounted view still exists: ${expected.cwd}`);
+    const row = object(preparations.find(item => item.executionId === expected.executionId));
+    const native = object(row.native);
+    assert.equal(row.attemptId, expected.attemptId);
+    assert.deepEqual({ id: native.id, generation: native.generation }, expected.nativeJob);
+    assert.equal(native.status, 'completed');
+    assert(Number.isFinite(native.endTime));
+    assert.equal(row.phase, 'settled');
+    assert.deepEqual(row.outstanding, []);
+    const recorded = object(stopped.executions.find(item => item.id === expected.executionId));
+    assert.equal(rows(recorded.attempts).length, 1);
+    assert.deepEqual(object(rows(recorded.attempts)[0]?.nativeJob), expected.nativeJob);
+    const live = result(d, label);
+    const durable = stopped.receipts.filter(receipt => receipt.attemptId === expected.attemptId && receipt.kind === 'contribution');
+    assert.equal(durable.length, 1);
+    assert.equal(durable[0]?.state, 'succeeded');
+    assert.equal(durable[0]?.opKey, live.opKey);
+    for (const key of ['batchId', 'treeRef', 'paths'] as const) assert.deepEqual(object(durable[0]?.result)[key], live[key]);
+  }
+
+  using db = new Database(join(f.cwd, '.omp', 'conductor', 'state.db'), { readonly: true, strict: true });
+  const goalId = string(workspace.goalId);
+  const baseline = { tree: string(workspace.baselineId), rootIdentity: string(workspace.rootIdentity) };
+  const sealed = rows(stopped.board.sealedBatches);
+  const inputs = realInputs(db, stopped.board as unknown as Board);
+  const external = inputs.findIndex(input => input.writebackId === undefined && input.files.some(file =>
+    file.path === summarySource && file.after?.object === summaryHash(userSource)));
+  const first = result(d, handoffs[0][1]);
+  const firstLanding = inputs.findIndex(input => input.writebackId === first.batchId);
+  assert(external >= 0 && external < firstLanding, 'Missing distinct external user-edit input before the first landing');
+  f.evidence.note('integration-verified-user-input', { revision: inputs[external]?.revision, beforeBatch: first.batchId });
+  for (const [i, [, label]] of handoffs.slice(0, 2).entries()) {
+    const live = result(d, label);
+    const batch = object(sealed.find(item => item.batchId === live.batchId));
+    assert.equal(batch.sharedRev, live.treeRef);
+    const expected = { [summarySource]: landedSource, [summaryTests]: i === 0 ? null : summaryAssertions };
+    for (const [kind, rev] of [['shared', string(batch.sharedRev)], ['real', realVersionId(baseline.tree, string(batch.realRev))]] as const) {
+      const files = Object.fromEntries(Object.entries(expected).map(([path, bytes]) => {
+        const entry = revisionEntry(db, baseline, rev, path, goalId);
+        if (bytes === null) { assert.equal(entry, undefined); return [path, null]; }
+        assert(entry?.object);
+        assert.equal(entry.object, summaryHash(bytes));
+        assert.deepEqual(readContent(f.cwd, entry.object, entry.size), Buffer.from(bytes));
+        return [path, { sha256: entry.object, size: entry.size, fileId: entry.fileId, fileRevision: entry.revision }];
+      }));
+      f.evidence.note('integration-immutable-handoff-version', { batchId: live.batchId, kind, revision: rev, files });
+    }
+  }
+  assertFiles(f, 'integration-worktree-after-release', f.cwd, { [summarySource]: landedSource, [summaryTests]: summaryAssertions });
+  assert(deliveredGit);
+  assert.deepEqual(f.gitState('integration-git-after-release'), deliveredGit);
 }
 
 export const workCases: {

@@ -1,8 +1,9 @@
 import type { Database } from 'bun:sqlite';
 import { addAbortListener } from 'node:events';
 import type { Assignment, Board } from '../planning/model.ts';
-import { executions, logicalGroup, PlanError, requireActiveAttempt } from '../planning/plan.ts';
+import { assertWorkNotCancelled, executions, logicalGroup, PlanError, requireActiveAttempt } from '../planning/plan.ts';
 import { currentGoalFormat, firstWorkspaceFormat, relativeResource } from '../storage/control-db.ts';
+import { noteWorkspaceSignal, workspaceSignalVersion } from '../storage/workspace-signals.ts';
 import type { WorkspaceLease, WorkspaceStore } from '../storage/workspace-store.ts';
 import { pathKey } from '../collaboration/contribution-replay.ts';
 
@@ -37,9 +38,6 @@ function initialize(db: Database) {
   );
   CREATE INDEX IF NOT EXISTS workspace_operation_queue_live
     ON workspace_operation_queue(goal_id, epoch, seq) WHERE state IN ('waiting', 'offered', 'held');
-  CREATE TABLE IF NOT EXISTS workspace_operation_wakes (
-    goal_id TEXT NOT NULL, group_id TEXT NOT NULL, version INTEGER NOT NULL, PRIMARY KEY(goal_id,group_id)
-  );
   CREATE TRIGGER IF NOT EXISTS workspace_operation_queue_pause AFTER UPDATE OF snapshot ON goals
   WHEN NEW.format BETWEEN ${firstWorkspaceFormat} AND ${currentGoalFormat}
     AND (json_extract(NEW.snapshot, '$.board.paused') IS NOT json_extract(OLD.snapshot, '$.board.paused')
@@ -86,23 +84,27 @@ function advance(board: Board, db: Database, now: number) {
     }
     if (row.state === 'offered' && row.claim_until! <= now) {
       setState.run('expired', row.seq);
+      noteWorkspaceSignal(db, workspace, 'branch-available', row.group_id);
       continue;
     }
     if (row.ticket_id) {
       const attempt = executions(board).find(execution => execution.id === row.ticket_id)?.active;
       if (!attempt || owner(attempt) !== row.owner) {
         setState.run('cancelled', row.seq);
+        if (row.state === 'offered') noteWorkspaceSignal(db, workspace, 'branch-available', row.group_id);
         continue;
       }
       try {
-        requireActiveAttempt(board, attempt, attempt.sid ?? '', true);
+        assertWorkNotCancelled(board, requireActiveAttempt(board, attempt, attempt.sid ?? '', true));
       } catch (error) {
         if (!(error instanceof PlanError)) throw error;
         setState.run('cancelled', row.seq);
+        if (row.state === 'offered') noteWorkspaceSignal(db, workspace, 'branch-available', row.group_id);
         continue;
       }
     } else if (!board.groups?.some(group => group.groupId === row.group_id && group.state !== 'discarded')) {
       setState.run('cancelled', row.seq);
+      if (row.state === 'offered') noteWorkspaceSignal(db, workspace, 'branch-available', row.group_id);
       continue;
     }
     if (row.state === 'offered') reserved.push(scope);
@@ -136,8 +138,13 @@ function advance(board: Board, db: Database, now: number) {
 
 function claim(board: Board, db: Database, seq: number, aborted = false, scope?: string): QueueState {
   const now = Date.now();
-  if (aborted) db.run("UPDATE workspace_operation_queue SET state = 'cancelled' WHERE seq = ? AND state IN ('waiting', 'offered')", [seq]);
-  else if (scope !== undefined) {
+  if (aborted) {
+    const offered = db.query<{ group_id: string }, [number]>(
+      "SELECT group_id FROM workspace_operation_queue WHERE seq=? AND state='offered'",
+    ).get(seq);
+    db.run("UPDATE workspace_operation_queue SET state = 'cancelled' WHERE seq = ? AND state IN ('waiting', 'offered')", [seq]);
+    if (offered) noteWorkspaceSignal(db, board.workspace!, 'branch-available', offered.group_id);
+  } else if (scope !== undefined) {
     // An offered scope may be obsolete after a prior writer's checkpoint.
     // Re-enter the same queue position before claiming a different scope.
     db.run(`UPDATE workspace_operation_queue SET scope=?, state='waiting', claim_until=NULL
@@ -173,7 +180,7 @@ export async function acquireOperation(store: WorkspaceStore, attempt: Assignmen
   } : undefined;
   const request = store.mutate((board, db) => {
     signal?.throwIfAborted();
-    requireActiveAttempt(board, attempt, attempt.sid ?? '', true);
+    assertWorkNotCancelled(board, requireActiveAttempt(board, attempt, attempt.sid ?? '', true));
     initialize(db);
     const payload = scoped?.(board, db) ?? fixed;
     const { goalId, runEpoch } = board.workspace!;
@@ -207,15 +214,7 @@ export async function acquireOperation(store: WorkspaceStore, attempt: Assignmen
 }
 
 export function branchWakeVersion(board: Board, db: Database, groupId: string): number {
-  initialize(db);
-  return db.query<{ version: number }, [string, string]>(
-    'SELECT version FROM workspace_operation_wakes WHERE goal_id=? AND group_id=?',
-  ).get(board.workspace!.goalId, groupId)?.version ?? 0;
-}
-
-function wakeBranch(board: Board, db: Database, groupId: string) {
-  db.run(`INSERT INTO workspace_operation_wakes VALUES (?,?,1)
-    ON CONFLICT(goal_id,group_id) DO UPDATE SET version=version+1`, [board.workspace!.goalId, groupId]);
+  return workspaceSignalVersion(db, board.workspace!, 'branch-available', groupId);
 }
 
 /** Reserve a comparator's short turn in the same FIFO as normal write windows. */
@@ -264,7 +263,7 @@ export async function acquireBranchSlot(store: WorkspaceStore, groupId: string, 
       WHERE seq=? AND goal_id=? AND epoch=? AND owner=? AND state='held'`,
     [request.seq, board.workspace!.goalId, board.workspace!.runEpoch, token]);
     if (result.changes) {
-      if (wake) wakeBranch(board, db, groupId);
+      if (wake) noteWorkspaceSignal(db, board.workspace!, 'branch-available', groupId);
       advance(board, db, Date.now());
     }
   }, lease);
@@ -282,7 +281,7 @@ export function releaseOperationTransaction(board: Board, db: Database, attempt:
   }
   if (row.state === 'released') return;
   db.run("UPDATE workspace_operation_queue SET state = 'released' WHERE seq = ?", [row.seq]);
-  wakeBranch(board, db, attempt.group!);
+  noteWorkspaceSignal(db, workspace, 'branch-available', attempt.group!);
   advance(board, db, Date.now());
 }
 

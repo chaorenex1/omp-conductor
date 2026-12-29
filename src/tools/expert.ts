@@ -11,10 +11,10 @@ import type { OperationJob } from '../workspace/checkpoints.ts';
 import { response } from './response.ts';
 import type { Board } from '../planning/model.ts';
 import { assertWriteObservation, beginReadObservation, recordReadObservation } from '../workspace/observations.ts';
-import { closeAttempt, planExecution, requireActiveAttempt, type SharedAssignment } from '../planning/plan.ts';
+import { assertWorkNotCancelled, closeAttempt, planExecution, requireActiveAttempt, type SharedAssignment } from '../planning/plan.ts';
 import { prompt } from '../resources/prompts.ts';
 import { toolDisplay } from '../ui/tool-renderer.ts';
-import { publishContribution, resumePublicationSync } from '../publication/publication.ts';
+import { assertHandoffReceiptScope, publishContribution, resumePublicationSync } from '../publication/publication.ts';
 import { withNativeSkillRead, type ToolGate } from '../host/boundary.ts';
 import { operationJobResult, reconcileNativeJobs, type NativeJobAudit } from '../host/jobs.ts';
 import { nativeIntent } from '../host/policy.ts';
@@ -43,7 +43,10 @@ export class SharedExpert {
   private busy = 0;
   private reconciling?: Promise<void>;
   private jobFailure?: Error;
-  private timer?: ReturnType<ExtensionContext['setInterval']>;
+  private unwatchJobs?: () => void;
+  private jobChanged = false;
+  private jobCheckQueued = false;
+  private ending = false;
   private readonly sid: string;
 
   constructor(readonly store: WorkspaceStore, readonly workspace: Workspace, readonly attempt: SharedAssignment,
@@ -88,13 +91,35 @@ export class SharedExpert {
 
   reconcile() {
     if (!this.held.size || !this.jobs) return Promise.resolve();
-    this.reconciling ??= reconcileNativeJobs(this.store, this.workspace, this.attempt, this.jobs, { marks: this.held }).then(unresolved => {
-      for (const call of this.held.keys()) if (!unresolved.has(call)) this.held.delete(call);
+    if (this.reconciling) return this.reconciling;
+    this.jobChanged = false;
+    const marks = new Map(this.held);
+    return this.reconciling = reconcileNativeJobs(this.store, this.workspace, this.attempt, this.jobs, { marks }).then(unresolved => {
+      for (const call of marks.keys()) if (!unresolved.has(call)) this.held.delete(call);
     }).finally(() => {
       this.reconciling = undefined;
-      if (!this.held.size && this.timer) { this.ctx.clearTimer(this.timer); this.timer = undefined; }
+      if (!this.held.size) this.stopWatchingJobs();
+      else if (this.jobChanged) this.queueJobCheck();
     });
-    return this.reconciling;
+  }
+
+  private stopWatchingJobs() {
+    this.unwatchJobs?.();
+    this.unwatchJobs = undefined;
+  }
+
+  private queueJobCheck() {
+    this.jobChanged = true;
+    if (this.ending || this.jobFailure || !this.held.size || this.reconciling || this.jobCheckQueued) return;
+    this.jobCheckQueued = true;
+    queueMicrotask(() => {
+      this.jobCheckQueued = false;
+      if (this.ending || !this.jobChanged) return;
+      void this.reconcile().catch(error => {
+        this.jobFailure = error instanceof Error ? error : new Error(String(error));
+        this.stopWatchingJobs();
+      });
+    });
   }
 
   private track(name: string | undefined, call: string, mark: number, result: AgentToolResult | undefined, success: boolean) {
@@ -105,13 +130,20 @@ export class SharedExpert {
     if (!job.ids.length) return;
     if (operationJobResult(job) !== undefined) return job;
     this.held.set(call, mark);
-    this.timer ??= this.ctx.setInterval(() => {
-      void this.reconcile().catch(error => {
-        this.jobFailure = error instanceof Error ? error : new Error(String(error));
-        if (this.timer) { this.ctx.clearTimer(this.timer); this.timer = undefined; }
-      });
-    }, 100);
+    if (!this.ending) this.unwatchJobs ??= audit.onChange(() => this.queueJobCheck());
+    // The original generation can settle between reading the tool result and
+    // installing this hold. Read the retained facts after the ledger records it.
+    this.queueJobCheck();
     return job;
+  }
+
+  assertCancellationAuthority(board: Board, callerSid: string, outerCall?: string) {
+    const ws = board.workspace;
+    if (ws?.runEpoch !== this.attempt.runEpoch || ws.coordinator?.session !== this.attempt.parentSid || board.closed) {
+      throw new Error('This native job belongs to a different workspace run.');
+    }
+    if (outerCall !== undefined) assertDelegatedOperation(this.store, this.attempt, outerCall);
+    else requireActiveAttempt(board, this.attempt, callerSid);
   }
 
   async execute(name: string, cwd: string, execute: Parameters<ToolGate>[2], args: Parameters<ToolGate>[3],
@@ -136,6 +168,7 @@ export class SharedExpert {
     }
     if (intent.kind === 'read') return this.executeRead(name, cwd, execute, args, intent.paths);
     if (intent.kind === 'skill') return this.executeSkillRead(cwd, execute, args, intent.path);
+    assertWorkNotCancelled(this.store.view(), this.attempt);
     const active = () => {
       const current = planExecution(this.store.view(), this.attempt.id).active;
       return current?.attemptId === this.attempt.attemptId && current.sid === this.sid;
@@ -180,6 +213,7 @@ export class SharedExpert {
         if (this.held.has(outerCall)) {
           const job = this.jobs.operationEvidence(outerCall, { ids: [] });
           await endOperation(this.store, this.workspace, this.attempt, outerCall, false, true, job);
+          this.queueJobCheck();
         }
       }
     }
@@ -253,9 +287,10 @@ export class SharedExpert {
       try {
         await this.health(cwd);
         await assertWriteObservation(this.store, this.workspace, attempt, name, raw as Record<string, unknown>, paths, editMode);
-        requireActiveAttempt(this.store.view(), attempt, this.sid, true);
-        signal?.throwIfAborted();
         if (!paths) jobMark = this.jobs?.mark();
+        const board = this.store.view();
+        assertWorkNotCancelled(board, requireActiveAttempt(board, attempt, this.sid, true));
+        signal?.throwIfAborted();
         invoked = true;
         result = await execute(...args);
         try { await this.health(cwd); } catch (error) { healthError = error; }
@@ -290,8 +325,10 @@ export class SharedExpert {
   }
 
   async drained() {
-    if (this.jobFailure) throw this.jobFailure;
-    await this.reconcile();
+    do {
+      if (this.jobFailure) throw this.jobFailure;
+      await this.reconcile();
+    } while (this.jobChanged && this.held.size);
     if (this.busy || this.held.size) {
       throw new Error(prompt('events/native-call-writers'));
     }
@@ -300,7 +337,7 @@ export class SharedExpert {
   }
 
   async shutdown(parking = false) {
-    if (this.timer) { this.ctx.clearTimer(this.timer); this.timer = undefined; }
+    this.ending = true;
     try {
       const execution = planExecution(this.store.view(), this.attempt.id);
       if (execution.active?.attemptId === this.attempt.attemptId) {
@@ -315,7 +352,10 @@ export class SharedExpert {
           await this.notifyDeparture();
         }
       }
-    } finally { this.jobs?.close(); }
+    } finally {
+      this.stopWatchingJobs();
+      this.jobs?.close();
+    }
   }
 }
 
@@ -375,6 +415,7 @@ export function registerHandoff(pi: ExtensionAPI, expert: () => SharedExpert) {
         const previous = store.receipt(actor, attempt.attemptId, opKey);
         if (!previous) return;
         assertReceiptPayload(previous, payload);
+        assertHandoffReceiptScope(attempt, previous);
         return handoffReceipt(store, await resumePublicationSync(store, workspace, previous));
       };
       const previous = await replay();
@@ -389,7 +430,9 @@ export function registerHandoff(pi: ExtensionAPI, expert: () => SharedExpert) {
         throw new Error(guidance.handoffInput);
       }
       try {
-        requireActiveAttempt(board, attempt, actorSid, outcome !== 'blocked');
+        const current = store.view();
+        const claim = requireActiveAttempt(current, attempt, actorSid, outcome !== 'blocked');
+        if (outcome !== 'blocked') assertWorkNotCancelled(current, claim);
         await session.drained();
         await session.health(ctx.cwd);
         signal?.throwIfAborted();

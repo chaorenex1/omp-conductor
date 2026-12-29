@@ -1,7 +1,9 @@
+import { Database } from 'bun:sqlite';
 import { strict as assert } from 'node:assert';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
@@ -64,8 +66,9 @@ export class Evidence {
     mkdirSync(this.dir, { recursive: true });
     this.note('entry', { scenario, mode, node: process.version, bun: Bun.version, launcher: this.launcher });
   }
+  get traceTeam(): boolean { return false; }
   note(event: string, fields: Json = {}) {
-    const row = { seq: this.trace.length + 1, time: new Date().toISOString(), event, ...fields };
+    const row = { ...fields, seq: this.trace.length + 1, time: new Date().toISOString(), tMs: performance.now(), event };
     this.trace.push(row);
     appendFileSync(join(this.dir, 'trace.jsonl'), JSON.stringify(row) + '\n');
   }
@@ -98,6 +101,7 @@ export class Fixture {
   readonly cwd = join(this.dir, 'project');
   readonly profile = join(this.dir, 'profile');
   readonly env: Record<string, string> = {};
+  beforeLaunch?: (prompt: string) => void;
   readonly node: string;
   readonly workerThreads: number;
   readonly persistent: boolean;
@@ -205,29 +209,33 @@ if (process.argv[2] === 'hold') {
       if (!/not a git repository|Needed a single revision/.test(stderr)) throw error;
       head = null;
     }
-    const data = head ? {
+    const indexPath = head ? resolve(this.cwd, this.git('rev-parse', '--git-path', 'index').trimEnd()) : undefined;
+    const data = head && indexPath ? {
       identity: rootIdentity(this.cwd), worktree: this.git('rev-parse', '--show-toplevel').trim(), head,
       ref: this.git('symbolic-ref', 'HEAD').trim(), ancestry: this.git('rev-list', '--parents', 'HEAD').trim().split('\n'),
       commit: this.git('show', '-s', '--format=%T%n%B', head).trim(), refs: this.git('show-ref').trim(),
       index: this.git('ls-files', '-s', '-z').split('\0').filter(Boolean),
-      indexBytes: sha(readFileSync(join(this.cwd, '.git', 'index'))),
+      indexBytes: sha(readFileSync(indexPath)),
       staged: this.git('diff', '--no-ext-diff', '--no-color', '--cached'),
       // Plain diff refreshes stat-only changes in the real index after an edit/revert pair.
       unstaged: this.git('-c', 'diff.autoRefreshIndex=false', 'diff', '--no-ext-diff', '--no-color'),
       untracked: this.git('ls-files', '--others', '--exclude-standard', '-z').split('\0').filter(Boolean),
     } : { identity: rootIdentity(this.cwd), head };
-    if (head) assert.equal(sha(readFileSync(join(this.cwd, '.git', 'index'))), data.indexBytes, 'The evidence reader changed the real index');
+    if (indexPath) assert.equal(sha(readFileSync(indexPath)), data.indexBytes, 'The evidence reader changed the real index');
     this.evidence.snapshot('git', { label, ...data });
     return data;
   }
   usage(label: string, roots: Record<string, string>, provider?: unknown) {
-    const objects = join(this.cwd, '.omp', 'conductor', 'objects');
-    let names: string[] = [];
-    try { names = readdirSync(objects); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-    const sizes = names.flatMap(name => /^[a-f0-9]{64}$/.test(name) ? [statSync(join(objects, name)).size] : []);
+    const catalog = join(this.cwd, '.omp', 'conductor', 'objects.db');
+    type Usage = { kind: number; count: number; bytes: number };
+    let rows: Usage[] = []; // Before first startup there is no catalog yet.
+    if (statSync(catalog, { throwIfNoEntry: false })) {
+      using db = new Database(catalog, { readonly: true, strict: true });
+      rows = db.query<Usage, []>('SELECT kind,count(*) AS count,sum(size) AS bytes FROM content_objects GROUP BY kind ORDER BY kind').all();
+    }
     this.evidence.snapshot('usage', { label, roots: Object.fromEntries(Object.entries(roots).map(([key, value]) => [key, rootIdentity(value)])),
-      objectCount: sizes.length, objectBytes: sizes.reduce((sum, size) => sum + size, 0), provider });
+      objectCount: rows.reduce((count, row) => count + row.count, 0), objectBytes: rows.reduce((bytes, row) => bytes + row.bytes, 0),
+      objectStorage: rows.map(({ kind, ...row }) => ({ kind: kind === 1 ? 'blob' : 'loose', ...row })), provider });
   }
   args(plain = false) {
     const entry = plain ? [process.execPath, '--no-env-file', '--no-install', fileURLToPath(import.meta.resolve('@oh-my-pi/pi-coding-agent/cli.js'))]
@@ -276,6 +284,10 @@ export class Driver {
   readonly #counts = new Map<string, number>();
   // Each launcher run must issue distinct operation keys, including after resume.
   readonly #session = crypto.randomUUID().slice(0, 12);
+  readonly #tracing?: AsyncLocalStorage<{ requestId: string; seen: Set<string> }>;
+  readonly #reopened?: Set<string>;
+  readonly #observedTools?: Set<string>;
+  readonly #observedNativeResults?: Set<string>;
   readonly server: Bun.Server<undefined>;
   failure?: Error;
   hold?: (pid: number, request: Request) => Promise<Response> | Response;
@@ -284,12 +296,30 @@ export class Driver {
   readonly next: (turn: Turn) => Promise<Step | undefined> | Step | undefined;
   constructor(readonly fixture: Fixture, next: Driver['next']) {
     this.next = next;
+    if (fixture.evidence.traceTeam) {
+      this.#tracing = new AsyncLocalStorage();
+      this.#reopened = new Set();
+      this.#observedTools = new Set();
+      this.#observedNativeResults = new Set();
+    }
     this.server = Bun.serve<undefined>({ hostname: '127.0.0.1', port: 0, idleTimeout: fixture.workerThreads ? 60 : 32, fetch: async request => {
       const url = new URL(request.url);
       if (url.pathname === '/hold' && this.hold) {
         const pid = Number(url.searchParams.get('pid'));
-        try { assert(Number.isSafeInteger(pid) && pid > 0); return await this.hold(pid, request); }
-        catch (error) { this.fail(error); return new Response(null, { status: 500 }); }
+        try {
+          assert(Number.isSafeInteger(pid) && pid > 0);
+          if (!this.#tracing) return await this.hold(pid, request);
+          const id = `hold-${crypto.randomUUID()}`;
+          fixture.evidence.note('fixture-hold-received', { id, pid });
+          try {
+            const response = await this.hold(pid, request);
+            fixture.evidence.note('fixture-hold-replied', { id, pid, status: response.status });
+            return response;
+          } catch (error) {
+            fixture.evidence.note('fixture-hold-replied', { id, pid, status: 500 });
+            throw error;
+          }
+        } catch (error) { this.fail(error); return new Response(null, { status: 500 }); }
       }
       if (url.pathname !== '/v1/chat/completions' || request.method !== 'POST') return new Response(null, { status: 404 });
       try { return await this.chat(await request.json() as Chat); }
@@ -313,24 +343,44 @@ export class Driver {
     this.signal();
   }
   async until<T>(label: string, check: () => T | undefined, timeoutMs = 30000): Promise<T> {
+    const evidence = this.fixture.evidence;
+    const waiting = this.#tracing && { id: `barrier-${crypto.randomUUID()}`, label, modelRequestId: this.#tracing.getStore()?.requestId };
+    if (waiting) evidence.note('fixture-barrier-start', waiting);
     const gate = Promise.withResolvers<T>();
-    const advance = () => {
+    const checkAvailable = () => {
       try {
         if (this.failure) throw this.failure;
         const value = check();
         if (value !== undefined) gate.resolve(value);
       } catch (error) { gate.reject(error); }
     };
+    const advance = this.#tracing ? AsyncLocalStorage.bind(checkAvailable) : checkAvailable;
     const timer = setTimeout(() => gate.reject(Error(`Required barrier not reached: ${label}`)), timeoutMs);
     this.#advance.addEventListener('advance', advance);
-    try { advance(); return await gate.promise; }
-    finally { clearTimeout(timer); this.#advance.removeEventListener('advance', advance); }
+    try {
+      advance();
+      const result = await gate.promise;
+      if (waiting) evidence.note('fixture-barrier-end', { ...waiting, outcome: 'released' });
+      return result;
+    } catch (error) {
+      if (waiting) evidence.note('fixture-barrier-end', { ...waiting, outcome: 'failed' });
+      throw error;
+    } finally { clearTimeout(timer); this.#advance.removeEventListener('advance', advance); }
   }
-  get(label: string) { return this.results.get(label); }
+  get(label: string) {
+    const result = this.results.get(label);
+    const request = this.#tracing?.getStore();
+    if (result && request && !request.seen.has(result.id)) {
+      request.seen.add(result.id);
+      this.fixture.evidence.note('fixture-consumed-tool-result', { modelRequestId: request.requestId, toolCallId: result.id, label });
+    }
+    return result;
+  }
   // A replacement expert invokes a new native session for the same fixture script.
   // Keep call IDs monotone across both sessions; only reopen its script.
   reopen(actor: string) {
     assert(this.completed.delete(actor), `Cannot reopen ${actor} before its model script ended`);
+    this.#reopened?.add(actor);
   }
   need(label: string): ToolResult {
     const result = this.get(label);
@@ -375,14 +425,16 @@ export class Driver {
       }
       return completion('auxiliary', undefined, 'P0 auxiliary response');
     }
+    const index = this.#counts.get(actor) ?? 0;
+    const id = `${this.#session}_${actor}_${index}`;
     let previous: ToolResult | undefined;
     for (const message of messages) {
-      const id = message.tool_call_id;
-      if (message.role !== 'tool' || !id) continue;
-      const entry = this.calls.get(id);
+      const toolCallId = message.tool_call_id;
+      if (message.role !== 'tool' || !toolCallId) continue;
+      const entry = this.calls.get(toolCallId);
       if (!entry || entry.actor !== actor) continue;
       const { step } = entry;
-      const label = step.label ?? id;
+      const label = step.label ?? toolCallId;
       let output = text(message.content);
       let error: boolean | undefined;
       try {
@@ -390,13 +442,25 @@ export class Driver {
         if (typeof wrapped.output === 'string') { output = wrapped.output; error = false; }
         else if (typeof wrapped.error === 'string') { output = wrapped.error; error = true; }
       } catch { /* Native tools can return ordinary text. */ }
-      previous = { ...step, id, actor, text: output, error };
-      if (this.results.has(label)) continue;
-      this.results.set(label, previous);
-      this.fixture.evidence.note('tool-result', previous);
+      previous = { ...step, id: toolCallId, actor, text: output, error };
+      const firstLabel = !this.results.has(label);
+      if (firstLabel) this.results.set(label, previous);
+      if (this.#observedTools ? !this.#observedTools.has(previous.id) : firstLabel) {
+        this.#observedTools?.add(previous.id);
+        this.fixture.evidence.note('tool-result', this.#tracing ? { ...previous, receivedOn: id } : previous);
+      }
     }
-    const index = this.#counts.get(actor) ?? 0;
+    if (this.#observedNativeResults && (actor === 'Main' || actor === 'Coordinator')) {
+      for (const match of payload.matchAll(/<task-result id="([^"]+)"[^>\r\n]*\bstatus="([^"]+)"/g)) {
+        const key = `${actor}/${match.index}/${match[1]}/${match[2]}`;
+        if (this.#observedNativeResults.has(key)) continue;
+        this.#observedNativeResults.add(key);
+        this.fixture.evidence.note('native-task-result-delivery', { actor, nativeId: match[1], status: match[2], receivedOn: id });
+      }
+    }
     this.#counts.set(actor, index + 1);
+    const firstRequest = !index || this.#reopened?.delete(actor) === true;
+    if (this.#tracing) this.fixture.evidence.note('scripted-model-request', { id, actor, index, first: firstRequest, previousToolCallId: previous?.id });
     if (!index) {
       this.entered.add(actor);
       this.fixture.evidence.note('actor-entered', { actor });
@@ -406,11 +470,15 @@ export class Driver {
     }
     assert(index < 48, `Too many model requests for ${actor}`);
     this.signal();
-    const id = `${this.#session}_${actor}_${index}`;
     const finalText = this.finalText?.[actor];
-    if (this.completed.has(actor)) return completion(id, undefined, finalText ?? `P0 finished ${actor}`);
+    const respond = (step?: Step) => {
+      const response = completion(id, step, finalText ?? `P0 finished ${actor}`);
+      if (this.#tracing) this.fixture.evidence.note('scripted-model-response', { id, actor, outcome: step ? 'tool' : 'complete' });
+      return response;
+    };
+    if (this.completed.has(actor)) return respond();
     const turn: Turn = { actor, index, previous, text: payload, tools, wire: { instructions: systems, functions } };
-    const step = await this.next(turn);
+    const step = await (this.#tracing ? this.#tracing.run({ requestId: id, seen: new Set() }, () => this.next(turn)) : this.next(turn));
     if (step) {
       assert(tools.includes(step.name) || this.allowUnlisted?.(step, turn),
         `${actor} at ${index} cannot call ${step.name}; active tools: ${tools.join(', ')}`);
@@ -423,7 +491,7 @@ export class Driver {
       this.fixture.evidence.note('actor-completion-sent', { actor, ...(finalText !== undefined && { text: finalText }) });
       this.signal();
     }
-    return completion(id, step, finalText ?? `P0 finished ${actor}`);
+    return respond(step);
   }
   stop() { this.server.stop(true); }
 }
@@ -434,8 +502,11 @@ export async function rpc(driver: Driver, prompt: string, options: {
   onInputAccepted?: (message: string, index: number, frame: Json) => void;
 } = {}) {
   const { fixture } = driver;
-  const proc = Bun.spawn([...fixture.args(), '--mode', 'rpc'], { cwd: fixture.cwd,
+  const args = [...fixture.args(), '--mode', 'rpc'];
+  fixture.beforeLaunch?.(prompt);
+  const proc = Bun.spawn(args, { cwd: fixture.cwd,
     env: fixture.env, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' });
+  if (fixture.evidence.traceTeam) fixture.evidence.note('rpc-spawn', { pid: proc.pid });
   const send = (frame: Json) => { proc.stdin.write(JSON.stringify(frame) + '\n'); proc.stdin.flush(); };
   const stderr = new Response(proc.stderr).text();
   const pendingInputs = options.inputs?.length
@@ -460,6 +531,7 @@ export async function rpc(driver: Driver, prompt: string, options: {
         if (frame.type === 'ready') {
           assert(!ready);
           ready = true;
+          if (fixture.evidence.traceTeam) fixture.evidence.note('user-goal', { prompt });
           send({ id: 'p0-turn', type: 'prompt', message: prompt });
           if (pendingInputs) {
             for (const [id, { message }] of pendingInputs) {
@@ -503,7 +575,8 @@ export async function rpc(driver: Driver, prompt: string, options: {
   } finally {
     clearTimeout(timer);
     if (proc.exitCode === null) proc.kill();
-    await proc.exited;
+    const exit = await proc.exited;
+    if (fixture.evidence.traceTeam) fixture.evidence.note('rpc-exit', { pid: proc.pid, exit, signal: proc.signalCode });
     const errors = await stderr;
     if (errors) appendFileSync(join(fixture.evidence.dir, 'stderr.txt'), errors);
   }
@@ -516,6 +589,8 @@ export async function terminal(driver: Driver, prompt: string, plain: boolean, i
   const [application, ...args] = fixture.args(plain);
   writeFileSync(join(fixture.evidence.dir, 'terminal.cast'), JSON.stringify({ version: 2, width: cols, height: rows, env: { TERM: 'xterm-256color' } }) + '\n');
   let painted = '', inputOffset = 0;
+  fixture.beforeLaunch?.(prompt);
+  if (fixture.evidence.traceTeam) fixture.evidence.note('user-goal', { prompt, via: 'pty-argv' });
   const running = pty.startArgv({ application, args: [...args, prompt], cwd: fixture.cwd,
     env: fixture.env, cols, rows, timeoutMs: plain ? 60000 : 75000 }, (error, chunk) => {
     if (error) { driver.fail(error); return; }
@@ -523,9 +598,13 @@ export async function terminal(driver: Driver, prompt: string, plain: boolean, i
     painted += chunk;
     driver.signal();
   });
+  const launcherPid = fixture.evidence.traceTeam ? pty.pid() : undefined;
+  if (fixture.evidence.traceTeam) fixture.evidence.note('pty-spawn', { pid: launcherPid });
   let active = true;
-  const stopped = running.then(result => { fixture.evidence.note('pty-exit', { ...result }); return result; })
-    .finally(() => { active = false; });
+  const stopped = running.then(result => {
+    fixture.evidence.note('pty-exit', fixture.evidence.traceTeam ? { ...result, pid: launcherPid } : { ...result });
+    return result;
+  }).finally(() => { active = false; });
   const send = (key: string) => { fixture.evidence.capture('i', key); inputOffset = painted.length; pty.write(key); };
   try {
     await Promise.race([interact(send, (label, value, afterInput = false) =>
