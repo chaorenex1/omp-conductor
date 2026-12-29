@@ -1,4 +1,4 @@
-// OMP_CONDUCTOR_LIVE=1 bun tests/event-wake-benchmark.ts [both|local|isolated] [idle-ms=1500]
+// OMP_CONDUCTOR_LIVE=1 bun tests/event-wake-benchmark.ts [idle-ms=1500]
 import { strict as assert } from 'node:assert';
 import { Database } from 'bun:sqlite';
 import type { ExtensionContext } from '@oh-my-pi/pi-coding-agent';
@@ -6,24 +6,20 @@ import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'nod
 import { cpus, release, tmpdir, totalmem } from 'node:os';
 import { join } from 'node:path';
 import type { WorkspaceOwner } from '../src/host/dispatch.ts';
-import { consumerWake } from '../src/host/wakes.ts';
 import type { FeedbackRecord } from '../src/planning/control.ts';
 import { processStopped } from '../src/storage/process-identity.ts';
 import { openWorkspaceStore, type WorkspaceStore } from '../src/storage/workspace-store.ts';
 import { submitUserFeedback } from '../src/tools/feedback.ts';
-import { recoverGroup } from '../src/workspace/checkpoints.ts';
-import { branch, initialize, originalText, startOwner, tracked } from './p2-restore-fixture.ts';
+import { initialize, originalText, startOwner, tracked } from './p2-restore-fixture.ts';
 
-const [, , selection = 'local', duration = '1500'] = process.argv;
+const [, , duration = '1500'] = process.argv;
 const idleMs = Number(duration);
 assert(process.env.OMP_CONDUCTOR_LIVE === '1', 'Set OMP_CONDUCTOR_LIVE=1 to use the real native workspace provider.');
-assert(selection === 'local' || selection === 'isolated' || selection === 'both', 'Expected both, local or isolated');
 assert(Number.isInteger(idleMs) && idleMs >= 1250 && idleMs <= 10_000, 'Expected idle-ms between 1250 and 10000');
-const modes: readonly ('local' | 'isolated')[] = selection === 'both' ? ['local', 'isolated'] : [selection];
 const main = 'benchmark-main';
 const ctx = { getAsyncJobSnapshot: () => null } as unknown as ExtensionContext;
 const pollMs = 150;
-const latestBoard = 'SELECT id, format, snapshot FROM goals ORDER BY id DESC LIMIT 1';
+const boardQuery = /^SELECT id, format, snapshot FROM goals (?:ORDER BY|WHERE)\b/i;
 
 function meter() {
   const query = Database.prototype.query;
@@ -33,7 +29,7 @@ function meter() {
   // Bun's fast SQLite accessors are statement instance methods, not prototype methods.
   Database.prototype.query = function (this: Database, sql: string) {
     const stmt = query.call(this, sql);
-    const board = sql.trim() === latestBoard;
+    const board = boardQuery.test(sql.trim());
     const version = /^PRAGMA data_version$/i.test(sql.trim());
     const signals = /\bFROM workspace_signals\b/i.test(sql);
     if (!board && !version && !signals) return stmt;
@@ -83,7 +79,7 @@ function meter() {
   };
 }
 
-async function measure(mode: 'local' | 'isolated', strategy: 'owner-observe' | 'controlled-150ms') {
+async function measure(strategy: 'owner-observe' | 'controlled-150ms') {
   using counters = meter();
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'conductor-event-bench-')));
   let db: WorkspaceStore | undefined;
@@ -91,13 +87,13 @@ async function measure(mode: 'local' | 'isolated', strategy: 'owner-observe' | '
   let owner: WorkspaceOwner | undefined;
   try {
     initialize(root);
-    const store = db = openWorkspaceStore(root, mode);
+    const store = db = openWorkspaceStore(root);
     store.start('Benchmark a quiet workspace and real Main feedback');
     owner = startOwner(store, root, 'benchmark-owner');
     const { lease } = owner;
     store.mutate(board => { board.hostMainSid = main; }, lease);
-    const provider = await owner.ensureProvider();
-    const mounted = await recoverGroup(store, provider, branch);
+    const mounted = await owner.prepareCoordinator();
+    const provider = owner.provider!;
     const file = join(mounted.cwd, tracked);
     assert.equal(readFileSync(file, 'utf8'), originalText);
     const registration = store.view().workspace!.provider!;
@@ -122,24 +118,16 @@ async function measure(mode: 'local' | 'isolated', strategy: 'owner-observe' | '
     if (strategy === 'owner-observe') {
       owner.observe(ctx, deliver, () => initial.resolve());
       await waitFor(initial.promise, 'initial owner projection');
-      await owner.subscribeRealInputs().flush();
-      // Isolate warm idle from the initial file scan's last committed progress wake.
-      await Bun.sleep(75);
     } else {
-      // Checked-in dispatch.ts at 6423a0d read the board before and after
-      // reconciliation, then ran consumerWake (another snapshot decode) each 150 ms
-      // with no children, notice overlay or sync backlog. Replay just that idle
-      // projection on the same storage format, not the old bundled implementation.
+      // Poll the same authoritative board projection at 150 ms as a control.
       store.view();
       const pulse = () => {
         ticks++;
-        store.view();
         const board = store.view();
         for (const record of board.control?.feedback ?? []) if (record.feedbackId > pollingCursor) {
           if (!record.delivered) deliver(record);
           pollingCursor = record.feedbackId;
         }
-        consumerWake(store, lease);
       };
       timer = setInterval(pulse, pollMs);
       pulse();
@@ -157,7 +145,7 @@ async function measure(mode: 'local' | 'isolated', strategy: 'owner-observe' | '
       assert(idle.dataVersionReads > 0, 'Measurement did not see a live lightweight SQLite repair poll');
     } else {
       assert(idleTicks > 0, 'The polling control did not run');
-      assert.equal(idle.boardReads, idleTicks * 3);
+      assert.equal(idle.boardReads, idleTicks);
       assert.equal(idle.boardReads, idle.decodes, 'The measurement missed a control snapshot decode');
       assert(idle.decodedBytes > 0);
     }
@@ -187,14 +175,14 @@ async function measure(mode: 'local' | 'isolated', strategy: 'owner-observe' | '
     let afterClose: ReturnType<typeof lifecycle> | undefined;
     if (strategy === 'owner-observe') {
       const takeAfterClose = counters.start(readNativeCount);
-      // Any surviving repair or native probe timer has a real opportunity to fire.
+      // Any surviving repair timer has a real opportunity to fire.
       await Bun.sleep(1_100);
       afterClose = takeAfterClose();
       assert.equal(afterClose.boardReads + afterClose.dataVersionReads + afterClose.signalReads + afterClose.nativeStatusReads, 0,
         'The retired owner still reads the control database or native provider');
     }
-    console.log(JSON.stringify({ type: 'event-wake-sample', mode, strategy, backend, sqlite,
-      blueprint: 'real SQLite, one mounted group, three Main feedback commits',
+    console.log(JSON.stringify({ type: 'event-wake-sample', strategy, backend, sqlite,
+      blueprint: 'real SQLite, one mounted mainline, three Main feedback commits',
       pollMs: strategy === 'controlled-150ms' ? pollMs : undefined, idleTicks, idle, lifecycle: total, afterClose, events }));
     owner = undefined;
   } finally {
@@ -215,7 +203,4 @@ const pkg = JSON.parse(readFileSync(join(import.meta.dir, '..', 'package.json'),
 console.log(JSON.stringify({ type: 'event-wake-environment', bun: Bun.version, os: process.platform, release: release(), arch: process.arch,
   cpu: cpus()[0]?.model, memoryBytes: totalmem(), omp: pkg.dependencies['@oh-my-pi/pi-coding-agent'], idleMs,
   note: 'CPU includes measurement hooks and this Bun process’s workers, not the native provider process.' }));
-for (const mode of modes) {
-  const order = mode === 'local' ? ['controlled-150ms', 'owner-observe'] as const : ['owner-observe', 'controlled-150ms'] as const;
-  for (const strategy of order) await measure(mode, strategy);
-}
+for (const strategy of ['controlled-150ms', 'owner-observe'] as const) await measure(strategy);

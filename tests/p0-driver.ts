@@ -60,11 +60,10 @@ export class Evidence {
   readonly dir: string;
   readonly trace: Json[] = [];
   readonly #streams = new Map<string, unknown[]>();
-  constructor(root: string, scenario: string, readonly mode: 'isolated' | 'local',
-    readonly launcher = resolve(import.meta.dir, '../bin/omp-conductor.mjs')) {
-    this.dir = join(root, process.platform, mode, scenario, randomUUID());
+  constructor(root: string, scenario: string, readonly launcher = resolve(import.meta.dir, '../bin/omp-conductor.mjs')) {
+    this.dir = join(root, process.platform, scenario, randomUUID());
     mkdirSync(this.dir, { recursive: true });
-    this.note('entry', { scenario, mode, node: process.version, bun: Bun.version, launcher: this.launcher });
+    this.note('entry', { scenario, node: process.version, bun: Bun.version, launcher: this.launcher });
   }
   get traceTeam(): boolean { return false; }
   note(event: string, fields: Json = {}) {
@@ -106,11 +105,10 @@ export class Fixture {
   readonly workerThreads: number;
   readonly persistent: boolean;
   checks?: Record<string, unknown>;
-  initializationApproval?: string;
   constructor(readonly evidence: Evidence, config: {
-    isolated?: boolean; workerThreads?: number; approval?: boolean; history?: boolean; dirty?: boolean; lsp?: boolean; persistent?: boolean;
+    workerThreads?: number; approval?: boolean; history?: boolean; dirty?: boolean; lsp?: boolean; persistent?: boolean;
   } = {}) {
-    const { isolated = true, workerThreads = 0, approval = false, history = true, dirty = true, lsp = false, persistent = false } = config;
+    const { workerThreads = 0, approval = false, history = true, dirty = true, lsp = false, persistent = false } = config;
     this.workerThreads = workerThreads;
     this.persistent = persistent;
     const temp = join(this.dir, 'tmp');
@@ -130,7 +128,7 @@ export class Fixture {
       startup: { setupWizard: false, checkUpdate: false, quiet: true }, display: { toolActivity: 'detailed' },
       edit: { mode: 'replace' }, tools: { intentTracing: false, commands: !lsp, approval: approval ? { write: 'prompt' } : {} },
       lsp: { enabled: lsp, shared: false },
-      task: { isolation: { enabled: isolated, apply: false }, workerThreads, maxConcurrency: 24, enableLsp: lsp,
+      task: { workerThreads, maxConcurrency: 24, enableLsp: lsp,
         prewalk: false, completionProbe: false, pendingJobs: 'block' },
     }));
     writeFileSync(join(this.cwd, '.gitignore'), '# private Conductor state is not a Git input\n.omp/\n');
@@ -245,7 +243,6 @@ if (process.argv[2] === 'hold') {
       writeFileSync(file, JSON.stringify(this.checks));
       entry.push(`--checks-file=${file}`);
     }
-    if (!plain && this.initializationApproval) entry.push(`--approve-init=${this.initializationApproval}`);
     return [...entry, '--cwd', this.cwd, '--no-title', ...(this.persistent ? [] : ['--no-session']),
       '--no-context-files', '--model', 'p0/driver', '--thinking', 'off'];
   }
@@ -338,12 +335,13 @@ export class Driver {
   fail(error: unknown) {
     if (!this.failure) {
       this.failure = error instanceof Error ? error : new Error(String(error));
-      this.fixture.evidence.note('driver-error', { message: this.failure.message });
+      this.fixture.evidence.note('driver-error', { message: this.failure.message, stack: this.failure.stack });
     }
     this.signal();
   }
   async until<T>(label: string, check: () => T | undefined, timeoutMs = 30000): Promise<T> {
     const evidence = this.fixture.evidence;
+    const start = performance.now();
     const waiting = this.#tracing && { id: `barrier-${crypto.randomUUID()}`, label, modelRequestId: this.#tracing.getStore()?.requestId };
     if (waiting) evidence.note('fixture-barrier-start', waiting);
     const gate = Promise.withResolvers<T>();
@@ -365,7 +363,11 @@ export class Driver {
     } catch (error) {
       if (waiting) evidence.note('fixture-barrier-end', { ...waiting, outcome: 'failed' });
       throw error;
-    } finally { clearTimeout(timer); this.#advance.removeEventListener('advance', advance); }
+    } finally {
+      clearTimeout(timer);
+      this.#advance.removeEventListener('advance', advance);
+      evidence.note('fixture-wait', { label, elapsedMs: performance.now() - start });
+    }
   }
   get(label: string) {
     const result = this.results.get(label);
@@ -412,7 +414,7 @@ export class Driver {
     // OMP can prefix the first user message with context. Team tools identify
     // both management roles; ordinary OMP still uses the fixture's input markers.
     const actor = tools.includes('handoff') ? owner ?? expertActor(payload) :
-      tools.includes('project') ? 'Coordinator' :
+      tools.includes('project') ? owner ?? expertActor(payload) ?? 'Coordinator' :
       tools.includes('board') && tools.includes('supervise') ? 'Main' :
       owner ?? (first.includes('P0-fixture-command') ? 'Main' : expertActor(first));
     if (!actor) {
@@ -450,7 +452,7 @@ export class Driver {
         this.fixture.evidence.note('tool-result', this.#tracing ? { ...previous, receivedOn: id } : previous);
       }
     }
-    if (this.#observedNativeResults && (actor === 'Main' || actor === 'Coordinator')) {
+    if (this.#observedNativeResults && tools.includes('task') && !tools.includes('handoff')) {
       for (const match of payload.matchAll(/<task-result id="([^"]+)"[^>\r\n]*\bstatus="([^"]+)"/g)) {
         const key = `${actor}/${match.index}/${match[1]}/${match[2]}`;
         if (this.#observedNativeResults.has(key)) continue;

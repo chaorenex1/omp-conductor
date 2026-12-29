@@ -36,6 +36,11 @@ export type MergeOptions = {
   // Include entry and origin changes that do not become physical writes.
   mappingPaths?: Set<string>;
 };
+
+type BranchMergeOptions = Pick<MergeOptions, 'mappingPaths'> & {
+  physicalPaths?: boolean;
+  resolveRanges?: (path: string) => readonly Interval[] | undefined;
+};
 export type MergeResult = {
   tree: Tree; files: FileDelta[]; conflicts: MergeConflict[]; provenance: MergeProvenance[];
 };
@@ -352,8 +357,14 @@ export function mergeTrees(base: Tree, ours: Tree, theirs: Tree, objects: Contri
   return compareScopes(base, ours, theirs, objects, options);
 }
 
+/** Merge immutable images; no attribution or tool history participates in a branch decision. */
+export function mergeBranchTrees(base: Tree, ours: Tree, theirs: Tree, objects: ContributionObjects,
+  options: BranchMergeOptions = {}): MergeResult {
+  return compareScopes(base, ours, theirs, objects, { mappingPaths: options.mappingPaths }, undefined, options);
+}
+
 function compareScopes(base: Tree, ours: Tree, theirs: Tree, objects: ContributionObjects, options: MergeOptions,
-  displacement?: Displacement): MergeResult {
+  displacement?: Displacement, branch?: BranchMergeOptions): MergeResult {
   const deltas = [...treeDeltas(base, ours), ...treeDeltas(base, theirs)];
   const inPlace = deltas.length > 0 && deltas.every(file => file.before?.fileId &&
     file.before.fileId === file.after?.fileId && file.before.object && file.after.object);
@@ -369,7 +380,7 @@ function compareScopes(base: Tree, ours: Tree, theirs: Tree, objects: Contributi
       inheritBaselineIdentities(selected, tree);
       return selected;
     };
-    const plan = compareTrees(scoped(base), scoped(ours), scoped(theirs), objects, options, displacement);
+    const plan = compareTrees(scoped(base), scoped(ours), scoped(theirs), objects, options, displacement, undefined, undefined, branch);
     if (plan.files.length) {
       // An in-place comparison proves only writes inside the selected scope.
       const tree = new Map(theirs);
@@ -382,22 +393,53 @@ function compareScopes(base: Tree, ours: Tree, theirs: Tree, objects: Contributi
     } else plan.tree = theirs;
     return plan;
   }
-  return compareTrees(base, ours, theirs, objects, options, displacement, undefined, options.mappingPaths);
+  return compareTrees(base, ours, theirs, objects, options, displacement, undefined, options.mappingPaths, branch);
+}
+
+/** Replace a reported envelope in both the base and historical main, then merge all remaining edits normally. */
+function resolvedBytes(base: Buffer, ours: Buffer, theirs: Buffer, ranges: readonly Interval[]) {
+  const own = diffSpans(base, ours), incoming = diffSpans(base, theirs);
+  if (!Array.isArray(own) || !Array.isArray(incoming)) return;
+  const locate = (spans: Span[], { start, end }: Interval) => {
+    let offset = 0, endOffset = 0;
+    for (const span of spans) {
+      if (span.start < start && span.end > start || span.start < end && span.end > end) return;
+      const delta = inserted(span) - width(span);
+      if (span.end < start || span.end === start && span.start < start) offset += delta;
+      if (span.end <= end) endOffset += delta;
+    }
+    return { start: start + offset, end: end + endOffset };
+  };
+  const baseParts: Buffer[] = [], targetParts: Buffer[] = [];
+  let from = 0, remote = 0;
+  for (const range of ranges) {
+    const local = locate(own, range), target = locate(incoming, range);
+    if (!local || !target) return;
+    const replacement = ours.subarray(local.start, local.end);
+    baseParts.push(base.subarray(from, range.start), replacement);
+    targetParts.push(theirs.subarray(remote, target.start), replacement);
+    from = range.end;
+    remote = target.end;
+  }
+  baseParts.push(base.subarray(from));
+  targetParts.push(theirs.subarray(remote));
+  const merged = mergeContent(Buffer.concat(baseParts), ours, Buffer.concat(targetParts));
+  if (!merged.conflicts) return merged.bytes;
 }
 
 function compareTrees(base: Tree, ours: Tree, theirs: Tree, objects: ContributionObjects, options: MergeOptions,
-  displacement?: Displacement, attachedPaths?: ReadonlySet<string>, mappingPaths?: Set<string>): MergeResult {
+  displacement?: Displacement, attachedPaths?: ReadonlySet<string>, mappingPaths?: Set<string>, branch?: BranchMergeOptions): MergeResult {
   const conflicts: MergeConflict[] = [];
   const failed = (): MergeResult => ({ tree: theirs, files: [], conflicts, provenance: [] });
-  const history = { ours: lineage(options.ours ?? []), theirs: lineage(options.theirs ?? []) };
+  const history = branch ? undefined : { ours: lineage(options.ours ?? []), theirs: lineage(options.theirs ?? []) };
   const namespaceKey = namespaceKeys([base, ours, theirs]);
   const predicate = typeof options.preferTheirs === 'function' ? options.preferTheirs : undefined;
   const authors = (side: Side, base: Node | undefined, node: Node | undefined, spans?: Span[]) =>
-    trace(side, supportingChanges(history[side], base, node),
-      spans?.map(span => ({ start: span.outputStart, end: span.outputEnd })), objects);
+    history ? trace(side, supportingChanges(history[side], base, node),
+      spans?.map(span => ({ start: span.outputStart, end: span.outputEnd })), objects) : [];
   function preferred(base: Node | undefined, node: Node | undefined) {
     if (options.preferTheirs === true) return true;
-    if (!predicate) return false;
+    if (!predicate || !history) return false;
     const edits = supportingChanges(history.theirs, base, node, true);
     return edits.length > 0 && edits.every(({ fragment }) => predicate(fragment));
   }
@@ -441,7 +483,7 @@ function compareTrees(base: Tree, ours: Tree, theirs: Tree, objects: Contributio
     const ids = from.fileId ? [from.fileId] : [from.baseFileId, a?.baseFileId, b?.baseFileId, ...origin.map(ids => ids?.get(path))]
       .filter((id): id is string => !!id);
     if (new Set(ids).size > 1) conflict('identity', 'Checkpoint baseline identity bindings disagree.', {}, [path]);
-    const id = ids[0] ?? (a?.fileId && verifiedPath(history.ours, from, a, undefined, a.fileId) ? a.fileId : undefined);
+    const id = ids[0] ?? (history && a?.fileId && verifiedPath(history.ours, from, a, undefined, a.fileId) ? a.fileId : undefined);
     if (id) bindings.set(path, id);
   }
   function index(tree: Tree, side: 'base' | Side) {
@@ -450,7 +492,9 @@ function compareTrees(base: Tree, ours: Tree, theirs: Tree, objects: Contributio
       const from = base.get(path);
       const bound = bindings.get(path);
       const id = entry.fileId ?? (from && (tree === base || equalEntry(entry, from) || bound &&
-        (entry.baseFileId === bound || side === 'theirs' && options.preferTheirs && verifiedPath(history.theirs, from, entry, predicate)))
+        (entry.baseFileId === bound || branch?.physicalPaths && side === 'theirs' &&
+          (from.mode === directoryMode) === (entry.mode === directoryMode) ||
+          history && side === 'theirs' && options.preferTheirs && verifiedPath(history.theirs, from, entry, predicate)))
         ? bound : undefined);
       const key = id ? idKey(id) : `path:${path}`;
       const node: Node = { entry, id, name: path.slice(path.lastIndexOf('/') + 1), parent: '' };
@@ -523,8 +567,9 @@ function compareTrees(base: Tree, ours: Tree, theirs: Tree, objects: Contributio
       // A real snapshot has no provider ID. Exact-path before/after chains
       // may prove regular-file edits without inferring moves or recreation.
       const path = b.entry.path;
-      if (!options.preferTheirs || t.entry.path !== path || !verifiedPath(history.ours, b.entry, o.entry) ||
-          !(attachedPaths?.has(path) || verifiedPath(history.theirs, b.entry, t.entry, predicate))) {
+      if (!branch?.physicalPaths && (!history || !options.preferTheirs || t.entry.path !== path ||
+          !verifiedPath(history.ours, b.entry, o.entry) ||
+          !(attachedPaths?.has(path) || verifiedPath(history.theirs, b.entry, t.entry, predicate)))) {
         conflict('identity', 'Both sides changed a path without proof of common file identity.', slots);
         continue;
       }
@@ -551,16 +596,27 @@ function compareTrees(base: Tree, ours: Tree, theirs: Tree, objects: Contributio
         continue;
       }
       const preimage = objects.read(b.entry), local = objects.read(o.entry), remote = objects.read(t.entry);
-      const edits = history.theirs.get(key) ?? history.theirs.get(`path:${t.entry.path}`);
+      const edits = history?.theirs.get(key) ?? history?.theirs.get(`path:${t.entry.path}`);
       const incoming = edits && recordedSpans(b.entry, t.entry, edits, objects, preimage, remote);
-      const ownEdits = history.ours.get(key) ?? history.ours.get(`path:${o.entry.path}`);
+      const ownEdits = history?.ours.get(key) ?? history?.ours.get(`path:${o.entry.path}`);
       let preferTheirs: true | ((span: Span) => boolean) | undefined;
-      if (options.preferTheirs === true || predicate && verifiedPath(history.theirs, b.entry, t.entry, predicate)) preferTheirs = true;
+      if (options.preferTheirs === true || predicate && history && verifiedPath(history.theirs, b.entry, t.entry, predicate)) preferTheirs = true;
       else if (predicate && edits && incoming) preferTheirs = span => preferredBytes(edits, b.entry, span, predicate);
       const result = mergeContent(preimage, local, remote, {
         ours: options.oursSpans?.get(o.entry.path) ?? (ownEdits && recordedSpans(b.entry, o.entry, ownEdits, objects, preimage, local)),
         theirs: incoming, preferTheirs,
       });
+      if (result.conflicts) {
+        const ranges = branch?.resolveRanges?.(o.entry.path);
+        const resolved = ranges?.length ? resolvedBytes(preimage, local, remote, ranges) : undefined;
+        if (resolved) {
+          const spans = diffSpans(remote, resolved);
+          if (Array.isArray(spans)) mergedSpans.set(key, spans);
+          chosen.set(key, { ...location, entry: { ...t.entry,
+            object: remote.equals(resolved) ? t.entry.object : objects.write(resolved), size: resolved.length, mode } });
+          continue;
+        }
+      }
       if (result.conflicts) {
         const kind = result.conflicts[0]!.reason;
         const coordinates = result.conflicts.flatMap(({ reason, ours, theirs }) => {
@@ -699,6 +755,10 @@ function compareTrees(base: Tree, ours: Tree, theirs: Tree, objects: Contributio
     const to = finalPaths.get(key);
     const paths = unique([from, to].filter((path): path is string => !!path && writes.has(path)));
     if (!paths.length) continue;
+    if (branch) {
+      if (from && from === to && mergedSpans.has(key)) writes.get(from)!.spans = mergedSpans.get(key);
+      continue;
+    }
     const original = unique([b?.entry.path, o?.entry.path].filter((path): path is string => !!path));
     const path = to ?? from!;
     const own = authors('ours', b, o, oursOnly.get(key));
@@ -721,7 +781,7 @@ function compareTrees(base: Tree, ours: Tree, theirs: Tree, objects: Contributio
     if (from && from === to && mergedSpans.has(key)) writes.get(from)!.spans = mergedSpans.get(key);
   }
   if (conflicts.length) return failed();
-  for (const file of files) if (!file.spans && file.before && file.after) {
+  if (history) for (const file of files) if (!file.spans && file.before && file.after) {
     const spans = exactSpans(history.ours, file.before, file.after);
     if (spans) file.spans = spans;
   }

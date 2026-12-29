@@ -5,7 +5,7 @@ import { prepareBaseline } from '../src/baseline/baseline.ts';
 import { contributionObjects } from '../src/collaboration/contribution-replay.ts';
 import { DiscoveryFlag, type DiscoveryCandidate, type DiscoveryEvents, type DiscoveryLoss,
   type DiscoveryReady, type DiscoveryRequest, type startDiscovery } from '../src/host/discovery-wire.ts';
-import { watchRealInputs } from '../src/host/real-watch.ts';
+import { watchRealInputs } from './real-watch-fixture.ts';
 import { currentRealTree } from '../src/publication/external-input.ts';
 import { externalInputs, realInputs } from '../src/storage/input-history.ts';
 import { openWorkspaceStore, type WorkspaceStore } from '../src/storage/workspace-store.ts';
@@ -51,7 +51,7 @@ export async function verifyScopedWatcher(scenario: 'late-rename' | 'deep-retry'
     ? { [from]: 'superseded bytes\n', [incoming]: 'latest bytes\n' }
     : { [deep]: 'indexed bytes\n', [destination]: 'destination before\n', 'other/kept': 'settled sibling\n' });
   const { root, write } = repo;
-  const store = openWorkspaceStore(root, 'local');
+  const store = openWorkspaceStore(root);
   try {
     store.start('Reconcile queued watcher input');
     const lease = store.claimCoordinator('test');

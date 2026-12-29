@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import type { Board, LegacyTeamPlan } from '../src/planning/model.ts';
-import { bindAttempt, closeAttempt, createPlanGroup, planExecution, startAttempt } from '../src/planning/plan.ts';
+import { bindAttempt, closeAttempt, logicalGroup, planExecution, startAttempt } from '../src/planning/plan.ts';
 import { applyTodo, migrateTodos, publicPlans, todoOwner, TodoRevisionError, viewTodos, type TodoWrite } from '../src/planning/team-todo.ts';
 import { beginExecution } from './execution-fixture.ts';
 
@@ -10,13 +10,12 @@ const head = 'a'.repeat(64);
 
 function fixture() {
   const board: Board = { goal: 'Ship pagination', paused: false, closed: false, decisions: [], tickets: [], groups: [], hostMainSid: mainSid,
-    workspace: { goalId: 'pagination', root: 'project', rootIdentity: 'device:inode', mode: 'isolated', protocol: 1, runEpoch: 1, goalRev: 7,
+    workspace: { goalId: 'pagination', root: 'project', rootIdentity: 'device:inode', protocol: 1, runEpoch: 1, goalRev: 7,
       coordinator: { session: leadSid, pid: process.pid }, coordinatorMember: 'Main.PageLead', baselineId: head, head } };
   function assign(id: string, groupId: string, name: string, sid = `expert-private-session-${id}`) {
-    const group = board.groups!.find(group => group.groupId === groupId) ?? createPlanGroup(board, groupId, { memberNames: [name] });
     const claim = beginExecution(board, { name, parentSid: leadSid });
     const attempt = bindAttempt(board, startAttempt(board, claim, groupId, `view:${groupId}`), sid);
-    return { group, execution: planExecution(board, attempt.id), attempt, actor: { actorSid: sid, attempt } };
+    return { group: logicalGroup(board, attempt.group), execution: planExecution(board, attempt.id), attempt, actor: { actorSid: sid, attempt } };
   }
   return { board, assign, lead: { actorSid: leadSid } };
 }
@@ -185,6 +184,19 @@ test('current group membership, binding, and pause are checked before rewriting 
   expect(write).toThrow(/no longer/i);
 });
 
+test('matching coordinator identities in different teams cannot replay plan ownership', () => {
+  const first = fixture();
+  const second = fixture();
+  second.board.workspace!.goalId = 'other-team';
+  const firstOwner = todoOwner(first.board, first.lead);
+  const secondOwner = todoOwner(second.board, second.lead);
+  const original = applyTodo(first.board, firstOwner, init);
+  expect(() => applyTodo(second.board, firstOwner, init)).toThrow(/no longer/i);
+  const unrelated = applyTodo(second.board, secondOwner, { op: 'init', list: [{ phase: 'Verify', items: ['Inspect the other team'] }] });
+  expect(unrelated.ownerKey).not.toBe(original.ownerKey);
+  expect(viewTodos(first.board, firstOwner, {})[0]?.list).toEqual(original.list);
+});
+
 test('same-name reassignment and epoch takeover leave previous owners historical', () => {
   const { board, assign, lead } = fixture();
   const first = assign('T1', 'Docs', 'Reader');
@@ -203,7 +215,9 @@ test('same-name reassignment and epoch takeover leave previous owners historical
   expect(viewTodos(board, newOwner, { member: 'Reader' })).toMatchObject([
     { attemptId: first.attempt.attemptId, historical: true }, { attemptId: retry.attempt.attemptId, historical: false },
   ]);
-  expect(viewTodos(board, newOwner, { id: first.execution.id })).toMatchObject([{ historical: true }]);
+  expect(viewTodos(board, newOwner, { id: first.execution.id })).toMatchObject([
+    { attemptId: first.attempt.attemptId, historical: true }, { attemptId: retry.attempt.attemptId, historical: false },
+  ]);
 
   const workspace = board.workspace!;
   workspace.runEpoch++;
@@ -220,7 +234,7 @@ test('legacy display is stable during migration and does not grant ownership by 
   const { board, assign, lead } = fixture();
   const { actor, execution, attempt } = assign('T1', 'Docs', 'Reader');
   expect(publicPlans(board)).toEqual([]);
-  const historical = legacy(execution.id);
+  const historical = { ...legacy(execution.id), group: attempt.group };
   board.todos = [historical, { ...historical, attemptId: attempt.attemptId, runEpoch: attempt.runEpoch },
     { ...historical, attemptId: attempt.attemptId, runEpoch: attempt.runEpoch, group: 'Unrelated' }];
   const before = publicPlans(board);

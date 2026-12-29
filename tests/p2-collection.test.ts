@@ -13,7 +13,7 @@ import { blobLimit, listContentObjects, readContent, requireContentObjects } fro
 import { currentGoalFormat, firstVersionGraphFormat, latestControlGoal } from '../src/storage/control-db.ts';
 import { merklePageSlots, merklePageTable, visitMerklePages } from '../src/storage/merkle-pages.ts';
 import { retainGitLooseSourcesForCapture } from '../src/storage/retained-sources.ts';
-import { protectContentWriter } from '../src/storage/workspace-object-maintenance.ts';
+import { protectContentWriter, reserveObjectMaintenance } from '../src/storage/workspace-object-maintenance.ts';
 import { acquireVersionPin, confirmStagedRevision, discardStagedRevision, initializeVersionBaseline, insertRevision, prepareVersionStart, releaseVersionPin,
   revisionEntry, stageRevision } from '../src/storage/version-store.ts';
 import { collectWorkspaceObjects } from '../src/storage/workspace-collection.ts';
@@ -27,7 +27,7 @@ const canCollect = ['linux', 'darwin'].includes(process.platform) || (process.pl
 
 async function withArchive(run: (fixture: { root: string; store: WorkspaceStore; control: string; goal: string; baseline: string }) => void | Promise<void>) {
   const root = mkdtempSync(join(tmpdir(), 'conductor-collection-'));
-  const store = openWorkspaceStore(root, 'local');
+  const store = openWorkspaceStore(root);
   try {
     writeFileSync(join(root, 'source.txt'), 'original project input\n');
     git(root, ['init', '-b', 'fixture', '--template=']).check();
@@ -127,6 +127,11 @@ test.skipIf(!canCollect)('keeps referenced sources and revalidates a mixed catal
     expect(initial).toMatchObject({ candidates: 2, byKind: { retained: { candidates: 2, bytes: orphan.bytes.length + promoted.bytes.length } } });
     expect(readContent(root, promotedId)).toEqual(promoted.bytes);
     expect(() => collectWorkspaceObjects(store, initial.approval)).toThrow('changed');
+    state.transaction(() => {
+      const token = crypto.randomUUID();
+      reserveObjectMaintenance(state, 'collection', token, '');
+      state.run('DELETE FROM workspace_object_maintenance WHERE token=?', [token]);
+    }).immediate();
     state.exec(`CREATE TRIGGER stop_catalogue_position BEFORE UPDATE OF position ON workspace_object_maintenance
       BEGIN SELECT RAISE(ABORT, 'interrupted after mixed catalogue retirement'); END`);
     const mixed = collectWorkspaceObjects(store);
@@ -398,7 +403,7 @@ test.skipIf(!canCollect)('settles a failed format-10 cutover after the source cl
   using project = temporaryInputProject();
   const { root } = project;
   const original = migrationBaseline(root);
-  const store = openWorkspaceStore(root, 'local');
+  const store = openWorkspaceStore(root);
   try {
     store.start('Original format-10 goal');
     const old = store.claimCoordinator('original-owner');
@@ -469,7 +474,7 @@ test.skipIf(process.platform !== 'linux' && process.platform !== 'darwin').each(
     git(worktree, ['init', '-b', 'fixture', '--template=']).check();
     git(worktree, ['add', '--', 'project']).check();
     git(worktree, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-m', 'initial']).check();
-    store = openWorkspaceStore(root, 'local');
+    store = openWorkspaceStore(root);
     store.start('Closed project');
     const baseline = prepareBaseline(root);
     store.setBaseline(baseline);
@@ -570,7 +575,7 @@ test.skipIf(process.platform !== 'linux' && process.platform !== 'darwin').each(
 test.skipIf(!['linux', 'darwin'].includes(process.platform) && !(process.platform === 'win32' && process.arch === 'x64'))
   .each(['missing', 'replacement'] as const)('settles an interrupted loose retirement without touching a %s name', changed => {
     const root = mkdtempSync(join(tmpdir(), 'conductor-catalogue-collection-'));
-    const store = openWorkspaceStore(root, 'local');
+    const store = openWorkspaceStore(root);
     try {
       writeFileSync(join(root, 'source.txt'), 'retained archive data\n');
       git(root, ['init', '-b', 'fixture', '--template=']).check();

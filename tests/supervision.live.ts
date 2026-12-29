@@ -1,140 +1,68 @@
-// OMP_CONDUCTOR_LIVE=1 bun tests/supervision.live.ts <absolute-installed-launcher> <external-evidence-root> <local|isolated>
+// OMP_CONDUCTOR_LIVE=1 bun tests/supervision.live.ts <absolute-installed-launcher> <external-evidence-root> [case]
 import { strict as assert } from 'node:assert';
-import { Database } from 'bun:sqlite';
-import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, realpathSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { isolateDaemonForSmokeTest } from '@oh-my-pi/pi-coding-agent/daemon/client';
-import { cancelNativePreparation } from './autonomous-drain.live.ts';
-import { InstalledFixture, LiveEvidence } from './autonomous-team-evidence.ts';
 import { currentGoalFormat } from '../src/storage/control-db.ts';
-import { call, json, original, read, rpc, shell, write, x, type Driver, type Json, type Step, type ToolResult, type Turn } from './p0-driver.ts';
+import { InstalledFixture, LiveEvidence } from './autonomous-team-evidence.ts';
+import { liveRpc } from './autonomous-team-rpc.ts';
+import { call, original, read, write, x, type Driver, type Json, type Step, type ToolResult, type Turn } from './p0-driver.ts';
 import {
-  arrived, assertFiles, board, dispatch, execution, finished, group, handoff, launch, marked, native, object, project, prompt,
-  publication, rejected, result, rows, run, scripted, snapshot, string, ticket, unchangedGit, wait, workspaceProvider,
+  arrived, assertFiles, board, execution, finished, group, marked, native, object, project,
+  rejected, result, rows, run, scripted, snapshot, string, ticket, unchangedGit, wait,
 } from './p1-live-driver.ts';
-import { assertCommitted, commitWorktree, quote } from './p2-live-git.ts';
+import { checkout, emptyEvidenceDir, inside, installedPackage } from './team-acceptance-install.ts';
+import { fileHandoff, installedLateWriter, nativeTasks, teamBoards } from './team-installed-scenario.ts';
 
-export const summary = (label: string, text: string, evidence: string) =>
+const adviser = 'SurveyLead';
+const checker = 'CheckSurvey';
+const auditGroup = 'Survey';
+const plannedValue = 'request=survey-verified\nresponse=old\n';
+const prompt = 'P0-fixture-command: check the survey and deliver only its verified update without changing Git.';
+
+const summary = (label: string, text: string, evidence: string) =>
   call('supervise', { action: 'report', summary: text, evidence: [evidence], next: 'Continue the checked fixture work.' }, label);
-export const inspect = (label: string, goalId: string, reportId: number) => call('supervise', { action: 'inspect', goalId, reportId }, label);
-export const advise = (label: string, goalId: string, reportId: number, text: string, evidence: string, decision: 'adjust' | 'confirm' = 'adjust') =>
-  call('supervise', { action: 'feedback', goalId, reportId, decision, summary: text, evidence: [evidence] }, label);
-export const reportId = (report: Json) => {
+const inspect = (label: string, teamId: string, reportId: number) => call('supervise', { action: 'inspect', teamId, reportId }, label);
+const advise = (label: string, teamId: string, reportId: number, text: string, evidence: string) =>
+  call('supervise', { action: 'feedback', teamId, reportId, decision: 'adjust', summary: text, evidence: [evidence] }, label);
+const reportId = (report: Json) => {
   assert(typeof report.id === 'number' && report.id > 0);
   return report.id;
 };
-export function reports(state: Json) {
+function reports(state: Json) {
   const supervision = object(state.supervision);
   return [...rows(supervision.history), ...(supervision.current ? [object(supervision.current)] : [])];
 }
-export function modelInputs(e: LiveEvidence, extra?: (turn: Turn) => void) {
+function modelInputs(e: LiveEvidence, monitor: (turn: Turn) => void) {
   return (turn: Turn) => {
-    e.model({ role: turn.actor === 'A' ? 'Expert' : turn.actor, actor: turn.actor, turn: turn.index,
-      placement: turn.actor === 'Main' ? 'main' : 'direct', source: 'scripted', system: turn.wire.instructions,
+    const role = turn.actor === 'Main' ? 'Main' : turn.actor === adviser ? 'Coordinator' : 'Expert';
+    e.model({ role, actor: turn.actor, turn: turn.index,
+      placement: role === 'Main' ? 'main' : 'direct', source: 'scripted', system: turn.wire.instructions,
       userAndAsides: turn.text, tools: turn.wire.functions, precedingTool: turn.previous?.label });
-    assert.equal(turn.tools.includes('supervise'), turn.actor === 'Main' || turn.actor === 'Coordinator');
-    if (turn.actor !== 'Coordinator') {
-      assert.doesNotMatch(turn.text, /Supervision report #\d+ was recorded or has new Main advice/);
-    }
-    extra?.(turn);
+    assert.equal(turn.tools.includes('supervise'), role !== 'Expert');
+    if (role === 'Coordinator') monitor(turn);
+    else assert.doesNotMatch(turn.text, /Supervision report #\d+ was recorded or has new Main advice/);
   };
 }
 
-function inTree(parent: string, candidate: string) {
-  const rel = relative(parent, candidate);
-  return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
-}
-
-type Exercise = (f: InstalledFixture, e: LiveEvidence) => Promise<void>;
-type SupervisionCase = { id: string; run: Exercise; verify?: (state: Json) => void };
-export async function supervisionCases(cases: readonly SupervisionCase[]) {
-  assert.equal(process.env.OMP_CONDUCTOR_LIVE, '1', 'Opt in with OMP_CONDUCTOR_LIVE=1');
-  const [, , launcherArg, rootArg, mode, selection] = process.argv;
-  assert(launcherArg && rootArg && isAbsolute(launcherArg) && isAbsolute(rootArg), 'Pass absolute launcher and evidence paths');
-  assert(mode === 'local' || mode === 'isolated', 'Pass local or isolated');
-  const selected = selection ? cases.filter(c => c.id === selection) : cases;
-  assert(selected.length, `Unknown supervision scenario: ${selection}`);
-  const checkout = realpathSync.native(resolve(import.meta.dir, '..'));
-  const launcher = realpathSync.native(launcherArg);
-  assert(basename(launcher) === 'omp-conductor.mjs' && !inTree(checkout, launcher), 'Use the installed launcher, not the source checkout');
-  const pkgDir = dirname(dirname(launcher));
-  const pkg = json(readFileSync(join(pkgDir, 'package.json'), 'utf8'));
-  assert.equal(pkg.name, '@chaorenex1/omp-conductor');
-  assert.deepEqual(pkg.bin, { 'omp-conductor': 'bin/omp-conductor.mjs' });
-  const component = json(readFileSync(join(pkgDir, 'native', 'workspace', 'dist', `${process.platform}-${process.arch}`, 'manifest.json'), 'utf8'));
-  const outside = (path: string) => assert(!inTree(checkout, path) && !inTree(pkgDir, path), 'Keep evidence outside the checkout and package');
-  outside(resolve(rootArg));
-  mkdirSync(rootArg, { recursive: true });
-  const root = realpathSync.native(rootArg);
-  outside(root);
-
-  const errors: Error[] = [];
-  for (const { id, run: test, verify } of selected) {
-    const e: LiveEvidence = new LiveEvidence(join(root, 'R2'), id, mode, launcher);
-    e.note('installed-package', { version: pkg.version, arch: process.arch, component,
-      launcherSha256: createHash('sha256').update(readFileSync(launcher)).digest('hex'), source: 'scripted' });
-    console.log(`${mode} ${id}: ${e.dir}`);
-    try {
-      const stopDaemon = await isolateDaemonForSmokeTest();
-      let f: InstalledFixture | undefined;
-      try {
-        // Use the installed fixture's default Git history, as the native-prepare suite does.
-        f = new InstalledFixture(e, { isolated: mode === 'isolated', dirty: false });
-        assert(inTree(resolve(pkgDir, '..', '..'), f.installedCli) && !inTree(checkout, f.installedCli), 'OMP must resolve from the installation');
-        f.env.OMP_DAEMON_DIR = process.env.OMP_DAEMON_DIR!;
-        await test(f, e);
-        const durable = stoppedSupervisionBoard(f);
-        verify?.(durable);
-      } finally {
-        try { await stopDaemon(); }
-        finally { f?.clean(); }
-      }
-      e.saveStatus('observed');
-      console.log(`Observed ${id}`);
-    } catch (error) {
-      const failure = error instanceof Error ? error : Error(String(error));
-      e.saveStatus('failed', failure.stack ?? failure.message);
-      errors.push(failure);
-    }
-  }
-  if (errors.length) throw new AggregateError(errors, 'Installed supervision cases failed');
+function surveyTeam(f: InstalledFixture) {
+  return object(teamBoards(f).find(state => state.workspace && object(state.workspace).teamName === adviser));
 }
 
 function stoppedSupervisionBoard(f: InstalledFixture) {
-  using db = new Database(join(f.cwd, '.omp', 'conductor', 'state.db'), { readonly: true });
-  const saved = db.query<{ format: number; snapshot: string }, []>('SELECT format, snapshot FROM goals ORDER BY id DESC LIMIT 1').get();
-  assert(saved);
-  assert.equal(saved.format, currentGoalFormat);
-  const state = object(json(saved.snapshot).board);
+  const state = surveyTeam(f);
+  assert.equal(state.format, currentGoalFormat);
   const ws = object(state.workspace);
-  assert.equal(ws.mode, f.evidence.mode);
+  assert.equal(ws.mode, undefined);
   assert.equal(ws.coordinator, undefined, 'Coordinator was still bound after native exit');
   assert.equal(ws.provider, undefined, 'Provider was still bound after native exit');
-  f.evidence.snapshot('board', { label: 'read-only-persistence-after-exit', format: saved.format, goalPlan: state.goalPlan,
-    goalCompletions: state.goalCompletions, control: state.control, workspace: ws, supervision: state.supervision });
-  return state;
+  assert.deepEqual(state.control ? object(state.control).feedback ?? [] : [], []);
+  assert.equal(object(object(state.supervision).current).feedback, undefined);
+  f.evidence.snapshot('board', { label: 'read-only-persistence-after-exit', ...state });
 }
-
-export function* waitForNativeExit(member: string, label: string, status: 'completed' | 'cancelled' = 'completed') {
-  const expected = `<task-result id="${member}" agent="task" status="${status}"`;
-  for (let i = 0; i < 5; i++) {
-    const output = yield* native(wait(`${label}-${i}`));
-    if (output.includes(expected)) return;
-  }
-  assert.fail(`No native wait result for ${member} (${status})`);
-}
-
-
-const adviser = 'SurveyLead';
-const auditGroup = 'Survey';
-const plannedValue = 'request=survey-verified\nresponse=old\n';
-const message = 'Deliver the verified survey result';
 
 function* feedbackReply(f: InstalledFixture, step: Step, id: number, ...expectedSummaries: string[]) {
   const applied = yield* snapshot(f, step);
-  assert.equal(applied.goalId, step.args.goalId);
+  assert.equal(applied.teamId, step.args.teamId);
   const report = object(applied.report);
   assert.equal(report.id, id);
   const opinions = rows(report.feedback);
@@ -149,8 +77,6 @@ function noUserFeedback(data: Json) {
 async function exercise(f: InstalledFixture, e: LiveEvidence, advice: boolean) {
   const before = f.gitState('before-survey-work');
   f.env.OMP_CONDUCTOR_REPORT_SECONDS = advice ? '180' : '6';
-  const check = [f.node, '-e', `require('node:assert/strict').equal(require('node:fs').readFileSync(${JSON.stringify(x)}, 'utf8'), ${JSON.stringify(plannedValue)})`]
-    .map(quote).join(' ');
   const oldSuggestion = 'Consider replacing the first survey expert.';
   const lateSuggestion = 'Late suggestion for the first report: ask a replacement expert to cross-check.';
   const retain = 'The original expert recovered; retain the same assignment and check its independent result.';
@@ -162,53 +88,55 @@ async function exercise(f: InstalledFixture, e: LiveEvidence, advice: boolean) {
   let start: number;
   const d: Driver = scripted(f, {
     async *Main() {
-      let openGoal: string | undefined;
+      let openTeam: string | undefined;
       start = Date.now();
       e.note('before-real-coordinator-launch', { monotonicMs: performance.now(), wallMs: start });
-      yield* native(launch(adviser, 'Check the landed fixture result and create one verified local commit.'));
+      yield* native(nativeTasks([[adviser, 'Verify the separate survey branch, deliver the checked file, and leave Git untouched.']], 'launch-survey'));
       if (advice) {
         await arrived(d, 'first-report');
-        const active = yield* snapshot(f, board('main-reads-report-goal'));
-        openGoal = string(object(active.workspace).goalId);
+        openTeam = string(object(surveyTeam(f).workspace).goalId);
+        const active = yield* snapshot(f, board('main-reads-report-team', { teamId: openTeam }));
+        assert.equal(active.teamName, adviser);
         const firstReport = result(d, 'first-report');
-        assert.equal(firstReport.goalId, openGoal);
+        assert.equal(firstReport.teamId, openTeam);
         const firstId = reportId(object(firstReport.report));
-        const first = yield* snapshot(f, inspect('inspect-first', openGoal, firstId));
-        assert.equal(first.goalId, openGoal);
+        const first = yield* snapshot(f, inspect('inspect-first', openTeam, firstId));
+        assert.equal(first.teamId, openTeam);
         assert.equal(object(first.report).coordinator, adviser);
         assert(rows(first.tickets).some(t => t.name === 'AlternateSurvey' && t.recordStatus === 'pending'));
         assert(!rows(first.executions).some(t => t.name === 'AlternateSurvey'));
-        yield* feedbackReply(f, advise('initial-advice', openGoal, firstId, oldSuggestion, 'An alternate expert was noted but not dispatched.'), firstId, oldSuggestion);
+        yield* feedbackReply(f, advise('initial-advice', openTeam, firstId, oldSuggestion, 'An alternate expert was noted but not dispatched.'), firstId, oldSuggestion);
         await arrived(d, 'retained-assignment');
         const nextReport = result(d, 'retained-assignment');
-        assert.equal(nextReport.goalId, openGoal);
+        assert.equal(nextReport.teamId, openTeam);
         const nextId = reportId(object(nextReport.report));
         assert(nextId > firstId);
-        yield* feedbackReply(f, advise('late-old-advice', openGoal, firstId, lateSuggestion, 'This addresses the first report only.'), firstId, oldSuggestion, lateSuggestion);
-        const next = yield* snapshot(f, inspect('unchanged-new-report', openGoal, nextId));
-        assert.equal(next.goalId, openGoal);
+        yield* feedbackReply(f, advise('late-old-advice', openTeam, firstId, lateSuggestion, 'This addresses the first report only.'), firstId, oldSuggestion, lateSuggestion);
+        const next = yield* snapshot(f, inspect('unchanged-new-report', openTeam, nextId));
+        assert.equal(next.teamId, openTeam);
         assert.equal(object(next.report).feedback, undefined);
       }
-      await finished(d, 'Coordinator');
-      yield* waitForNativeExit(adviser, 'await-native-coordinator-exit');
-      const state = yield* snapshot(f, board('main-observes-goal-and-report-history'));
+      await finished(d, adviser);
+      yield* native(wait('await-native-coordinator-exit'));
+      const teamId = string(object(surveyTeam(f).workspace).goalId);
+      if (openTeam) assert.equal(teamId, openTeam);
+      const state = yield* snapshot(f, board('main-observes-goal-and-report-history', { teamId }));
       assert.equal(object(state.completion).revision, 1);
       const final = object(state.reportedGit);
       assert.equal(final.coordinator, adviser);
-      assert.equal(final.state, 'committed');
-      assert.equal(final.commit, f.gitState('main-reads-verified-delivery').head);
-      const goalId = string(object(state.workspace).goalId);
-      if (openGoal) assert.equal(goalId, openGoal);
-      const afterExit = yield* snapshot(f, inspect('read-old-after-exit', goalId, initial));
-      assert.equal(afterExit.goalId, goalId);
+      assert.equal(final.state, 'not_committed');
+      assert.equal(final.source, 'coordinator_report');
+      assert.equal(final.commit, undefined);
+      const afterExit = yield* snapshot(f, inspect('read-old-after-exit', teamId, initial));
+      assert.equal(afterExit.teamId, teamId);
       const archived = object(afterExit.report);
       assert(reports(state).some(r => r.id === initial));
       if (advice) {
         assert(rows(state.tickets).some(row => row.name === 'AlternateSurvey' && row.recordStatus === 'pending'));
         assert(!rows(state.executions).some(row => row.name === 'AlternateSurvey'));
-        rejected(yield advise('post-exit-write-rejected', goalId, initial, 'This must not be recorded.', 'The coordinator exited.'), /current open coordinator run|coordinator has stopped/i);
-        const untouched = yield* snapshot(f, inspect('read-old-after-refusal', goalId, initial));
-        assert.equal(untouched.goalId, goalId);
+        rejected(yield advise('post-exit-write-rejected', teamId, initial, 'This must not be recorded.', 'The coordinator exited.'), /current open coordinator run|coordinator has stopped/i);
+        const untouched = yield* snapshot(f, inspect('read-old-after-refusal', teamId, initial));
+        assert.equal(untouched.teamId, teamId);
         const reread = object(untouched.report);
         assert.deepEqual(reread, archived);
         assert.deepEqual(rows(reread.feedback).map(item => item.summary), [oldSuggestion, lateSuggestion]);
@@ -219,16 +147,18 @@ async function exercise(f: InstalledFixture, e: LiveEvidence, advice: boolean) {
       }
       noUserFeedback(state);
     },
-    async *Coordinator() {
-      yield* run(project('create', { text: prompt, source: 'startup', constraints: ['Verify the actual survey file before committing.'] }));
-      yield* run(group(auditGroup, { memberNames: ['CheckSurvey'] }));
-      if (advice) yield* run(ticket('B', 'AlternateSurvey', auditGroup));
-      yield* native(dispatch('explicit-original-dispatch', [
-        { actor: 'A', name: 'CheckSurvey', task: 'Read the actual survey input and publish the verified result.' },
-      ]));
+    async *[adviser]() {
+      yield* run(project('create', { text: prompt, source: 'startup', constraints: ['Verify the actual survey file before delivery.'] }));
+      if (advice) {
+        yield* run(group(auditGroup));
+        yield* run(ticket('Alternate', 'AlternateSurvey', auditGroup));
+      }
+      yield* native(nativeTasks([[checker, 'Read the actual survey input and submit the verified result to the team mainline.']], 'explicit-original-dispatch'));
       await arrived(d, 'read-survey');
-      workspaceProvider(f, 'mounted-survey-provider');
-      const admitted = execution(yield* snapshot(f, board('mounted-survey-execution')), 'CheckSurvey');
+      const provider = object(object(surveyTeam(f).workspace).provider);
+      assert.equal(provider.state, 'mounted');
+      e.note('provider-mount-observed', { label: 'mounted-survey-provider', provider });
+      const admitted = execution(yield* snapshot(f, board('mounted-survey-execution')), checker);
       const attemptId = object(admitted.active).attemptId;
       if (advice) {
         initial = reportId(object((yield* snapshot(f, summary('first-report', 'The original survey expert is on the mounted work.',
@@ -247,7 +177,7 @@ async function exercise(f: InstalledFixture, e: LiveEvidence, advice: boolean) {
         assert.deepEqual(rows(reports(state).find(r => r.id === initial)?.feedback).map(r => r.summary), [oldSuggestion, lateSuggestion]);
         assert(rows(state.tickets).some(row => row.name === 'AlternateSurvey' && row.recordStatus === 'pending'));
         assert(!rows(state.executions).some(row => row.name === 'AlternateSurvey'));
-        assert.equal(object(execution(state, 'CheckSurvey').active).attemptId, attemptId);
+        assert.equal(object(execution(state, checker).active).attemptId, attemptId);
       } else {
         let timer: Json | undefined;
         for (let n = 0; !timer && n < 16; n++) {
@@ -261,32 +191,37 @@ async function exercise(f: InstalledFixture, e: LiveEvidence, advice: boolean) {
         assert.equal(timer.feedback, undefined);
       }
       permitWork.resolve();
-      await finished(d, 'A');
-      yield* waitForNativeExit(`${adviser}.CheckSurvey`, 'await-survey-job-exit');
+      await finished(d, checker);
+      yield* native(wait('await-survey-job-exit'));
       if (!advice) {
         yield* waitForNotice('milestone-report', () => [...notices.keys()].some(id => id > initial));
-        const state = yield* snapshot(f, board('read-unanswered-publication-milestone'));
+        const state = yield* snapshot(f, board('read-unanswered-mainline-milestone'));
         assert(reports(state).some(r => r.reason === 'milestone' && reportId(r) > initial && notices.has(reportId(r))));
       }
-      assertFiles(f, 'landed-survey-before-commit', f.cwd, { [x]: plannedValue });
-      unchangedGit(f, 'handoff-is-not-a-commit', before);
-      yield* native(marked(shell(check), 'verify-real-survey-before-git'));
-      const delivered = yield* commitWorktree(message, 'native-delivery-without-main-approval');
-      assertCommitted(f, delivered, before, delivered.tree, message, { [x]: plannedValue });
-      yield* snapshot(f, call('supervise', { action: 'report', summary: 'The survey commit was independently verified.',
-        evidence: ['The required survey check passed on real worktree bytes.'], next: 'Retain the verified result.',
-        git: { state: 'committed', commit: delivered.commit } }, 'survey-git-report'));
+      assertFiles(f, 'submitted-survey-does-not-write-back', f.cwd, { [x]: original });
+      unchangedGit(f, 'handoff-does-not-stage-or-commit', before);
+      assert.match(yield* native(marked(read(x), 'verify-team-mainline-survey')), /request=survey-verified/);
+      const delivery = yield* snapshot(f, project('deliver', { paths: [x], opKey: 'survey-delivery' }, 'survey-delivery'));
+      assert.equal(delivery.state, 'delivered');
+      assert.deepEqual(delivery.written, [x]);
+      assertFiles(f, 'explicitly-delivered-survey', f.cwd, { [x]: plannedValue });
+      unchangedGit(f, 'delivery-does-not-stage-or-commit', before);
+      yield* snapshot(f, call('supervise', { action: 'report', summary: 'The survey result was delivered without a Git commit.',
+        evidence: ['The delivered survey file matched the checked team mainline.'], next: 'Retain the verified result.',
+        git: { state: 'not_committed' } }, 'survey-git-report'));
       yield* snapshot(f, project('complete', { revision: 1 }, 'survey-goal-complete'));
     },
-    async *A() {
+    async *[checker]() {
       if (advice) rejected(yield marked(read('src/missing-optional-survey.txt'), 'recoverable-native-read-error'), /no such file|not found|does not exist/i);
       assert.match(yield* native(marked(read(x), 'read-survey')), /request=old/);
       await permitWork.promise;
       yield* native(marked(write(x, plannedValue), 'write-survey'));
-      publication(yield* snapshot(f, handoff('publish-checked-survey', 'submit', { paths: [x] })), [x], true);
+      const receipt = yield* snapshot(f, fileHandoff('submit-checked-survey', 'submit', [x]));
+      assert.equal(receipt.state, 'succeeded');
+      assert.equal(receipt.disposition, 'merged');
+      assert.deepEqual(receipt.paths, [x]);
     },
   }, modelInputs(e, turn => {
-    if (turn.actor !== 'Coordinator') return;
     const counts = new Map<number, number>();
     for (const match of turn.text.matchAll(/Supervision report #(\d+) was recorded or has new Main advice/g)) {
       const id = Number(match[1]);
@@ -301,10 +236,14 @@ async function exercise(f: InstalledFixture, e: LiveEvidence, advice: boolean) {
   }));
   assertFiles(f, 'original-survey', f.cwd, { [x]: original });
   try {
-    await rpc(d, prompt);
-    const launched = [...d.calls.values()].filter(item => item.actor === 'Coordinator' && item.step.name === 'task');
-    assert.deepEqual(launched.map(item => rows(item.step.args.tasks).map(task => task.name)), [['CheckSurvey']]);
-    assert(!d.entered.has('B'), 'An advice suggestion or ticket record dispatched the alternate expert');
+    await liveRpc(f, e, prompt, { deadline: 70_000 });
+    if (d.failure) throw d.failure;
+    assert(d.completed.has('Main'));
+    const launched = [...d.calls.values()].filter(item => item.actor === adviser && item.step.name === 'task');
+    assert.deepEqual(launched.map(item => rows(item.step.args.tasks).map(task => task.name)), [[checker]]);
+    assert(!d.entered.has('AlternateSurvey'), 'An advice suggestion or ticket record dispatched the alternate expert');
+    stoppedSupervisionBoard(f);
+    unchangedGit(f, 'after-coordinator-exit', before);
     if (!advice) {
       assert(![...d.calls.values()].some(item => item.actor === 'Main' && (item.step.name === 'write' || item.step.args.action === 'feedback')));
     }
@@ -319,13 +258,38 @@ function* waitForNotice(label: string, received: () => boolean): Generator<Step,
   assert(received(), `${label}: no matching report appeared in the coordinator's real model input`);
 }
 
-function noDurableUserFeedback(state: Json) {
-  assert.deepEqual(state.control ? object(state.control).feedback ?? [] : [], []);
+if (import.meta.main) {
+  assert.equal(process.env.OMP_CONDUCTOR_LIVE, '1', 'Opt in with OMP_CONDUCTOR_LIVE=1');
+  const [, , launcherArg, rootArg, selection] = process.argv;
+  assert(launcherArg && rootArg && isAbsolute(launcherArg) && isAbsolute(rootArg), 'Pass absolute launcher and evidence paths');
+  const cases = [
+    { id: 'T-A16-T-A75-silent-main', run: (f: InstalledFixture, e: LiveEvidence) => exercise(f, e, false) },
+    { id: 'T-A17-T-A75-main-advice', run: (f: InstalledFixture, e: LiveEvidence) => exercise(f, e, true) },
+    { id: 'late-writer-cancellation', run: installedLateWriter },
+  ];
+  const selected = selection ? cases.filter(c => c.id === selection) : cases;
+  assert(selected.length, `Unknown supervision scenario: ${selection}`);
+  const { launcher, pkgDir, pkgEvidence } = installedPackage(launcherArg);
+  const root = emptyEvidenceDir(rootArg, [checkout, pkgDir]);
+  const errors: Error[] = [];
+  for (const { id, run: test } of selected) {
+    const e = new LiveEvidence(root, id, launcher);
+    const f = new InstalledFixture(e);
+    f.env.OMP_DAEMON_DIR = join(f.dir, 'daemon');
+    if (process.env.PI_NATIVES_DIR) f.env.PI_NATIVES_DIR = process.env.PI_NATIVES_DIR;
+    e.note('installed-package', { ...pkgEvidence, arch: process.arch, source: 'scripted' });
+    try {
+      try {
+        assert(inside(resolve(pkgDir, '..', '..'), f.installedCli) && !inside(checkout, f.installedCli), 'OMP must resolve from the installation');
+        await test(f, e);
+      } finally { f.clean(); }
+      e.saveStatus('observed');
+      console.log(`Observed ${id}: ${e.dir}`);
+    } catch (error) {
+      const failure = error instanceof Error ? error : Error(String(error));
+      e.saveStatus('failed', failure.stack ?? failure.message);
+      errors.push(failure);
+    }
+  }
+  if (errors.length) throw new AggregateError(errors, 'Installed supervision cases failed');
 }
-
-if (import.meta.main) await supervisionCases([
-  { id: 'T-A16-T-A75-silent-main', run: (f, e) => exercise(f, e, false), verify: noDurableUserFeedback },
-  { id: 'T-A17-T-A75-main-advice', run: (f, e) => exercise(f, e, true), verify: noDurableUserFeedback },
-  { id: 'step8-cancel-shared-waiter', run: f => cancelNativePreparation(f, false) },
-  { id: 'step8-cancel-last-waiter', run: f => cancelNativePreparation(f, true) },
-]);

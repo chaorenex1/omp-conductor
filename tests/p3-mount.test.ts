@@ -3,18 +3,18 @@ import { chmodSync, closeSync, existsSync, fstatSync, linkSync, mkdirSync, openS
   renameSync, statSync, symlinkSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { mountWorkspace } from '../src/workspace/workspace.ts';
-import { backend, command, errno, live, modes, mountedType, refusal, volumeType, withUnixWorkspace } from './p3-unix-fixture.ts';
+import { backend, command, errno, live, mountedType, refusal, volumeType, withUnixWorkspace } from './p3-unix-fixture.ts';
 
-live.each(modes)('%s: real POSIX mount isolates branches and preserves open inodes across rename, replace and unlink', async mode => {
+live('real POSIX directory mount isolates branches and preserves open inodes across rename, replace and unlink', async () => {
   const dirs = ['cold', 'read', 'edited'];
-  await withUnixWorkspace(mode, root => {
+  await withUnixWorkspace(root => {
     for (const dir of dirs) {
       mkdirSync(join(root, dir));
       writeFileSync(join(root, dir, 'input.txt'), `fixed ${dir}\n`);
     }
     writeFileSync(join(root, 'source.txt'), 'source inode\n');
     writeFileSync(join(root, 'destination.txt'), 'destination inode\n');
-  }, async ({ workspace, baseline }) => {
+  }, async ({ workspace, baseline, mount }) => {
     const [a, same, b] = await Promise.all([
       workspace.openView('group-a', 1), workspace.openView('group-a', 1), workspace.openView('group-b', 1),
     ]);
@@ -37,7 +37,7 @@ live.each(modes)('%s: real POSIX mount isolates branches and preserves open inod
     expect(status.rootIdentity.startsWith(`${status.instance}:`)).toBe(true);
     expect(readdirSync(a.cwd).sort()).toEqual(['cold', 'destination.txt', 'edited', 'read', 'source.txt']);
     await refusal(workspace.openView('group-a', 2), 'STALE_GENERATION');
-    await refusal(mountWorkspace(baseline, 2), 'WORKSPACE_ALREADY_MOUNTED');
+    await refusal(mount(2), 'WORKSPACE_ALREADY_MOUNTED');
     await refusal(workspace.inspect('group-a', ['../outside.txt']), 'INVALID_PATH');
 
     const pathA = (name: string) => join(a.cwd, name);
@@ -99,10 +99,31 @@ live.each(modes)('%s: real POSIX mount isolates branches and preserves open inod
   });
 }, 45_000);
 
-live.each(modes)('%s: source-volume case and Unicode rules, executable bits and immutable mounted snapshots', async mode => {
+live('two POSIX directory mounts of the same baseline own independent mainlines', async () => {
+  await withUnixWorkspace(root => writeFileSync(join(root, 'tracked.txt'), 'actual input'), async ({ baseline, workspace }) => {
+    const other = await mountWorkspace(baseline, 1, {
+      instance: crypto.randomUUID(), teamId: crypto.randomUUID(), onSpawn: ({ pid }) => expect(pid).toBeGreaterThan(0),
+    });
+    try {
+      const [a, b] = await Promise.all([workspace.openView('main', 1), other.openView('main', 1)]);
+      const parentA = dirname(a.cwd), parentB = dirname(b.cwd);
+      expect(parentA).not.toBe(parentB);
+      expect(mountedType(parentA)).toBe(volumeType);
+      expect(mountedType(parentB)).toBe(volumeType);
+      writeFileSync(join(a.cwd, 'tracked.txt'), 'private work');
+      expect((await workspace.checkpoint('main')).changes).toEqual([expect.objectContaining({ path: 'tracked.txt' })]);
+      expect((await other.checkpoint('main')).changes).toEqual([]);
+      await workspace.close();
+      expect(mountedType(parentA)).toBeUndefined();
+      expect(readFileSync(join(b.cwd, 'tracked.txt'), 'utf8')).toBe('actual input');
+    } finally { await other.close(); }
+  });
+}, 15_000);
+
+live('source-volume case and Unicode rules, executable bits and immutable mounted snapshots', async () => {
   const pairs = [['MixedCase.txt', 'MIXEDCASE.txt'], ['Caf\u00e9.txt', 'Cafe\u0301.txt']] as const;
   const script = '#!/bin/sh\nprintf "mounted executable\\n"\n';
-  await withUnixWorkspace(mode, root => {
+  await withUnixWorkspace(root => {
     for (const [name] of pairs) writeFileSync(join(root, name), 'original spelling\n');
     writeFileSync(join(root, '文字.txt'), 'branch text\n');
     writeFileSync(join(root, 'tool.sh'), script);

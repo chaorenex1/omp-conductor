@@ -11,12 +11,16 @@ import type { Assignment, Board, RecordEntry, Report } from '../planning/model.t
 import { effectiveGoal, executionStatus, executions, teamMemberName } from '../planning/plan.ts';
 import { publicPlans, type PublicTeamPlan } from '../planning/team-todo.ts';
 import type { LegacyInputBoard } from '../publication/legacy-input.ts';
+import { readTeamDelivery } from '../publication/team-delivery.ts';
 import { isUnsealedSubmission, publicationProgress, readPublicationPlan, sealedSourceIds, type Publication, type PublicationPlan } from '../publication/publication-state.ts';
 import { firstInputHistoryFormat } from '../storage/control-db.ts';
 import { externalRealInputs, realInputCount } from '../storage/input-history.ts';
+import { teamNameOf } from '../storage/workspace-store.ts';
 import { latestGitReport, type OmpTaskActivity, type ProgressReport } from '../supervision/reports.ts';
+import type { TeamOverview } from '../tools/plan-tools.ts';
 import { localDiagnostics } from '../tools/recovery.ts';
 import { ContributionError, fragmentHistory, readLedger, unfinished, type LedgerTransaction } from '../workspace/checkpoints.ts';
+import { nativeWorkspaceGroup, stoppedWorkspaceTail } from '../workspace/workspace.ts';
 import { clean } from './text.ts';
 import type { PanelLine, PanelLink, PanelPage, PanelRow, Tone } from './types.ts';
 
@@ -46,6 +50,52 @@ function row(key: string, title: string, subtitle: string | undefined, detail: (
 
 const section = (text: string): PanelLine => ({ text, kind: 'section' });
 const line = (text: string, tone?: Tone): PanelLine => ({ text, tone });
+const launchStates = { preparing: '准备中', ready: '已就绪，待入会', admitted: '已入会', cleaning: '正在清理', settled: '已结清' } as const;
+const deliveryStates = { delivered: '已交付', no_change: '无新增交付', conflict: '落盘冲突', partial: '部分交付', recovery_required: '需恢复' } as const;
+
+export function createProjectPanelData(teams: TeamOverview[], open: (teamId: string) => void, starting: boolean, previous?: string) {
+  const rows = teams.map(team => {
+    const { teamId, teamName, teamTask, goal, updatedAt, runEpoch, closed, controlMode, coordinatorLaunch, executions,
+      totalExecutions, progress, branchConflicts, mainRev, delivery, reportedGit, recovery } = team;
+    const label = teamName ?? teamId;
+    const status = closed ? '已归档' : controlMode === 'paused' ? '已暂停' : controlMode === 'stopping' ? '正在停止'
+      : controlMode === 'stopped' ? '已停止' : coordinatorLaunch ? launchStates[coordinatorLaunch.phase] : '未确认在线';
+    const blocked = executions.filter(execution => execution.status === 'blocked');
+    const blockedText = blocked.length ? `受阻：${list(blocked.map(execution => execution.name))}` : undefined;
+    const conflictText = branchConflicts.length ? `分支冲突：${branchConflicts.length} 项` : undefined;
+    const recoveryCommand = `/reconcile status ${teamId}`;
+    return {
+      ...row(teamId, label, teamTask, () => [
+        `团队任务：${teamTask}`, ...(goal !== teamTask ? [`当前目标：${goal}`] : []),
+        `工作区 ID：${teamId} · 轮次 ${runEpoch}`, `最近活动：${updatedAt === undefined ? '未记录' : new Date(updatedAt).toISOString()}`,
+        `状态：${status}`, ...(!team.owned ? ['只读记录；当前会话未核实此团队的实时作业。'] : []),
+        ...(coordinatorLaunch ? [`协调者启动状态：${launchStates[coordinatorLaunch.phase]}`] : []),
+        ...(coordinatorLaunch?.failure ? [`启动失败：${coordinatorLaunch.failure}`] : []),
+        ...(progress ? [`报告 #${progress.reportId}：${progress.summary}`, `下一步：${progress.next}`] : []),
+        ...(blockedText ? [blockedText] : []),
+        `实际执行：${totalExecutions} 项`, ...executions.map(execution => `${execution.name} · ${execution.status}`),
+        ...branchConflicts.map(conflict => `${conflict.groupId} · ${conflict.scope} / ${conflict.kind} · ${paths(conflict.paths)}`),
+        ...(mainRev ? [`虚拟主线：${mainRev}`] : []),
+        ...(delivery ? [`${deliveryStates[delivery.state]} · 实际写入 ${delivery.written} 路径 · 未完成 ${delivery.remaining} 路径`] : []),
+        ...(reportedGit ? [`协调者自报 Git：${reportedGit.state}${reportedGit.state === 'committed' ? ` · ${reportedGit.commit}` : ''}（未独立核验）`] : []),
+        ...(recovery ? ['有未结恢复或落盘记录。'] : []),
+        `核对恢复：${recoveryCommand}`, ...(teamName ? [`确认旧作业停止后，用原任务名 ${teamName} 恢复；不同名字创建新团队。`] : []),
+        '列出或预览清理：/workspace；退出不会删除工作区。',
+      ], undefined, {
+        status, ref: teamId, preferred: teamId === previous,
+        tone: blocked.length || branchConflicts.length || coordinatorLaunch?.failure || recovery ? 'warning' : 'muted',
+        preview: () => [line(teamTask), ...(progress ? [line(`报告 #${progress.reportId}：${progress.summary}`)] : []),
+          ...(coordinatorLaunch?.failure ? [line(coordinatorLaunch.failure, 'warning')] : []),
+          ...(blockedText ? [line(blockedText, 'warning')] : []), ...(conflictText ? [line(conflictText, 'warning')] : []),
+          ...(recovery ? [line(`需核对：${recoveryCommand}`, 'warning')] : [])],
+      }),
+      open: () => open(teamId),
+    };
+  });
+  const page: PanelPage = { rows, empty: starting ? '正在准备团队工作区。' : '暂无团队。运行 /workspace 管理工作区。' };
+  return { data: () => page, members: [], goal: teams[0]?.projectGoal ?? '',
+    state: { text: rows.length ? `${rows.length} 个团队` : starting ? '启动中' : '暂无团队', tone: 'muted' as const } };
+}
 const stateNames = {
   pending: '待处理', ready: '待执行', running: '执行中', in_progress: '执行中', blocked: '受阻', submitted: '已交件',
   rework: '待返工', done: '已完成', completed: '已完成', cancelled: '已取消', reserved: '已预留', starting: '启动中',
@@ -260,7 +310,7 @@ export function sharedDelivery(board: Board, startingCommit?: string) {
   const archive = board.closed ? board.delivery : undefined;
   const state = report ? `Coordinator reports: ${report.git.state}` : archive && archive.state !== 'pending' ?
     `Archived Git delivery: ${archive.state}` : 'Git delivery not reported';
-  const reported = { committed: '已报告提交', no_change: '已报告无变更', not_committed: '未提交', blocked: '受阻' };
+  const reported = { committed: '已报告提交', no_change: '已报告无变更', not_committed: '报告未提交', blocked: '报告受阻' };
   const archived = { committed: '历史提交', no_change: '历史无变更', not_committed: '历史未提交', pending: '未报告' };
   const status = report ? reported[report.git.state] : archive ? archived[archive.state] : '未报告';
   return { state, status, detail: [
@@ -381,6 +431,22 @@ export function createSharedPanelData(board: Board, db?: Database, startingCommi
   const { text: effectiveText, source, userConditions } = effectiveGoal(board);
   const feedback = feedbackStatus(board);
   const goalLink = link(views.record, 'goal', '当前目标');
+  const teamName = teamNameOf(board);
+  const launch = ws.coordinatorLaunch;
+  if (ws.nativeScope || launch) {
+    const recovery = !!(ws.recovery || board.publicationPending || board.teamDeliveryPending);
+    const reconcile = `/reconcile status ${ws.goalId}`;
+    add(views.record, row('workspace-management', '工作区与恢复', teamName, () => [
+      `Workspace ID: ${ws.goalId}`, `Run epoch: ${ws.runEpoch}`,
+      ...(launch ? [`Coordinator launch: ${launchStates[launch.phase]}`, ...(launch.failure ? [`Launch failure: ${launch.failure}`] : [])] : []),
+      ...(recovery ? ['Unsettled recovery or worktree delivery is recorded.'] : []),
+      `Inspect recovery: ${reconcile}`,
+      ...(teamName ? [`After the old jobs stop, resume by using the same native task name: ${teamName}.`] : []),
+      'Use /workspace to list workspaces or preview cleanup. Exiting preserves this workspace; /collect-team only reclaims unreferenced objects.',
+    ], undefined, { group: '诊断', status: recovery ? '需核对恢复' : '只读',
+      tone: recovery || launch?.failure ? 'warning' : 'muted',
+      preview: () => [line(`恢复状态：${reconcile}`), line('清理预览：/workspace')] }));
+  }
   add(views.record, row(goalLink.key, goalLink.label, effectiveText, () => [
     `Goal status: ${goalState}`, ...(completion ? [`Completed at: ${new Date(completion.completedAt).toISOString()}`] : []),
     ...(source ? [`Goal source: ${source.kind}${source.feedbackId === undefined ? '' : ` #${source.feedbackId}`}`,
@@ -435,19 +501,24 @@ export function createSharedPanelData(board: Board, db?: Database, startingCommi
   }
 
   const currentReport = board.supervision?.current;
-  if (ws.coordinatorMember) {
+  if (teamName || ws.coordinatorMember || launch) {
     const current = plans.filter(plan => plan.phase === 'coordinator' && !plan.historical);
     const key = id('coordinator', ws.runEpoch);
-    const author = teamMemberName(ws.coordinatorMember);
+    const author = teamName ?? (ws.coordinatorMember ? teamMemberName(ws.coordinatorMember) : '协调者');
     const latest = currentReport?.epoch === ws.runEpoch && currentReport.coordinator === ws.coordinatorMember ? currentReport : undefined;
     for (const plan of current) shownPlans.add(plan.ownerKey);
     if (current.length) planLinks.push(link(views.member, key, `协调者计划 · ${author}`));
     add(views.member, row(key, author, current[0]?.list[0]?.items[0]?.task ?? latest?.summary, () => [
       `Authority: ${coordinatorActive ? 'Registered' : unknown}`,
+      ...(launch ? [`Launch phase: ${launchStates[launch.phase]}`, ...(launch.failure ? [`Launch failure: ${launch.failure}`] : [])] : []),
       ...(current.length ? ['Coordinator-authored plan (not user constraints)'] : []), ...planDetails(current),
     ], () => [goalLink, ...(latest ? [reportLink(latest.id)] : [])], {
-      group: '协调者', status: coordinatorActive ? '协调中' : '未确认在线', tone: coordinatorActive ? 'accent' : 'muted',
-      preview: () => [...planPreview(current), ...(latest ? [section('最近汇报'), line(`报告 #${latest.id}：${latest.summary}`)] : [])],
+      group: '协调者', status: launch?.failure ? '启动失败' : coordinatorActive ? '协调中' : launch ? launchStates[launch.phase] : '未确认在线',
+      tone: launch?.failure ? 'warning' : coordinatorActive ? 'accent' : 'muted',
+      preview: () => [
+        ...(launch ? [line(`启动状态：${launchStates[launch.phase]}`), ...(launch.failure ? [line(launch.failure, 'warning')] : [])] : []),
+        ...planPreview(current), ...(latest ? [section('最近汇报'), line(`报告 #${latest.id}：${latest.summary}`)] : []),
+      ],
     }));
   }
   const recordsByExecution = new Map<string, typeof records>();
@@ -482,7 +553,7 @@ export function createSharedPanelData(board: Board, db?: Database, startingCommi
       const report = summary?.report;
       const owned = plansByAttempt.get(id(execution.id, attempt.runEpoch ?? 0, ref)) ?? [];
       const activity = attempt.runEpoch === ws.runEpoch ? observed.get(id(execution.id, ref)) : undefined;
-      const memberName = teamMemberName(attempt.member);
+      const memberName = execution.name;
       const member = link(views.member, key, `成员 ${memberName}`);
       if (attempt.attemptId) {
         let matches = memberLinks.get(attempt.attemptId);
@@ -520,8 +591,7 @@ export function createSharedPanelData(board: Board, db?: Database, startingCommi
         ...(memberFiles.get(fileKey)?.map(item => `${item.status} · ${paths(item.paths)}`) ?? []),
         ...(report ? [`Outcome: ${report.outcome}`, ...handoffDetails(report, full)] : []),
       ];
-      const memberRow = row(key, memberName, citations[0]?.title ?? owned[0]?.list[0]?.items[0]?.task ?? report?.summary ??
-        (execution.name === memberName ? undefined : execution.name), memberDetail,
+      const memberRow = row(key, memberName, citations[0]?.title ?? owned[0]?.list[0]?.items[0]?.task ?? report?.summary, memberDetail,
       () => [target, ...toGroup(execution.groupId), ...citations.map(citation => ticketLink(citation.id)),
         ...(handoffTarget ? [handoffTarget] : []), ...(batchTarget ? [batchTarget] : []),
         ...(memberFiles.get(fileKey)?.filter(item => item.target.key !== batchTarget?.key).map(item => item.target) ?? [])], {
@@ -618,7 +688,7 @@ export function createSharedPanelData(board: Board, db?: Database, startingCommi
     planLinks.push(link(views.member, key, title));
   }
   let preferredPicked = false;
-  for (const { current, historical } of memberRows.values()) {
+  for (const { current, historical } of [...memberRows.values()].sort((a, b) => Number(!!b.current.length) - Number(!!a.current.length))) {
     for (const member of current) {
       if (member.preferred) {
         member.preferred = !preferredPicked;
@@ -646,6 +716,64 @@ export function createSharedPanelData(board: Board, db?: Database, startingCommi
     let ledger: LedgerTransaction | undefined;
     try { ledger = readLedger(board, db, group.groupId); }
     catch (error) { if (!(error instanceof ContributionError) || error.code !== 'AUDIT_UNKNOWN') throw error; }
+    if (group.kind) {
+      const main = group.kind === 'main';
+      const pendingMerge = !main && !!group.fork && group.head !== (group.pushedHead ?? group.fork);
+      const conflict = ledger?.state.branchConflict;
+      const access = `teamId: ${ws.goalId}, groupId: ${group.groupId}`;
+      const status = group.state === 'discarded' ? '已弃用' : conflict ? '分支冲突' : group.legacyDraft ? '旧草稿待恢复'
+        : main ? group.head ? '已保存主线' : '主线未建立' : pendingMerge ? '已保存 · 未合入' : group.pushedHead ? '已合入主线' : '分支起点';
+      const tone = conflict || group.legacyDraft || ledger?.state.fence || ledger?.state.issue ? 'warning' : 'muted';
+      const head = group.head || unknown;
+      let draft: string | undefined;
+      const draftStatus = () => {
+        if (draft !== undefined) return draft;
+        try {
+          const tail = ws.baselineId && stoppedWorkspaceTail(ws.root, ws.baselineId, nativeWorkspaceGroup(group.groupId, ws.nativeScope));
+          if (tail && tail.generation === group.mountGeneration) return draft = tail.dirty ?
+            'Workspace draft: native journal records unsaved changes.' : 'Workspace draft: no unsaved changes in the sampled native journal.';
+        } catch { /* Unknown or inaccessible native journal data is not evidence of a clean workspace. */ }
+        return draft = 'Workspace draft: no verified native journal for this generation.';
+      };
+      const detail = () => [
+        `Group: ${group.groupId} · ${status}`, ...(group.purpose ? [group.purpose] : []),
+        `Saved ${main ? 'mainline' : 'branch'} revision: ${head}`,
+        ...(!main ? [`Fork: ${group.fork ?? unknown}`, `Branch revision merged to mainline: ${group.pushedHead ?? 'None recorded'}`] : []),
+        `Current saved mainline: ${ws.head ?? unknown}`, `Checkpoint: ${ledger?.state.checkpoint?.id ?? unknown}`,
+        draftStatus(), 'Uncaptured draft changes are not counted as saved or delivered.',
+        ...(group.legacyDraft ? ['This retained legacy draft has not been converted into a saved branch.'] : []),
+        ...(ledger?.state.fence || ledger?.state.issue || ledger?.state.branchInstall
+          ? [`A branch operation needs verification. Read /reconcile status ${ws.goalId}.`] : []),
+        `Read save and merge receipts with board_query (action: changes, ${access}).`,
+        ...(active.length ? [`Current attempts: ${list(active.map(execution => execution.name))}`] : []),
+      ];
+      const branch = link(views.change, id('branch', group.groupId), `${main ? '虚拟主线' : '专家分支'} · ${group.name}`);
+      const presentation = { status, ref: group.groupId, tone, preview: () => [
+        line(`${main ? '已保存主线' : '已保存分支'}：${head}`),
+        ...(!main && group.pushedHead ? [line(`已合入主线的分支版本：${group.pushedHead}`)] : []),
+        line('草稿、虚拟合入与真实落盘分别记录。', 'muted'),
+      ] } satisfies Pick<PanelRow, 'status' | 'ref' | 'tone' | 'preview'>;
+      add(views.task, row(groupLink(group.groupId).key, group.name, group.purpose, detail,
+        () => [branch, ...related(), ...(jobsByGroup.get(group.groupId)?.map(job => jobLink(job.id, job.name)) ?? [])],
+        { group: '小组', ...presentation }));
+      add(views.change, row(branch.key, branch.label, head, detail,
+        () => [groupLink(group.groupId), ...related()], { group: '虚拟分支', ...presentation }));
+      if (conflict && group.state !== 'discarded') {
+        for (const [index, item] of conflict.conflicts.entries()) {
+          const target = link(views.change, id('branch-conflict', group.groupId, index), `分支冲突 · ${pathLabel(item.paths, group.name)}`);
+          add(views.change, row(target.key, target.label, `${group.name} · ${item.kind}`, () => [
+            item.reason, `Paths: ${paths(item.paths)}`,
+            `Scope: ${item.scope === 'draft' ? 'Retained draft' : 'Team mainline'}`,
+            `Merge base: ${conflict.base} · Expert saved revision: ${conflict.source} · Mainline: ${conflict.main}`,
+            `Read comparison evidence with board_query (action: conflicts, ${access}).`,
+            'Inspect both sides before retrying handoff. No merge is inferred from a saved branch.',
+          ], () => [branch, groupLink(group.groupId)], { group: '分支冲突', status: '待解决', tone: 'warning',
+            preview: () => [...pathPreview(item.paths, '冲突', 'warning'), line(item.reason, 'warning')] }));
+          forGroup(group.groupId, target);
+        }
+      }
+      if (!group.legacyDraft) continue;
+    }
     const retained = sealedSourceIds(board, group.groupId);
     const drafts = ledger ? fragmentHistory(ledger).filter(fragment => !retained.has(fragment.id)) : [];
     const operations = ledger ? unfinished(ledger) : [];
@@ -654,7 +782,7 @@ export function createSharedPanelData(board: Board, db?: Database, startingCommi
     const sync = !ws.head ? 'Synchronization target not established' : behind ? 'Pending synchronization' : 'Synchronization applied';
     const status = !ws.head ? '未确认同步目标' : behind ? '待同步' : '已同步';
     const groupState = { planning: '规划中', active: '已启动', paused: '已暂停', discarded: '已弃用' }[group.state];
-    add(views.task, row(groupLink(group.groupId).key, group.name, group.purpose, () => [
+    if (!group.kind) add(views.task, row(groupLink(group.groupId).key, group.name, group.purpose, () => [
       group.purpose ?? 'No purpose recorded', `Configured members: ${list(group.memberNames)}`,
       `Current attempts: ${list(active.map(execution => `${execution.name} (${executionStatus(execution)})`))}`,
       `State: ${group.state}${group.reason ? ` · ${group.reason}` : ''}`, `Synchronization: ${sync}`,
@@ -833,6 +961,28 @@ export function createSharedPanelData(board: Board, db?: Database, startingCommi
     if (event.groupId) forGroup(event.groupId, link(tab, key, `${label} #${event.seq}`));
   }
 
+  if (board.teamDelivery) {
+    const summary = board.teamDelivery;
+    const result = readTeamDelivery(db, ws.goalId, summary.opKey);
+    const status = deliveryStates[summary.state];
+    const tone = summary.state === 'delivered' ? 'success' : summary.state === 'no_change' ? 'muted' : 'warning';
+    const counts = `实际写入 ${summary.written} · 已确认 ${summary.accepted} · 未完成 ${summary.remaining} · 冲突 ${summary.conflicts}`;
+    const receipt = link(views.delivery, 'team-delivery', '团队交付回执');
+    add(views.delivery, row(receipt.key, receipt.label, counts, () => [
+      `Team mainline delivered from: ${summary.revision} · Operation: ${summary.opKey}`, counts,
+      ...(summary.reason ? [summary.reason] : []),
+      ...(result ? [
+        `Written to worktree: ${paths(result.written)}`, `Accepted scope (including already matching paths): ${paths(result.accepted)}`,
+        `Remaining: ${paths(result.remaining)}`, ...result.conflicts.map(conflict => `${conflict.kind} · ${paths(conflict.paths)}: ${conflict.reason}`),
+      ] : ['Path details are unavailable; counts alone do not identify written files.']),
+      `Read the receipt with board_query (action: delivery, teamId: ${ws.goalId}, key: ${summary.opKey}).`,
+      ...(board.teamDeliveryPending ? [`Verify outstanding work: /reconcile status ${ws.goalId}`] : []),
+      'Real worktree delivery does not verify or change Git.',
+    ], () => [link(views.delivery, 'worktree', '真实工作树'), gitLink],
+    { group: '团队交付', status, ref: summary.id, tone, preview: () => [
+      line(counts, tone), ...(result ? [...pathPreview(result.written, '实际写入', 'success'), ...pathPreview(result.remaining, '尚未完成', 'warning')] : []),
+    ] }));
+  }
   add(views.delivery, row(gitLink.key, gitLink.label, ws.targetRef, () => delivery.detail, () => gitReport ? [reportLink(gitReport.id)] : [], {
     group: 'Git 交付', status: delivery.status, tone: gitReport?.git.state === 'blocked' ? 'warning' : 'muted',
     preview: () => [
@@ -843,11 +993,11 @@ export function createSharedPanelData(board: Board, db?: Database, startingCommi
     ],
   }));
   add(views.delivery, row('worktree', '真实工作树', ws.realRev, () => [
-    `Real worktree: ${ws.root}`, `Confirmed worktree revision: ${ws.realRev ?? unknown}`,
-    'Disk receipts and checks are available separately in Delivery.',
-  ], () => [...batchIds].map(batchLink), {
-    group: '真实工作树', status: ws.realRev ? '已记录版本' : '未确认',
-    preview: () => [line(ws.realRev ? `已确认工作树版本：${ws.realRev}` : '未确认真实工作树版本。'), line('文件落盘与 Git 提交分别取证。', 'muted')],
+    `Real worktree: ${ws.root}`, `Recorded worktree input revision: ${ws.realRev ?? unknown}`,
+    'This input revision does not establish the current disk contents. Read writeback receipts separately.',
+  ], () => [...(board.teamDelivery ? [link(views.delivery, 'team-delivery', '团队交付回执')] : []), ...[...batchIds].map(batchLink)], {
+    group: '真实工作树', status: ws.realRev ? '已记录输入' : '未确认',
+    preview: () => [line(ws.realRev ? `已记录工作树输入：${ws.realRev}` : '未确认真实工作树输入。'), line('文件落盘与 Git 提交分别取证。', 'muted')],
   }));
   const pending = board.publicationPending;
   if (pending) {
@@ -897,7 +1047,7 @@ export function createSharedPanelData(board: Board, db?: Database, startingCommi
       ...(legacy.replyTo ? [`Pre-upgrade response to report #${legacy.replyTo}`] : []),
     ];
     add(views.record, row(target.key, target.label, report.summary, detail, report.git && report.id === gitReport?.id ? () => [gitLink] : undefined, {
-      group: '协调者汇报', status: latest ? '最新' : '历史记录', ref: report.coordinator, tone: latest ? 'accent' : 'muted',
+      group: '协调者汇报', status: latest ? '最新' : '历史记录', ref: teamName ?? report.coordinator, tone: latest ? 'accent' : 'muted',
       preview: () => [line(report.summary), line(`下一步：${report.next}`),
         ...feedback.map(item => line(`${item.decision === 'adjust' ? '主会话建议（不阻塞）' : '主会话确认收到'}：${item.summary}`))],
     }));
@@ -918,8 +1068,8 @@ export function createSharedPanelData(board: Board, db?: Database, startingCommi
 
   const sectionOrder = [
     [views.task, ['工单', '实际执行', '小组']],
-    [views.change, ['真实工作树', '组内草稿', '协作变更', '历史与待核实文件']],
-    [views.delivery, ['交件批次', '检查证据', 'Git 交付', '真实工作树']],
+    [views.change, ['分支冲突', '虚拟分支', '真实工作树', '组内草稿', '协作变更', '历史与待核实文件']],
+    [views.delivery, ['团队交付', '交件批次', '检查证据', 'Git 交付', '真实工作树']],
     [views.record, ['协调者汇报', '用户要求', '执行历史', '目标与条件', '原生任务', '诊断', '协作记录']],
   ] as const;
   for (const [tab, sections] of sectionOrder) {

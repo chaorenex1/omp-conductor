@@ -6,7 +6,7 @@ import { directoryIdentity, fold, identity, stat } from '../baseline/baseline-gi
 import { assertObjectKey, blobLimit, checkedContentPaths, contentDigest, LooseObjectCollision, looseInfo, moveObjectNoReplace, objectTempName,
   readLoose, sealContentBytes, snapshotSharedBytes, stageLoose, syncObjectDirectory, verifyBytes, verifyLoose,
   type ContentSource, type StagedLoose, type VerifyContentOptions } from './content-object-files.ts';
-import { controlLocation, latestControlGoal, readControlBoard } from './control-db.ts';
+import { controlGoal, controlLocation, readControlBoard } from './control-db.ts';
 import { processIdentity, processOwnerState } from './process-identity.ts';
 import { ensureRetainedSourceSchema, findRetainedSource, listRetainedSources, materializeRetainedSource,
   materializeRetainedSourceAsync, removeRetainedSource, verifyRetainedSource, type RetainedSourceMetadata } from './retained-source-catalog.ts';
@@ -53,7 +53,7 @@ function assertContentWriteReservation(root: string, reservation: ContentWriteRe
   const denied = () => { throw new Error('Content writer lost its protected workspace operation.'); };
   if (!db.inTransaction || db.filename !== controlLocation(root).file) return denied();
   assertObjectMaintenanceClear(db);
-  const row = latestControlGoal(db).get();
+  const row = controlGoal(db, goalId);
   const board = row && readControlBoard(row);
   const workspace = board?.workspace;
   const owner = workspace?.coordinator;

@@ -2,15 +2,12 @@ import { plugin } from 'bun';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { withSharedApproval } from '../src/host/approval.ts';
-import { appendNativeModelContext, authorizeNativeProcWrite, bindNativeJob, bindNativeJobRun, bindNativeProcProtocol,
-  bindNativeSkillProtocol, guardTool, nativeExtensionAgentOperation, nativeIrcGeneration, nativeShellCall,
-  nativeSkillReadPath, openNativeEvalCell, registerNativeJobs, withNativeEvalCell } from '../src/host/boundary.ts';
-import { bindNativePoolDrain, bindNativeRolePolicy, bindRouteReviver, captureNativeInput, guardRouteStartup, identifyNativeTask, managedNativeTask,
-  nativeSkillInput, nativeTaskJobCall, pinNativeRoles, prepareNativeTaskJob, rememberNativeRoleSession, routedPrompt, routeSubprocess, routeWorker,
-  validateNativePoolWorker } from '../src/host/route.ts';
+import { registerNativeJobs } from '../src/host/boundary.ts';
+import { bindNativePoolDrain, bindRouteReviver, captureNativeInput, carryNativeTaskItem, conductorRoutesIsolation, guardRouteStartup, identifyNativeTask,
+  managedNativeTask, nativeSkillInput, prepareNativeTaskJob, rememberNativeRoleSession, requiresNamedNativeTask, routedPrompt, routeSubprocess,
+  routeWorker, stageNativeTaskItems, validateNativePoolWorker, withNativeWorkspaceShutdown } from '../src/host/route.ts';
 
-// Workers have their own module loader. Install the same native gates before
-// their service imports, leaving unrelated Worker entry points untouched.
+// Workers have their own module loader; install the routing hooks before their service imports.
 globalThis.Worker = new Proxy(globalThis.Worker, {
   construct(WorkerClass, args, newTarget) {
     const [entry, options] = args;
@@ -27,34 +24,20 @@ const executorModule = import.meta.resolveSync('@oh-my-pi/pi-coding-agent/task/e
 const executor = executorModule.startsWith('file:') ? fileURLToPath(executorModule) : executorModule;
 const toolWrapper = import.meta.resolveSync('@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper');
 const extensionRunner = import.meta.resolveSync('@oh-my-pi/pi-coding-agent/extensibility/extensions/runner');
-const sharedExtension = fileURLToPath(new URL('../src/host/extension.ts', import.meta.url));
-const ircBusModule = import.meta.resolveSync('@oh-my-pi/pi-coding-agent/irc/bus');
-const ircBus = ircBusModule.startsWith('file:') ? fileURLToPath(ircBusModule) : ircBusModule;
 const nativeSource = (specifier: string) => {
   const path = import.meta.resolveSync(`@oh-my-pi/pi-coding-agent/${specifier}`);
   return path.startsWith('file:') ? fileURLToPath(path) : path;
 };
-const ircMessaging = nativeSource('irc/messaging');
 const structuredSubagent = nativeSource('task/structured-subagent');
-const sdk = nativeSource('sdk');
 const nativeTask = nativeSource('task/index');
 const nativeTaskTypes = nativeSource('task/types');
-const evalTool = nativeSource('tools/eval');
-const evalToolBridge = nativeSource('eval/js/tool-bridge');
-const evalAgentBridge = nativeSource('eval/agent-bridge');
 const workpool = nativeSource('task/workpool');
-const extensionAgentRun = nativeSource('extensibility/extensions/agent-run');
 const asyncJobsRemote = nativeSource('thread/services/async-jobs-remote');
 const asyncJobs = nativeSource('thread/services/async-jobs');
 const asyncJobsProtocol = nativeSource('thread/services/async-jobs-protocol');
 const jobManager = nativeSource('async/job-manager');
-const jobControl = nativeSource('async/job-control');
-const waitDetails = nativeSource('tools/details/wait');
-const procProtocol = nativeSource('internal-urls/proc-protocol');
-const shellJobController = nativeSource('exec/shell-job-controller');
 const agentSession = nativeSource('session/agent-session');
 const skills = nativeSource('extensibility/skills');
-const skillProtocol = nativeSource('internal-urls/skill-protocol');
 const agentThreadsModule = import.meta.resolveSync('@oh-my-pi/pi-coding-agent/thread/services/agents');
 const agentThreads = agentThreadsModule.startsWith('file:') ? fileURLToPath(agentThreadsModule) : agentThreadsModule;
 const agentLifecycleModule = import.meta.resolveSync('@oh-my-pi/pi-coding-agent/registry/agent-lifecycle');
@@ -86,141 +69,22 @@ plugin({
     // Keep the executor/SDK cycle synchronous. Bind at the native prompt
     // builder, before rendering any role, task, or context text.
     build.module('conductor-shared-boundaries', () => ({ loader: 'object',
-      exports: { appendNativeModelContext, bindNativeJob, bindNativeJobRun, bindNativePoolDrain, bindNativeRolePolicy, bindRouteReviver,
-        captureNativeInput, guardRouteStartup, guardTool, identifyNativeTask, managedNativeTask, nativeExtensionAgentOperation,
-        nativeIrcGeneration, nativeShellCall, nativeSkillInput, nativeTaskJobCall, openNativeEvalCell, pinNativeRoles, prepareNativeTaskJob, registerNativeJobs,
-        rememberNativeRoleSession, routedPrompt, routeSubprocess, routeWorker, validateNativePoolWorker, withNativeEvalCell, withSharedApproval,
-        authorizeNativeProcWrite, bindNativeProcProtocol, bindNativeSkillProtocol, nativeSkillReadPath } }));
-    build.onLoad({ filter: nativePathFilter(procProtocol) }, ({ path }) => {
-      const contents = replaceNative(readFileSync(path, 'utf8'), [
-        ['const settledAtEntry = manager ? settledJobIds(manager, ownerId) : undefined;', `const settledAtEntry = manager ? settledJobIds(manager, ownerId) : undefined;
-          const exactJobCancellation = authorizeNativeProcWrite(url, id, action, content, context);
-          if (exactJobCancellation) {
-            const result = await executeCancel(session, manager!, ownerId, [id], {
-              startedAtMs: callStartedAt, settledAtEntry, exactJob: exactJobCancellation,
-            });
-            return { content: result.content, details: { proc: result.details } };
-          }`],
-      ], 'direct native job control protocol');
-      return { loader: 'ts', contents: `${contents}\nimport { authorizeNativeProcWrite, bindNativeProcProtocol } from 'conductor-shared-boundaries';\nbindNativeProcProtocol();` };
-    });
-    build.onLoad({ filter: nativePathFilter(waitDetails) }, ({ path }) => {
-      return { loader: 'ts', contents: replaceNative(readFileSync(path, 'utf8'), [
-        ['export type CancelStatus = "cancelled" | "not_found" | "already_completed";',
-          'export type CancelStatus = "cancel_requested" | "cancelled" | "not_found" | "already_completed";'],
-      ], 'native cancellation receipt status') };
-    });
-    build.onLoad({ filter: nativePathFilter(jobControl) }, ({ path }) => {
-      const contents = replaceNative(readFileSync(path, 'utf8'), [
-        ['options: { startedAtMs?: number; settledAtEntry?: ReadonlySet<string> } = {},',
-          'options: { startedAtMs?: number; settledAtEntry?: ReadonlySet<string>; exactJob?: { job: AsyncJob; ownerGeneration: number } } = {},'],
-        ['for (const id of ids) {\n\t\tconst existing = manager.getJob(id);', `for (const id of ids) {
-          const exact = options.exactJob;
-          if (exact) {
-            const { job, ownerGeneration } = exact;
-            const original = manager.getConductorJob(id, ownerId, ownerGeneration);
-            if (job.id !== id || original?.generation !== job.generation) {
-              throw new Error('The original native job is no longer current.');
-            }
-            const agentId = agentRunOf(original);
-            const ref = agentId ? session.agentRegistry?.get(agentId) : undefined;
-            const parentKey = session.getAgentSession?.()?.instanceKey;
-            const ownedRef = parentKey && ref?.parentSessionKey === parentKey && ref.parentId === ownerId &&
-              ref.kind === "sub" && ref.status !== "aborted" ? ref : undefined;
-            const cancelled = original.status === "running" && manager.cancel(id, {
-              ownerId, conductorGeneration: job.generation, conductorOwnerGeneration: ownerGeneration,
-            });
-            const first = manager.getConductorJob(id, ownerId, ownerGeneration);
-            const agentKill = cancelled && ownedRef
-              ? await cancelAgentRegistration(session, ownerId, ownedRef.id, AGENT_KILL_LABEL, ownedRef) : undefined;
-            const latest = agentKill && manager.getConductorJob(id, ownerId, ownerGeneration);
-            const retained = latest?.generation === job.generation ? latest : first?.generation === job.generation ? first : undefined;
-            if (retained?.endTime !== undefined && retained.status !== "running") {
-              cancelOutcomes.push(cancelled
-                ? { id, status: "cancelled", message: agentKill?.status === "cancelled"
-                  ? \`Cancelled background job \${id}. \${agentKill.message}\` : \`Cancelled background job \${id}.\` }
-                : { id, status: "already_completed", message: \`Background job \${id} is already \${retained.status}.\` });
-            } else if (cancelled || retained?.status === "cancelled") {
-              cancelOutcomes.push({ id, status: "cancel_requested",
-                message: \`Cancellation requested for background job \${id}; native termination is not yet confirmed.\` });
-            } else {
-              throw new Error('The original native job is no longer current.');
-            }
-            // Report the captured generation without consuming result delivery by bare id.
-            const result = buildJobResult(session, manager, "cancel", [], cancelOutcomes);
-            if (retained) result.details.jobs = snapshotJobs(session, [retained], false, true);
-            return result;
-          }
-          const existing = manager.getJob(id);`],
-        ['lines.push(`## Cancelled (${cancelOutcomes.length})\\n`);',
-          'const label = cancelOutcomes.some(outcome => outcome.status === "cancel_requested") ? "Cancellation requested" : "Cancelled";\nlines.push(`## ${label} (${cancelOutcomes.length})\\n`);'],
-        ['jobs: TrackedJobLike[], live = false): JobSnapshot[] {', 'jobs: TrackedJobLike[], live = false, exact = false): JobSnapshot[] {'],
-        ['const current = session.asyncJobManager?.getJob(j.id);',
-          'const current = exact ? (j as AsyncJob) : session.asyncJobManager?.getJob(j.id);'],
-        ['const resultConsumed = session.asyncJobManager?.isJobResultConsumed(latest.id) === true;',
-          'const resultConsumed = !exact && session.asyncJobManager?.isJobResultConsumed(latest.id) === true;'],
-        ['const widget = current ? session.asyncJobManager?.widgets?.view(current) : undefined;',
-          'const widget = current && !exact ? session.asyncJobManager?.widgets?.view(current) : undefined;'],
-        ['reason: InterruptReason,\n): Promise<CancelOutcome> {\n\tconst registry = session.agentRegistry;',
-          'reason: InterruptReason,\nexpected?: AgentRef,\n): Promise<CancelOutcome> {\n\tconst registry = session.agentRegistry;'],
-        ['if (ref?.kind !== "sub") {', 'if (ref?.kind !== "sub" || (expected && ref.generation !== expected.generation)) {'],
-        ['await lifecycle.release(id, undefined, { tombstone: true });', 'await lifecycle.release(id, expected, { tombstone: true });'],
-        ['registry?.unregister(id);', 'registry?.unregister(id, expected);'],
-      ], 'exact native job cancellation');
-      return { loader: 'ts', contents: `${contents}\nimport type { AgentRef } from '../registry/agent-registry';` };
-    });
-    build.onLoad({ filter: nativePathFilter(skillProtocol) }, ({ path }) => {
-      // OMP normally rediscovers unknown names and can fall back to exact
-      // MCP resources. A Conductor request must name a loaded, local file.
-      const contents = replaceNative(readFileSync(path, 'utf8'), [
-        ['const skills = context?.skills ?? getActiveSkills();', `const requested = nativeSkillReadPath();
-          if (requested !== undefined) {
-            const skill = requested === url.rawHref && context?.skills?.find(skill => skill.name === url.rawHost);
-            if (!skill || directory || create) throw new Error('Read an exact skill loaded by this OMP session.');
-            // Both admitted spellings address the registered instruction file, never a relative path.
-            const target = await skillTargetPath(url, { skill, urlPath: "" }, false, false, true);
-            const stats = await statIfExists(target.path);
-            if (!stats?.isFile()) throw new Error('The loaded OMP skill does not have a readable instruction file.');
-            return { ...target, stats };
-          }
-          const skills = context?.skills ?? getActiveSkills();`],
-      ], 'local skill instructions');
-      return { loader: 'ts', contents: `${contents}\nimport { bindNativeSkillProtocol, nativeSkillReadPath } from 'conductor-shared-boundaries';\nbindNativeSkillProtocol();` };
-    });
+      exports: { bindNativePoolDrain, bindRouteReviver, captureNativeInput, carryNativeTaskItem, conductorRoutesIsolation, guardRouteStartup, identifyNativeTask,
+        managedNativeTask, nativeSkillInput, prepareNativeTaskJob, registerNativeJobs, rememberNativeRoleSession, requiresNamedNativeTask,
+        routedPrompt, routeSubprocess, routeWorker, stageNativeTaskItems, validateNativePoolWorker, withNativeWorkspaceShutdown, withSharedApproval } }));
     build.onLoad({ filter: nativePathFilter(structuredSubagent) }, ({ path }) => {
       const contents = replaceNative(readFileSync(path, 'utf8'), [
-        ['export interface StructuredSubagentRequest {', 'export interface StructuredSubagentRequest {\nconductorPreflight?: EffectiveSubagentPolicy;\nconductorPoolWorker?: boolean;'],
+        ['export interface StructuredSubagentRequest {', 'export interface StructuredSubagentRequest {\nconductorTaskParams?: object;\nconductorPoolWorker?: boolean;'],
+        ['const isIsolated = request.isolation?.requested === true;', `const isIsolated = request.isolation?.requested === true &&
+          !conductorRoutesIsolation(request.session.sessionManager?.getSessionId(), request.invocationKind);`],
         ['const baseOptions = buildExecutorOptions(request, policy, lease, id);', `const baseOptions = buildExecutorOptions(request, policy, lease, id);
-          identifyNativeTask(baseOptions, request.session.sessionManager?.getSessionId(), request.invocationKind, policy.isIsolated, request.identity?.label, policy.agent);
-          await bindNativeRolePolicy(baseOptions, request, policy, resolveEffectiveSubagentPolicy, request.conductorPreflight);
-          if (baseOptions.conductorParent && request.conductorPoolWorker) baseOptions.conductorPoolWorker = true;`],
+          identifyNativeTask(baseOptions, request, policy, request.conductorTaskParams, request.conductorPoolWorker);`],
       ], 'structured task identity');
-      return { loader: 'ts', contents: `${contents}\nimport { bindNativeRolePolicy, identifyNativeTask } from 'conductor-shared-boundaries';` };
-    });
-    build.onLoad({ filter: nativePathFilter(evalTool) }, ({ path }) => {
-      const contents = replaceNative(readFileSync(path, 'utf8'), [
-        ['let result: ExecutorBackendResult;', `let result: ExecutorBackendResult;
-          const closeNativeEvalCell = openNativeEvalCell(session.sessionManager?.getSessionId(), cell.toolCallId);`],
-        ['idle?.dispose();', 'closeNativeEvalCell?.();\nidle?.dispose();'],
-      ], 'eval cell authority');
-      return { loader: 'ts', contents: `${contents}\nimport { openNativeEvalCell } from 'conductor-shared-boundaries';` };
-    });
-    build.onLoad({ filter: nativePathFilter(evalToolBridge) }, ({ path }) => {
-      const contents = replaceNative(readFileSync(path, 'utf8'), [
-        ['return withEvalBridgeToolCall(options.session.toolCommands, () => dispatchSessionTool(name, args, options));',
-          `return withNativeEvalCell(options.session.sessionManager?.getSessionId(), options.parentToolCallId,
-            () => withEvalBridgeToolCall(options.session.toolCommands, () => dispatchSessionTool(name, args, options)));`],
-      ], 'eval callback authority');
-      return { loader: 'ts', contents: `${contents}\nimport { withNativeEvalCell } from 'conductor-shared-boundaries';` };
-    });
-    build.onLoad({ filter: nativePathFilter(evalAgentBridge) }, ({ path }) => {
-      return { loader: 'ts', contents: replaceNative(readFileSync(path, 'utf8'), [
-        ['identity: { id, label: parsed.label },', 'identity: { id, label: parsed.label },\nconductorPreflight: policy,'],
-      ], 'eval agent role pin') };
+      return { loader: 'ts', contents: `${contents}\nimport { conductorRoutesIsolation, identifyNativeTask } from 'conductor-shared-boundaries';` };
     });
     build.onLoad({ filter: nativePathFilter(workpool) }, ({ path }) => {
       const contents = replaceNative(readFileSync(path, 'utf8'), [
-        ['identity: { id: agent.id },', 'identity: { id: agent.id },\nconductorPreflight: this.policy,\nconductorPoolWorker: !this.freshAgents,'],
+        ['identity: { id: agent.id },', 'identity: { id: agent.id },\nconductorPoolWorker: !this.freshAgents,'],
         ['result = await runSubagentFollowUpTurn({', `const conductorGeneration = await validateNativePoolWorker(
             this.session.sessionManager?.getSessionId(), this.ownerId, agent.id);
           result = await runSubagentFollowUpTurn({ conductorGeneration,`],
@@ -228,67 +92,62 @@ plugin({
           this.#poolJobStarted = true;`],
         ['manager.consumeJobResults(batchIds);', `if (conductorDrain) await conductorDrain(new Set(this.batches.map(batch => batch.agentId)));
           manager.consumeJobResults(batchIds);`],
-      ], 'eval workpool role and drain');
+      ], 'eval workpool generation and drain');
       return { loader: 'ts', contents: `${contents}\nimport { bindNativePoolDrain, validateNativePoolWorker } from 'conductor-shared-boundaries';` };
-    });
-    build.onLoad({ filter: nativePathFilter(extensionAgentRun) }, ({ path }) => {
-      const contents = replaceNative(readFileSync(path, 'utf8'), [
-        ['sessionManager: Pick<SessionManager, "saveArtifact" | "getSessionFile" | "getStorage">;', `sessionManager:
-          Pick<SessionManager, "saveArtifact" | "getSessionFile" | "getStorage"> & Partial<Pick<SessionManager, "getSessionId">>;`],
-        ['const { registry, manager, ownerId } = host;', `const { registry, manager, ownerId } = host;
-          const conductorSid = host.sessionManager.getSessionId?.();
-          const conductorManaged = nativeExtensionAgentOperation(conductorSid, ownerId) !== undefined;`],
-        ['let turnEnded = false;', `if (conductorManaged && nativeExtensionAgentOperation(conductorSid, ownerId) === undefined) {
-            throw new Error("An extension agent follow-up requires a current authorized workspace operation.");
-          }
-          let turnEnded = false;`],
-        ['raw = await Promise.race([work, aborted.promise]);', `try { raw = await Promise.race([work, aborted.promise]); }
-          catch (error) {
-            if (conductorManaged && signal.aborted) await work.catch(() => {});
-            throw error;
-          }`],
-        ['await spec.onMessage(incoming);', `if (conductorManaged) throw new Error("This workspace extension agent cannot receive an untracked native turn.");
-          await spec.onMessage(incoming);`],
-      ], 'extension agent job drain');
-      return { loader: 'ts', contents: `${contents}\nimport { nativeExtensionAgentOperation } from 'conductor-shared-boundaries';` };
     });
     build.onLoad({ filter: nativePathFilter(nativeTaskTypes) }, ({ path }) => {
       return { loader: 'ts', contents: replaceNative(readFileSync(path, 'utf8'), [
-        ['function createTaskSchema(options: {', 'function createTaskSchema(options: {\nconductorPreserveOmission?: boolean;'],
-        ['export function getTaskSchema(options: {', 'export function getTaskSchema(options: {\nconductorPreserveOmission?: boolean;'],
-        ['const agent = taskAgentSchemaRule(options.defaultAgent);', `const agent = options.conductorPreserveOmission
-          ? { "agent?": "string" } : { agent: taskAgentSchemaRule(options.defaultAgent) };`],
-        ['agent,\n\t\t\t\t...taskFields,', '...agent,\n\t\t\t\t...taskFields,'],
-        ['const item = type.raw({\n\t\t\t"name?": "string",\n\t\t\tagent,', 'const item = type.raw({\n\t\t\t"name?": "string",\n\t\t\t...agent,'],
-        ['return type.raw({\n\t\t\t"name?": "string",\n\t\t\tagent,', 'return type.raw({\n\t\t\t"name?": "string",\n\t\t\t...agent,'],
-        ['agent,\n\t\t...taskFields,', '...agent,\n\t\t...taskFields,'],
-        ['if (defaultAgent === "task" && !effortEnabled', 'if (!options.conductorPreserveOmission && defaultAgent === "task" && !effortEnabled'],
-        ['${defaultAgent}`;', '${defaultAgent}:${options.conductorPreserveOmission === true}`;'],
-        ['const schema = createTaskSchema({', 'const schema = createTaskSchema({\nconductorPreserveOmission: options.conductorPreserveOmission,'],
-      ], 'task role omission') };
+        ['function createTaskSchema(options: {', 'function createTaskSchema(options: {\nconductorNamed?: boolean;'],
+        ['export function getTaskSchema(options: {', 'export function getTaskSchema(options: {\nconductorNamed?: boolean;'],
+        ['const agent = taskAgentSchemaRule(options.defaultAgent);', `const identity = options.conductorNamed
+          ? { name: "string > 0", "agent?": "string" }
+          : { "name?": "string", agent: taskAgentSchemaRule(options.defaultAgent) };`],
+        ['"name?": "string",\n\t\t\t\tagent,\n\t\t\t\t...taskFields,', '...identity,\n\t\t\t\t...taskFields,'],
+        ['const item = type.raw({\n\t\t\t"name?": "string",\n\t\t\tagent,', 'const item = type.raw({\n\t\t\t...identity,'],
+        ['return type.raw({\n\t\t\t"name?": "string",\n\t\t\tagent,', 'return type.raw({\n\t\t\t...identity,'],
+        ['"name?": "string",\n\t\tagent,\n\t\t...taskFields,', '...identity,\n\t\t...taskFields,'],
+        ['if (defaultAgent === "task" && !effortEnabled', 'if (!options.conductorNamed && defaultAgent === "task" && !effortEnabled'],
+        ['${defaultAgent}`;', '${defaultAgent}:${options.conductorNamed === true}`;'],
+      ], 'short names for workspace task items') };
     });
     build.onLoad({ filter: nativePathFilter(nativeTask) }, ({ path }) => {
       const contents = replaceNative(readFileSync(path, 'utf8'), [
         ['this.#discoveredAgents = discoveredAgents;', `this.#discoveredAgents = discoveredAgents;
           rememberNativeRoleSession(session.sessionManager?.getSessionId(), session);`],
+        ['isolationEnabled,\n\t\t\tbatchEnabled: this.#isBatchEnabled(),', `isolationEnabled: isolationEnabled &&
+            !managedNativeTask(this.session.sessionManager?.getSessionId()),
+          batchEnabled: this.#isBatchEnabled(),`],
+        ['const isolationEnabled = cfgTaskIsolationEnabled.get(this.session.settings);', `const isolationEnabled =
+          !managedNativeTask(this.session.sessionManager?.getSessionId()) && cfgTaskIsolationEnabled.get(this.session.settings);`],
         ['defaultAgent: this.#defaultAgent(),', `defaultAgent: this.#defaultAgent(),
-          conductorPreserveOmission: managedNativeTask(this.session.sessionManager?.getSessionId()),`],
+          conductorNamed: requiresNamedNativeTask(this.session.sessionManager?.getSessionId()),`],
+        ['if (!cfgTaskSpeculativeLaunch.get(this.session.settings) || !this.#isBatchEnabled()) return undefined;',
+          `if (managedNativeTask(this.session.sessionManager?.getSessionId()) ||
+              !cfgTaskSpeculativeLaunch.get(this.session.settings) || !this.#isBatchEnabled()) return undefined;`],
+        ['const spawn: TaskParams = { agent: item.agent?.trim() || defaultAgent };', `const spawn: TaskParams = { agent: item.agent?.trim() || defaultAgent };
+          carryNativeTaskItem(item, spawn);`],
+        ['const spawnItems = plan.items;\n\t\tconst normalizedSpawnParams = spawnItems.map(item => spawnParamsFor(params, item, defaultAgent));',
+          `// Batch input can be reused by overlapping native calls. Give each dispatch its own item keys.
+          const spawnItems = params.tasks && managedNativeTask(this.session.sessionManager?.getSessionId())
+            ? plan.items.map(item => ({ ...item })) : plan.items;
+          const normalizedSpawnParams = plan.spawns;`],
         ['const policies = preflights.map(preflight => preflight.policy!);', `const policies = preflights.map(preflight => preflight.policy!);
-          pinNativeRoles(this.session.sessionManager?.getSessionId(), toolCallId, rawParams, policies,
-            text => { onUpdate?.({ content: [{ type: "text", text }] }); });`],
+          const conductorNameError = stageNativeTaskItems(this.session.sessionManager?.getSessionId(), toolCallId, spawnItems, policies,
+            spawnAssignment, onUpdate && (text => { onUpdate({ content: [{ type: "text", text }] }); }));
+          if (conductorNameError) return createTaskModeError(conductorNameError);`],
         ['deliveryGroup: options.deliveryGroup,\n\t\t\t\twidgetInputs:', `deliveryGroup: options.deliveryGroup,
-          ...nativeTaskJobCall(this.session.sessionManager?.getSessionId(), toolCallId),
+          ...(managedNativeTask(this.session.sessionManager?.getSessionId()) ? { toolCallId } : {}),
           widgetInputs:`],
-        ['const jobId = manager.register(\n\t\t\t"task",\n\t\t\tagentId,', `const conductorRequest = prepareNativeTaskJob(
-            this.session.sessionManager?.getSessionId(), toolCallId, agentId, spawnParams.name, progress.index);
+        ['const jobId = manager.register(\n\t\t\t"task",\n\t\t\tagentId,', `const conductorRequest = prepareNativeTaskJob(spawnParams, agentId);
           const registerConductorTask = () => manager.register("task", agentId,`],
+        ['index: spawnIndex,\n\t\t\t\tparentToolCallId:', 'index: spawnIndex,\n\t\t\t\tconductorTaskParams: params,\n\t\t\t\tparentToolCallId:'],
         ['// A spawn that ends without ever registering its agent', `let jobId: string;
           try { jobId = registerConductorTask(); }
           catch (error) { conductorRequest?.(undefined); throw error; }
           conductorRequest?.(manager.getJob(jobId));
           // A spawn that ends without ever registering its agent`],
-      ], 'task role and job identity');
-      return { loader: 'ts', contents: `${contents}\nimport { managedNativeTask, nativeTaskJobCall, pinNativeRoles, prepareNativeTaskJob, rememberNativeRoleSession } from 'conductor-shared-boundaries';` };
+      ], 'authorized task items and job identity');
+      return { loader: 'ts', contents: `${contents}\nimport { carryNativeTaskItem, managedNativeTask, prepareNativeTaskJob, rememberNativeRoleSession, requiresNamedNativeTask, stageNativeTaskItems } from 'conductor-shared-boundaries';` };
     });
     build.onLoad({ filter: nativePathFilter(skills) }, ({ path }) => {
       const contents = replaceNative(readFileSync(path, 'utf8'), [
@@ -296,15 +155,6 @@ plugin({
         ['prompt: text.trim() };', 'prompt: text.trim(), [nativeSkillInput]: text };'],
       ], 'skill input provenance');
       return { loader: 'ts', contents: `${contents}\nimport { nativeSkillInput } from 'conductor-shared-boundaries';` };
-    });
-    build.onLoad({ filter: nativePathFilter(sdk) }, ({ path }) => {
-      const contents = replaceNative(readFileSync(path, 'utf8'), [
-        ['const transformProviderContext = createTransformProviderContext(\n\t\t\tcreateSessionDateCwdReminderJournal(sessionManager),\n\t\t);',
-          `const nativeTransformProviderContext = createTransformProviderContext(createSessionDateCwdReminderJournal(sessionManager));
-          const transformProviderContext: typeof nativeTransformProviderContext = (context, model, signal) =>
-            nativeTransformProviderContext(appendNativeModelContext(sessionManager.getSessionId(), sessionManager.getCwd(), context), model, signal);`],
-      ], 'provider prompt context');
-      return { loader: 'ts', contents: `${contents}\nimport { appendNativeModelContext } from 'conductor-shared-boundaries';` };
     });
     build.onLoad({ filter: nativePathFilter(agentSession) }, ({ path }) => {
       const contents = replaceNative(readFileSync(path, 'utf8'), [
@@ -331,36 +181,16 @@ plugin({
             } };
           }
           return this.#admitSubmission(() => this.#promptCustomMessage(message, options));`],
-      ], 'direct user input');
-      return { loader: 'ts', contents: `${contents}\nimport { captureNativeInput, nativeSkillInput } from 'conductor-shared-boundaries';` };
-    });
-    build.onLoad({ filter: nativePathFilter(ircMessaging) }, ({ path }) => {
-      const contents = replaceNative(readFileSync(path, 'utf8'), [
-        ['localOnly: !params.remote,', 'localOnly: !params.remote,\nconductorGeneration: nativeIrcGeneration(senderId, target),'],
-      ], 'native IRC identity');
-      return { loader: 'ts', contents: `${contents}\nimport { nativeIrcGeneration } from 'conductor-shared-boundaries';` };
-    });
-    build.onLoad({ filter: nativePathFilter(ircBus) }, ({ path }) => {
-      // The Bus is authoritative even when callers use its Worker RPC proxy.
-      // Check the exact opaque ref generation before attempting a wake and again
-      // after an asynchronous revival. Ordinary OMP messages do not set it.
-      const contents = replaceNative(readFileSync(path, 'utf8'), [
-        ['async send({ localOnly, ...msg }: IrcSend)', 'async send({ localOnly, conductorGeneration, ...msg }: IrcSend & { conductorGeneration?: number })'],
-        ['this.#deliver(message, { localOnly })', 'this.#deliver(message, { localOnly, conductorGeneration })'],
-        ['options: { localOnly?: boolean }): Promise<IrcDeliveryReceipt> {', 'options: { localOnly?: boolean; conductorGeneration?: number }): Promise<IrcDeliveryReceipt> {'],
-        ['const ref = this.#registry.get(message.to);', `const ref = this.#registry.get(message.to);
-          if (options.conductorGeneration !== undefined && (ref?.generation !== options.conductorGeneration || ref.status === "aborted")) {
-            return { to: message.to, outcome: "failed", error: "The original OMP recipient is no longer current." };
-          }`],
-        ['const waiter = this.#takeMatchingWaiter(message);', `if (options.conductorGeneration !== undefined) {
-          const current = this.#registry.get(message.to);
-          if (current?.generation !== options.conductorGeneration || current.status === "aborted") {
-            return { to: message.to, outcome: "failed", error: "The original OMP recipient is no longer current." };
-          }
-        }
-        const waiter = this.#takeMatchingWaiter(message);`],
-      ], 'IRC bus');
-      return { loader: 'ts', contents };
+        ['try {\n\t\t\tawait emitSessionShutdownEvent(this.#extensionRunner);', `let conductorEvalCleanup: Promise<void> | undefined;
+          const conductorShutdownSid = this.sessionManager.getSessionId();
+          try {
+            await withNativeWorkspaceShutdown(conductorShutdownSid, () => conductorEvalCleanup ??= (async () => {
+              releaseShellSessions(conductorShutdownSid);
+              await this.#eval.disposeKernels();
+            })(), () => emitSessionShutdownEvent(this.#extensionRunner));`],
+        ['\n\t\t\tthis.#eval.disposeKernels(),', '\n\t\t\tconductorEvalCleanup ?? this.#eval.disposeKernels(),'],
+      ], 'direct user input and native session disposal');
+      return { loader: 'ts', contents: `${contents}\nimport { captureNativeInput, nativeSkillInput, withNativeWorkspaceShutdown } from 'conductor-shared-boundaries';` };
     });
     build.onLoad({ filter: nativePathFilter(agentLifecycle) }, ({ path }) => {
       // Native adoption survives loss of a reviver. A Conductor attempt may
@@ -411,10 +241,9 @@ plugin({
           return driveFollowUpTurn(options, local, startTime);`],
         ['export function runSubagentRunRequest(', 'function conductorRunWorker('],
         ['const inputs = spec.prompt;', `const inputs = spec.prompt;
-          const conductorPrompt = routedPrompt(inputs.id, inputs.cwd, subagentSystemPromptTemplate, spec.options.prewalk !== undefined);`],
-        ['prompt.render(subagentSystemPromptTemplate, {', 'prompt.render(conductorPrompt?.template ?? subagentSystemPromptTemplate, {'],
+          const conductorPrompt = routedPrompt(inputs.id, inputs.cwd);`],
         ['return [...defaultPrompt, subagentPrompt];', `return conductorPrompt
-          ? [...defaultPrompt, subagentPrompt, conductorPrompt.instructions]
+          ? [...defaultPrompt, subagentPrompt, conductorPrompt]
           : [...defaultPrompt, subagentPrompt];`],
         ['reviveSession = createWarmSubagentReviver(reviveCapture);',
           'reviveSession = bindRouteReviver(createWarmSubagentReviver(reviveCapture), runRef, options);'],
@@ -473,25 +302,9 @@ plugin({
         }
       }
     ` }));
-    build.onLoad({ filter: nativePathFilter(shellJobController) }, ({ path }) => {
-      const contents = replaceNative(readFileSync(path, 'utf8'), [
-        ['export interface ShellJobLaunch {', 'export interface ShellJobLaunch {\nconductorCallId?: string;'],
-        ['...context,\n\t\tmanager,', '...context,\nconductorCallId: nativeShellCall(options.sessionId, options.toolCallId),\nmanager,'],
-        ['origin: "shellChild",', 'origin: "shellChild",\ntoolCallId: parent ? undefined : launch.conductorCallId,'],
-      ], 'shell job origin');
-      return { loader: 'ts', contents: `${contents}\nimport { nativeShellCall } from 'conductor-shared-boundaries';` };
-    });
     build.onLoad({ filter: nativePathFilter(asyncJobsRemote) }, ({ path }) => {
       const contents = replaceNative(readFileSync(path, 'utf8'), [
-        ['register(type: AsyncJobType, label: string, run: AsyncJobRun, options?: AsyncJobRegisterOptions): string {',
-          `register(type: AsyncJobType, label: string, run: AsyncJobRun, options?: AsyncJobRegisterOptions): string {
-            run = bindNativeJobRun(type, options, run);
-            options = bindNativeJob(this, type, options);`],
-        ['getJob(id: string): AsyncJob | undefined {', `getConductorJob(id: string, ownerId: string | undefined, ownerGeneration?: number): AsyncJob | undefined {
-          const wire = this.#remote.callSync("getConductorJob", id, ownerId, ownerGeneration);
-          return wire && this.#row(wire);
-        }
-        observeConductorSettlement(id: string, generation: number, ownerId: string) {
+        ['getJob(id: string): AsyncJob | undefined {', `observeConductorSettlement(id: string, generation: number, ownerId: string) {
           return this.#remote.call("observeConductorSettlement", id, generation, ownerId);
         }
         onConductorJobChanged(ownerId: string, listener: (job: ConductorJobFact) => void) {
@@ -499,7 +312,7 @@ plugin({
         }
         getJob(id: string): AsyncJob | undefined {`],
       ], 'remote async job identity');
-      return { loader: 'ts', contents: `${contents}\nimport { bindNativeJob, bindNativeJobRun } from 'conductor-shared-boundaries';\nimport type { ConductorJobFact } from './async-jobs-protocol';` };
+      return { loader: 'ts', contents: `${contents}\nimport type { ConductorJobFact } from './async-jobs-protocol';` };
     });
     build.onLoad({ filter: nativePathFilter(asyncJobsProtocol) }, ({ path }) => {
       return { loader: 'ts', contents: replaceNative(readFileSync(path, 'utf8'), [
@@ -508,7 +321,6 @@ plugin({
         export interface AsyncJobWire {`],
         ['getJob: RpcMethod<[id: string], AsyncJobWire | undefined>;',
           `getJob: RpcMethod<[id: string], AsyncJobWire | undefined>;
-          getConductorJob: RpcMethod<[id: string, ownerId: string | undefined, ownerGeneration?: number], AsyncJobWire | undefined>;
           onConductorJobChanged: RpcMethod<[ownerId: string, listener: WireCallback<[ConductorJobFact]>], WireUnsubscribe>;
           observeConductorSettlement: RpcMethod<[id: string, generation: number, ownerId: string],
             Pick<AsyncJobWire, "id" | "ownerId" | "generation" | "status" | "endTime"> | undefined>;`],
@@ -521,10 +333,6 @@ plugin({
         onJobsChanged: (manager, listener, ids) =>`],
         ['cancel: (manager, id, filter) => manager.cancel(id, filter),',
           `cancel: (manager, id, filter) => manager.cancel(id, filter),
-          getConductorJob: (manager, id, ownerId, ownerGeneration) => {
-            const job = manager.getConductorJob(id, ownerId, ownerGeneration);
-            return job && toJobWire(job);
-          },
           observeConductorSettlement: async (manager, id, generation, ownerId) => {
             const job = manager.getJob(id);
             if (!job || job.type !== "task" || job.generation !== generation || job.ownerId !== ownerId) return;
@@ -538,9 +346,7 @@ plugin({
     build.onLoad({ filter: nativePathFilter(jobManager) }, ({ path }) => {
       const contents = replaceNative(readFileSync(path, 'utf8'), [
         ['export interface AsyncJobFilter {', 'export interface AsyncJobFilter {\nconductorGeneration?: number;\nconductorOwnerGeneration?: number;'],
-        ['getJob(id: string): AsyncJob | undefined;',
-          'getJob(id: string): AsyncJob | undefined;\ngetConductorJob(id: string, ownerId: string | undefined, ownerGeneration?: number): AsyncJob | undefined;'],
-        ['readonly #usedAutoIds = new Set<string>();', 'readonly #usedAutoIds = new Set<string>();\nreadonly #conductorReusedIds = new Set<string>();\nreadonly #conductorJobListeners = new Set<(id: string, job?: AsyncJob, settled?: true) => void>();'],
+        ['readonly #usedAutoIds = new Set<string>();', 'readonly #usedAutoIds = new Set<string>();\nreadonly #conductorJobListeners = new Set<(id: string, job?: AsyncJob, settled?: true) => void>();'],
         ['#notifyJobsChanged(jobId: string): void {', `onConductorJobChanged(ownerId: string, listener: (fact: ConductorJobFact) => void): () => void {
           const previous = new Map<string, ConductorJobFact>();
           const notify = (id: string, job?: AsyncJob, settled?: true) => {
@@ -568,13 +374,6 @@ plugin({
           if (this.#conductorJobListeners.size) this.#notifyConductorJobChanged(jobId, this.#jobs.get(jobId));`],
         ['if (this.#releasedForegroundJobs.has(id)) this.#discardForegroundJob(id);', `this.#notifyConductorJobChanged(id, job, true);
           if (this.#releasedForegroundJobs.has(id)) this.#discardForegroundJob(id);`],
-        ['if (!request.foreground) this.#usedAutoIds.add(id);', `// A bare proc URL never identifies which reuse of a preferred id was intended.
-          if (this.#usedAutoIds.has(id)) this.#conductorReusedIds.add(id);
-          if (!request.foreground) this.#usedAutoIds.add(id);`],
-        ['register(type: AsyncJobType, label: string, run: AsyncJobRun, options?: AsyncJobRegisterOptions): string {',
-          `register(type: AsyncJobType, label: string, run: AsyncJobRun, options?: AsyncJobRegisterOptions): string {
-            run = bindNativeJobRun(type, options, run);
-            options = bindNativeJob(this, type, options);`],
         ['if (filter && job.ownerId !== filter.ownerId) return false;\n\t\tif (job.status !== "running") return false;',
           `if (filter && job.ownerId !== filter.ownerId) return false;
           if (filter?.conductorGeneration !== undefined && job.generation !== filter.conductorGeneration) return false;
@@ -587,23 +386,17 @@ plugin({
           const owner = ownerId === undefined ? undefined : AgentRegistry.global().get(ownerId);
           return owner?.generation === generation && !!owner.session && owner.status !== "aborted";
         }
-        getConductorJob(id: string, ownerId: string | undefined, ownerGeneration?: number): AsyncJob | undefined {
-          if (ownerGeneration !== undefined && !this.#conductorOwnerIsCurrent(ownerId, ownerGeneration)) return;
-          const job = this.#jobs.get(id);
-          if (job && job.ownerId === ownerId && !job.foreground && !this.#conductorReusedIds.has(id)) return job;
-        }
         getJob(id: string): AsyncJob | undefined {`],
       ], 'authoritative native job generation');
-      return { loader: 'ts', contents: `${contents}\nimport { bindNativeJob, bindNativeJobRun } from 'conductor-shared-boundaries';\nimport { AgentRegistry } from '../registry/agent-registry';\nimport type { ConductorJobFact } from '../thread/services/async-jobs-protocol';` };
+      return { loader: 'ts', contents: `${contents}\nimport { AgentRegistry } from '../registry/agent-registry';\nimport type { ConductorJobFact } from '../thread/services/async-jobs-protocol';` };
     });
     build.module(toolWrapper, () => ({ loader: 'js', contents: `
       export * from ${original(toolWrapper)};
-      import { ExtensionToolWrapper as Native, RegisteredToolAdapter } from ${original(toolWrapper)};
-      import { guardTool, withSharedApproval } from 'conductor-shared-boundaries';
+      import { ExtensionToolWrapper as Native } from ${original(toolWrapper)};
+      import { withSharedApproval } from 'conductor-shared-boundaries';
       export class ExtensionToolWrapper extends Native {
         constructor(tool, runner, agent) {
-          const opaque = tool instanceof RegisteredToolAdapter && tool.registeredTool.extensionPath.replaceAll("\\\\", "/") !== ${JSON.stringify(sharedExtension.replaceAll('\\', '/'))};
-          super(guardTool(tool, runner, agent, opaque), withSharedApproval(runner, agent), agent);
+          super(tool, withSharedApproval(runner, agent), agent);
         }
       }
     ` }));

@@ -1,1 +1,0 @@
-User feedback #{{id}} was recorded ({{intent}}). Read its exact text and status on the board. For direction, apply the actual change against the current project revision before adjusting assignments; control feedback does not change scope. This notice is not new production authority.

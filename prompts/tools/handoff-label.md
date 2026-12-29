@@ -1,1 +1,1 @@
-Submit worktree changes or report findings and blockers
+Save branch changes, merge into team mainline, or report

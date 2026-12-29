@@ -258,9 +258,9 @@ function settle(db: Database, root: string, row: Custody, operation: string) {
 }
 
 /** Reclaim only resources bound before native writes, after both recorded owners are proven stopped. */
-export function recoverObjectBootstrap(root: string, db: Database, operation?: string): boolean {
+export function recoverObjectBootstrap(root: string, db: Database, operation?: string, goalId?: string): boolean {
   const row = readCustody(db);
-  if (!row?.operation || (operation && row.operation !== operation)) return true;
+  if (!row?.operation || (operation && row.operation !== operation) || (goalId && row.goal_id !== goalId)) return true;
   const token = row.operation;
   const owner = own();
   const claimed = db.transaction(() => {

@@ -1,1 +1,1 @@
-Inspect owners and workspace recovery without changes (status), or reconcile a proven stopped run. Optional: status | abort DIGEST | discard DIGEST
+Inspect workspace recovery or reconcile one stopped workspace: /reconcile [status [<workspace-id>]|<workspace-id>|abort <digest> [<workspace-id>]|discard <digest> [<workspace-id>]].

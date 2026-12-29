@@ -5,9 +5,10 @@ import { join } from 'node:path';
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from '@oh-my-pi/pi-coding-agent';
 import * as zod from '@oh-my-pi/omptype/zod';
 import { persistExecutionReport } from '../src/storage/execution-reports.ts';
-import { openWorkspaceStore, type WorkspaceLease } from '../src/storage/workspace-store.ts';
+import { listTeams, openNamedTeam, openWorkspaceStore, type WorkspaceLease } from '../src/storage/workspace-store.ts';
 import { epochRecoveryStatus, publicRecoveryStatus } from '../src/storage/epoch-recovery.ts';
 import { registerProjectTool } from '../src/tools/project.ts';
+import { registerPlanTools } from '../src/tools/plan-tools.ts';
 import { registerSupervision } from '../src/tools/supervise.ts';
 import { coordinatorMonitor } from '../src/supervision/monitor.ts';
 import { latestGitReport, type NativeTaskRow } from '../src/supervision/reports.ts';
@@ -15,6 +16,7 @@ import { bindAttempt, closeAttempt, createPlanGroup, planExecution, startAttempt
 import { applyTodo, todoOwner } from '../src/planning/team-todo.ts';
 import { confirmControlStopped } from '../src/planning/control.ts';
 import { submitUserFeedback } from '../src/tools/feedback.ts';
+import { ledgerTransaction, writeState } from '../src/workspace/checkpoints.ts';
 import { beginExecution } from './execution-fixture.ts';
 
 const claim = { summary: 'All work done', evidence: ['Author statement'], next: 'Deliver' };
@@ -32,16 +34,15 @@ function toolRunner(register: (pi: ExtensionAPI) => void) {
 }
 function fixture(nativeTasks?: () => readonly NativeTaskRow[]) {
   const root = mkdtempSync(join(tmpdir(), 'conductor-supervision-'));
-  const store = openWorkspaceStore(root, 'local');
-  store.start('Make clearing the search reliable');
+  const store = openNamedTeam(root, 'SearchLead', 'Make clearing the search reliable', 'Improve search');
   const lease = store.claimCoordinator('owner');
   store.mutate(board => { board.hostMainSid = 'main'; board.workspace!.coordinatorMember = 'SearchLead'; }, lease);
-  const mainStore = openWorkspaceStore(root, 'local');
+  const mainStore = openWorkspaceStore(root, lease.goalId);
   function tools(sid: string, lease?: WorkspaceLease, projection = lease ? store : mainStore) {
     return toolRunner(pi => registerSupervision(pi, () => ({ store: projection, sid, lease }), nativeTasks));
   }
-  const { goalId } = lease;
-  const inputs = { inspect: { ...inspect, goalId }, adjust: { ...adjust, goalId }, confirm: { ...confirm, goalId } };
+  const teamId = lease.goalId;
+  const inputs = { inspect: { ...inspect, teamId }, adjust: { ...adjust, teamId }, confirm: { ...confirm, teamId } };
   return { root, store, lease, mainStore, tools, inputs, main: tools('main'), coordinator: tools('owner', lease), outsider: tools('other'),
     [Symbol.dispose]() { mainStore.close(); store.close(); rmSync(root, { recursive: true, force: true }); } };
 }
@@ -217,7 +218,8 @@ test('supervision separates stale authorization from current requirements and OM
   const settled = await main({ ...inspect, reportId: 3 });
   expect(settled).toMatchObject({
     report: { reason: 'milestone', summary: 'No open expert attempts. No recorded execution blockers.' },
-    executions: [{ status: 'stale', attemptState: 'interrupted' }, { status: 'done', outcome: 'submit' }],
+    executions: [{ executionId: active.id, name: 'Lookup', status: 'done', outcome: 'submit', goalRevision: 2 }],
+    ompTasks: [{ executionId: active.id, attemptId: active.attemptId, stale: true }],
   });
 });
 
@@ -354,7 +356,7 @@ test('late advice appends only to its exact report, stays separate from user ins
   await expect(coordinator({ ...report, evidence: [] })).rejects.toThrow();
   await expect(coordinator({ ...report, action: 'resolve', reportId: 1 })).rejects.toThrow();
   await coordinator(report);
-  await expect(outsider(inspect)).rejects.toThrow(/Main/);
+  expect(await outsider(inspect)).toMatchObject({ owned: false, liveJobEvidence: 'unverified', report: { summary: claim.summary } });
   await expect(outsider(adjust)).rejects.toThrow(/Main/);
   await expect(coordinator(adjust)).rejects.toThrow(/Main/);
   await expect(main({ ...adjust, reportId: 404 })).rejects.toThrow(/that ID/);
@@ -392,7 +394,7 @@ test('old report IDs keep their original author and remain readable after run re
   });
   const next = store.claimCoordinator('next-owner');
   store.mutate(board => { board.workspace!.coordinatorMember = 'SearchRecovery'; }, next);
-  const reopened = openWorkspaceStore(root, 'local');
+  const reopened = openWorkspaceStore(root, lease.goalId);
   try {
     const read = f.tools('main', undefined, reopened);
     await expect(read(confirm)).rejects.toThrow(/earlier coordinator runs are read-only/);
@@ -404,40 +406,110 @@ test('old report IDs keep their original author and remain readable after run re
     expect(await main(inspect)).toMatchObject({ changedSinceReport: true,
       report: { id: 1, coordinator: 'SearchLead', feedback: [{ decision: 'adjust' }] } });
     store.mutate(board => { board.hostMainSid = 'rebound-main'; }, next);
-    await expect(main(inspect)).rejects.toThrow(/current Main/);
+    expect(await main(inspect)).toMatchObject({ owned: false, liveJobEvidence: 'unverified',
+      report: { id: 1, coordinator: 'SearchLead' } });
+    await expect(read(confirm)).rejects.toThrow(/current Main/);
     expect(await f.tools('rebound-main', undefined, f.mainStore)(inspect)).toMatchObject({ changedSinceReport: true,
       report: { id: 1, coordinator: 'SearchLead' } });
     await expect(coordinator(report)).rejects.toThrow();
   } finally { reopened.close(); }
 });
 
-test('a delayed Main request cannot attach to a reused report number in the next goal', async () => {
+test('supervision feedback targets the exact team and report even when two active teams reuse report IDs', async () => {
   using f = fixture();
-  const { root, store, lease, coordinator } = f;
-  let projection = f.mainStore;
-  const main = toolRunner(pi => registerSupervision(pi, () => ({ store: projection, sid: 'main' })));
-  const old = { ...adjust, goalId: lease.goalId };
-  expect(await coordinator(report)).toMatchObject({ goalId: old.goalId, report: { id: old.reportId } });
-  await main(old);
-  store.mutate(board => { board.closed = true; }, lease);
-  store.releaseCoordinator(lease);
-
-  store.start('Review the reporting results');
-  const next = store.claimCoordinator('next-owner');
-  store.mutate(board => { board.hostMainSid = 'main'; board.workspace!.coordinatorMember = 'ReportLead'; }, next);
-  const nextStore = openWorkspaceStore(root, 'local');
+  const { root, lease, coordinator } = f;
+  const nextStore = openNamedTeam(root, 'ReportLead', 'Review the reporting results', 'Improve search');
   try {
-    projection = nextStore;
-    const second = { ...report, summary: 'Second goal report' };
-    expect(await f.tools('next-owner', next)(second)).toMatchObject({ goalId: next.goalId, report: { id: old.reportId } });
-    await expect(main(old)).rejects.toThrow(/different workspace goal/);
-    await expect(main({ ...inspect, goalId: old.goalId })).rejects.toThrow(/different workspace goal/);
-    expect(nextStore.view().supervision?.current?.feedback).toBeUndefined();
-    const targeted = { ...confirm, goalId: next.goalId };
-    expect(await main(targeted)).toMatchObject({
-      goalId: next.goalId, report: { id: old.reportId, summary: second.summary, feedback: [{ decision: 'confirm' }] },
+    const next = nextStore.claimCoordinator('next-owner', board => {
+      board.hostMainSid = 'main';
+      board.workspace!.coordinatorMember = 'ReportLead';
     });
+    const byTeam = new Map([[lease.goalId, f.mainStore], [next.goalId, nextStore]]);
+    const main = toolRunner(pi => registerSupervision(pi, (_ctx, _action, teamId) => ({ store: byTeam.get(teamId!)!, sid: 'main' })));
+    const old = { ...adjust, teamId: lease.goalId };
+    expect(await coordinator(report)).toMatchObject({ teamId: old.teamId, report: { id: old.reportId } });
+    const second = { ...report, summary: 'Second team report' };
+    expect(await f.tools('next-owner', next, nextStore)(second)).toMatchObject({ teamId: next.goalId, report: { id: old.reportId } });
+    await main(old);
+    expect(nextStore.view().supervision?.current?.feedback).toBeUndefined();
+    expect(await main({ ...confirm, teamId: next.goalId })).toMatchObject({
+      teamId: next.goalId, report: { id: old.reportId, summary: second.summary, feedback: [{ decision: 'confirm' }] },
+    });
+
+    const misrouted = f.tools('main', undefined, nextStore);
+    await expect(misrouted(old)).rejects.toThrow(/different team/);
+    await expect(misrouted({ ...inspect, teamId: lease.goalId })).rejects.toThrow(/different team/);
+    expect(nextStore.view().supervision?.current?.feedback).toHaveLength(1);
   } finally { nextStore.close(); }
+});
+
+test('Main sees named teams, launch failure and conflict scopes without loading conflict file bodies', async () => {
+  using f = fixture();
+  const { store, root, lease } = f;
+  const second = openNamedTeam(root, 'ReviewLead', 'Review search', 'Improve search');
+  try {
+    const otherTeamId = second.view().workspace!.goalId;
+    const conflict = { scope: 'draft', kind: 'overlap', path: 'search.ts', paths: ['search.ts'], reason: 'Overlapping edits',
+      base: null, ours: null, theirs: null } as const;
+    store.mutate((board, db) => {
+      const ws = board.workspace!;
+      ws.head = 'main';
+      ws.coordinatorLaunch = { id: 'private-launch-token', runEpoch: ws.runEpoch, parent: 'Main', member: 'Main.SearchLead',
+        callId: 'native-request', itemIndex: 0, phase: 'cleaning', failure: 'Provider unavailable' };
+      createPlanGroup(board, 'Search', {});
+      const tx = ledgerTransaction(board, db, 'Search');
+      tx.state.branchConflict = { base: 'base', source: 'source', main: 'main', conflicts: [{ ...conflict, paths: ['search.ts'] }] };
+      writeState(tx);
+      db.exec(`CREATE TABLE workspace_branch_operations (
+        goal_id TEXT, group_id TEXT, kind TEXT, op_key TEXT, input TEXT, result TEXT, accepted_range TEXT
+      )`);
+      db.run('INSERT INTO workspace_branch_operations VALUES (?,?,?,?,?,?,?)', [
+        lease.goalId, 'Search', 'push', 'push-key', '', JSON.stringify({ state: 'conflict', head: 'main', paths: ['search.ts'],
+          conflicts: [{ ...conflict, content: { ours: { path: 'search.ts', object: 'object', size: 12, text: 'private body' } } }] }), null,
+      ]);
+    }, lease);
+    await f.coordinator(report);
+    let actorSid = 'main';
+    let observations = 0;
+    const tools = new Map<string, ToolDefinition<zod.ZodLikeSchema<unknown>>>();
+    const pi = { zod, registerTool(item: ToolDefinition<zod.ZodLikeSchema<unknown>>) { tools.set(item.name, item); } } as unknown as ExtensionAPI;
+    registerPlanTools(pi, {
+      store: (_ctx, teamId) => teamId === otherTeamId ? second : f.mainStore,
+      teams: () => listTeams(root), authorize: () => ({ actorSid }), authorizeTodo: () => ({ actorSid }),
+      nativeTasks() { observations++; return []; }, reportIssueAvailable: () => false,
+    }, 'main');
+    const ctx = { agent: { kind: 'main', depth: 0 } } as ExtensionContext;
+    async function call(name: string, input: unknown) {
+      const tool = tools.get(name)!;
+      return (await tool.execute('board-fixture', tool.parameters.parse(input), undefined, undefined, ctx)).details;
+    }
+    const aggregate = await call('board', {});
+    expect(aggregate).toMatchObject({ projectGoal: 'Improve search', teams: expect.arrayContaining([
+      expect.objectContaining({ teamId: lease.goalId, teamName: 'SearchLead', teamTask: 'Make clearing the search reliable',
+        coordinatorLaunch: { phase: 'cleaning', failure: 'Provider unavailable' }, branchConflicts: [expect.objectContaining({ path: 'search.ts' })] }),
+      expect.objectContaining({ teamId: otherTeamId, teamName: 'ReviewLead', branchConflicts: [] }),
+    ]) });
+    expect(JSON.stringify(aggregate)).not.toMatch(/private body|private-launch-token/);
+    expect(await call('board', { teamId: lease.goalId })).toMatchObject({ owned: true, liveJobEvidence: 'observed', ompTasks: [] });
+    expect(observations).toBe(1);
+    actorSid = 'another-main';
+    expect(await call('board', { teamId: lease.goalId })).toMatchObject({
+      owned: false, liveJobEvidence: 'unverified', ompTasks: undefined, supervision: { current: { summary: claim.summary } },
+      branchConflicts: [expect.objectContaining({ path: 'search.ts' })],
+    });
+    expect(await call('board', {})).toMatchObject({ teams: expect.arrayContaining([
+      expect.objectContaining({ teamId: lease.goalId, owned: false, progress: expect.objectContaining({ summary: claim.summary }) }),
+    ]) });
+    expect(await call('board_query', { action: 'diagnostics', teamId: lease.goalId })).toMatchObject({
+      state: 'local_diagnostics', owner: 'unknown', liveJobEvidence: 'unverified',
+    });
+    expect(observations).toBe(1);
+    expect(await call('board_query', { action: 'conflicts', teamId: lease.goalId, groupId: 'Search', key: 'push-key' })).toMatchObject({
+      operation: { conflicts: [{ content: { ours: { text: 'private body' } } }] },
+    });
+    await expect(call('board_query', { action: 'conflicts', groupId: 'Search', key: 'push-key' })).rejects.toThrow(/teamId/);
+    await expect(call('board_query', { action: 'conflicts', teamId: 'missing', groupId: 'Search', key: 'push-key' })).rejects.toThrow(/different team/);
+  } finally { second.close(); }
 });
 
 test('user stop blocks production without manufacturing a final report', () => {
@@ -445,7 +517,7 @@ test('user stop blocks production without manufacturing a final report', () => {
   const { store, lease, mainStore } = f;
   store.mutate(board => { board.workspace!.head = 'head'; }, lease);
   submitUserFeedback(mainStore, 'main', 'Stop work', 'stop');
-  expect(() => store.mutate(board => beginExecution(board, { name: 'LateTask', parentSid: lease.session }), lease)).toThrow(/paused/i);
+  expect(() => store.mutate(board => beginExecution(board, { name: 'LateTask', parentSid: lease.session }), lease)).toThrow(/not accepting native tasks/i);
   store.mutate(confirmControlStopped, lease);
   store.releaseCoordinator(lease);
   expect(mainStore.view().control?.mode).toBe('stopped');

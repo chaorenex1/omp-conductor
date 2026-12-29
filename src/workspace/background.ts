@@ -1,6 +1,8 @@
 import { Worker, parentPort, workerData, type WorkerOptions } from 'node:worker_threads';
+import type { RealScanStats } from '../publication/real-files.ts';
 
 export type BackgroundProgress = { stage: string; files: number; bytes: number; batches: number; errors: number };
+export type RealScanProgress = BackgroundProgress & { watermark: number; updatedAt: number; scanStats?: RealScanStats };
 export type BackgroundControl = { signal: AbortSignal; progress: (progress: BackgroundProgress) => void };
 type Request<T> = { request: T; cancelled: SharedArrayBuffer };
 type Reply<T> = { kind: 'progress'; progress: BackgroundProgress } | { kind: 'result'; result: T } |

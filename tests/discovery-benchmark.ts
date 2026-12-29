@@ -49,7 +49,7 @@ type ReadyEvidence = Pick<DiscoveryReady, 'from' | 'cursor' | 'gap' | 'source'> 
 type IndexConfirmation = { sequence: number; floor: number; scope: 'whole' | 'scoped' };
 type Measurement = { phase: Phase; startedAt: number; ready: ReadyEvidence[]; wireReadyMs: number[]; indexConfirmations: IndexConfirmation[];
   firstNamedHintAt?: number; relevantHints: number; losses: DiscoveryLoss[]; stageAt: Map<string, number>;
-  confirmationCallsMs: number[]; scan?: RealScanStats; noticeAt?: number; expectedNotice?: string;
+  confirmationCallsMs: number[]; scan?: RealScanStats; expectedPath?: string;
   storeOpenMs?: number; baselineCaptureMs?: number; lossAt?: number; closeMs?: number };
 const results = new Map<string, number[]>();
 
@@ -82,7 +82,7 @@ for (let round = 1; round <= rounds; round++) {
       current?.losses.push(message);
       if (current) current.lossAt ??= now;
       onLoss?.(message);
-    } else if (current?.expectedNotice && message.candidates.some(candidate => candidate.path === current?.expectedNotice)) {
+    } else if (current?.expectedPath && message.candidates.some(candidate => candidate.path === current?.expectedPath)) {
       current.firstNamedHintAt ??= now;
       current.relevantHints++;
     }
@@ -90,14 +90,14 @@ for (let round = 1; round <= rounds; round++) {
 
   async function open(first: boolean) {
     const clock = performance.now();
-    const normal = openWorkspaceStore(root, 'local');
+    const normal = openWorkspaceStore(root);
     try {
       if (first) normal.start('Measure production discovery with independent on-disk verification');
       const lease = normal.claimCoordinator('discovery-benchmark');
       if (current) current.storeOpenMs = elapsed(clock);
       if (first) {
         const started = performance.now();
-        const result = await captureProject(normal, lease, { kind: 'startup', captureExisting: true });
+        const result = await captureProject(normal, lease);
         assert.equal(result.state, 'prepared');
         if (current) current.baselineCaptureMs = elapsed(started);
       }
@@ -124,10 +124,6 @@ for (let round = 1; round <= rounds; round++) {
           if (!current) return;
           if (!current.stageAt.has(progress.stage)) current.stageAt.set(progress.stage, performance.now());
           if (progress.stage === 'confirmed') current.scan = progress.scanStats;
-        },
-        notice(message) {
-          if (current?.expectedNotice && message.startsWith('文件有变化：') && message.includes(current.expectedNotice))
-            current.noticeAt ??= performance.now();
         },
       });
       return { ...observed, async close() {
@@ -167,7 +163,7 @@ for (let round = 1; round <= rounds; round++) {
         } finally { capturePipe = undefined; }
       }
       current = { phase, startedAt: performance.now(), ready: [], wireReadyMs: [], indexConfirmations: [], losses: [], relevantHints: 0,
-        stageAt: new Map(), confirmationCallsMs: [], expectedNotice: expected[0] };
+        stageAt: new Map(), confirmationCallsMs: [], expectedPath: expected[0] };
       memory = sampleMemory();
       observation ??= await open(first);
       try {
@@ -205,7 +201,7 @@ for (let round = 1; round <= rounds; round++) {
       assert.equal(after.owner, undefined);
       assert.equal(after.scans + after.chunks + after.stagingBaselines, 0);
       let persistedCursor: string | null;
-      const audit = openWorkspaceStore(root, 'local');
+      const audit = openWorkspaceStore(root);
       try {
         assertProjection(root, audit, independent, { reverseIdentities: true });
         persistedCursor = readRealDiscoveryCursor(audit.view())?.cursor ?? null;
@@ -241,7 +237,7 @@ for (let round = 1; round <= rounds; round++) {
         assert.equal(current.scan?.directoryEntries ?? 0, 0);
         assert.equal(current.scan?.bytesHashed ?? 0, 0);
       }
-      if (changed) assert(current.noticeAt !== undefined, 'no notification of the durable change');
+      if (changed) assert(current.stageAt.has('confirmed'), 'the real input change was not confirmed');
       oracle = independent;
       const stage = (key: string) => current?.stageAt.get(key);
       const interval = (start?: number, end?: number) => start === undefined || end === undefined ? null : end - start;
@@ -251,7 +247,7 @@ for (let round = 1; round <= rounds; round++) {
         disconnectToLoss: interval(current.startedAt, current.lossAt), requestToWorkerLoad: interval(stage('starting'), stage('load')),
         workerLoadToSample: interval(stage('load'), stage('sample')), sampleToCompose: interval(stage('sample'), stage('compose')),
         composeToStage: interval(stage('compose'), stage('stage')), stageToConfirmed: interval(stage('stage'), stage('confirmed')),
-        confirmTransactions: current.confirmationCallsMs, confirmedToNotice: interval(stage('confirmed'), current.noticeAt),
+        confirmTransactions: current.confirmationCallsMs,
         independentOracle: elapsed(auditStarted), close: current.closeMs ?? null };
       assert(totalMs !== null);
       recordSample(results, `${phase}/${coverage}`, totalMs);

@@ -21,5 +21,6 @@ export interface PanelRow {
   expandedDetail?: () => string[];
   searchDetail?: { version: string; matches: (query: string) => boolean | null };
   links?: () => PanelLink[];
+  open?: () => void;
 }
 export interface PanelPage { rows: PanelRow[]; empty: string }

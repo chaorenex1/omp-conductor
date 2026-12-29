@@ -5,22 +5,17 @@ import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, rea
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { prepareBaseline } from '../src/baseline/baseline.ts';
-import { beginOperation, endOperation } from '../src/collaboration/contributions.ts';
-import { syncConsumers } from '../src/collaboration/sync.ts';
-import { WorkspaceOwner } from '../src/host/dispatch.ts';
-import { bindAttempt, closeAttempt, createPlanGroup, startAttempt } from '../src/planning/plan.ts';
+import { reserveNativeBranch } from '../src/planning/plan.ts';
 import { reconcileRealInputs } from '../src/publication/external-input.ts';
 import { captureRealImages, knownRealImages } from '../src/publication/real-files.ts';
-import { realInputs } from '../src/storage/input-history.ts';
-import { openWorkspaceStore } from '../src/storage/workspace-store.ts';
+import { openWorkspaceStore, type WorkspaceStore } from '../src/storage/workspace-store.ts';
 import { recoverGroup } from '../src/workspace/checkpoints.ts';
-import type { Workspace } from '../src/workspace/workspace.ts';
-import { beginExecution } from './execution-fixture.ts';
-import { posixP2, waitForReleasedWriters } from './p2-recovery-fixture.ts';
-import { assertProjection, contentChanges, enumerate, pathIndexRepository } from './path-index-fixture.ts';
+import { mountWorkspace, type Workspace } from '../src/workspace/workspace.ts';
+import { deliveryTeam } from './fixtures/team-delivery.ts';
+import { posixP2 } from './p2-recovery-fixture.ts';
+import { assertProjection, enumerate, pathIndexRepository } from './path-index-fixture.ts';
 
 const live = test.skipIf(process.env.OMP_CONDUCTOR_LIVE !== '1' || (process.platform !== 'win32' && !posixP2));
-const mode = process.env.OMP_CONDUCTOR_TEST_MODE === 'local' ? 'local' : 'isolated';
 const name = 'fixture-dependency';
 const modules = 'node_modules';
 const dep = `${modules}/${name}`;
@@ -54,7 +49,7 @@ test('a dependency prefix reinstalled during a point scan cannot confirm a subtr
   using repo = pathIndexRepository({ [marker]: 'stable\n' });
   const { root } = repo;
   packageFiles(join(root, dep), 1);
-  const store = openWorkspaceStore(root, mode);
+  const store = openWorkspaceStore(root);
   try {
     const baseline = prepareBaseline(root);
     store.start('Verify concurrent dependency prefix recreation');
@@ -174,7 +169,7 @@ function pinDirectory(node: string, path: string) {
   };
 }
 
-live(`${mode}: ignored npm inputs remain versioned across mounted tool use, replacement, and reinstall`, async () => {
+live('ignored npm inputs stay pinned in existing mounts across replacement and reinstall', async () => {
   const node = Bun.which('node');
   const npmShim = Bun.which('npm');
   if (!node || !npmShim) throw new Error('The dependency lifecycle fixture requires Node and npm on PATH.');
@@ -201,9 +196,17 @@ live(`${mode}: ignored npm inputs remain versioned across mounted tool use, repl
   const install = () => execFileSync(npmExe, [...npmArgs, 'install', '--prefix', root, '--offline', '--ignore-scripts', '--install-links',
     '--no-save', '--no-package-lock', '--no-audit', '--no-fund', '--userconfig', emptyUser, '--globalconfig', emptyGlobal,
     '--cache', join(scratch, 'npm-cache'), localPackage], { cwd: root, encoding: 'utf8', timeout: 10_000, windowsHide: true });
-  let workspace: Workspace | undefined;
+  const mounts: Workspace[] = [];
+  const stores: WorkspaceStore[] = [];
   let oldFd: number | undefined;
-  const store = openWorkspaceStore(root, mode);
+  async function mountInputs(name: string) {
+    const { store, lease, baseline } = deliveryTeam(root, name);
+    stores.push(store);
+    const provider = await mountWorkspace(baseline, lease.runEpoch, { instance: crypto.randomUUID(), teamId: lease.goalId, onSpawn() {} });
+    mounts.push(provider);
+    const view = await recoverGroup(store, provider, 'main');
+    return { store, lease, provider, view };
+  }
   try {
     writeFileSync(emptyUser, '');
     writeFileSync(emptyGlobal, '');
@@ -212,24 +215,14 @@ live(`${mode}: ignored npm inputs remain versioned across mounted tool use, repl
     expect(lstatSync(join(root, dep)).isDirectory()).toBe(true); // npm installed bytes, not a link to the package source.
     repo.checkGit(); // The entire installation is ignored by Git.
 
-    const baseline = prepareBaseline(root);
-    store.start('Verify versioned dependency trees in real mounts');
-    const lease = store.claimCoordinator('dependency-fixture');
-    store.setBaseline(baseline, lease);
-    const assigned = store.mutate(board => {
-      createPlanGroup(board, 'editor', { memberNames: ['DependencyEditor'] });
-      createPlanGroup(board, 'reader').state = 'active';
-      return beginExecution(board, { name: 'DependencyEditor', parentSid: lease.session });
+    const { store, lease, provider: mounted, view: reader } = await mountInputs('InstalledV1');
+    const editorGroup = store.mutate(board => {
+      board.workspace!.coordinatorMember = 'InstalledV1';
+      return reserveNativeBranch(board, { name: 'DependencyEditor', parentSid: lease.session, parentMember: 'InstalledV1',
+        role: 'developer', callId: 'dependency-fixture', spawnKey: 'dependency-editor' }).group;
     }, lease);
-    const mounted = workspace = await new WorkspaceOwner(store, root, lease, 'DependencyCoordinator', 'Main').ensureProvider();
-    const editor = await recoverGroup(store, mounted, 'editor');
-    const reader = await recoverGroup(store, mounted, 'reader');
-    const attempt = store.mutate(board => bindAttempt(board,
-      startAttempt(board, assigned, editor.cwd, editor.rootIdentity), 'dependency-editor'), lease);
+    const editor = await recoverGroup(store, mounted, editorGroup);
     expect(new Set([root, editor.cwd, reader.cwd]).size).toBe(3);
-    await reconcileRealInputs(store, { lease });
-    let oracle = enumerate(root, { bytes: true });
-    assertProjection(root, store, oracle, { reverseIdentities: true });
 
     async function verify(cwd: string, version: number, compile = false) {
       expect(readdirSync(join(cwd, lib)).sort()).toEqual(listing(version));
@@ -252,36 +245,31 @@ live(`${mode}: ignored npm inputs remain versioned across mounted tool use, repl
 
     await verify(editor.cwd, 1, true);
     await verify(reader.cwd, 1, true);
-    async function verifyMembership(version: 1 | 2 | null) {
-      for (const [group, cwd] of [['editor', editor.cwd], ['reader', reader.cwd]] as const) {
-        const found = await mounted.inspect(group, [modules, lib, payload, installed(1), installed(2)]);
-        if (version === null) expect(found).toEqual([null, null, null, null, null]);
-        else {
-          expect(found.slice(0, 3)).toMatchObject([
-            { mode: 0o040000, size: 0 }, { mode: 0o040000, size: 0 }, { mode: 0o100644, size: original.length },
-          ]);
-          expect(found[version === 1 ? 3 : 4]).toMatchObject({ mode: 0o100644, size: Buffer.byteLength(`${label(version)}\n`) });
-          expect(found[version === 1 ? 4 : 3]).toBeNull();
-        }
-        expect(existsSync(join(cwd, modules))).toBe(version !== null);
-        for (const candidate of [1, 2]) expect(existsSync(join(cwd, installed(candidate)))).toBe(version === candidate);
+    async function verifyMembership(provider: Workspace, group: string, cwd: string, version: 1 | 2 | null) {
+      const found = await provider.inspect(group, [modules, lib, payload, installed(1), installed(2)]);
+      if (version === null) expect(found).toEqual([null, null, null, null, null]);
+      else {
+        expect(found.slice(0, 3)).toMatchObject([
+          { mode: 0o040000, size: 0 }, { mode: 0o040000, size: 0 }, { mode: 0o100644, size: original.length },
+        ]);
+        expect(found[version === 1 ? 3 : 4]).toMatchObject({ mode: 0o100644, size: Buffer.byteLength(`${label(version)}\n`) });
+        expect(found[version === 1 ? 4 : 3]).toBeNull();
       }
+      expect(existsSync(join(cwd, modules))).toBe(version !== null);
+      for (const candidate of [1, 2]) expect(existsSync(join(cwd, installed(candidate)))).toBe(version === candidate);
     }
-    await verifyMembership(1);
+    await verifyMembership(mounted, editorGroup, editor.cwd, 1);
+    await verifyMembership(mounted, 'main', reader.cwd, 1);
     const old = await mounted.snapshotRoot!('installed-v1', []);
     oldFd = openSync(join(reader.cwd, lib, 'index.js'), 'r');
 
-    async function editDependency(byte: number, version: number) {
-      const call = crypto.randomUUID();
-      await beginOperation(store, mounted, attempt, call, [payload, declaration]);
+    function editDependency(byte: number, version: number) {
       const fd = openSync(join(editor.cwd, payload), 'r+');
       try { expect(writeSync(fd, Buffer.of(byte), 0, 1, 16_384)).toBe(1); }
       finally { closeSync(fd); }
       writeFileSync(join(editor.cwd, declaration), types(version));
-      await waitForReleasedWriters(mounted, 'editor');
-      expect((await endOperation(store, mounted, attempt, call, true)).status).toBe('succeeded');
     }
-    await editDependency(0x79, 9);
+    editDependency(0x79, 9);
     const edited = Buffer.from(original);
     edited[16_384] = 0x79;
     expect(readFileSync(join(editor.cwd, payload))).toEqual(edited);
@@ -291,24 +279,7 @@ live(`${mode}: ignored npm inputs remain versioned across mounted tool use, repl
       expect(readFileSync(join(cwd, declaration), 'utf8')).toBe(types(1));
     }
     await verifyLanguageService(node, server, [[editor.cwd, 9], [reader.cwd, 1]]);
-    await editDependency(0x78, 1);
-    store.mutate(board => closeAttempt(board, attempt, 'interrupt', 'Completed isolated dependency edit probe.'), lease);
-
-    async function confirmInstallChange(stalePath: string) {
-      const previous = store.read((board, db) => realInputs(db, board).at(-1)?.revision);
-      const next = enumerate(root, { bytes: true });
-      const changed = contentChanges(oracle, next);
-      expect(changed).toContain(`${lib}/index.js`);
-      // A coalesced notification can name only a retired leaf, not the affected prefix.
-      await reconcileRealInputs(store, { lease, paths: [stalePath] });
-      const last = store.read((board, db) => realInputs(db, board).at(-1)!);
-      expect(last.previousRev).toBe(previous ?? baseline.tree);
-      expect(last.files.map(file => file.path).sort()).toEqual(changed);
-      expect(last.writebackId).toBeUndefined();
-      assertProjection(root, store, next, { reverseIdentities: true });
-      oracle = next;
-      await syncConsumers(store, mounted, { lease });
-    }
+    editDependency(0x78, 1);
 
     const replacement = join(scratch, 'replacement');
     const removed = join(scratch, 'removed');
@@ -318,13 +289,13 @@ live(`${mode}: ignored npm inputs remain versioned across mounted tool use, repl
     renameSync(join(root, modules), removed);
     renameSync(replacement, join(root, modules));
     rmSync(removed, { recursive: true });
-    await confirmInstallChange(installed(1));
+    const { provider: updated, view: v2 } = await mountInputs('InstalledV2');
     expect(await oldDirectory.names()).toEqual(listing(1));
-    await verifyMembership(2);
-    await verify(editor.cwd, 2);
-    await verify(reader.cwd, 2, true);
-    await verifyLanguageService(node, server, [[editor.cwd, 2], [reader.cwd, 2], [old.cwd, 1]]);
-    const v2 = await mounted.snapshotRoot!('installed-v2', (await mounted.checkpoint('reader')).changes);
+    await verifyMembership(updated, 'main', v2.cwd, 2);
+    await verify(editor.cwd, 1);
+    await verify(reader.cwd, 1);
+    await verify(v2.cwd, 2, true);
+    await verifyLanguageService(node, server, [[editor.cwd, 1], [v2.cwd, 2], [old.cwd, 1]]);
     const held = Buffer.alloc(Buffer.byteLength(js(1)));
     function checkOldReader(fd: number) {
       expect(readSync(fd, held, 0, held.length, 0)).toBe(held.length);
@@ -335,34 +306,30 @@ live(`${mode}: ignored npm inputs remain versioned across mounted tool use, repl
     expect(readFileSync(join(old.cwd, dep, 'history.txt'), 'utf8')).toBe('historical dependency contents 1\n');
 
     rmSync(join(root, modules), { recursive: true });
-    await confirmInstallChange(installed(2));
-    await verifyMembership(null);
-    await verifyLanguageService(node, server, [[reader.cwd, null], [v2.cwd, 2]]);
+    const { provider: empty, view: missing } = await mountInputs('Uninstalled');
+    await verifyMembership(empty, 'main', missing.cwd, null);
+    await verifyLanguageService(node, server, [[missing.cwd, null], [v2.cwd, 2]]);
     expect(readFileSync(join(v2.cwd, lib, 'index.js'), 'utf8')).toBe(js(2));
 
     install();
-    await confirmInstallChange(installed(2));
-    await verifyMembership(1);
-    await verify(editor.cwd, 1);
-    await verify(reader.cwd, 1, true);
-    await verifyLanguageService(node, server, [[editor.cwd, 1], [reader.cwd, 1], [v2.cwd, 2]]);
+    const { provider: fresh, view: reinstalled } = await mountInputs('Reinstalled');
+    await verifyMembership(fresh, 'main', reinstalled.cwd, 1);
+    await verifyMembership(empty, 'main', missing.cwd, null);
+    await verify(reinstalled.cwd, 1, true);
+    await verifyLanguageService(node, server, [[reinstalled.cwd, 1], [missing.cwd, null], [v2.cwd, 2]]);
     checkOldReader(oldFd);
     expect(readFileSync(join(v2.cwd, dep, 'history.txt'), 'utf8')).toBe('historical dependency contents 2\n');
     expect(readdirSync(join(v2.cwd, lib)).sort()).toEqual(listing(2));
     repo.checkGit();
     closeSync(oldFd);
     oldFd = undefined;
-    const { instance } = await mounted.status();
-    await mounted.close();
-    workspace = undefined;
-    store.clearProvider(lease, instance);
-    store.releaseCoordinator(lease);
   } finally {
     try {
       if (oldFd !== undefined) closeSync(oldFd);
-      if (workspace) await workspace.close();
+      const results = await Promise.allSettled(mounts.map(provider => provider.close()));
+      for (const result of results) if (result.status === 'rejected') throw result.reason;
     } finally {
-      store.close();
+      for (const store of stores) store.close();
       rmSync(scratch, { recursive: true, force: true });
     }
   }

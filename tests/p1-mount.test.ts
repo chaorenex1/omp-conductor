@@ -195,50 +195,46 @@ live('switch advances both affected directory revisions and preserves unrelated 
   }
 }, 10_000);
 
-live('producer relay scopes switching, immutable check snapshots and terminal notification', async () => {
+live('expert relay exposes only its branch capture and notifies on real writer release', async () => {
   const baseline = fixture();
   let workspace: Workspace | undefined;
   try {
     workspace = await mountWorkspace(baseline, 1);
     const [producer, other] = await Promise.all([workspace.openView('producer', 1), workspace.openView('other', 1)]);
     const shared = 'src/shared.txt';
-    writeFileSync(join(producer.cwd, shared), 'check snapshot bytes');
-    const pinned = await workspace.checkpoint('producer');
-    const notified = Promise.withResolvers<void>();
-    let active = true, terminalAuthorized = true, departures = 0, publications = 0;
-    const owner = serveProvider(workspace, 'producer', () => {
-      if (!active) throw new WorkspaceError('ATTEMPT_SEALED', 'The producer attempt is sealed.');
-    }, () => { departures++; }, () => { publications++; notified.resolve(); }, id => {
-      if (id !== 'producer-check') throw new WorkspaceError('WORKSPACE_RELAY', 'Unbound producer snapshot.');
-    }, () => {
-      if (!terminalAuthorized) throw new WorkspaceError('ATTEMPT_REVOKED', 'Terminal notification identity changed.');
-    });
+    let active = true, terminalAuthorized = true, departures = 0;
+    const owner = serveProvider(workspace, 'producer', operation => {
+      if (operation === 'departed') {
+        if (!terminalAuthorized) throw new WorkspaceError('ATTEMPT_REVOKED', 'Terminal notification identity changed.');
+      } else if (!active) throw new WorkspaceError('ATTEMPT_SEALED', 'The expert attempt is sealed.');
+    }, { departed: () => { departures++; } });
     const worker = connectProvider(owner.capability, 'producer');
-    const wrongGroup = connectProvider(owner.capability, 'other');
+    const released = Promise.withResolvers<{ groupId: string; generation: number }>();
+    const unsubscribe = worker.onWritersReleased!(released.resolve);
     try {
-      await expectRefusal(wrongGroup.switchView!('producer', 1, pinned.seq, []), 'WORKSPACE_RELAY');
-      await expectRefusal(wrongGroup.switchView!('other', 1, 0, []), 'STALE');
-      await expectRefusal(worker.snapshot('unbound', pinned.changes), 'WORKSPACE_RELAY');
-      const checked = await worker.snapshot('producer-check', pinned.changes);
-      const switched = await worker.switchView!('producer', 1, pinned.seq, []);
-      expect(switched.seq).toBe(pinned.seq + 1);
-      expect(readFileSync(join(producer.cwd, shared), 'utf8')).toBe('old content');
+      expect(Object.keys((await worker.status()).views)).toEqual(['producer']);
+      expect(() => worker.capture('other')).toThrow(WorkspaceError);
+      await expectRefusal(worker.snapshot('unbound', []), 'WORKSPACE_RELAY');
+      const writer = openSync(join(producer.cwd, shared), 'r+');
+      try {
+        writeFileSync(writer, 'private edit');
+        await expectRefusal(worker.capture('producer', [shared]), 'WRITERS_PENDING');
+        await worker.capture('producer', ['src/reset.txt']);
+      } finally { closeSync(writer); }
+      expect(await released.promise).toEqual({ groupId: 'producer', generation: 1 });
+      const checked = await worker.checkpoint('producer', [shared]);
+      expect(checked.changes).toEqual([expect.objectContaining({ path: shared })]);
       expect(readFileSync(join(other.cwd, shared), 'utf8')).toBe('old content');
-      expect(readFileSync(join(checked, shared), 'utf8')).toBe('check snapshot bytes');
-      expect(() => writeFileSync(join(checked, shared), 'attempted mutation')).toThrow();
       active = false;
       await expectRefusal(worker.status(), 'ATTEMPT_SEALED');
-      await expectRefusal(worker.switchView!('producer', 1, switched.seq, pinned.changes), 'ATTEMPT_SEALED');
       terminalAuthorized = false;
-      await expectRefusal(worker.notifyPublished!(), 'ATTEMPT_REVOKED');
       await expectRefusal(worker.departed(), 'ATTEMPT_REVOKED');
       terminalAuthorized = true;
-      await worker.notifyPublished!();
-      await notified.promise;
       await worker.departed();
-      expect({ publications, departures }).toEqual({ publications: 1, departures: 1 });
+      expect(departures).toBe(1);
     } finally {
-      await Promise.all([worker.close(), wrongGroup.close()]);
+      unsubscribe();
+      await worker.close();
       owner.close();
     }
   } finally {

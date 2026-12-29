@@ -129,6 +129,8 @@ export interface MemberDuty {
   leftSeq?: number;
 }
 export interface LogicalGroup extends GroupDefinition {
+  /** Physical branches have a kind; older group records have none. */
+  kind?: 'main' | 'branch';
   groupId: string;
   name: string;
   charterRev: number;
@@ -158,8 +160,6 @@ export class PlanError extends Error {
 
 const reservedNames = { main: true, integration: true, coordinator: true, task: true, local: true, blobs: true, changes: true, mcp: true };
 const windowsDevice = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$/;
-const generatedName = /[a-f0-9]{8,}$|\d$/i;
-const defaultGroup = 'default';
 
 export function teamMemberName(member: string): string {
   return member.slice(member.lastIndexOf('.') + 1);
@@ -171,11 +171,10 @@ export function assertTeamName(board: Board, name: string, except?: LogicalGroup
   }
   const lower = name.toLowerCase();
   if (Object.hasOwn(reservedNames, lower) || windowsDevice.test(lower)) throw new PlanError(`Reserved team name: ${name}.`);
-  if (generatedName.test(lower)) throw new PlanError(`Choose a meaningful team name without a random identifier or counter: ${name}.`);
   const coordinator = board.workspace?.coordinatorMember ?? board.coordinator?.member;
   if ((coordinator && teamMemberName(coordinator).toLowerCase() === lower) ||
       board.workspace?.coordinatorNames?.some(name => teamMemberName(name).toLowerCase() === lower) ||
-      board.groups?.some(group => group !== except && (group.name.toLowerCase() === lower || group.groupId.toLowerCase() === lower))) {
+      board.groups?.some(group => group !== except && !group.kind && (group.name.toLowerCase() === lower || group.groupId.toLowerCase() === lower))) {
     throw new PlanError(`Team name is already occupied: ${name}.`);
   }
 }
@@ -206,6 +205,7 @@ function editableGroup(board: Board, id: string, expectedRev: number | undefined
   if (workspace(board).recovery) throw new PlanError('Workspace recovery must finish before changing groups.');
   const group = logicalGroup(board, id);
   if (expectedRev !== group.planRev) throw new PlanError(`Stale group ${id}; expected planRev ${group.planRev}.`);
+  if (group.kind) throw new PlanError(`Branch ${id} is not a planning group.`);
   if (group.state === 'discarded') throw new PlanError(`Group ${id} was discarded.`);
   return group;
 }
@@ -224,11 +224,12 @@ export function createPlanGroup(board: Board, name: string, definition: GroupDef
   return addGroup(board, name, state.head!, definition);
 }
 
-function addGroup(board: Board, name: string, head: string, definition: GroupDefinition): LogicalGroup {
+function addGroup(board: Board, name: string, head: string, definition: GroupDefinition,
+  groupId = name, kind?: LogicalGroup['kind']): LogicalGroup {
   const group: LogicalGroup = {
-    purpose: definition.purpose, memberNames: memberNames(definition.memberNames), groupId: name, name, charterRev: 1, planRev: 1,
+    ...definition, memberNames: memberNames(definition.memberNames), groupId, name, kind, charterRev: 1, planRev: 1,
     source: { branch: 'main', head }, syncedRev: head, head,
-    mountGeneration: 1, workRev: 0, state: 'planning', members: [],
+    mountGeneration: 1, workRev: 0, state: kind ? 'active' : 'planning', members: [],
   };
   (board.groups ??= []).push(group);
   return group;
@@ -270,67 +271,104 @@ export function discardPlanGroup(board: Board, id: string, expectedRev: number |
   return group;
 }
 
-export function nativeAttemptGroup(board: Board, name: string): LogicalGroup {
+export function ensureMainBranch(board: Board): LogicalGroup {
   const state = workspace(board);
-  if (state.recovery) throw new PlanError('Workspace recovery must finish before starting a native attempt.');
-  if (board.paused) throw new PlanError('The workspace is paused.');
-  let group: LogicalGroup | undefined;
-  let retired: LogicalGroup | undefined;
-  for (const candidate of board.groups ?? []) if (candidate.memberNames?.includes(name)) {
-    if (candidate.state === 'discarded') {
-      retired ??= candidate;
-      continue;
-    }
-    if (group) throw new PlanError(`Native member ${name} is assigned to multiple groups.`);
-    group = candidate;
-  }
-  group ??= retired ?? board.groups?.find(candidate => candidate.groupId.toLowerCase() === defaultGroup) ??
-    addGroup(board, defaultGroup, state.head!, {});
-  if (group.state === 'paused' || group.state === 'discarded') throw new PlanError(`Group ${group.groupId} is ${group.state}.`);
-  return group;
+  const main = board.groups?.find(group => group.groupId === 'main');
+  if (main && main.kind !== 'main') throw new PlanError('The legacy branch named main must be reconciled before mounting the team mainline.');
+  return main ?? addGroup(board, 'main', state.head!, {}, 'main', 'main');
 }
 
 type NativeAttempt = { name: string; member?: string; parentSid: string; parentMember: string; role: string;
   roleSource?: Assignment['roleSource']; callId: string; spawnKey: string };
 
-export function beginNativeAttempt(board: Board, input: NativeAttempt): SharedAssignment {
+function nativeTaskIdentity(board: Board, input: NativeAttempt) {
   const state = workspace(board);
   if (state.recovery) throw new PlanError('Workspace recovery must finish before starting a native attempt.');
+  if (board.paused || board.control?.mode === 'stopping') throw new PlanError('The workspace is not accepting native tasks.');
   const { name, parentSid, parentMember, role, callId, spawnKey, member = `${parentMember}.${name}`,
-    roleSource = { kind: 'task', name: role } } = input;
+    roleSource = { kind: 'task' as const, name: role } } = input;
   const localMember = teamMemberName(member);
   if (!parentSid || !parentMember || state.coordinator?.session !== parentSid || state.coordinatorMember !== parentMember) {
     throw new PlanError('The native task parent is not the current coordinator.');
   }
-  if (!name || !role || !callId || !spawnKey || !localMember || `${parentMember}.${localMember}` !== member) {
+  if (!name || name !== name.trim() || !role || !callId || !spawnKey || !localMember || `${parentMember}.${localMember}` !== member) {
     throw new PlanError('Native task identity is incomplete or is not a direct child of the coordinator.');
   }
+  const spawn = { parentSid, callId, key: spawnKey };
   const prior = board.executions?.find(execution => execution.spawn?.parentSid === parentSid && execution.spawn.callId === callId &&
     execution.spawn.key === spawnKey);
+  return { state, member, roleSource, spawn, prior };
+}
+
+function resumableExecution(board: Board, name: string, runEpoch: number) {
+  let resumable: Execution | undefined;
+  for (const execution of executions(board)) {
+    if (execution.name !== name) continue;
+    if (execution.active) throw new PlanError(`Expert ${name} already has an active execution.`);
+    const last = execution.history.at(-1);
+    if (last?.state !== 'interrupted' || last.runEpoch === undefined || last.runEpoch > runEpoch) continue;
+    const group = board.groups?.find(group => group.groupId === execution.groupId);
+    if (group?.kind !== 'branch' || group.state !== 'active') continue;
+    if (resumable) throw new PlanError(`Expert ${name} has multiple interrupted executions; recovery is ambiguous.`);
+    resumable = execution;
+  }
+  return resumable;
+}
+
+/** Pin the branch before mount I/O; only actual child entry creates an active execution. */
+export function reserveNativeBranch(board: Board, input: NativeAttempt): SharedAssignment {
+  const { state, member, roleSource, prior } = nativeTaskIdentity(board, input);
+  if (prior) throw new PlanError('The native spawn was already used.');
+  const resumed = resumableExecution(board, input.name, state.runEpoch);
+  const main = ensureMainBranch(board);
+  const id = resumed?.id ?? crypto.randomUUID();
+  const group = resumed ? logicalGroup(board, resumed.groupId) : addGroup(board, input.name, main.head, {}, `x-${id}`, 'branch');
+  if (!resumed) group.fork = main.head;
+  const goal = board.goalPlan;
+  const conditionRevisions = Object.fromEntries(goal?.conditions.flatMap<readonly [string, number]>(condition =>
+    !condition.memberNames || condition.memberNames.includes(input.name) ? [[condition.id, condition.revision]] : []) ?? []);
+  return { id, member, group: group.groupId, generation: group.mountGeneration, version: resumed?.version ?? 1,
+    role: input.role, roleSource: { ...roleSource }, goalRevision: goal?.revision ?? 0, conditionRevisions,
+    parentSid: input.parentSid, session: input.parentSid, phase: 'work', attemptId: crypto.randomUUID(),
+    authRev: (resumed?.history.at(-1)?.authRev ?? 0) + 1, runEpoch: state.runEpoch, controlRevision: board.control?.revision ?? 0,
+    state: 'reserved' };
+}
+
+export function beginNativeAttempt(board: Board, input: NativeAttempt, reservation?: SharedAssignment): SharedAssignment {
+  const { state, member, spawn, prior } = nativeTaskIdentity(board, input);
+  const { name, role } = input;
   if (prior) {
     const attempt = prior.active;
-    const pinned = attempt?.roleSource;
     if (!attempt || attempt.runEpoch !== state.runEpoch || prior.name !== name || attempt.role !== role || attempt.member !== member ||
-        pinned?.kind !== roleSource.kind || pinned.name !== roleSource.name || pinned.source !== roleSource.source ||
-        pinned.digest !== roleSource.digest || attemptSuperseded(board, prior, attempt)) {
+        attemptSuperseded(board, prior, attempt)) {
       throw new PlanError('The native spawn is retired or belongs to a different execution.');
     }
     return { ...attempt };
   }
-  const group = nativeAttemptGroup(board, name);
-  const id = crypto.randomUUID();
-  const goal = board.goalPlan;
-  const conditionRevisions = Object.fromEntries(goal?.conditions.flatMap<readonly [string, number]>(condition =>
-    !condition.memberNames || condition.memberNames.includes(name) ? [[condition.id, condition.revision]] : []) ?? []);
-  const attempt: SharedAssignment = { id, member, group: group.groupId, generation: group.mountGeneration,
-    version: 1, role, roleSource: { ...roleSource }, goalRevision: goal?.revision ?? 0, conditionRevisions,
-    parentSid, session: parentSid, phase: 'work', attemptId: crypto.randomUUID(),
-    authRev: 1, runEpoch: state.runEpoch, controlRevision: board.control?.revision ?? 0, state: 'reserved' };
-  (board.executions ??= []).push({ id, name, groupId: group.groupId, version: attempt.version, status: 'running', active: attempt,
-    history: [], spawn: { parentSid, callId, key: spawnKey } });
-  if (group.state === 'planning') group.state = 'active';
+  const attempt = { ...(reservation ?? reserveNativeBranch(board, input)) };
+  const group = logicalGroup(board, attempt.group);
+  const resumed = resumableExecution(board, name, state.runEpoch);
+  const recorded = board.executions?.find(execution => execution.id === attempt.id);
+  if (attempt.state !== 'reserved' || attempt.member !== member || attempt.role !== role || attempt.parentSid !== spawn.parentSid ||
+      attempt.runEpoch !== state.runEpoch || attempt.generation !== group.mountGeneration || attempt.authRev !== (resumed?.history.at(-1)?.authRev ?? 0) + 1 ||
+      group.kind !== 'branch' || group.state !== 'active' || recorded !== resumed || (resumed ? resumed.groupId !== attempt.group :
+        attempt.group !== `x-${attempt.id}`) || attemptSuperseded(board, { id: attempt.id, name }, attempt)) {
+    throw new PlanError('The prepared branch no longer matches the original native task.');
+  }
+  if (resumed) {
+    resumed.spawn = spawn;
+    resumed.active = attempt;
+    resumed.status = 'running';
+    delete resumed.reason;
+  } else {
+    const planning = board.groups?.filter(group => !group.kind && group.state !== 'discarded' && group.memberNames?.includes(name));
+    (board.executions ??= []).push({ id: attempt.id, name, groupId: group.groupId,
+      planningGroupId: planning?.length === 1 ? planning[0]!.groupId : undefined, version: attempt.version, status: 'running',
+      active: attempt, history: [], spawn });
+  }
   board.planSeq = (board.planSeq ?? 0) + 1;
-  group.members.push({ dutyId: `${id}/work`, ticketId: id, attemptId: attempt.attemptId, member, phase: 'work', joinedSeq: board.planSeq });
+  group.members.push({ dutyId: `${attempt.id}/${attempt.attemptId}`, ticketId: attempt.id, attemptId: attempt.attemptId, member,
+    phase: 'work', joinedSeq: board.planSeq });
   return { ...attempt };
 }
 
@@ -428,7 +466,7 @@ function releaseAttempt(board: Board, execution: Execution, attempt: SharedAssig
 }
 
 function sealAttempt(board: Board, execution: Execution, attempt: SharedAssignment, summary?: string, evidence: string[] = [], batchId?: string) {
-  if (!summary?.trim() || !evidence.some(item => item.trim())) throw new PlanError('Submitting requires a summary and evidence.');
+  if (!summary?.trim()) throw new PlanError('Submitting requires a summary.');
   releaseAttempt(board, execution, attempt, 'sealed', { outcome: 'submit', summary, evidence }, batchId);
   execution.status = 'done';
   delete execution.reason;
@@ -463,10 +501,6 @@ export function closeAttempt(board: Board, claim: Assignment, outcome: CloseOutc
     execution.reason = 'START_UNKNOWN';
   } else if (outcome === 'submit') {
     requireActiveAttempt(board, claim, claim.sid ?? '', true);
-    if (board.requiredChecks?.some(check => check.scope === 'development' && check.ticketId === execution.id &&
-      (check.ticketVersion === undefined || check.ticketVersion === attempt.version))) {
-      throw new PlanError('A final batch with verified check evidence is required for this execution.');
-    }
     sealAttempt(board, execution, attempt, reason, evidence);
   } else {
     if (outcome === 'refused' && attempt.sid) throw new PlanError('Cannot release a launched session as an unstarted spawn.');

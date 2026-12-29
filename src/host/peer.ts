@@ -3,7 +3,7 @@ import { AgentLifecycleManager, type AgentLifecycleApi } from '@oh-my-pi/pi-codi
 import { readSessionHeaderIdSync } from '@oh-my-pi/pi-coding-agent/session/session-header-id';
 import { attemptSuperseded } from '../planning/control.ts';
 import type { Assignment, Board } from '../planning/model.ts';
-import { executions, requireActiveAttempt, type SharedAssignment } from '../planning/plan.ts';
+import { requireActiveAttempt, type SharedAssignment } from '../planning/plan.ts';
 import type { DelegatedPeer } from './route.ts';
 
 export function currentExpertAttempt(board: Board, claim: Assignment, sid: string, parent: string): SharedAssignment {
@@ -41,25 +41,4 @@ export function hasExpertWakePath(ref: AgentRef) {
   return lifecycle.hasConductorWarmReviver?.(ref.id, ref) === true;
 }
 
-export function nativePeerContext(permitted: boolean, hasWrite: boolean) {
-  if (!hasWrite) return 'Native team IRC is unavailable: OMP did not enable write for this session.';
-  return permitted
-    ? 'Native team IRC is available through write to exact current teammates listed on the board.'
-    : 'Native team IRC is unavailable under the host peer-messaging policy for this session.';
-}
-
-export function workspacePeer(board: Board, root: string, member: string): AgentRef | undefined {
-  const ws = board.workspace;
-  if (!ws?.coordinator || board.closed || ws.recovery || board.delivery?.state === 'pending') return;
-  const coordinator = ws.coordinatorMember;
-  if (member === coordinator) {
-    const ref = AgentRegistry.global().get(member);
-    return ref?.parentId && exactNativeRef(member, ws.coordinator.session, root, ref.parentId) || undefined;
-  }
-  const claim = executions(board).find(execution => execution.active?.member === member)?.active;
-  if (!claim?.sid || !claim.cwd || !coordinator || ws.provider?.state !== 'mounted') return;
-  currentExpertAttempt(board, claim, claim.sid, coordinator);
-  const ref = exactNativeRef(member, claim.sid, claim.cwd, coordinator);
-  return ref?.status === 'parked' && !hasExpertWakePath(ref) ? undefined : ref;
-}
 

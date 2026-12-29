@@ -1,8 +1,8 @@
 import guidance from '../../prompts/guidance.json';
 import type { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
-import { lstatSync } from 'node:fs';
-import { isAbsolute, resolve } from 'node:path';
+import { lstatSync, statSync } from 'node:fs';
+import { isAbsolute, parse, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { directoryIdentity, identity, inspectRepository } from '../baseline/baseline-git.ts';
 import type { GitRepository } from '../baseline/baseline-git.ts';
@@ -11,20 +11,20 @@ import { baselinePayloadPrefix, baselineSummary, gitBaselineStamp, initializatio
   type AcceptedCapture, type BaselineSummary, type CaptureAuthority,
   type InitializationReport, type StagedBaseline, type StagedReview } from '../baseline/baseline-capture.ts';
 import { submissionCheckDefinition } from '../collaboration/submission-check.ts';
-import { feedbackStatus } from '../planning/control.ts';
+import { canConfirmControlStopped, confirmControlStopped, feedbackStatus, receiveFeedback, type FeedbackRecord } from '../planning/control.ts';
 import type { Board, Execution, TeamPlan, Ticket } from '../planning/model.ts';
-import { assertWorkNotCancelled, executions, requireActiveAttempt } from '../planning/plan.ts';
+import { assertTeamName, assertWorkNotCancelled, executions, requireActiveAttempt, teamMemberName } from '../planning/plan.ts';
 import { applyTodo, assertTodoWritable, type TodoOwner, type TodoWrite } from '../planning/team-todo.ts';
 import { ContributionError, fragmentHistory, readConfirmedSyncImage, readLedger, unfinished } from '../workspace/checkpoints.ts';
 import { mainlineSteps } from '../publication/external-input.ts';
-import { stoppedWorkspaceTail, WorkspaceError } from '../workspace/workspace.ts';
+import { nativeWorkspaceGroup, stoppedWorkspaceTail, WorkspaceError } from '../workspace/workspace.ts';
 import { assertWorktreePublicationClear } from '../publication/publication-input.ts';
 import { assertNoPendingPublication, readPublicationPlan, type PublicationSync } from '../publication/publication-state.ts';
 import { processIdentity, processStopped } from './process-identity.ts';
 import { adoptLegacyObjects, initializeContentObjects, requireContentObjects } from './content-objects.ts';
 import { canDeferFirstObjectCatalog, deferFirstObjectCatalog, ensureBaselineObjectCatalog, finishFirstObjectCatalog, isFirstObjectCatalogDeferred,
   recoverObjectBootstrap } from './object-bootstrap.ts';
-import { controlLocation, currentGoalFormat, firstContentObjectsFormat, firstExecutionFormat, firstFullWorkspaceFormat, firstGoalIntentFormat,
+import { controlGoal, controlLocation, currentGoalFormat, firstContentObjectsFormat, firstExecutionFormat, firstFullWorkspaceFormat, firstGoalIntentFormat,
   firstInputHistoryFormat, firstVersionGraphFormat, firstWorkspaceFormat, inspectControlFile, isWorkspaceFormat, latestControlGoal, openControlDb,
   readControlBoard, type ControlGoal } from './control-db.ts';
 import { ensureExecutionReports, persistExecutionReport } from './execution-reports.ts';
@@ -32,12 +32,12 @@ import { ensureInputHistory, initializeInputHistory } from './input-history.ts';
 import type { LegacyInputBoard } from '../publication/legacy-input.ts';
 import { abandonInputUpgrade, certifyContentCutover, commitInputUpgrade, prepareInputCutover, prepareInputUpgradeBackup,
   reserveInputUpgrade, type InputCertification, type InputUpgrade } from './workspace-input-upgrade.ts';
-import { assertBaselineCaptureSettled, assertContentSpoolsSettled, assertObjectBootstrapSettled, assertObjectMaintenanceClear,
-  assertObjectWritersStopped, maintenanceStopped, ownsObjectMaintenance, readObjectMaintenance, recoverContentSpools,
+import { assertBaselineCaptureSettled, assertObjectBootstrapSettled, assertObjectMaintenanceClear,
+  assertObjectWritersStopped, maintenanceStopped, ownsObjectMaintenance, readObjectMaintenance, recoverContentSpools, recoverTeamContentSpools,
   reserveObjectMaintenance } from './workspace-object-maintenance.ts';
 import { assertLegacyUpgradeReady, legacyRecoveryBlocker, retireStoppedBranchSlots } from './epoch-recovery.ts';
 import { migrateGoalIntent, migrateIndependentControl } from './goal-upgrade.ts';
-import { archiveLegacyCollaboration, migrateRecordExecutions, migrateSharedWorkspace } from './workspace-upgrade.ts';
+import { migrateRecordExecutions, migrateSharedWorkspace } from './workspace-upgrade.ts';
 import { initializeVersionRefs } from './version-refs.ts';
 import { confirmVersionBaseline, discardVersionMigration, initializeVersionBaseline, initializeVersionStore } from './version-store.ts';
 import { discardStagedRevision, groupAtSyncedRevision } from '../workspace/branch-state.ts';
@@ -48,17 +48,21 @@ export type { WorkspaceSignal } from './workspace-signals.ts';
 
 const PROTOCOL = 1;
 
-type Mode = 'isolated' | 'local';
-type Coordinator = { session: string; pid: number; identity?: string };
+type Coordinator = { session: string; pid: number; identity?: string; preparing?: true };
 type Provider = { state: 'starting'; instance?: string; pid?: number; identity?: string } |
   { state: 'mounted'; instance: string; pid: number; identity?: string; mountRoot?: string; rootIdentity?: string };
 type RecoveryOwner = { token: string; pid: number; identity: string };
 type Mutation = { publicationRecovery?: true };
+type ControlFeedback = { text: string; intent?: FeedbackRecord['intent']; supersedes?: number };
 export interface WorkspaceState {
   goalId: string;
   protocol: number;
-  /** Run metadata, not part of the workspace identity. */
-  mode: Mode;
+  /** New teams namespace native journals; historical journals keep their original names. */
+  nativeScope?: string;
+  teamName?: string;
+  legacyReceiptRevision?: number;
+  legacyMainline?: string;
+  updatedAt?: number;
   runEpoch: number;
   goalRev: number;
   preUpgradeReceiptRevision?: number;
@@ -116,9 +120,11 @@ export interface WorkspaceStore {
   read<T>(query: (board: Board, db: Database, format: number) => T, lease?: WorkspaceLease): T;
   readRecovery<T>(query: (board: Board, db: Database, format: number) => T): T | undefined;
   close(): void;
-  start(goal: string): void;
+  start(goal: string, projectGoal?: string): void;
   assertCoordinatorAdmission(previous?: WorkspaceLease): void;
-  claimCoordinator(session: string, bind?: (board: Board) => void): WorkspaceLease;
+  claimCoordinator(session: string, bind?: (board: Board) => void, options?: { preparation: true }): WorkspaceLease;
+  bindCoordinator(lease: WorkspaceLease, sid: string): WorkspaceLease;
+  settleCoordinatorLaunch(parentSid: string, launchId: string, runEpoch: number, failure?: string): void;
   releaseCoordinator(lease: WorkspaceLease, shutdownDeadline?: number): void;
   clearProvider(lease: WorkspaceLease, instance?: string, shutdownDeadline?: number): void;
   beginShutdownChecks(): () => void;
@@ -126,9 +132,9 @@ export interface WorkspaceStore {
   recordCleanupProgress(lease: WorkspaceLease, progress: NonNullable<WorkspaceState['cleanupProgress']>): void;
   recordRealScanProgress(lease: WorkspaceLease, progress: NonNullable<WorkspaceState['realScanProgress']>): void;
   editPreparations<T>(lease: WorkspaceLease, change: (rows: NonNullable<Board['preparations']>) => T): T;
-  beginEpochRecovery(verify: (board: Board, db: Database) => void): WorkspaceLease | null;
+  beginEpochRecovery(verify: (board: Board, db: Database, format: number) => void): WorkspaceLease | null;
   assertRecoveryLease(lease: WorkspaceLease): void;
-  finishEpochRecovery(lease: WorkspaceLease, complete: (board: Board, db: Database) => void): boolean;
+  finishEpochRecovery(lease: WorkspaceLease, complete: (board: Board, db: Database, format: number) => void): boolean;
   suspendEpochRecovery(lease: WorkspaceLease): void;
   assertLease(lease: WorkspaceLease): void;
   assertProduction(lease: WorkspaceLease): void;
@@ -143,6 +149,7 @@ export interface WorkspaceStore {
   initializationReport(offset?: number): InitializationReport;
   pendingInitialization(actor: WorkspaceActor): WorkspaceReceipt | null;
   mutate<T>(change: (board: Board, db: Database) => T, lease?: WorkspaceLease, options?: Mutation): T;
+  updateControl(sid: string, request: ControlFeedback): FeedbackRecord;
   updateSupervision<T>(actor: string | WorkspaceLease, change: (board: Board) => T): T;
   applyTodo(actor: WorkspaceActor, callId: string, input: TodoWrite, authorize: (board: Board) => TodoOwner): TeamPlan;
   applyTicketRecord<T>(actor: WorkspaceActor, callId: string, input: unknown, change: (board: Board) => T): T;
@@ -152,6 +159,8 @@ export interface WorkspaceStore {
   applyHandoff(intent: WorkspaceIntent, payload: unknown, publish: (board: Board, db: Database) => unknown,
     options?: { redactPayload: true }): WorkspaceReceipt;
   beginIntent(intent: WorkspaceIntent, payload: unknown): { created: boolean; receipt: WorkspaceReceipt };
+  updateHandoff(intent: WorkspaceIntent, payload: unknown,
+    record: (board: Board, db: Database) => { state?: 'succeeded' | 'aborted'; result: unknown }): WorkspaceReceipt;
   updateContribution(intent: WorkspaceIntent, payload: unknown, authorizeWrite: boolean,
     record: (board: Board, db: Database) => { state?: 'succeeded' | 'aborted'; result: unknown }): WorkspaceReceipt;
   recordPublicationSync(receipt: WorkspaceReceipt, synchronization: PublicationSync): WorkspaceReceipt;
@@ -185,7 +194,7 @@ function checkTarget(workspace: WorkspaceState): void {
 
 const validProcessIdentity = (value: unknown): value is string => typeof value === 'string' && /^[1-9]\d{0,19}$/.test(value);
 
-function checkProvider(workspace: WorkspaceState): void {
+function checkProvider(workspace: WorkspaceState, historical = false): void {
   const provider = workspace.provider;
   if (provider !== undefined) {
     if (!workspace.coordinator || !provider || (provider.state !== 'starting' && provider.state !== 'mounted')) {
@@ -195,10 +204,16 @@ function checkProvider(workspace: WorkspaceState): void {
         (provider.pid === undefined ? provider.identity !== undefined
           : !Number.isSafeInteger(provider.pid) || provider.pid < 1 || !validProcessIdentity(provider.identity)) ||
         (provider.state === 'mounted' && (provider.pid === undefined || typeof provider.mountRoot !== 'string' ||
-          (process.platform === 'win32' ? !/^[A-Z]:\\$/i.test(provider.mountRoot) :
-            !isAbsolute(provider.mountRoot) || provider.mountRoot === '/' || resolve(provider.mountRoot) !== provider.mountRoot) ||
+          !isAbsolute(provider.mountRoot) || resolve(provider.mountRoot) !== provider.mountRoot || provider.mountRoot === workspace.root ||
+          (provider.mountRoot === parse(provider.mountRoot).root &&
+            !(historical && workspace.nativeScope === undefined && process.platform === 'win32' && /^[A-Z]:\\$/i.test(provider.mountRoot))) ||
           typeof provider.rootIdentity !== 'string' || !provider.rootIdentity.startsWith(`${provider.instance}:`)))) {
       throw new Error('Invalid workspace provider identity.');
+    }
+    // A stopped mount may have disappeared; require a directory only when registering a new mount.
+    if (provider.state === 'mounted' && !historical &&
+        !statSync(provider.mountRoot!, { throwIfNoEntry: false })?.isDirectory()) {
+      throw new Error('The workspace provider mount is not a directory.');
     }
   }
   if (workspace.coordinatorMember !== undefined && (typeof workspace.coordinatorMember !== 'string' || !workspace.coordinatorMember)) {
@@ -210,15 +225,21 @@ function boardAt(row: ControlGoal | null, root: string, rootIdentity: string): B
   if (!row) return undefined;
   if (row.format !== 1 && !isWorkspaceFormat(row.format)) throw new Error(`Unsupported conductor state format: ${row.format}`);
   const board = readControlBoard(row);
+  if (board.workspaceRemoved) return undefined;
   if (row.format === 1) {
     if (board.workspace !== undefined) throw new Error('Invalid legacy workspace protocol.');
     if (!board.closed) throw new Error(guidance.closeLegacy);
     return undefined;
   }
-  const workspace = board.workspace as (WorkspaceState & { phase?: unknown; p2?: unknown }) | undefined;
+  const workspace = board.workspace as (WorkspaceState & { phase?: unknown; p2?: unknown; mode?: unknown }) | undefined;
   if (!workspace || workspace.protocol !== PROTOCOL || typeof workspace.goalId !== 'string' || !workspace.goalId
     || !Number.isSafeInteger(workspace.runEpoch) || workspace.runEpoch < 0
     || !Number.isSafeInteger(workspace.goalRev) || workspace.goalRev < 0
+    || (workspace.updatedAt !== undefined && (!Number.isSafeInteger(workspace.updatedAt) || workspace.updatedAt < 0))
+    || (workspace.nativeScope !== undefined && workspace.nativeScope !== workspace.goalId)
+    || (workspace.teamName !== undefined && (typeof workspace.teamName !== 'string' || !workspace.teamName))
+    || (workspace.legacyReceiptRevision !== undefined && (!Number.isSafeInteger(workspace.legacyReceiptRevision) ||
+      workspace.legacyReceiptRevision < 0 || workspace.legacyReceiptRevision > workspace.goalRev))
     || (workspace.preUpgradeReceiptRevision !== undefined && (row.format === firstWorkspaceFormat
       || !Number.isSafeInteger(workspace.preUpgradeReceiptRevision)
       || workspace.preUpgradeReceiptRevision < 0 || workspace.preUpgradeReceiptRevision > workspace.goalRev))
@@ -234,7 +255,8 @@ function boardAt(row: ControlGoal | null, root: string, rootIdentity: string): B
   }
   if ((workspace.coordinator !== undefined && (!workspace.coordinator || typeof workspace.coordinator.session !== 'string'
       || !workspace.coordinator.session || !Number.isSafeInteger(workspace.coordinator.pid)
-      || workspace.coordinator.pid < 1 || !workspace.runEpoch || !validProcessIdentity(workspace.coordinator.identity)))
+      || workspace.coordinator.pid < 1 || !workspace.runEpoch || !validProcessIdentity(workspace.coordinator.identity)
+      || (workspace.coordinator.preparing !== undefined && workspace.coordinator.preparing !== true)))
     || (workspace.recovery !== undefined && (!workspace.coordinator || !workspace.recovery
       || (workspace.recovery.owner !== undefined && (!workspace.recovery.owner
         || !Number.isSafeInteger(workspace.recovery.owner.pid) || workspace.recovery.owner.pid < 1
@@ -242,8 +264,12 @@ function boardAt(row: ControlGoal | null, root: string, rootIdentity: string): B
     || (workspace.epochReady !== undefined && (workspace.epochReady !== true || !!workspace.coordinator))) {
     throw new Error('Invalid or unsupported conductor workspace protocol.');
   }
-  checkProvider(workspace);
-  if (workspace.mode !== 'local' && workspace.mode !== 'isolated') throw new Error('Invalid saved workspace mode.');
+  checkProvider(workspace, true);
+  delete workspace.mode;
+  if (row.format === currentGoalFormat && workspace.nativeScope === undefined && workspace.legacyReceiptRevision === undefined) {
+    for (const group of board.groups ?? []) group.legacyDraft = true;
+    for (const batch of board.sealedBatches ?? []) batch.historical = true;
+  }
   if (workspace.root !== root || workspace.rootIdentity !== rootIdentity) throw new Error('Workspace root identity mismatch.');
   if (!!workspace.baselineId !== !!workspace.repository || (!!workspace.baselineId &&
     (typeof workspace.targetRef !== 'string' || !workspace.targetRef.startsWith('refs/heads/')))) {
@@ -273,6 +299,45 @@ export function assertWorkspaceProtocol(cwd: string): void {
   // A recorded run must remain inspectable even when Git target verification
   // fails. Resume, dispatch and every protected Git operation check separately.
   if (!hasWorkspace) inspectRepository(root);
+}
+
+export function listTeams(cwd: string): Board[] {
+  const { root, file } = controlLocation(cwd);
+  const rootIdentity = directoryIdentity(root);
+  const teams: Board[] = [];
+  inspectControlFile(file, row => {
+    const board = boardAt(row, root, rootIdentity);
+    if (board) teams.push(board);
+  }, { all: true });
+  return teams;
+}
+
+function recordedTeamNames(board: Board): string[] {
+  const workspace = board.workspace;
+  if (!workspace) return [];
+  if (workspace.teamName) return [workspace.teamName];
+  if (workspace.nativeScope !== undefined) return [];
+  const names = new Set<string>();
+  const add = (member?: string) => {
+    if (!member) return;
+    const name = teamMemberName(member);
+    // Only strip the persisted hierarchy. A counter or generated suffix is
+    // not evidence of the originally requested name.
+    if (/^[A-Za-z][A-Za-z0-9]{0,31}$/.test(name) && !/\d$|[a-f0-9]{8,}$/i.test(name)) names.add(name);
+  };
+  for (const name of workspace.coordinatorNames ?? []) add(name);
+  if (!names.size) add(workspace.coordinatorMember ?? board.coordinator?.member);
+  if (!names.size) {
+    add(board.supervision?.current?.coordinator);
+    for (const report of board.supervision?.history ?? []) add(report.coordinator);
+  }
+  return [...names];
+}
+
+export function teamNameOf(board: Board): string | undefined {
+  if (board.workspace?.teamName !== undefined) return board.workspace.teamName;
+  const names = recordedTeamNames(board);
+  return names.length === 1 ? names[0] : undefined;
 }
 
 function emptyBoard(goal = ''): Board {
@@ -342,6 +407,12 @@ function encodePayload(payload: unknown): string {
   });
   if (encoded === undefined) throw new Error('An operation payload must be JSON.');
   return encoded;
+}
+
+function historicalFileReceipt(workspace: WorkspaceState, receipt: WorkspaceReceipt): boolean {
+  return workspace.nativeScope === undefined && receipt.state !== 'pending' &&
+    (receipt.kind === 'contribution' || receipt.kind === 'handoff' || receipt.kind === 'publication' || receipt.kind === 'writeback') &&
+    (receipt.publishedRevision ?? receipt.expectedRevision) <= (workspace.legacyReceiptRevision ?? workspace.goalRev);
 }
 
 export function assertReceiptPayload(receipt: WorkspaceReceipt, payload: unknown) {
@@ -433,25 +504,37 @@ const goalUpgrades: Partial<Record<number, (board: Board, db: Database, original
   },
 };
 
-export function openWorkspaceStore(cwd: string, launchMode: Mode): WorkspaceStore {
+export function openWorkspaceStore(cwd: string, teamId?: string): WorkspaceStore {
+  return openStore(cwd, teamId);
+}
+
+export function openNamedTeam(cwd: string, name: string, assignment: string, projectGoal?: string): WorkspaceStore {
+  assertTeamName(emptyBoard(), name);
+  return openStore(cwd, undefined, { name, assignment, projectGoal });
+}
+
+function openStore(cwd: string, teamId?: string, named?: { name: string; assignment: string; projectGoal?: string }): WorkspaceStore {
   const { root, directory } = controlLocation(cwd);
   const rootIdentity = directoryIdentity(root);
   const decode = (row: ControlGoal | null) => boardAt(row, root, rootIdentity);
-  const { db, file } = openControlDb(root, decode);
+  const { db, file } = openControlDb(root, row => {
+    if (!decode(row) && teamId !== undefined) throw new Error(`Workspace team is archival only: ${teamId}`);
+  }, { teamId });
   try {
     const databaseIdentity = controlIdentity(file);
     const latest = latestControlGoal(db);
-    const sourceVersion = db.query<{ data_version: number }, []>('PRAGMA data_version');
-    const sourceRow = db.query<Pick<ControlGoal, 'id' | 'format'>, []>('SELECT id,format FROM goals ORDER BY id DESC LIMIT 1');
+    let selectedTeam = teamId;
+    const currentRow = () => selectedTeam === undefined ? latest.get() : controlGoal(db, selectedTeam);
     const assertIdentity = () => {
       if (directoryIdentity(root) !== rootIdentity || controlLocation(root).file !== file || controlIdentity(file) !== databaseIdentity) {
         throw new Error('Workspace or control database identity changed.');
       }
     };
-    let bound: Pick<WorkspaceState, 'goalId' | 'runEpoch'> | undefined = decode(latest.get())?.workspace;
+    let bound: Pick<WorkspaceState, 'goalId' | 'runEpoch'> | undefined = named ? undefined : decode(currentRow())?.workspace;
+    selectedTeam ??= bound?.goalId;
     db.transaction(() => {
       assertIdentity();
-      const row = latest.get();
+      const row = currentRow();
       decode(row);
       if (row?.format === currentGoalFormat &&
           db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='workspace_execution_reports'").get()) {
@@ -479,12 +562,16 @@ export function openWorkspaceStore(cwd: string, launchMode: Mode): WorkspaceStor
     }).immediate();
     const insert = db.query('INSERT INTO goals (format, snapshot) VALUES (?, ?)');
     const save = db.query('UPDATE goals SET format = ?, snapshot = ? WHERE id = ?');
-    const saveReports = db.query("UPDATE goals SET snapshot = json_set(snapshot, '$.board.supervision', json(?)) WHERE id = ?");
-    const saveCleanup = db.query("UPDATE goals SET snapshot = json_set(snapshot, '$.board.workspace.cleanupProgress', json(?)) WHERE id = ?");
-    const saveRealScan = db.query("UPDATE goals SET snapshot = json_set(snapshot, '$.board.workspace.realScanProgress', json(?)) WHERE id = ?");
-    const savePreparations = db.query("UPDATE goals SET snapshot = json_set(snapshot, '$.board.preparations', json(?)) WHERE id = ?");
-    const saveTodos = db.query("UPDATE goals SET snapshot = json_set(snapshot, '$.board.todos', json(?)) WHERE id = ?");
-    const saveTickets = db.query("UPDATE goals SET snapshot = json_set(snapshot, '$.board.tickets', json(?)) WHERE id = ?");
+    const saveField = (field: string) => db.query(`UPDATE goals SET snapshot = json_set(
+      json_remove(snapshot, '$.board.workspace.mode'), '$.board.${field}', json(?), '$.board.workspace.updatedAt',
+      MAX(COALESCE(json_extract(snapshot,'$.board.workspace.updatedAt'),0),?)) WHERE id = ?`);
+    const saveReports = saveField('supervision');
+    const saveCleanup = saveField('workspace.cleanupProgress');
+    const saveLaunch = saveField('workspace.coordinatorLaunch');
+    const saveRealScan = saveField('workspace.realScanProgress');
+    const savePreparations = saveField('preparations');
+    const saveTodos = saveField('todos');
+    const saveTickets = saveField('tickets');
     const writeBaseline = db.query('INSERT INTO workspace_baselines (goal_id, payload) VALUES (?, ?)');
     const discardBaselinePayload = db.query(`DELETE FROM workspace_baseline_payloads WHERE id=? AND goal_id=?
       AND NOT EXISTS (SELECT 1 FROM workspace_baselines b WHERE b.goal_id=workspace_baseline_payloads.goal_id
@@ -530,12 +617,24 @@ export function openWorkspaceStore(cwd: string, launchMode: Mode): WorkspaceStor
       return value;
     }
 
-    function current() {
+    function selected() {
       assertIdentity();
-      const row = latest.get();
+      const row = currentRow();
       const board = decode(row);
-      if (!row || !board) throw new Error(guidance.startWorkspace);
-      return { row, board, workspace: board.workspace! };
+      if (!row || !board) {
+        if (selectedTeam !== undefined) throw new Error(`Workspace team not found: ${selectedTeam}`);
+        return;
+      }
+      const workspace = board.workspace!;
+      selectedTeam ??= workspace.goalId;
+      bound ??= { goalId: workspace.goalId, runEpoch: workspace.runEpoch };
+      return { row, board, workspace };
+    }
+
+    function current() {
+      const state = selected();
+      if (!state) throw new Error(guidance.startWorkspace);
+      return state;
     }
 
     function readIntent(goalId: string, attemptId: string, key: string): WorkspaceReceipt | null {
@@ -543,12 +642,14 @@ export function openWorkspaceStore(cwd: string, launchMode: Mode): WorkspaceStor
       return row ? JSON.parse(row.payload) as WorkspaceReceipt : null;
     }
 
-    function replayIntent(intent: WorkspaceIntent, payloadDigest: string): WorkspaceReceipt | null {
+    function replayIntent(workspace: WorkspaceState, intent: WorkspaceIntent, payloadDigest: string): WorkspaceReceipt | null {
       const previous = readIntent(intent.goalId, intent.attemptId, intent.opKey);
       if (previous) {
         if (previous.actorSid !== intent.actorSid || previous.runEpoch !== intent.runEpoch) throw new Error('Receipt belongs to another actor or epoch.');
         if (previous.payloadDigest !== payloadDigest || previous.kind !== intent.kind) throw new Error('KEY_REUSED: Operation key has different content.');
-        if (previous.legacy) throw new Error('The operation belongs to read-only migration history.');
+        if (previous.legacy || historicalFileReceipt(workspace, previous)) {
+          throw new Error('The operation belongs to read-only migration history.');
+        }
       }
       return previous;
     }
@@ -631,9 +732,10 @@ export function openWorkspaceStore(cwd: string, launchMode: Mode): WorkspaceStor
         workspace.repository = baseline.repository;
         workspace.baselineId = baseline.tree;
         workspace.head = baseline.tree;
-        if (!ownsRecovery(workspace) || latest.get()!.format >= firstGoalIntentFormat) workspace.realRev = baseline.tree;
+        const format = currentRow()!.format;
+        if (!ownsRecovery(workspace) || format >= firstGoalIntentFormat) workspace.realRev = baseline.tree;
         workspace.targetRef = baseline.targetRef;
-        if (sourceRow.get()!.format >= firstVersionGraphFormat) {
+        if (format >= firstVersionGraphFormat) {
           confirmVersion();
           initializeVersionRefs(db, board);
         }
@@ -651,7 +753,9 @@ export function openWorkspaceStore(cwd: string, launchMode: Mode): WorkspaceStor
       AND COALESCE(json_extract(payload, '$.state'), '') NOT IN ('succeeded','aborted') LIMIT 1`);
 
     function unresolved(board: Board, workspace: WorkspaceState, final = true): boolean {
-      return !!(board.publicationPending || board.delivery?.state === 'pending' || readPendingInitialization.get(workspace.goalId) ||
+      return !!(board.publicationPending || (board.teamDeliveryPending && board.teamDeliveryPending.state !== 'resume') ||
+        board.delivery?.state === 'pending' ||
+        readPendingInitialization.get(workspace.goalId) ||
         (final && pendingReceipt.get(workspace.goalId)));
     }
 
@@ -681,22 +785,28 @@ export function openWorkspaceStore(cwd: string, launchMode: Mode): WorkspaceStor
       if (performance.now() >= deadline) throw new Error('The shutdown verification deadline elapsed.');
     }
 
+    function hasPendingPublication(goalId: string): boolean {
+      return !!hasTable.get('workspace_publication_plans') &&
+        !!db.query(`SELECT 1 FROM workspace_publication_plans WHERE goal_id=?
+          AND COALESCE(json_extract(payload,'$.state'),'') NOT IN ('published','aborted','aborted_partial') LIMIT 1`).get(goalId);
+    }
+
     function archiveReady(board: Board, workspace: WorkspaceState): boolean {
       const revision = board.goalPlan?.revision;
       if (revision === undefined || !board.goalCompletions?.some(completion => completion.revision === revision) ||
           board.paused || feedbackStatus(board).some(feedback => !feedback.executed)) return false;
       const goalId = workspace.goalId;
-      if (hasLiveReservations(workspace)) return false;
-      if (hasTable.get('workspace_publication_plans') &&
-          db.query(`SELECT 1 FROM workspace_publication_plans WHERE goal_id=?
-            AND COALESCE(json_extract(payload,'$.state'),'') NOT IN ('published','aborted','aborted_partial') LIMIT 1`).get(goalId)) return false;
+      // Completion of a plan is not permission to retire mounted branches or their saved work.
+      if (board.teamDeliveryPending || board.groups?.some(group => group.kind && group.state !== 'discarded') ||
+          hasLiveReservations(workspace)) return false;
+      if (hasPendingPublication(goalId)) return false;
       try {
         for (const group of board.groups ?? []) {
           if (group.state === 'discarded') continue;
           const ledger = readLedger(board, db, group.groupId);
           if (ledger && (ledger.state.fence || ledger.state.issue || unfinished(ledger).length || fragmentHistory(ledger).length)) return false;
           if (workspace.baselineId && (group.view || group.checkpointId || ledger?.state.restoreCheckpointId)) {
-            const tail = stoppedWorkspaceTail(workspace.root, workspace.baselineId, group.groupId);
+            const tail = stoppedWorkspaceTail(workspace.root, workspace.baselineId, nativeWorkspaceGroup(group.groupId, workspace.nativeScope));
             const expected = ledger?.state.checkpoint?.id ?? ledger?.state.restoreCheckpointId;
             if (!tail || tail.dirty || tail.id !== expected || tail.generation !== group.mountGeneration) return false;
           }
@@ -764,7 +874,7 @@ export function openWorkspaceStore(cwd: string, launchMode: Mode): WorkspaceStor
         if ((workspace.recovery || options?.publicationRecovery) && !lease) {
           throw new Error('A current coordinator lease is required.');
         }
-        if (options?.publicationRecovery && (!workspace.recovery || !board.publicationPending)) {
+        if (options?.publicationRecovery && (!workspace.recovery || (!board.publicationPending && !board.teamDeliveryPending))) {
           throw new Error('Publication recovery requires its active old-epoch lease and pending batch.');
         }
         if (workspace.recovery && !options?.publicationRecovery &&
@@ -776,7 +886,7 @@ export function openWorkspaceStore(cwd: string, launchMode: Mode): WorkspaceStor
 
     type PreparedClaim = { row: ControlGoal; board: Board; verify: () => void; upgrade: InputUpgrade; certification: InputCertification };
     function edit<T>(change: (board: Board, workspace: WorkspaceState, format: number) => T,
-      leaseChange?: 'claim' | 'recovery' | 'release', shutdownDeadline?: number, prepared?: PreparedClaim): T {
+      leaseChange?: 'claim' | 'bind' | 'recovery' | 'release' | 'control', shutdownDeadline?: number, prepared?: PreparedClaim): T {
       if (shutdownDeadline !== undefined) verifyShutdownDeadline(shutdownDeadline);
       return commit(() => {
         if (shutdownDeadline !== undefined) verifyShutdownDeadline(shutdownDeadline);
@@ -792,12 +902,15 @@ export function openWorkspaceStore(cwd: string, launchMode: Mode): WorkspaceStor
         }
         if (!leaseChange && workspace.runEpoch && !workspace.coordinator) throw new Error('Coordinator lease has been released.');
         if (!leaseChange && workspace.recovery && !ownsRecovery(workspace)) throw new Error('Coordinator lease is restricted to the recovering process.');
-        const { goalId, runEpoch, root, rootIdentity, protocol, coordinator, goalRev } = workspace;
+        const before = JSON.stringify({ board });
+        const { goalId, runEpoch, root, rootIdentity, protocol, coordinator, goalRev, nativeScope, teamName, updatedAt } = workspace;
         const inputBatch = workspace.inputHistory?.batch;
-        const provider = workspace.recovery && JSON.stringify(workspace.provider);
+        const provider = workspace.provider;
+        const savedProvider = provider && JSON.stringify(provider);
         const session = coordinator?.session;
         const pid = coordinator?.pid;
         const identity = coordinator?.identity;
+        const preparing = coordinator?.preparing;
         const recovery = workspace.recovery && JSON.stringify(workspace.recovery);
         const epochReady = workspace.epochReady;
         const wasClosed = board.closed;
@@ -817,10 +930,18 @@ export function openWorkspaceStore(cwd: string, launchMode: Mode): WorkspaceStor
             assertAdmission(board, workspace, format);
             if (workspace.baselineId || !isFirstObjectCatalogDeferred(db, workspace.goalId)) requireContentObjects(root);
           }
-          // Inspection and recovery must not relabel the previous run.
-          workspace.mode = launchMode;
+          if (workspace.nativeScope === undefined && workspace.legacyReceiptRevision === undefined) {
+            // Older formats are only projected as historical after their original
+            // migration has interpreted the existing workflow records.
+            if (prepared) {
+              for (const group of board.groups ?? []) group.legacyDraft = true;
+              for (const batch of board.sealedBatches ?? []) batch.historical = true;
+            }
+            workspace.legacyReceiptRevision = goalRev;
+            workspace.legacyMainline = workspace.head;
+          }
         }
-        const { mode, preUpgradeReceiptRevision: receiptBoundary } = workspace;
+        const { legacyReceiptRevision, legacyMainline, preUpgradeReceiptRevision: receiptBoundary } = workspace;
         const beforeAuthority = authorityKey(board, workspace);
         const beforeTarget = syncTargetKey(board, workspace);
         let beforeBranches: Map<string, string> | undefined;
@@ -832,19 +953,22 @@ export function openWorkspaceStore(cwd: string, launchMode: Mode): WorkspaceStor
         const result = change(board, workspace, row.format);
         requireSynchronous(result);
         if (workspace !== board.workspace || workspace.goalId !== goalId || workspace.protocol !== protocol
-          || workspace.root !== root || workspace.rootIdentity !== rootIdentity || workspace.mode !== mode
+          || workspace.root !== root || workspace.rootIdentity !== rootIdentity || workspace.nativeScope !== nativeScope
+          || workspace.updatedAt !== updatedAt || workspace.teamName !== teamName || workspace.legacyMainline !== legacyMainline
+          || workspace.legacyReceiptRevision !== legacyReceiptRevision || Object.hasOwn(workspace, 'mode')
           || workspace.goalRev !== goalRev || workspace.preUpgradeReceiptRevision !== receiptBoundary || workspace.inputHistory?.batch !== inputBatch
-          || (!leaseChange && (workspace.runEpoch !== runEpoch
+          || ((!leaseChange || leaseChange === 'control') && (workspace.runEpoch !== runEpoch
             || workspace.epochReady !== epochReady || (workspace.recovery && JSON.stringify(workspace.recovery)) !== recovery
-            || (workspace.recovery && JSON.stringify(workspace.provider)) !== provider
+            || (workspace.recovery && (workspace.provider && JSON.stringify(workspace.provider)) !== savedProvider)
             || workspace.coordinator?.session !== session || workspace.coordinator?.pid !== pid
-            || workspace.coordinator?.identity !== identity))) {
+            || workspace.coordinator?.identity !== identity || workspace.coordinator?.preparing !== preparing))) {
           throw new Error('Workspace identity and epoch can only be changed by the store.');
         }
-        checkProvider(workspace);
+        checkProvider(workspace, workspace.provider === provider && (workspace.provider && JSON.stringify(workspace.provider)) === savedProvider);
         if (format >= firstInputHistoryFormat) checkCompactHistory(board);
-        if (prepared || JSON.stringify({ board }) !== row.snapshot) {
+        if (prepared || JSON.stringify({ board }) !== before) {
           workspace.goalRev++;
+          workspace.updatedAt = Math.max(updatedAt ?? 0, Date.now());
           save.run(format, JSON.stringify({ board }), row.id);
           noteWorkspaceSignal(db, workspace, 'board');
           if (beforeAuthority !== authorityKey(board, workspace)) noteWorkspaceSignal(db, workspace, 'authority');
@@ -903,28 +1027,26 @@ export function openWorkspaceStore(cwd: string, launchMode: Mode): WorkspaceStor
 
     function prepareClaim(catalogueAdopted = false): PreparedClaim | undefined {
       const preview = db.transaction(() => {
-        const version = sourceVersion.get()!.data_version;
-        if ((sourceRow.get()?.format ?? currentGoalFormat) >= currentGoalFormat) return;
         const { row, board, workspace } = current();
+        if (row.format >= currentGoalFormat) return;
         if (bound && (bound.goalId !== workspace.goalId || bound.runEpoch !== workspace.runEpoch)) {
           throw new Error('Workspace goal or run epoch changed.');
         }
         const settlements = assertAdmission(board, workspace, row.format);
         const capture = readBaselineRecord(db, workspace.goalId);
         const baseline = capture ? JSON.parse(capture.payload) as Baseline : undefined;
-        if (sourceVersion.get()!.data_version !== version) throw new Error('The migration source changed; request a new claim.');
-        return { row, board: board as LegacyInputBoard, baseline, settlements, version };
+        return { row, board: board as LegacyInputBoard, baseline, settlements };
       }).deferred();
       if (!preview) return;
-      const { row, board, baseline, settlements, version } = preview;
+      const { row, board, baseline, settlements } = preview;
       const assertSource = () => {
         assertIdentity();
         assertObjectMaintenanceClear(db);
-        assertObjectWritersStopped(db);
-        const current = sourceRow.get();
-        // Only this connection writes preparation rows. External writes, even
-        // to referenced evidence outside goals, invalidate the certificate.
-        if (current?.id !== row.id || current.format !== row.format || sourceVersion.get()!.data_version !== version) {
+        assertBaselineCaptureSettled(db, board.workspace!.goalId);
+        // Team authority and version references change through this snapshot.
+        // Writes by other teams are not changes to the certified source.
+        const current = currentRow();
+        if (current?.id !== row.id || current.format !== row.format || current.snapshot !== row.snapshot) {
           throw new Error('The migration source changed; request a new coordinator claim.');
         }
         if (baseline) {
@@ -968,6 +1090,7 @@ export function openWorkspaceStore(cwd: string, launchMode: Mode): WorkspaceStor
             migrate(board, db, row, baseline);
           }
           commitInputUpgrade(db, upgrade, board);
+          board.workspace!.updatedAt = Date.now();
           save.run(firstGoalIntentFormat, JSON.stringify({ board }), row.id);
           noteWorkspaceSignal(db, board.workspace!, 'board');
         });
@@ -978,7 +1101,7 @@ export function openWorkspaceStore(cwd: string, launchMode: Mode): WorkspaceStor
       return prepareClaim(true);
     }
 
-    function claim(session: string, bind?: (board: Board) => void): WorkspaceLease {
+    function claim(session: string, bind?: (board: Board) => void, options?: { preparation: true }): WorkspaceLease {
       if (!session.trim()) throw new Error('A coordinator session is required.');
       const prepared = prepareClaim();
       let workspace: WorkspaceState;
@@ -987,7 +1110,7 @@ export function openWorkspaceStore(cwd: string, launchMode: Mode): WorkspaceStor
           delete ws.provider;
           delete ws.cleanupProgress;
           delete ws.coordinatorMember;
-          ws.coordinator = { session, pid: process.pid, identity: processIdentity(process.pid) };
+          ws.coordinator = { session, pid: process.pid, identity: processIdentity(process.pid), ...(options && { preparing: true }) };
           if (ws.epochReady) delete ws.epochReady;
           else ws.runEpoch++;
           // A trusted launcher definition cannot override an existing digest.
@@ -1008,28 +1131,119 @@ export function openWorkspaceStore(cwd: string, launchMode: Mode): WorkspaceStor
       return { goalId: workspace.goalId, runEpoch: workspace.runEpoch, session };
     }
 
-    return {
-      view() {
+    function namedTeam(name: string): WorkspaceState | undefined {
+      let match: { row: ControlGoal; workspace: WorkspaceState } | undefined;
+      // Closed teams retain their name for history, but don't reserve it for new work.
+      const rows = db.query<ControlGoal, [string]>(`SELECT id,format,snapshot FROM goals
+        WHERE json_valid(snapshot) AND json_extract(snapshot,'$.board.closed')=0 AND
+          (json_extract(snapshot,'$.board.workspace.teamName')=? OR json_type(snapshot,'$.board.workspace.teamName') IS NULL)`);
+      for (const row of rows.iterate(name)) {
+        const names = recordedTeamNames(readControlBoard(row));
+        if (!names.includes(name)) continue;
+        if (match || names.length > 1) throw new Error(`Ambiguous retained team name: ${name}. Inspect the matching teams with /workspace.`);
+        const workspace = decode(row)?.workspace;
+        if (workspace) match = { row, workspace };
+      }
+      if (!match) return;
+      const { row, workspace } = match;
+      if (workspace.teamName === undefined) {
+        workspace.teamName = name;
+        db.run("UPDATE goals SET snapshot=json_set(snapshot,'$.board.workspace.teamName',?) WHERE id=?", [name, row.id]);
+        noteWorkspaceSignal(db, workspace, 'board');
+      }
+      return workspace;
+    }
+
+    function start(goal: string, projectGoal?: string, name?: string): void {
+      if (!goal.trim()) throw new Error('A workspace goal is required.');
+      if (projectGoal !== undefined && !projectGoal.trim()) throw new Error('A project goal is required.');
+      function publish(deferred: boolean) {
+        const goalId = crypto.randomUUID();
+        const workspace: WorkspaceState = {
+          goalId, nativeScope: goalId, ...(name !== undefined && { teamName: name }),
+          protocol: PROTOCOL, root, rootIdentity, runEpoch: 0, goalRev: 0, updatedAt: Date.now(),
+        };
+        if (deferred) deferFirstObjectCatalog(db, goalId);
+        else requireContentObjects(root);
+        createRecordReceipts(db);
+        ensureInputHistory(db);
+        ensureExecutionReports(db);
+        initializeVersionStore(db);
+        const board: Board = { ...emptyBoard(goal), ...(projectGoal !== undefined && { projectGoal }), workspace };
+        initializeInputHistory(db, board);
+        insert.run(currentGoalFormat, JSON.stringify({ board }));
+        noteWorkspaceSignal(db, workspace, 'board');
+        return workspace;
+      }
+      const preparation = commit(() => {
         assertIdentity();
-        const board = decode(latest.get());
-        if (!bound && board?.workspace) {
-          const { goalId, runEpoch } = board.workspace;
-          bound = { goalId, runEpoch };
+        const existing = name === undefined ? undefined : namedTeam(name);
+        if (existing) return { workspace: existing };
+        const row = latest.get();
+        const pending = readObjectMaintenance(db);
+        if (pending?.kind === 'adoption' && maintenanceStopped(pending)) {
+          db.run('DELETE FROM workspace_object_maintenance WHERE token=?', [pending.token]);
+        } else if (pending) assertObjectMaintenanceClear(db);
+        if (!row) {
+          // This row and its first-catalogue reservation must become visible at once.
+          if (canDeferFirstObjectCatalog(root)) return { workspace: publish(true) };
+          return { empty: true };
         }
-        return board ?? emptyBoard();
+        if (row.format >= firstContentObjectsFormat) return {};
+        assertObjectWritersStopped(db);
+        const token = crypto.randomUUID();
+        reserveObjectMaintenance(db, 'adoption', token, '{}');
+        return { token };
+      });
+      let chosen = preparation.workspace;
+      if (!chosen) {
+        try {
+          if (preparation.token) adoptLegacyObjects(root);
+          else if (preparation.empty) initializeContentObjects(root);
+          else ensureBaselineObjectCatalog(root);
+          chosen = commit(() => {
+            assertIdentity();
+            if (preparation.token) {
+              if (!ownsObjectMaintenance(readObjectMaintenance(db), 'adoption', preparation.token)) {
+                throw new Error('The object catalogue preparation changed.');
+              }
+              db.run('DELETE FROM workspace_object_maintenance WHERE token=?', [preparation.token]);
+            } else assertObjectMaintenanceClear(db);
+            return (name === undefined ? undefined : namedTeam(name)) ?? publish(false);
+          });
+        } catch (error) {
+          if (preparation.token) db.run(`UPDATE workspace_object_maintenance SET owner_pid=NULL,owner_identity=NULL
+            WHERE token=? AND owner_pid=? AND owner_identity=?`, [preparation.token, process.pid, processIdentity(process.pid)]);
+          throw error;
+        }
+      }
+      selectedTeam = chosen.goalId;
+      bound = chosen;
+      recoveryToken = undefined;
+    }
+
+    const store: WorkspaceStore = {
+      view() {
+        return selected()?.board ?? emptyBoard();
       },
       watchExternalChanges(notify) {
-        const version = db.query<{ seq: number }, []>("SELECT seq FROM workspace_signals WHERE type='board' ORDER BY seq DESC LIMIT 1");
+        const version = db.query<{ seq: number }, [string | null]>(
+          "SELECT MAX(seq) AS seq FROM workspace_signals WHERE type='board' AND goal_id=?");
         let last: number | undefined;
+        let lastTeam: string | undefined;
         return () => {
-          const seq = version.get()?.seq ?? 0;
-          if (last === seq) return;
-          notify(this.view());
+          const board = selectedTeam === undefined ? this.view() : undefined;
+          const seq = version.get(selectedTeam ?? null)?.seq ?? 0;
+          if (last === seq && lastTeam === selectedTeam) return;
+          notify(board ?? this.view());
           last = seq;
+          lastTeam = selectedTeam;
         };
       },
       watchSignals(notify) {
-        const unsubscribe = watchWorkspaceSignals(file, notify);
+        const unsubscribe = watchWorkspaceSignals(file, signal => {
+          if (signal.goalId === selectedTeam) notify(signal);
+        });
         const stop = () => { subscriptions.delete(stop); unsubscribe(); };
         subscriptions.add(stop);
         return stop;
@@ -1050,15 +1264,41 @@ export function openWorkspaceStore(cwd: string, launchMode: Mode): WorkspaceStor
       },
       readRecovery<T>(query: (board: Board, db: Database, format: number) => T): T | undefined {
         const read = () => {
-          assertIdentity();
-          const row = latest.get();
-          const board = decode(row);
-          if (!row || !board) return;
-          const value = query(board, db, row.format);
+          const source = selected();
+          if (!source) return;
+          const value = query(source.board, db, source.row.format);
           requireSynchronous(value);
           return value;
         };
         return db.inTransaction ? db.transaction(read).deferred() : storageRead(db, read);
+      },
+      updateControl(sid, request) {
+        return edit((board, workspace) => {
+          const launch = workspace.coordinatorLaunch;
+          const launchPending = launch?.runEpoch === workspace.runEpoch && launch.phase !== 'settled';
+          if (!sid) throw new Error('Only the current Main session for this team can record user feedback.');
+          if (board.hostMainSid !== sid) {
+            const { goalId } = workspace;
+            // The host authenticates Main. Only explicit resume of a released
+            // named team can transfer control to a fresh Main session.
+            if (request.intent !== 'resume' || teamId !== goalId || !workspace.teamName || board.control?.mode !== 'stopped' ||
+                workspace.coordinator || workspace.provider || workspace.recovery || launchPending || unresolved(board, workspace) ||
+                hasLiveReservations(workspace) || hasPendingPublication(goalId) || executions(board).some(execution => execution.active)) {
+              throw new Error('Only the current Main session for this team can record user feedback.');
+            }
+            assertBaselineCaptureSettled(db, goalId);
+            if (hasTable.get('workspace_proof_state') && db.query(`SELECT 1 FROM workspace_proof_state WHERE goal_id=?
+              AND (json_type(payload,'$.branchInstall') IS NOT NULL OR json_type(payload,'$.fence') IS NOT NULL) LIMIT 1`).get(goalId)) {
+              throw new Error('The stopped team still owns a branch install or restore operation.');
+            }
+            board.hostMainSid = sid;
+          }
+          assertProductionOpen(board);
+          const feedback = receiveFeedback(board, request);
+          if (request.intent === 'stop' && !workspace.coordinator && !workspace.provider && !launchPending &&
+              !unresolved(board, workspace) && canConfirmControlStopped(board)) confirmControlStopped(board);
+          return feedback;
+        }, 'control');
       },
       // Only write the supervision subtree. Reporting cannot invalidate an in-flight
       // publication's expectedRevision, or grant authority over production state.
@@ -1080,7 +1320,7 @@ export function openWorkspaceStore(cwd: string, launchMode: Mode): WorkspaceStor
           if (board.supervision) {
             const after = JSON.stringify(board.supervision);
             if (before !== after) {
-              saveReports.run(after, row.id);
+              saveReports.run(after, Date.now(), row.id);
               noteWorkspaceSignal(db, workspace, 'board');
             }
           }
@@ -1092,88 +1332,61 @@ export function openWorkspaceStore(cwd: string, launchMode: Mode): WorkspaceStor
         releaseStorageReadCache(db);
         db.close();
       },
-      start(goal) {
-        if (!goal.trim()) throw new Error('A workspace goal is required.');
-        const workspace: WorkspaceState = {
-          goalId: crypto.randomUUID(), protocol: PROTOCOL, mode: launchMode, root, rootIdentity, runEpoch: 0, goalRev: 0,
-        };
-        const verifyPrevious = () => {
-          assertIdentity();
-          const row = latest.get();
-          const previous = decode(row);
-          if (previous && !previous.closed) throw new Error('A workspace goal is still open.');
-          if (previous) {
-            const blocker = legacyRecoveryBlocker(previous, db, row!.format);
-            if (blocker) throw new ContributionError('RECOVERY_REQUIRED', blocker);
-            assertNoPendingPublication(previous);
-            const prior = previous.workspace!;
-            if (unresolved(previous, prior)) throw new Error(guidance.pendingGit);
-            if (prior.coordinator || prior.provider || prior.recovery ||
-                (row!.format < firstExecutionFormat ? previous.tickets as Ticket[] : executions(previous)).some(attempt => attempt.active)) {
-              throw new Error(guidance.releaseCoordinator);
-            }
-          }
-          return row;
-        };
-        verifyPrevious();
-        if (!recoverContentSpools(root, db)) assertContentSpoolsSettled(db);
-        if (!recoverObjectBootstrap(root, db)) assertObjectBootstrapSettled(db);
-        const preparation = db.transaction(() => {
-          const row = verifyPrevious();
-          const pending = readObjectMaintenance(db);
-          if (pending?.kind === 'adoption' && maintenanceStopped(pending)) {
-            db.run('DELETE FROM workspace_object_maintenance WHERE token=?', [pending.token]);
-          } else if (pending) assertObjectMaintenanceClear(db);
-          const previousGoalId = row ? decode(row)?.workspace?.goalId : undefined;
-          const deferredGoalId = previousGoalId !== undefined && isFirstObjectCatalogDeferred(db, previousGoalId) ? previousGoalId : undefined;
-          if (row && row.format >= firstContentObjectsFormat && deferredGoalId === undefined) return;
-          assertObjectWritersStopped(db);
-          const token = crypto.randomUUID();
-          reserveObjectMaintenance(db, 'adoption', token, '{}');
-          return { rowId: row?.id, format: row?.format, token, deferredGoalId };
-        }).immediate();
-        try {
-          const deferCatalog = !!preparation && preparation.rowId === undefined && canDeferFirstObjectCatalog(root);
-          if (preparation && !deferCatalog) {
-            if (preparation.rowId === undefined) initializeContentObjects(root);
-            else if (preparation.deferredGoalId !== undefined) ensureBaselineObjectCatalog(root);
-            else adoptLegacyObjects(root);
-          }
-          commit(() => {
-            const row = verifyPrevious();
-            if (preparation) {
-              if (row?.id !== preparation.rowId || row?.format !== preparation.format ||
-                  !ownsObjectMaintenance(readObjectMaintenance(db), 'adoption', preparation.token)) {
-                throw new Error('The archived goal changed while the object catalogue was prepared.');
-              }
-              db.run('DELETE FROM workspace_object_maintenance WHERE token=?', [preparation.token]);
-            } else assertObjectMaintenanceClear(db);
-            if (deferCatalog) deferFirstObjectCatalog(db, workspace.goalId);
-            else requireContentObjects(root);
-            if (preparation?.deferredGoalId !== undefined) finishFirstObjectCatalog(db, preparation.deferredGoalId);
-            createRecordReceipts(db);
-            if (row && row.format < firstExecutionFormat) archiveLegacyCollaboration(db);
-            if (row && row.format < currentGoalFormat) db.exec('DROP TRIGGER IF EXISTS workspace_operation_queue_pause');
-            ensureInputHistory(db);
-            ensureExecutionReports(db);
-            initializeVersionStore(db);
-            const board = { ...emptyBoard(goal), workspace };
-            initializeInputHistory(db, board);
-            insert.run(currentGoalFormat, JSON.stringify({ board }));
-            noteWorkspaceSignal(db, workspace, 'board');
-          });
-        } catch (error) {
-          if (preparation) db.run(`UPDATE workspace_object_maintenance SET owner_pid=NULL,owner_identity=NULL
-            WHERE token=? AND owner_pid=? AND owner_identity=?`, [preparation.token, process.pid, processIdentity(process.pid)]);
-          throw error;
-        }
-        bound = workspace;
-      },
+      start(goal, projectGoal) { start(goal, projectGoal); },
       assertCoordinatorAdmission(previous) {
         const { row, board, workspace } = current();
         assertAdmission(board, workspace, row.format, previous);
       },
-      claimCoordinator(session, bind) { return claim(session, bind); },
+      claimCoordinator: claim,
+      bindCoordinator(lease, sid) {
+        if (!sid.trim() || sid === lease.session) throw new Error('A different coordinator session is required.');
+        return edit((board, workspace) => {
+          assertLeaseAccess(workspace, lease);
+          if (!workspace.coordinator?.preparing || workspace.recovery || board.closed ||
+              board.control?.mode === 'stopping' || board.control?.mode === 'stopped') {
+            throw new Error('The coordinator lease is not a pending preparation.');
+          }
+          assertBaselineCaptureSettled(db, lease.goalId);
+          workspace.coordinator.session = sid;
+          delete workspace.coordinator.preparing;
+          return { ...lease, session: sid };
+        }, 'bind');
+      },
+      settleCoordinatorLaunch(parentSid, launchId, runEpoch, failure) {
+        commit(() => {
+          assertIdentity();
+          if (!parentSid || !bound || bound.runEpoch !== runEpoch) return;
+          const row = currentRow();
+          if (row?.format !== currentGoalFormat) return;
+          const board = decode(row);
+          const workspace = board?.workspace;
+          const launch = workspace?.coordinatorLaunch;
+          if (!board || !workspace || workspace.goalId !== bound.goalId || workspace.runEpoch !== runEpoch || board.hostMainSid !== parentSid ||
+              launch?.id !== launchId || launch.runEpoch !== runEpoch || launch.phase === 'settled') return;
+
+          if (workspace.coordinator || workspace.provider || workspace.recovery) {
+            const reason = failure ?? launch.failure ??
+              'The native coordinator ended before its workspace release was confirmed. Inspect /reconcile.';
+            if (launch.phase === 'cleaning' && launch.failure === reason) return;
+            launch.phase = 'cleaning';
+            launch.failure = reason;
+          } else {
+            launch.phase = 'settled';
+            launch.settledAt = Date.now();
+            if (failure !== undefined) launch.failure = failure;
+          }
+          const at = Date.now();
+          if (launch.phase === 'settled' && !board.closed && canConfirmControlStopped(board) &&
+              !unresolved(board, workspace) && !hasPendingPublication(workspace.goalId) && !hasLiveReservations(workspace)) {
+            confirmControlStopped(board);
+            workspace.goalRev++;
+            workspace.updatedAt = Math.max(workspace.updatedAt ?? 0, at);
+            save.run(row.format, JSON.stringify({ board }), row.id);
+            noteWorkspaceSignal(db, workspace, 'authority');
+          } else saveLaunch.run(JSON.stringify(launch), at, row.id);
+          noteWorkspaceSignal(db, workspace, 'board');
+        });
+      },
       beginShutdownChecks,
       assertNoShutdownReservations(lease) {
         const { workspace } = current();
@@ -1196,7 +1409,7 @@ export function openWorkspaceStore(cwd: string, launchMode: Mode): WorkspaceStor
           requireSynchronous(result);
           const after = JSON.stringify(rows);
           if (before !== after) {
-            savePreparations.run(after, row.id);
+            savePreparations.run(after, Date.now(), row.id);
             noteWorkspaceSignal(db, workspace, 'board');
             if (beforeCancellation !== cancelled(rows)) noteWorkspaceSignal(db, workspace, 'authority');
           }
@@ -1214,7 +1427,7 @@ export function openWorkspaceStore(cwd: string, launchMode: Mode): WorkspaceStor
             throw new Error('Cleanup progress requires the current owning coordinator.');
           }
           if (!isDeepStrictEqual(progress, workspace.cleanupProgress)) {
-            saveCleanup.run(JSON.stringify(progress), row.id);
+            saveCleanup.run(JSON.stringify(progress), Date.now(), row.id);
             noteWorkspaceSignal(db, workspace, 'board');
           }
         });
@@ -1232,7 +1445,7 @@ export function openWorkspaceStore(cwd: string, launchMode: Mode): WorkspaceStor
               throw new Error('Scan progress requires the current owning coordinator.');
             }
             if (!isDeepStrictEqual(progress, workspace.realScanProgress)) {
-              saveRealScan.run(JSON.stringify(progress), row.id);
+              saveRealScan.run(JSON.stringify(progress), Date.now(), row.id);
               noteWorkspaceSignal(db, workspace, 'board');
             }
           });
@@ -1244,14 +1457,13 @@ export function openWorkspaceStore(cwd: string, launchMode: Mode): WorkspaceStor
           assertLeaseAccess(workspace, lease);
           if (workspace.recovery || workspace.coordinator!.pid !== process.pid) throw new Error('Only the owning coordinator may release its lease.');
           assertNoPendingPublication(board);
-          assertContentSpoolsSettled(db);
-          assertObjectBootstrapSettled(db);
+          assertObjectBootstrapSettled(db, workspace.goalId);
           assertBaselineCaptureSettled(db, workspace.goalId);
           if (unresolved(board, workspace)) throw new Error(guidance.pendingGit);
           if (executions(board).some(execution => execution.active)) throw new Error(guidance.releaseAttempts);
           if (workspace.provider) throw new Error(guidance.providerShutdown);
           if (shutdownDeadline !== undefined && hasLiveReservations(workspace)) throw new Error('Workspace write reservations are still active.');
-          if (workspace.baselineId) {
+          if (workspace.baselineId && workspace.nativeScope === undefined && workspace.legacyReceiptRevision === undefined) {
             const stored = readBaselineRecord(db, workspace.goalId);
             if (!stored) throw new ContributionError('AUDIT_UNKNOWN', 'The original workspace baseline is missing.');
             assertWorktreePublicationClear(JSON.parse(stored.payload) as Baseline);
@@ -1286,7 +1498,7 @@ export function openWorkspaceStore(cwd: string, launchMode: Mode): WorkspaceStor
         const lease = edit((board, workspace, format) => {
           const coordinator = workspace.coordinator;
           if (!coordinator) {
-            requireSynchronous(verify(board, db));
+            requireSynchronous(verify(board, db, format));
             if (unresolved(board, workspace, format >= firstGoalIntentFormat)) {
               throw new ContributionError('RECOVERY_REQUIRED', 'Pending work has no verified previous owner.');
             }
@@ -1304,7 +1516,7 @@ export function openWorkspaceStore(cwd: string, launchMode: Mode): WorkspaceStor
           if (holder && !processStopped(holder.pid, holder.identity)) {
             throw new ContributionError('RECOVERY_REQUIRED', 'Another epoch recovery still owns the stopped run.');
           }
-          requireSynchronous(verify(board, db));
+          requireSynchronous(verify(board, db, format));
           // The coordinator and any previous recovery worker owner are proven stopped.
           workspace.recovery = { owner: { token, pid: process.pid, identity: processIdentity(process.pid) } };
           return { goalId: workspace.goalId, runEpoch: workspace.runEpoch, session: coordinator.session };
@@ -1313,8 +1525,8 @@ export function openWorkspaceStore(cwd: string, launchMode: Mode): WorkspaceStor
           recoveryToken = token;
           try {
             const { row: { format }, workspace } = current();
-            if (!recoverContentSpools(root, db)) assertContentSpoolsSettled(db);
-            if (!recoverObjectBootstrap(root, db)) assertObjectBootstrapSettled(db);
+            recoverTeamContentSpools(root, db, lease.goalId);
+            if (!recoverObjectBootstrap(root, db, undefined, lease.goalId)) assertObjectBootstrapSettled(db, lease.goalId);
             const captures = db.query<{ id: string; metadata: string | null }, [string]>(
               'SELECT id,metadata FROM workspace_baseline_captures WHERE goal_id=?').all(lease.goalId);
             if (captures.length) {
@@ -1330,7 +1542,6 @@ export function openWorkspaceStore(cwd: string, launchMode: Mode): WorkspaceStor
               }).immediate();
             }
             if (format < firstContentObjectsFormat) {
-              assertObjectWritersStopped(db);
               adoptLegacyObjects(root);
             } else if (workspace.baselineId || !isFirstObjectCatalogDeferred(db, workspace.goalId)) requireContentObjects(root);
           } catch (error) {
@@ -1345,7 +1556,7 @@ export function openWorkspaceStore(cwd: string, launchMode: Mode): WorkspaceStor
         const finished = edit((board, workspace, format) => {
           requireRecovery(workspace, lease);
           if (unresolved(board, workspace, false)) return false;
-          requireSynchronous(complete(board, db));
+          requireSynchronous(complete(board, db, format));
           if (unresolved(board, workspace, format >= firstGoalIntentFormat) ||
               (format < firstExecutionFormat ? board.tickets as Ticket[] : executions(board)).some(execution => execution.active)) {
             throw new ContributionError('RECOVERY_REQUIRED', guidance.recoverEpoch);
@@ -1394,7 +1605,7 @@ export function openWorkspaceStore(cwd: string, launchMode: Mode): WorkspaceStor
             throw new Error('The workspace baseline is already fixed.');
           }
           acceptBaseline(board, { ...baseline, headTree: baseline.headTree.tree }, !!previous, () => {
-            if (sourceRow.get()!.format < firstVersionGraphFormat) writeBaseline.run(goalId, payload);
+            if (currentRow()!.format < firstVersionGraphFormat) writeBaseline.run(goalId, payload);
             else {
               const id = crypto.randomUUID();
               db.run('INSERT INTO workspace_baseline_payloads (id,goal_id,payload) VALUES (?,?,?)', [id, goalId, payload]);
@@ -1433,23 +1644,12 @@ export function openWorkspaceStore(cwd: string, launchMode: Mode): WorkspaceStor
           if (!staged.metadata) throw new Error('Baseline capture was not staged.');
           const review = JSON.parse(staged.metadata) as StagedReview;
           if (review.kind === 'version-stage') throw new Error('Baseline capture was not staged.');
-          if (review.kind === 'proposal') {
-            if (authority.intent || readPendingInitialization.get(authority.goalId) || review.summary.root !== root ||
-                review.summary.rootIdentity !== rootIdentity) throw new Error('Git initialization proposal authorization changed.');
-            if (board.startupInitialization?.digest !== review.summary.digest || 'include' in board.startupInitialization) {
-              db.run(`INSERT OR REPLACE INTO workspace_baseline_reviews (goal_id,kind,summary,payload)
-                SELECT goal_id,'proposal',?,payload FROM workspace_baseline_captures WHERE id=?`,
-              [JSON.stringify(review.summary), authority.id]);
-              board.startupInitialization = review.summary;
-            }
-            return { state: 'proposal', proposal: review.summary };
-          }
           const baseline = review.baseline;
           if (hasBaseline.get(authority.goalId) || gitBaselineStamp(baseline.repository, baseline.targetRef) !== baseline.gitStamp) {
             throw new Error('Git index or reference changed before baseline confirmation.');
           }
           acceptBaseline(board, baseline, false, () => {
-            if (sourceRow.get()!.format < firstVersionGraphFormat) {
+            if (currentRow()!.format < firstVersionGraphFormat) {
               db.run(`INSERT INTO workspace_baselines (goal_id,payload)
                 SELECT goal_id,payload FROM workspace_baseline_captures WHERE id=?`, [authority.id]);
             } else {
@@ -1462,18 +1662,19 @@ export function openWorkspaceStore(cwd: string, launchMode: Mode): WorkspaceStor
               [authority.goalId, 'baseline', JSON.stringify(review.summary)]);
           }, () => { confirmVersionBaseline(db, { ...baseline, workingTree: { tree: baseline.tree } }, authority.goalId, review.version); },
           authority, authority.intent, review.catalogIdentity);
-          if (sourceRow.get()!.format >= firstVersionGraphFormat) {
+          if (currentRow()!.format >= firstVersionGraphFormat) {
             db.run('DELETE FROM workspace_baseline_captures WHERE id=?', [authority.id]);
           }
           return { state: 'prepared', initialization: baseline.initialization };
         }, authority, { initializationRecovery: true });
       },
       discardBaselineCapture(authority) {
-        assertIdentity();
+        const { row, workspace } = current();
+        if (authority.goalId !== workspace.goalId) return;
         const request = JSON.stringify(authority);
         const staged = stagedCapture.get(authority.id, request);
         if (!staged || !recoverContentSpools(root, db, authority.id) || !recoverObjectBootstrap(root, db, authority.id)) return;
-        if (sourceRow.get()!.format >= firstVersionGraphFormat) {
+        if (row.format >= firstVersionGraphFormat) {
           const version = baselineCaptureVersion(staged.metadata);
           if (version) discardStagedRevision(db, version, authority.goalId);
         }
@@ -1540,7 +1741,7 @@ export function openWorkspaceStore(cwd: string, launchMode: Mode): WorkspaceStor
               board.todos?.some(plan => 'ownerKey' in plan && !plan.legacy && plan.ownerKey === owner.ownerKey);
             const plan = applyTodo(board, owner, input);
             if (!alreadyInitialized) {
-              saveTodos.run(JSON.stringify(board.todos), rowId);
+              saveTodos.run(JSON.stringify(board.todos), Date.now(), rowId);
               noteWorkspaceSignal(db, board.workspace!, 'board');
             }
             return plan;
@@ -1558,7 +1759,7 @@ export function openWorkspaceStore(cwd: string, launchMode: Mode): WorkspaceStor
             const result = change(board);
             const after = JSON.stringify(board.tickets);
             if (before !== after) {
-              saveTickets.run(after, rowId);
+              saveTickets.run(after, Date.now(), rowId);
               noteWorkspaceSignal(db, workspace, 'board');
             }
             return result;
@@ -1571,8 +1772,8 @@ export function openWorkspaceStore(cwd: string, launchMode: Mode): WorkspaceStor
         const coordinator = checkReader(board, actor, attemptId, ownsRecovery(workspace), row.format);
         const receipt = readIntent(workspace.goalId, attemptId, key);
         if (!receipt || (!coordinator && (receipt.actorSid !== actor.actorSid || receipt.runEpoch !== actor.runEpoch))) return null;
-        if (receipt.state !== 'pending' && (row.format === firstWorkspaceFormat ||
-          (receipt.publishedRevision ?? receipt.expectedRevision) <= (workspace.preUpgradeReceiptRevision ?? -1))) {
+        if (historicalFileReceipt(workspace, receipt) || (receipt.state !== 'pending' && (row.format === firstWorkspaceFormat ||
+          (receipt.publishedRevision ?? receipt.expectedRevision) <= (workspace.preUpgradeReceiptRevision ?? -1)))) {
           receipt.legacy = true;
         }
         return receipt;
@@ -1618,7 +1819,7 @@ export function openWorkspaceStore(cwd: string, launchMode: Mode): WorkspaceStor
         const payloadDigest = createHash('sha256').update(encoded).digest('hex');
         return edit((board, workspace, format) => {
           checkReader(board, intent, intent.attemptId, ownsRecovery(workspace), format);
-          const previous = replayIntent(intent, payloadDigest);
+          const previous = replayIntent(workspace, intent, payloadDigest);
           if (previous) return previous;
           const execution = checkWriter(board, intent)!;
           const before = JSON.stringify(board);
@@ -1643,9 +1844,8 @@ export function openWorkspaceStore(cwd: string, launchMode: Mode): WorkspaceStor
         const payloadDigest = createHash('sha256').update(encoded).digest('hex');
         return edit((board, workspace, format) => {
           checkReader(board, intent, intent.attemptId, ownsRecovery(workspace), format);
-          const previous = replayIntent(intent, payloadDigest);
+          const previous = replayIntent(workspace, intent, payloadDigest);
           if (previous) return { created: false, receipt: previous };
-          if (intent.kind === 'handoff') throw new Error(guidance.atomicHandoff);
           checkWriter(board, intent, true);
           const receipt: WorkspaceReceipt = { ...intent, payload: JSON.parse(encoded), payloadDigest, state: 'pending' };
           if (intent.kind === 'initialization') {
@@ -1657,6 +1857,34 @@ export function openWorkspaceStore(cwd: string, launchMode: Mode): WorkspaceStor
           }
           insertReceipt.run(intent.goalId, intent.attemptId, intent.opKey, JSON.stringify(receipt));
           return { created: true, receipt };
+        });
+      },
+      updateHandoff(intent, payload, record) {
+        if (intent.kind !== 'handoff') throw new Error('A branch handoff intent is required.');
+        checkKey(intent.attemptId, intent.opKey);
+        return edit((board, workspace, format) => {
+          if (format !== currentGoalFormat || workspace.recovery) throw new Error('Handoff requires the live issuing epoch.');
+          checkReader(board, intent, intent.attemptId, false, format);
+          const receipt = resolveIntent(intent);
+          if (receipt.authRev !== intent.authRev || receipt.mountGeneration !== intent.mountGeneration ||
+              receipt.rootIdentity !== intent.rootIdentity) throw new Error('Handoff intent is not authorized.');
+          assertReceiptPayload(receipt, payload);
+          if (receipt.state !== 'pending') return receipt;
+          const execution = checkWriter(board, intent)!;
+          const before = JSON.stringify(board);
+          const update = record(board, db);
+          requireSynchronous(update);
+          if (update.state === 'succeeded') {
+            const attempt = execution.history.at(-1);
+            if (attempt?.attemptId === intent.attemptId && attempt.report && !attempt.report.detail) {
+              persistExecutionReport(db, board, execution, attempt);
+            }
+            receipt.publishedRevision = workspace.goalRev + Number(before !== JSON.stringify(board));
+          }
+          if (update.state) receipt.state = update.state;
+          receipt.result = JSON.parse(encodePayload(update.result));
+          updateReceipt.run(JSON.stringify(receipt), receipt.goalId, receipt.attemptId, receipt.opKey);
+          return receipt;
         });
       },
       updateContribution(intent, payload, authorizeWrite, record) {
@@ -1742,6 +1970,8 @@ export function openWorkspaceStore(cwd: string, launchMode: Mode): WorkspaceStor
         });
       },
     };
+    if (named) start(named.assignment, named.projectGoal, named.name);
+    return store;
   } catch (error) {
     db.close();
     throw error;

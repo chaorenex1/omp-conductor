@@ -2,13 +2,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Settings } from '@oh-my-pi/pi-coding-agent/config/settings';
 import { cfgModelRoleStorage } from '@oh-my-pi/pi-coding-agent/config/model-settings';
-import { cfgWorkspaceAdditionalDirectories } from '@oh-my-pi/pi-coding-agent/session/context-settings';
-import {
-  cfgTaskBatch, cfgTaskCrossInstance, cfgTaskIsolationEnabled,
-  cfgTaskMaxRecursionDepth, cfgTaskSpeculativeLaunch, cfgTaskPendingJobs,
-  cfgTaskSteps,
-} from '@oh-my-pi/pi-coding-agent/task/settings';
-import { setExpertJobMode } from '../src/host/route.ts';
+import { cfgTaskMaxRecursionDepth } from '@oh-my-pi/pi-coding-agent/task/settings';
 
 export async function globalSession(cwd: string, mode?: string) {
   // A persisted Settings reads .omp/config.yml and settings.json at its own cwd
@@ -34,30 +28,16 @@ export async function globalSession(cwd: string, mode?: string) {
     },
   }, global.mirrorState());
   const settings = parent.overlay();
-  const applyTaskDepth = () => {
-    const depth = cfgTaskMaxRecursionDepth.get(global);
-    cfgTaskMaxRecursionDepth.override(settings, depth < 0 ? depth : Math.max(2, depth));
-  };
-  const detach = global.onLayersChange(() => {
+  // Set a launcher default, not a higher limit than the operator authorized.
+  const update = () => {
     parent.applyMirrorState(global.mirrorState());
-    applyTaskDepth();
-  });
+    if (global.getProvenance(cfgTaskMaxRecursionDepth) === 'default') cfgTaskMaxRecursionDepth.override(settings, 2);
+    else cfgTaskMaxRecursionDepth.clearOverride(settings);
+  };
+  const detach = global.onLayersChange(update);
   await settings.reloadForCwd(cwd);
-
-  // Conductor owns both view modes. Do not let OMP create a second workspace for a child.
-  const isolated = cfgTaskIsolationEnabled.get(global);
-  cfgTaskIsolationEnabled.override(settings, false);
-  cfgTaskBatch.override(settings, true);
-  cfgTaskSteps.override(settings, false);
-  // Main and the coordinator need two levels. Above that minimum, OMP's
-  // configured recursion depth still applies to delegated native work.
-  applyTaskDepth();
-  cfgTaskSpeculativeLaunch.override(settings, false);
-  cfgTaskCrossInstance.override(settings, false);
-  cfgWorkspaceAdditionalDirectories.override(settings, []);
-  setExpertJobMode(cfgTaskPendingJobs.get(global));
-  cfgTaskPendingJobs.override(settings, 'block');
+  update();
   if (cfgModelRoleStorage.get(settings) === 'project') cfgModelRoleStorage.override(settings, 'session');
   if (mode === 'rpc' || mode === 'rpc-ui' || (!mode && process.stdin.isTTY)) global.startWatching();
-  return { settings, isolated, close() { detach(); global.stopWatching(); } };
+  return { settings, close() { detach(); global.stopWatching(); } };
 }

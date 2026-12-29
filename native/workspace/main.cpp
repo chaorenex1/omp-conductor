@@ -11,9 +11,12 @@
 #include "discovery.hpp"
 #include <array>
 #include <cstdio>
+#include <condition_variable>
 #include <cstring>
+#include <list>
 #include <map>
 #include <optional>
+#include <thread>
 
 namespace {
 using namespace workspace;
@@ -27,7 +30,7 @@ constexpr auto backend = "macfuse";
 constexpr auto backend = "fuse3";
 #endif
 
-constexpr uint32_t protocol = 10;
+constexpr uint32_t protocol = 11;
 constexpr uint32_t maxFrame = 128 * 1024 * 1024;
 constexpr size_t envelopeSize = 17;
 constexpr uint32_t maxInspectPaths = 256;
@@ -224,10 +227,13 @@ public:
         return true;
     }
     void send(const Output& message) const {
+        std::lock_guard guard(writeLock_);
         const auto length = static_cast<uint32_t>(message.bytes().size());
         write(&length, sizeof length);
         write(message.bytes().data(), length);
     }
+private:
+    mutable std::mutex writeLock_;
 };
 
 void checkCredential(Input& input) {
@@ -250,9 +256,9 @@ enum class CollectCommand : uint8_t { hello = 1, list, read, flush, close, cance
 enum class CollectReply : uint8_t { ack, page, directory, files, itemError, closed, progress, heartbeat };
 
 #ifdef __APPLE__
-constexpr auto componentCapability = "content-objects+collect-v2+discovery-fence-v0+mapping-attestation-v2+retained-sources-v1";
+constexpr auto componentCapability = "content-objects+collect-v2+discovery-fence-v0+mapping-attestation-v2+retained-sources-v1+directory-mount-v1+writer-release-v1";
 #else
-constexpr auto componentCapability = "content-objects+collect-v2+discovery-fence-v1+mapping-attestation-v2+retained-sources-v1";
+constexpr auto componentCapability = "content-objects+collect-v2+discovery-fence-v1+mapping-attestation-v2+retained-sources-v1+directory-mount-v1+writer-release-v1";
 #endif
 
 Output collectReply(uint32_t request, CollectReply kind) {
@@ -479,17 +485,85 @@ struct FrozenView {
     Root root;
 };
 
+class WriterNotifications {
+public:
+    WriterNotifications(const Pipe& pipe, uint64_t epoch) : emitter_([this, &pipe, epoch] {
+        try {
+            std::unique_lock lock(mutex_);
+            while (!stopped_) {
+                ready_.wait(lock, [this] { return stopped_ || pending_; });
+                if (stopped_) break;
+                auto* notice = pending_;
+                pending_ = notice->next;
+                auto view = std::exchange(notice->view, std::nullopt);
+                lock.unlock();
+                view->flushReleasedWriters();
+                Output response(0, epoch, true);
+                response.text(notice->group);
+                response.number(notice->generation);
+                pipe.send(response);
+                lock.lock();
+            }
+        } catch (...) {
+            // A broken owner pipe cannot deliver events; the control loop
+            // still owns teardown and will observe the disconnected pipe.
+            std::lock_guard lock(mutex_);
+            stopped_ = true;
+        }
+    }) {}
+    ~WriterNotifications() {
+        {
+            std::lock_guard lock(mutex_);
+            stopped_ = true;
+        }
+        ready_.notify_one();
+        emitter_.join();
+    }
+
+    void watch(View& view, const std::string& group, uint64_t generation) {
+        auto& notice = notices_.emplace_back(Notice{group, generation, std::nullopt});
+        view.onWritersReleased([this, &notice](View released) {
+            {
+                std::lock_guard lock(mutex_);
+                if (stopped_) return;
+                if (notice.view) {
+                    notice.view = std::move(released);
+                    return;
+                }
+                notice.view.emplace(std::move(released));
+                notice.next = pending_;
+                pending_ = &notice;
+            }
+            ready_.notify_one();
+        });
+    }
+
+private:
+    struct Notice {
+        std::string group;
+        uint64_t generation;
+        std::optional<View> view;
+        Notice* next = nullptr;
+    };
+    std::list<Notice> notices_;
+    Notice* pending_ = nullptr;
+    bool stopped_ = false;
+    std::mutex mutex_;
+    std::condition_variable ready_;
+    std::thread emitter_;
+};
+
 class Provider {
 public:
     Provider(std::filesystem::path project, std::string baseline, const std::vector<Entry>& entries,
-             std::string instance)
-        : instance_(std::move(instance)) {
+             std::string instance, std::string team, const Pipe& pipe, uint64_t epoch)
+        : instance_(std::move(instance)), team_(std::move(team)), notifications_(pipe, epoch) {
         if (!project.is_absolute()) throw Failure("WORKSPACE_ROOT", "Workspace project path must be absolute.");
         dirs_.push_back(pinDirectory(project));
         dirs_.push_back(pinDirectory(project / ".omp"));
         const auto control = project / ".omp" / "conductor";
         dirs_.push_back(pinDirectory(control));
-        dirs_.push_back(acquireLease(control / "workspace.lock"));
+        dirs_.push_back(acquireLease(control / (team_.empty() ? "workspace.lock" : "workspace-" + team_ + ".lock")));
         const auto objects = control / "objects";
         const auto checkpoints = control / "checkpoints";
         dirs_.push_back(pinDirectory(objects));
@@ -503,7 +577,7 @@ public:
         verifyControl();
         engine_ = std::make_unique<Engine>(objects, checkpoints, std::move(baseline), entries, project);
 #ifdef _WIN32
-        mount_ = std::make_unique<Mount>(instance_, &engine_->buffers());
+        mount_ = std::make_unique<Mount>(instance_, std::filesystem::temp_directory_path(), &engine_->buffers());
 #else
         mount_ = std::make_unique<Mount>(instance_, engine_->caseSensitiveNames(), &engine_->buffers());
 #endif
@@ -575,11 +649,12 @@ public:
                 throw Error(Code::stale, "The opened restore intent was superseded.");
             requireHealthy(view.root);
             if (token.empty() && !restore.empty() && view.restore != restore)
-                engine_->openView(group, generation, restore);
+                engine_->openView(nativeGroup(group), generation, restore);
             writeOpened(response, existing->first, view, !token.empty());
             return;
         }
-        auto view = engine_->openView(group, generation, restore, discard != 0, token);
+        auto view = engine_->openView(nativeGroup(group), generation, restore, discard != 0, token);
+        notifications_.watch(*view, group, generation);
         const auto seq = view->sequence();
         auto root = mount_->add(view);
         const auto attested = !token.empty();
@@ -590,15 +665,25 @@ public:
     }
     void checkpoint(Input& input, Output& response, bool durable) {
         const auto group = input.text();
+        std::optional<std::vector<std::string>> paths;
+        const auto scoped = input.number<uint8_t>();
+        if (scoped > 1) throw ProtocolError("Invalid workspace checkpoint scope.");
+        if (scoped) {
+            const auto count = input.number<uint32_t>();
+            if (count > maxFrame / sizeof(uint32_t)) throw ProtocolError("Invalid workspace checkpoint path count.");
+            paths.emplace();
+            for (uint32_t i = 0; i < count; ++i) paths->push_back(input.text());
+        }
         input.done();
         auto& view = mountedView(group);
-#ifndef _WIN32
-        // RELEASE is asynchronous, even after the final process has exited.
-        // The core still checks writer count under its tree lock.
-        mount_->drainWriters(view);
-        requireHealthy(groups_.at(group).root);
-#endif
-        writeCheckpoint(response, durable ? view.checkpoint() : view.capture());
+        if (!paths) {
+            // Driver close callbacks can arrive after the final process has exited.
+            // The core still checks writer count under its tree lock.
+            mount_->drainWriters(view);
+            requireHealthy(groups_.at(group).root);
+        }
+        const auto* scope = paths ? &*paths : nullptr;
+        writeCheckpoint(response, durable ? view.checkpoint(scope) : view.capture(scope));
     }
     void switchView(Input& input, Output& response) {
         const auto group = input.text();
@@ -629,7 +714,7 @@ public:
         }
         const auto changes = input.entries();
         input.done();
-        auto switched = mount_->switchView(live.root, *engine_, group, generation, sequence, changes, token);
+        auto switched = mount_->switchView(live.root, *engine_, nativeGroup(group), generation, sequence, changes, token);
         live.view = std::move(switched.first);
         live.seed = seed;
         if (!proofOnly) {
@@ -737,6 +822,11 @@ public:
     }
     void close() { mount_->close(); }
 private:
+    std::string nativeGroup(const std::string& group) const {
+        if (group.empty()) throw Error(Code::invalidPath, "Workspace group must not be empty.");
+        return team_.empty() ? group : team_ + ':' + group;
+    }
+
     void writeOpened(Output& response, const std::string& group, const MountedView& view, bool attested) const {
         response.root(view.root);
         writeAttestation(response, group, view, view.view->sequence(),
@@ -789,11 +879,12 @@ private:
         return *existing->second.view;
     }
 
-    std::string instance_;
+    std::string instance_, team_;
     std::vector<File> dirs_;
     std::unique_ptr<Engine> engine_;
     std::map<std::string, MountedView> groups_;
     std::map<std::string, FrozenView> snapshots_;
+    WriterNotifications notifications_;
     std::unique_ptr<Mount> mount_;
 };
 
@@ -899,12 +990,13 @@ int run() {
                 if (instance.size() != 36) throw ProtocolError("Invalid workspace instance identifier.");
                 const auto project = std::filesystem::u8path(input.text());
                 const auto baseline = input.text();
+                auto team = readRestoreToken(input);
                 const auto entries = input.entries();
                 input.done();
                 // Keep malformed protocol/CLI errors ahead of OS dependency checks.
                 detail::sqlite();
                 epoch = requestEpoch;
-                provider = std::make_unique<Provider>(project, baseline, entries, instance);
+                provider = std::make_unique<Provider>(project, baseline, entries, instance, std::move(team), pipe, epoch);
                 provider->status(response);
                 break;
             }

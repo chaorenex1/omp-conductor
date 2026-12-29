@@ -1,4 +1,4 @@
-// OMP_CONDUCTOR_LIVE=1 bun tests/scan-background-benchmark.ts [both|local|isolated] [small-files=20000] [large-MiB=32] [rounds=3] [installed-launcher] [supplied.tgz]
+// OMP_CONDUCTOR_LIVE=1 bun tests/scan-background-benchmark.ts [small-files=20000] [large-MiB=32] [rounds=3] [installed-launcher] [supplied.tgz]
 // Prefix the arguments with --initial-only to measure startup capture on its own, without a provider probe or progress hooks.
 import { strict as assert } from 'node:assert';
 import { readFileSync, realpathSync, statfsSync } from 'node:fs';
@@ -20,13 +20,13 @@ import type * as RevisionModule from '../src/workspace/branch-state.ts';
 import type * as CheckpointModule from '../src/workspace/checkpoints.ts';
 import type * as WorkspaceModule from '../src/workspace/workspace.ts';
 import type { Workspace } from '../src/workspace/workspace.ts';
-import { assertImages, assertPhysicalImages, confirmed, hashFile, MiB, modes, pageStorage, scanFixture,
-  versionRoot, type Files, type Mode } from './scan-background-fixture.ts';
+import { assertImages, assertPhysicalImages, confirmed, hashFile, MiB, pageStorage, scanFixture,
+  versionRoot, type Files } from './scan-background-fixture.ts';
 import { captureSpace, distribution, emit, failure, physicalIo, sampleMemory, storageEvidence,
   type SampleFailure, type SampleMemory, type StorageEvidence } from './capture-evidence.ts';
 
 const initialOnly = process.argv[2] === '--initial-only';
-const [selection = 'both', paths = '20000', large = '32', repetitions = '3', installedLauncher, tarball] = process.argv.slice(initialOnly ? 3 : 2);
+const [paths = '20000', large = '32', repetitions = '3', installedLauncher, tarball] = process.argv.slice(initialOnly ? 3 : 2);
 const integer = (text: string, name: string, min: number, max: number) => {
   const value = Number(text);
   assert(Number.isSafeInteger(value) && value >= min && value <= max, `${name} must be in ${min}–${max}.`);
@@ -35,7 +35,6 @@ const integer = (text: string, name: string, min: number, max: number) => {
 const files = integer(paths, 'small-files', 1, 100_000);
 const largeBytes = integer(large, 'large-MiB', 1, 1024) * MiB + 13;
 const rounds = integer(repetitions, 'rounds', 1, 15);
-assert(selection === 'both' || (modes as readonly string[]).includes(selection), 'Choose both, local, or isolated.');
 assert(initialOnly || process.env.OMP_CONDUCTOR_LIVE === '1', 'Set OMP_CONDUCTOR_LIVE=1 to run on the actual native provider.');
 assert(!tarball || installedLauncher, 'Pass the installed launcher when supplying an archive digest.');
 const launcher = realpathSync.native(installedLauncher ?? resolve(import.meta.dir, '../bin/omp-conductor.mjs'));
@@ -60,10 +59,10 @@ const mounted = initialOnly ? undefined : await Promise.all([
 const providerPath = component.providerPath();
 await mounted?.[3].assertWorkspaceAvailable();
 const packageDetails = JSON.parse(readFileSync(join(runtime, 'package.json'), 'utf8')) as { name: string; version: string; dependencies: Record<string, string> };
-const group = 'PerfGroup';
+const group = 'main';
 const heartbeatMs = 5;
 const samples = new Map<string, Array<{ totalMs: number; worstGapMs: number }>>();
-type ScanSample = { type: 'sample'; mode: Mode; round: number; phase: string; totalMs: number; worstGapMs: number;
+type ScanSample = { type: 'sample'; round: number; phase: string; totalMs: number; worstGapMs: number;
   maxGapAboveIntervalMs: number; workload?: { files: number; bytes: number }; heartbeatTicks: number;
   counters: { memory: SampleMemory; physicalIo: typeof physicalIo; storage: StorageEvidence }; failure?: SampleFailure };
 
@@ -74,7 +73,7 @@ emit({ type: 'environment', package: packageDetails.name, version: packageDetail
   driver: component.driver, cpu: cpus()[0]?.model, cores: cpus().length, memoryBytes: totalmem(), heartbeatMs, physicalIo,
   scope: initialOnly ? 'production startup capture, no mount' : 'production startup + reconciliation + mounted restore, virtual filesystem' });
 
-async function measure<T>(rows: ScanSample[], root: string, mode: Mode, round: number, phase: string, run: () => Promise<T>,
+async function measure<T>(rows: ScanSample[], root: string, round: number, phase: string, run: () => Promise<T>,
   workload?: { files: number; bytes: number }): Promise<T> {
   const diskBefore = captureSpace(root), memory = sampleMemory();
   let previous = 0, worstGapMs = 0, ticks = 0;
@@ -94,7 +93,7 @@ async function measure<T>(rows: ScanSample[], root: string, mode: Mode, round: n
     clearInterval(timer);
     // Includes the final interval through the confirm callback, not post-operation audits or output.
     worstGapMs = Math.max(worstGapMs, finished - previous);
-    rows.push({ type: 'sample', mode, round, phase, totalMs: finished - start, worstGapMs,
+    rows.push({ type: 'sample', round, phase, totalMs: finished - start, worstGapMs,
       maxGapAboveIntervalMs: Math.max(0, worstGapMs - heartbeatMs), workload, heartbeatTicks: ticks,
       counters: { memory: memory(), physicalIo, storage: storageEvidence(diskBefore, captureSpace(root)) }, failure: invalid });
   }
@@ -105,7 +104,7 @@ function checkProjection(root: string, store: WorkspaceStore, files: Files) {
   const real = store.read((board, db) => {
     const tree = input.currentRealTree(db, board, baseline);
     assertImages(tree, files);
-    assertImages(revisions.revisionTree(db, baseline, board.workspace!.head!), files);
+    assertImages(revisions.revisionTree(db, baseline, board.workspace!.head!, board.workspace!.goalId), files);
     return tree;
   });
   const reader = objects.contributionObjects(root);
@@ -188,17 +187,16 @@ async function stopProvider(store: WorkspaceStore, lease: WorkspaceLease, provid
   store.releaseCoordinator(lease);
 }
 
-async function runRound(mode: Mode, round: number, rows: ScanSample[]) {
+async function runRound(round: number, rows: ScanSample[]) {
   using fixture = scanFixture(files, largeBytes);
   const { root, initial } = fixture;
-  const store = storage.openWorkspaceStore(root, mode);
+  const store = storage.openWorkspaceStore(root);
   const run = <T>(phase: string, action: () => Promise<T>, work?: { files: number; bytes: number }) =>
-    measure(rows, root, mode, round, phase, action, work);
+    measure(rows, root, round, phase, action, work);
   let provider: Workspace | undefined, closed = false;
   try {
     store.start('Measure real background input and mounted restoration');
     let lease = store.claimCoordinator('initial-owner');
-    assert.equal(store.view().workspace!.mode, mode);
     const sqlite = store.read((_board, db, format) => ({ format, version: db.query('SELECT sqlite_version() AS sqlite').get(),
       journal: db.query('PRAGMA journal_mode').get(), synchronous: db.query('PRAGMA synchronous').get(),
       pageSize: db.query('PRAGMA page_size').get() }));
@@ -210,7 +208,7 @@ async function runRound(mode: Mode, round: number, rows: ScanSample[]) {
       bytes += image.size;
     }
     const uniqueBytes = [...distinct.values()].reduce((n, size) => n + size, 0);
-    emit({ type: 'fixture', mode, round, files: initial.size, sizes: [...sizes], bytes, uniqueBytes,
+    emit({ type: 'fixture', round, files: initial.size, sizes: [...sizes], bytes, uniqueBytes,
       deduplicatedBytes: bytes - uniqueBytes, filesystemType: statfsSync(root).type, sqlite,
       cache: 'fresh repository per round; OS cache not dropped; fixture writes precede each cold logical operation' });
     const authority = { root, store, lease };
@@ -236,7 +234,7 @@ async function runRound(mode: Mode, round: number, rows: ScanSample[]) {
       assert.equal(confirmed(root, sqlite.format).owner, undefined);
       await assertPhysicalImages(root, initial);
       fixture.checkGit();
-      emit({ type: 'correctness', mode, round, initialOnly: true, real: origin.real, shared: origin.shared,
+      emit({ type: 'correctness', round, initialOnly: true, real: origin.real, shared: origin.shared,
         verifiedFiles: initial.size, mounted: false, pages: initialPages });
       return;
     }
@@ -264,7 +262,7 @@ async function runRound(mode: Mode, round: number, rows: ScanSample[]) {
     assert.equal(confirmedFinal.scans, 0);
     const history = checkScanHistory(store, origin, [{ next: bulkRefs, entries: initial.size }, { next: finalRefs, entries: 1 }]);
 
-    store.mutate(board => { plan.createPlanGroup(board, group).state = 'active'; }, lease);
+    store.mutate(plan.ensureMainBranch, lease);
     let owner = new routing.WorkspaceOwner(store, root, lease, 'PerfCoordinator', 'Main');
     provider = await run('provider_bootstrap', () => owner.ensureProvider());
     const first = provider;
@@ -291,7 +289,6 @@ async function runRound(mode: Mode, round: number, rows: ScanSample[]) {
     assert.deepEqual(scanVersionRefs(store), finalRefs);
     assert.equal(after.owner, undefined);
     const released = store.view().workspace!;
-    assert.equal(released.mode, mode);
     assert.equal(released.provider, undefined);
     await assertPhysicalImages(root, final);
     fixture.checkGit();
@@ -300,7 +297,7 @@ async function runRound(mode: Mode, round: number, rows: ScanSample[]) {
       return { initial: initialPages, final,
         growth: { pages: final.pages - initialPages.pages, encodedBytes: final.encodedBytes - initialPages.encodedBytes } };
     });
-    emit({ type: 'correctness', mode, round, checkpoint, recovered, real: after.real, shared: after.head, history, pages,
+    emit({ type: 'correctness', round, checkpoint, recovered, real: after.real, shared: after.head, history, pages,
       scan: { unchanged: unchanged.scanStats, bulk: bulk.scanStats, onePath: onePath.scanStats },
       scanTimingsMs: { unchanged: unchanged.timing, bulk: bulk.timing, onePath: onePath.timing },
       density: { bulk: 1, onePath: 1 / initial.size }, verifiedFiles: final.size, providerReleased: true });
@@ -309,30 +306,26 @@ async function runRound(mode: Mode, round: number, rows: ScanSample[]) {
   }
 }
 
-const selected = selection === 'both' ? modes : [selection as Mode];
 for (let round = 1; round <= rounds; round++) {
-  const order = round % 2 === 0 ? [...selected].reverse() : selected;
-  for (const mode of order) {
-    const rows: ScanSample[] = [];
-    try { await runRound(mode, round, rows); }
-    catch (error) {
-      if (!rows.length) emit({ type: 'sample', mode, round, phase: 'setup', valid: false, failure: failure(error) });
-      for (const row of rows) emit({ ...row, valid: false, failure: row.failure ?? failure(error) });
-      throw error;
-    }
-    for (const row of rows) {
-      const key = `${mode}/${row.phase}`;
-      const measurements = samples.get(key) ?? [];
-      measurements.push({ totalMs: row.totalMs, worstGapMs: row.worstGapMs });
-      samples.set(key, measurements);
-      emit({ ...row, valid: true, cache: 'fresh repository per round, OS cache not cleared',
-        durability: 'production control/object commits and provider lifecycle; close phases reported separately',
-        mibPerSecond: row.workload && row.workload.bytes * 1000 / (MiB * row.totalMs) });
-    }
+  const rows: ScanSample[] = [];
+  try { await runRound(round, rows); }
+  catch (error) {
+    if (!rows.length) emit({ type: 'sample', round, phase: 'setup', valid: false, failure: failure(error) });
+    for (const row of rows) emit({ ...row, valid: false, failure: row.failure ?? failure(error) });
+    throw error;
+  }
+  for (const row of rows) {
+    const key = row.phase;
+    const measurements = samples.get(key) ?? [];
+    measurements.push({ totalMs: row.totalMs, worstGapMs: row.worstGapMs });
+    samples.set(key, measurements);
+    emit({ ...row, valid: true, cache: 'fresh repository per round, OS cache not cleared',
+      durability: 'production control/object commits and provider lifecycle; close phases reported separately',
+      mibPerSecond: row.workload && row.workload.bytes * 1000 / (MiB * row.totalMs) });
   }
 }
 for (const [phase, rows] of samples) {
   const worstGapMs = distribution(rows.map(row => row.worstGapMs));
   emit({ type: 'summary', phase, samples: rows.length, totalMs: distribution(rows.map(row => row.totalMs)), worstGapMs,
-    initialScanGapBudget: phase.endsWith('/initial_scan') ? { limitMs: 50, observedWithinBudget: worstGapMs.max! < 50 } : undefined });
+    initialScanGapBudget: phase === 'initial_scan' ? { limitMs: 50, observedWithinBudget: worstGapMs.max! < 50 } : undefined });
 }

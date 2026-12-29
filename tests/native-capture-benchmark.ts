@@ -126,7 +126,7 @@ function gitInputs(root: string, stage: boolean): GitInputs {
 }
 
 const start = (root: string) => {
-  const store = openWorkspaceStore(root, 'local');
+  const store = openWorkspaceStore(root);
   try {
     store.start('Measure scaled native capture');
     return { store, lease: store.claimCoordinator('native-capture-benchmark') };
@@ -141,7 +141,7 @@ async function productionCapture(root: string, store: WorkspaceStore, lease: Wor
   let installed: string | null | undefined, observationMs = 0;
   const progress: Array<BackgroundProgress & { atMs: number }> = [];
   const started = performance.now();
-  const result = await captureProject(store, lease, { kind: 'startup', captureExisting: true }, {
+  const result = await captureProject(store, lease, {
     onProgress(event) {
       progress.push({ ...event, atMs: elapsed(started) });
       if (event.stage === 'baseline-staged') {
@@ -408,7 +408,7 @@ async function faultSample(round: number) {
     const reason = new Error('benchmark cancellation during production stream');
     let abortedAt: number | undefined, cancelProgress: BackgroundProgress | undefined;
     const cancellationStarted = performance.now();
-    await assert.rejects(captureProject(store, lease, { kind: 'startup', captureExisting: true }, {
+    await assert.rejects(captureProject(store, lease, {
       signal: cancelled.signal,
       onProgress(event) {
         if (event.stage !== 'capturing-working-tree' || event.bytes < 4 * MiB) return;
@@ -613,7 +613,7 @@ async function evidenceRound(count: number, round: number, profile: 'mixed' | 's
       const started = performance.now();
       let measuredMemory: SampleMemory;
       try {
-        const store = openWorkspaceStore(root, 'local');
+        const store = openWorkspaceStore(root);
         try {
           if (cold) store.start('Measure production native capture and persistence');
           const lease = store.claimCoordinator(phase);
@@ -621,7 +621,7 @@ async function evidenceRound(count: number, round: number, profile: 'mixed' | 's
           try {
             const operation = performance.now();
             if (cold) {
-              const result = await captureProject(store, lease, { kind: 'startup', captureExisting: true }, {
+              const result = await captureProject(store, lease, {
                 onProgress(event) {
                   firstStageAt[event.stage] ??= elapsed(operation);
                   stageBytes[event.stage] = (stageBytes[event.stage] ?? 0) + event.bytes - bytes;
@@ -668,7 +668,7 @@ async function evidenceRound(count: number, round: number, profile: 'mixed' | 's
       const after = confirmed(root);
       assert.equal(after.owner, undefined);
       assert.equal(after.stagingBaselines + after.scans + after.chunks, 0, 'no abandoned capture/scan/stage');
-      const audit = openWorkspaceStore(root, 'local');
+      const audit = openWorkspaceStore(root);
       try {
         const baseline = audit.baseline();
         assert.equal(baseline.rootIdentity, independent.rootIdentity);
@@ -682,7 +682,7 @@ async function evidenceRound(count: number, round: number, profile: 'mixed' | 's
           { path, staged: 'modified', unstaged: 'modified' });
         audit.read((board, db) => {
           const wanted = new Map([...independent.paths].map(([name, row]) => [name, row.entry]));
-          for (const tree of [currentRealTree(db, board, baseline), revisionTree(db, baseline, board.workspace!.head!)]) {
+          for (const tree of [currentRealTree(db, board, baseline), revisionTree(db, baseline, board.workspace!.head!, board.workspace!.goalId)]) {
             assert.deepEqual(new Map([...tree].map(([name, { path, mode, object, size }]) =>
               [name, { path, mode, object, size }])), wanted, 'exact path, mode and image');
           }

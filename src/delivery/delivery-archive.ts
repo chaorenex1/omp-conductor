@@ -81,11 +81,13 @@ function workflowArchive(db: Database, id: number) {
     SELECT id, format, snapshot FROM goals WHERE id=? AND format BETWEEN ? AND ?
       AND json_extract(snapshot, '$.board.closed')=1`).get(id, firstWorkspaceFormat, firstNativeDeliveryFormat - 1);
   if (!row) return;
-  const board = readControlBoard(row);
+  const archived = readControlBoard(row);
+  const board = archived.workspaceRemoved?.historical ?? archived;
   const goalId = board.workspace?.goalId;
   if (typeof goalId !== 'string' || !goalId) throw new Error('Invalid legacy goal archive identity.');
   const current = db.query<{ goalId: string }, [number]>(
-    `SELECT json_extract(snapshot, '$.board.workspace.goalId') AS goalId FROM goals WHERE id=?`).get(id);
+    `SELECT coalesce(json_extract(snapshot, '$.board.workspace.goalId'),
+      json_extract(snapshot, '$.board.workspaceRemoved.goalId')) AS goalId FROM goals WHERE id=?`).get(id);
   if (current?.goalId !== goalId) throw new Error('Invalid legacy goal archive identity.');
   // Earlier preimages retain commitments removed before format 5; the cutover
   // preimage carries the last original goal, constraints, and delivery selection.
@@ -120,7 +122,7 @@ function commitmentPage(workflow: HistoricWorkflow | undefined, cursor: number, 
 /** Reads only the authenticated goal's original archive, never an active commitment ledger. */
 export function historicalCommitments(db: Database, goalId: string, cursor = 0, limit = 12) {
   const goal = db.query<{ id: number }, [string]>(`
-    SELECT id FROM goals WHERE id=(SELECT max(id) FROM goals) AND json_extract(snapshot, '$.board.workspace.goalId')=?`).get(goalId);
+    SELECT id FROM goals WHERE json_extract(snapshot, '$.board.workspace.goalId')=?`).get(goalId);
   const archive = goal && workflowArchive(db, goal.id);
   if (archive && archive.goalId !== goalId) throw new Error('Invalid legacy workflow archive identity.');
   return { archiveId: archive ? archive.row.id : null, format: archive ? archive.format : null,
@@ -218,7 +220,10 @@ export async function exportDelivery(cwd: string, destination: string, archiveId
       WHERE id = COALESCE(?, (SELECT max(id) FROM goals))`).get(archiveId ?? null);
   } finally { db.close(); }
   if (!row || (row.format !== 1 && !isWorkspaceFormat(row.format))) throw new Error('No supported archive at that ID.');
-  const board = readControlBoard(row);
+  const archived = readControlBoard(row);
+  const removed = archived.workspaceRemoved;
+  const board = removed?.historical ?? archived;
+  if (removed?.historical && board.workspace?.goalId !== removed.goalId) throw new Error('Invalid legacy goal archive identity.');
   if (!board.closed) throw new Error('Only a closed delivery can be exported.');
   if (row.format === 1 && board.native?.published && board.native.root === root) return exportNative(board.native, destination);
   const ws = board.workspace, delivery = board.delivery, repo = ws?.repository, binding = board.freeze?.binding;

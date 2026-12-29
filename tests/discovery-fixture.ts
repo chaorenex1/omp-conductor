@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { startDiscovery, type DiscoveryMessage, type DiscoveryReady } from '../src/host/discovery-wire.ts';
-import { watchRealInputs, type RealScanProgress } from '../src/host/real-watch.ts';
+import type { RealScanProgress } from '../src/workspace/background.ts';
+import { watchRealInputs } from './real-watch-fixture.ts';
 import type { WorkspaceLease, WorkspaceStore } from '../src/storage/workspace-store.ts';
 
 export async function within<T>(pending: Promise<T>, label: string, ms = 5000): Promise<T> {
@@ -29,7 +30,7 @@ export function productionObservation(store: WorkspaceStore, lease: WorkspaceLea
   progress?: (progress: RealScanProgress) => void;
   notice?: (message: string) => void;
 } = {}) {
-  let expectPaths: ((message: string) => void) | undefined;
+  let expectPaths: ((paths: readonly string[]) => void) | undefined;
   const observed = Promise.withResolvers<DiscoveryReady>();
   void observed.promise.catch(() => {});
   const watcher = watchRealInputs(store, lease, {
@@ -44,20 +45,19 @@ export function productionObservation(store: WorkspaceStore, lease: WorkspaceLea
       }, error => { observed.reject(error); throw error; });
       return { ...native, ready };
     },
-    notice(message) { expectPaths?.(message); callbacks.notice?.(message); },
+    notice: callbacks.notice,
+    changes(paths) { expectPaths?.(paths); },
   });
   return { watcher, ready: observed.promise, async reports(paths: readonly string[], edit: () => void, timeout?: number) {
     const remainder = new Set(paths);
     const complete = Promise.withResolvers<void>();
-    expectPaths = message => {
-      const prefix = '文件有变化：';
-      if (!message.startsWith(prefix)) return;
-      for (const path of message.slice(prefix.length).split(', ')) remainder.delete(path);
+    expectPaths = paths => {
+      for (const path of paths) remainder.delete(path);
       if (!remainder.size) complete.resolve();
     };
     try {
       edit();
-      await within(complete.promise, `verified discovery notices: ${paths.join(', ')}`, timeout);
+      await within(complete.promise, `confirmed discovery paths: ${paths.join(', ')}`, timeout);
     } finally { expectPaths = undefined; }
   } };
 }

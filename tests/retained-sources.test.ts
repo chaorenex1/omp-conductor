@@ -118,7 +118,7 @@ test('startup retains only proved Git bytes and never reopens the mutable reposi
   put('node_modules/module.js', dependency);
   const before = gitState(root);
 
-  const store = openWorkspaceStore(root, 'local');
+  const store = openWorkspaceStore(root);
   using close = { [Symbol.dispose]: () => store.close() };
   store.start('Capture independent retained Git and worktree bytes');
   const lease = store.claimCoordinator('retained-source-capture');
@@ -331,7 +331,7 @@ async function untilWriters(root: string, expected: number) {
 test.skipIf(!['linux', 'darwin'].includes(process.platform) && !(process.platform === 'win32' && process.arch === 'x64'))(
   'uncontended reads pin a source; contended reads survive collection without restoring the orphan', () => fixture(async root => {
     const baseline = contentBaseline(root, new Map([['anchor.txt', Buffer.from('archived baseline')]]));
-    const store = openWorkspaceStore(root, 'local');
+    const store = openWorkspaceStore(root);
     using close = { [Symbol.dispose]: () => store.close() };
     store.start('Archive with an unreachable retained source');
     const lease = store.claimCoordinator('retained-collection-race');
@@ -378,7 +378,7 @@ test.skipIf(!['linux', 'darwin'].includes(process.platform) && !(process.platfor
   }));
 
 test('aborts promptly while state.db is locked without registering a writer or publishing an object', () => fixture(async root => {
-  const store = openWorkspaceStore(root, 'local');
+  const store = openWorkspaceStore(root);
   using close = { [Symbol.dispose]: () => store.close() };
   store.start('Hold the control writer lock while materialization waits for admission');
   using db = openCatalog(root);
@@ -404,7 +404,7 @@ test('aborts promptly while state.db is locked without registering a writer or p
 }), 10_000);
 
 test('concurrent retained reads share one writer, cancel individually, and return isolated bytes', () => fixture(async root => {
-  const store = openWorkspaceStore(root, 'local');
+  const store = openWorkspaceStore(root);
   using close = { [Symbol.dispose]: () => store.close() };
   store.start('Observe retained-content writer exclusions');
   protectContentWriter(root)();
@@ -444,7 +444,7 @@ test('concurrent retained reads share one writer, cancel individually, and retur
 }));
 
 test('last-subscriber cancellation and source revocation never publish CAS; a corrupt racing winner stays authoritative', () => fixture(async root => {
-  const store = openWorkspaceStore(root, 'local');
+  const store = openWorkspaceStore(root);
   using close = { [Symbol.dispose]: () => store.close() };
   store.start('Observe cancellation and competing retained-content reads');
   using db = openCatalog(root);

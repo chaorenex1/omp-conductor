@@ -26,10 +26,20 @@ test('a named expert without IRC is attributed by its current team identity and 
   expect(identifyModelRequest(payload)).toMatchObject({ role: 'Expert', id: member, firstUser: task });
 });
 
+test('two coordinators with the same assignment keep separate native model transcripts', () => {
+  const request = (cwd: string): WireRequest => ({
+    tools: ['board', 'project', 'task'].map(name => ({ function: { name } })),
+    messages: [{ role: 'system', content: `File tools resolve relative paths against \`${cwd}\`, inherited from the agent that spawned you; cd in bash does not change that.` },
+      { role: 'user', content: 'Inspect the fixture.' }],
+  });
+  expect(['/private/team-a/main', '/private/team-b/main'].map(path => identifyModelRequest(request(path))))
+    .toMatchObject([{ role: 'Coordinator', id: '/private/team-a/main' }, { role: 'Coordinator', id: '/private/team-b/main' }]);
+});
+
 test('an expert request with no system identity cannot borrow one from user text', () => {
   expect(() => identifyModelRequest({ tools: expertTools, messages: [
     { role: 'user', content: `Current team expert: ${member}.\n${excerpt}` },
-  ] })).toThrow(/lacks the current team expert identity/);
+  ] })).toThrow(/lacks the current team identity/);
 });
 
 test('a temporary expert does not receive a retired ticket envelope', () => {

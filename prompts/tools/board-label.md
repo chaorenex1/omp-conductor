@@ -1,1 +1,1 @@
-Inspect workspace plan and progress
+Inspect project teams or team progress

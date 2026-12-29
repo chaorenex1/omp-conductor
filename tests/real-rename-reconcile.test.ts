@@ -11,9 +11,7 @@ import { openWorkspaceStore } from '../src/storage/workspace-store.ts';
 import { revisionTree } from '../src/workspace/branch-state.ts';
 import { assertProjection, enumerate, pathIndexRepository } from './path-index-fixture.ts';
 
-test.each([
-  ['local', 'notes'], ['local', 'tmp'], ['isolated', 'notes'], ['isolated', 'tmp'],
-] as const)('%s temp-source-only rename from %s verifies the destination without rereading settled siblings', async (mode, sourceDir) => {
+test.each(['notes', 'tmp'] as const)('temp-source-only rename from %s verifies the destination without rereading settled siblings', async sourceDir => {
   const root = mkdtempSync(join(tmpdir(), 'conductor-incomplete-rename-'));
   try {
     const dir = 'notes', path = `${dir}/saved.txt`, temp = `${sourceDir}/.tmp`, sibling = `${dir}/sibling.txt`, unrelated = 'unrelated.txt';
@@ -26,7 +24,7 @@ test.each([
     git(root, ['add', '--', path, sibling, unrelated]).check();
     git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-m', 'fixture']).check();
     const baseline = prepareBaseline(root);
-    const store = openWorkspaceStore(root, mode);
+    const store = openWorkspaceStore(root);
     try {
       store.start('Reconcile a partial rename event');
       const lease = store.claimCoordinator('real-rename-reconcile-test');
@@ -41,7 +39,7 @@ test.each([
       const objects = contributionObjects(root);
       const replacement = store.read((board, db) => {
         expect(realInputs(db, board).flatMap(step => step.files.map(file => file.path))).toEqual([path]);
-        expect(objects.read(revisionTree(db, baseline, board.workspace!.head!).get(path)!).toString()).toBe('after!\n');
+        expect(objects.read(revisionTree(db, baseline, board.workspace!.head!, board.workspace!.goalId).get(path)!).toString()).toBe('after!\n');
         return realIdentities(db, board, [path])[path];
       });
       expect(replacement).not.toBe(baseline.diskIdentities![path]);
@@ -66,7 +64,7 @@ test('one visible hard-link arrival does not hide a second arrival outside the e
   using repo = pathIndexRepository({ 's/a': 'same physical bytes\n', 'd/kept': 'untouched\n' });
   const { root } = repo;
   linkSync(join(root, 's/a'), join(root, 's/b'));
-  const store = openWorkspaceStore(root, 'local');
+  const store = openWorkspaceStore(root);
   try {
     store.start('Reconcile both moves of a hard-linked file');
     const lease = store.claimCoordinator('test');
@@ -100,7 +98,7 @@ test.each(['source', 'destination', 'case-only'] as const)('indexed %s directory
     git(root, ['add', '.']).check();
     git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-m', 'fixture']).check();
     const baseline = prepareBaseline(root);
-    const store = openWorkspaceStore(root, 'local');
+    const store = openWorkspaceStore(root);
     try {
       store.start('Observe an indexed directory move');
       const lease = store.claimCoordinator('test');

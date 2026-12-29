@@ -8,7 +8,7 @@ import { checkPath, digest, directoryIdentity, fold, identity, isControl } from 
 import type { BaseEntry, Baseline } from '../baseline/baseline.ts';
 import { overlayTree, portableDelta, treeDeltas, type TreeEntry } from '../collaboration/contribution-replay.ts';
 import { withContentReader } from '../storage/content-objects.ts';
-import { controlLocation, firstVersionGraphFormat, latestControlGoal, readControlBoard } from '../storage/control-db.ts';
+import { controlGoal, controlLocation, firstVersionGraphFormat, readControlBoard } from '../storage/control-db.ts';
 import { legacyRevisionTree } from '../storage/version-legacy.ts';
 import { assertVersionRoot, revisionEntries } from '../storage/version-store.ts';
 import { serveBackground, type BackgroundControl } from './background.ts';
@@ -16,7 +16,8 @@ import { ContributionError, mountSeedEntries, readLedger, readStagedRestoreCheck
 import { attestOpen, attestSeed, mountBaseline, verifyStoppedSeed, verifyUnattestedSeed } from './mount-mapping.ts';
 import { lookupOrigins, type AttestedOpen, type ImageEvidence, type MountVerification, type MountWorkerRequest,
   type PreparedColdRestore, type PreparedRestore, type RestoreScope, type StoppedRestoreProof } from './mount-verification.ts';
-import { assertStoppedWorkspaceCheckpoint, encodeSwitchEntries, nativeCheckpointStamp, stoppedWorkspaceTail, WorkspaceError } from './workspace.ts';
+import { assertStoppedWorkspaceCheckpoint, encodeSwitchEntries, nativeCheckpointStamp, nativeWorkspaceGroup,
+  stoppedWorkspaceTail, WorkspaceError } from './workspace.ts';
 
 type Staged = Extract<MountVerification, { op: 'view' }>['files'];
 const byteBatch = 4 * 1024 * 1024;
@@ -189,7 +190,7 @@ serveBackground<MountWorkerRequest, unknown>(async (request, control) => {
   assertProject(root, rootIdentity);
   using db = new Database(controlLocation(root).file, { readonly: true, strict: true });
   db.exec('PRAGMA busy_timeout=5000');
-  const row = latestControlGoal(db).get();
+  const row = controlGoal(db, request.ref.goalId);
   const board = row && readControlBoard(row);
   if (request.op === 'cold_seed') {
     const { ref } = request;
@@ -206,6 +207,7 @@ serveBackground<MountWorkerRequest, unknown>(async (request, control) => {
     return { ...prepareRestoreInput([], seed, request.seedFile), baselineMapping } satisfies PreparedColdRestore;
   }
   const { ref } = request;
+  const nativeGroup = nativeWorkspaceGroup(ref.groupId, board?.workspace?.nativeScope);
   const tx = board && readLedger(board, db, ref.groupId);
   if (!tx) throw new ContributionError('STALE_WORKSPACE', 'The reserved mount ledger is no longer present.');
   if (request.op === 'view') {
@@ -254,10 +256,10 @@ serveBackground<MountWorkerRequest, unknown>(async (request, control) => {
       try {
         const stamp = nativeCheckpointStamp(ref.root, point.id);
         if (seed && unstaged?.id === point.id) {
-          verifyStoppedSeed(disk, ref.groupId, point, seed, unstaged, reserved.source, control.signal);
+          verifyStoppedSeed(disk, nativeGroup, point, seed, unstaged, reserved.source, control.signal);
           verifiedStoppedSeed = true;
         } else {
-          assertStoppedWorkspaceCheckpoint(ref.root, restore.baseline, ref.groupId, point, earlier, control.signal);
+          assertStoppedWorkspaceCheckpoint(ref.root, restore.baseline, nativeGroup, point, earlier, control.signal);
         }
         if (nativeCheckpointStamp(ref.root, point.id) !== stamp) throw new Error('The native manifest or marker changed.');
         native.push({ id: point.id, stamp });
@@ -283,7 +285,7 @@ serveBackground<MountWorkerRequest, unknown>(async (request, control) => {
       checkObjects(disk.root, overlayTree(disk.entries, installed.changes).values(), control);
     }
     const tail = request.tail?.fingerprint ?? null;
-    if ((stoppedWorkspaceTail(ref.root, restore.baseline, ref.groupId)?.fingerprint ?? null) !== tail ||
+    if ((stoppedWorkspaceTail(ref.root, restore.baseline, nativeGroup)?.fingerprint ?? null) !== tail ||
         native.some(({ id, stamp }) => nativeCheckpointStamp(ref.root, id) !== stamp)) {
       throw new ContributionError('UNCONFIRMED_TAIL', `The stopped native evidence for ${ref.groupId} changed during verification.`);
     }
@@ -337,13 +339,13 @@ serveBackground<MountWorkerRequest, unknown>(async (request, control) => {
         proof.seq !== native.seq + 1 || !state.installed || proof.checkpointId !== state.installed.id || proof.seq !== state.installed.seq) {
       throw new ContributionError('AUDIT_UNKNOWN', 'The native seed proof does not belong to the reserved input.');
     }
-    const { point, stamp } = await attestSeed(ref.root, baseline, restore.baseline, seed, reserved.source, proof, lookup, control.signal);
+    const { point, stamp } = await attestSeed(ref.root, baseline, restore.baseline, nativeGroup, seed, reserved.source, proof, lookup, control.signal);
     assertProject(ref.root, ref.rootIdentity);
     control.signal.throwIfAborted();
     using writable = new Database(controlLocation(ref.root).file, { strict: true });
     writable.exec('PRAGMA busy_timeout=5000');
     return writable.transaction(() => {
-      const row = latestControlGoal(writable).get();
+      const row = controlGoal(writable, ref.goalId);
       const current = row && readLedger(readControlBoard(row), writable, ref.groupId);
       if (!current) throw new ContributionError('STALE_WORKSPACE', 'The reserved mount ledger is no longer present.');
       return stageRestoreCheckpoint(current, restore, proof, point, stamp);

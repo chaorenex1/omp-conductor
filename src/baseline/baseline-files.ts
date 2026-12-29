@@ -446,16 +446,3 @@ function* gitBlobs(worktree: string, oids: string[], format: string,
   yield* flush();
 }
 
-export function ignoreAfter(before: Buffer | undefined, paths: string[]) {
-  if (!paths.length) return before;
-  const eol = before?.includes('\r\n') ? '\r\n' : '\n';
-  const rules = paths.map(path => `/${path.replace(/[!#*?\[\]\\]/g, '\\$&')}`);
-  const add = Buffer.from(`${before?.length && before.at(-1) !== 10 ? eol : ''}${rules.join(eol)}${eol}`);
-  return before ? Buffer.concat([before, add]) : add;
-}
-
-export function checkedIgnoreText(before: Buffer | undefined) {
-  if (before?.includes(0)) throw new Error('Cannot safely supplement a binary .gitignore');
-  if (before) decode(before);
-  return before;
-}

@@ -13,27 +13,25 @@ if (help) {
   const usage = readFileSync(asset('prompts/commands/launch.md'), 'utf8');
   console.log(usage.trim().replace('{{target}}', target).replace('{{backend}}', backend ?? 'unsupported').replace('{{driver}}', driver));
 }
-if (options.some(arg => /^--(?:native|(?:no-)?layerfs)(?:=|$)/.test(arg))) {
-  console.error('已移除模式参数。请在 OMP 全局设置中选择 task.isolation.enabled 后重新启动。');
+if (options.some(arg => /^--(?:native|(?:no-)?layerfs|approve-init)(?:=|$)/.test(arg))) {
+  console.error('Conductor uses directory mounts and requires an existing Git commit; legacy mode and initialization options are not supported.');
   process.exit(2);
 }
 if (!enabled && !help) {
   console.error(`Shared-workspace publication is unavailable on ${target}.`);
   process.exit(2);
 }
-if (!help && backend !== 'winfsp')
-  console.error(`Conductor · ${target} · 文件交件使用协作锁落盘，不会提交 Git。交件期间请勿同时修改工作树。`);
 const extension = asset('src/host/extension.ts');
 const instructions = asset('prompts/main.md');
 accessSync(extension);
 accessSync(instructions);
 const flags = ['--trusted-extension', extension, '--append-system-prompt', instructions];
-if (options.some(a => /^--(?:system-prompt(?:-template)?|append-system-prompt|no-tools|tools|extension|trusted-extension|config|hook|no-extensions)(=|$)|^-e/.test(a))) {
-  console.error('Conductor 自行管理扩展、提示词和工具；其他运行模式请直接使用 omp。');
+if (options.some(a => /^--(?:system-prompt(?:-template)?|append-system-prompt|extension|trusted-extension|config|hook|no-extensions)(=|$)|^-e/.test(a))) {
+  console.error('Conductor manages its extension and prompt. To replace them, launch omp directly.');
   process.exit(2);
 }
-if (options.some(a => /^--(?:add-dir|acp|fork|restore|import-session|agent-name)(=|$)/.test(a))) {
-  console.error('Shared workspaces do not accept additional directories or alternative session entry points.');
+if (options.some(a => /^--(?:acp|fork|restore|import-session|agent-name)(=|$)/.test(a))) {
+  console.error('Conductor does not support alternative session entry points.');
   process.exit(2);
 }
 if (options.includes('-p') || options.includes('--print')) flags.push('--wait-async');
@@ -45,7 +43,6 @@ if (!cwdArg || options.filter(arg => arg === '--cwd' || arg.startsWith('--cwd=')
 }
 const root = realpathSync.native(resolve(cwdArg));
 process.env.OMP_CONDUCTOR_ROOT = root;
-delete process.env.OMP_CONDUCTOR_MODE;
 if (cwdIndex >= 0) args.splice(cwdIndex, options[cwdIndex] === '--cwd' ? 2 : 1);
 flags.push('--cwd', root);
 

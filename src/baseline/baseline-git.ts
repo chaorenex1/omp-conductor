@@ -38,21 +38,20 @@ export function optionalFile(path: string) {
   return readFileSync(path);
 }
 
-export function gitEnv(index?: string) {
+export function gitEnv() {
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^GIT_/i.test(name)));
-  return { ...env, ...(index ? { GIT_INDEX_FILE: index } : {}), GIT_NO_LAZY_FETCH: '1', GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' };
+  return { ...env, GIT_NO_LAZY_FETCH: '1', GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' };
 }
 
 export const gitBufferLimit = 96 * 1024 * 1024;
 
 export function git(cwd: string, args: string[], options: {
-  dir?: string; index?: string; input?: string | Buffer; literal?: boolean; maxBuffer?: number; output?: number;
+  input?: string | Buffer; literal?: boolean; maxBuffer?: number; output?: number;
 } = {}) {
   const result = spawnSync('git', [
-    '--no-optional-locks', '--no-replace-objects', ...(options.literal ? ['--literal-pathspecs'] : []), '-c', 'user.useConfigOnly=true',
-    ...(options.dir ? [`--git-dir=${options.dir}`, `--work-tree=${cwd}`] : []), ...args,
+    '--no-optional-locks', '--no-replace-objects', ...(options.literal ? ['--literal-pathspecs'] : []), ...args,
   ], {
-    cwd, env: gitEnv(options.index), input: options.input,
+    cwd, env: gitEnv(), input: options.input,
     ...(options.output === undefined ? {} : { stdio: ['pipe' as const, options.output, 'pipe' as const] }),
     windowsHide: true, maxBuffer: options.maxBuffer ?? gitBufferLimit,
   });
@@ -77,14 +76,11 @@ export type GitRepository = {
   indexPath: string;
 };
 
-export type RepositoryState = {
-  kind: 'existing' | 'unborn' | 'unmanaged';
-  root: string;
-  rootIdentity: string;
-  targetRef: string;
-  head: string | null;
-  repository?: GitRepository;
-};
+export type RepositoryState = { root: string; rootIdentity: string } & (
+  { kind: 'existing'; targetRef: string; head: string; repository: GitRepository } |
+  { kind: 'unborn'; targetRef: string; head: null; repository: GitRepository } |
+  { kind: 'unmanaged'; targetRef?: undefined; head: null; repository?: undefined }
+);
 
 export function inspectRepository(path: string): RepositoryState {
   const root = realpathSync(path);
@@ -99,14 +95,11 @@ export function inspectRepository(path: string): RepositoryState {
     // Git can silently climb past an invalid .git, including one in an ancestor.
     for (let dir = root;; dir = dirname(dir)) {
       if (stat(join(dir, '.git')) || (stat(join(dir, 'HEAD')) && stat(join(dir, 'objects')) && stat(join(dir, 'refs')))) {
-        throw new Error(`Unrecognized or damaged Git repository at ${dir}; will not initialize`);
+        throw new Error(`Unrecognized or damaged Git repository at ${dir}`);
       }
       if (dirname(dir) === dir) break;
     }
-    const config = git(root, ['config', '--get', 'init.defaultBranch']);
-    const targetRef = `refs/heads/${config.code === 1 ? 'master' : config.text()}`;
-    git(root, ['check-ref-format', targetRef]).check();
-    return { kind: 'unmanaged', root, rootIdentity, head: null, targetRef };
+    return { kind: 'unmanaged', root, rootIdentity, head: null };
   }
   if (git(root, ['rev-parse', '--is-inside-work-tree']).text() !== 'true') throw new Error('A non-bare Git working tree is required');
   const worktree = realpathSync(git(root, ['rev-parse', '--show-toplevel']).text());
@@ -124,7 +117,7 @@ export function inspectRepository(path: string): RepositoryState {
   const repository: GitRepository = { worktree, scope, gitDir, commonDir, objectFormat, indexPath,
     worktreeIdentity: directoryIdentity(worktree), gitIdentity: directoryIdentity(gitDir), commonIdentity: directoryIdentity(commonDir) };
   const symbol = git(root, ['symbolic-ref', '--quiet', 'HEAD']);
-  if (symbol.code === 1) throw new Error('Git HEAD is detached; select the authorized local branch');
+  if (symbol.code === 1) throw new Error('No Git baseline: HEAD is detached. Check out a local branch before starting a team.');
   const targetRef = symbol.text();
   const headSymbol = git(root, ['symbolic-ref', '--quiet', '--no-recurse', 'HEAD']).text();
   if (!targetRef.startsWith('refs/heads/') || targetRef !== headSymbol) throw new Error('Git HEAD does not directly name a local branch');
@@ -134,13 +127,7 @@ export function inspectRepository(path: string): RepositoryState {
   }
   if (git(worktree, ['ls-files', '--unmerged', '-z']).check().length) throw new Error('Git index contains unresolved conflicts');
   const ref = git(root, ['show-ref', '--exists', targetRef]);
-  if (ref.code === 2) {
-    if (scope || git(root, ['for-each-ref', '--count=1', '--format=%(refname)']).check().length ||
-      stat(join(gitDir, 'logs', 'HEAD'))?.size) {
-      throw new Error('Unborn HEAD in a subproject or repository with existing history; will not create a root commit');
-    }
-    return { ...state, kind: 'unborn', head: null };
-  }
+  if (ref.code === 2) return { ...state, kind: 'unborn', head: null };
   ref.check();
   const head = git(root, ['rev-parse', '--verify', 'HEAD^{commit}']).text();
   if (head !== git(root, ['rev-parse', '--verify', targetRef]).text()) throw new Error('Git HEAD does not directly reference a commit');
@@ -177,10 +164,10 @@ export function worktreeBoundary(root: string, ...locations: (string | undefined
 }
 
 /** Git supplies the effective rule, including negations and rules outside the project scope. */
-export function gitIgnorePatterns(worktree: string, paths: string[], dir?: string): Map<string, string> {
+function gitIgnorePatterns(worktree: string, paths: string[]): Map<string, string> {
   const patterns = new Map<string, string>();
   if (!paths.length) return patterns;
-  const result = git(worktree, ['check-ignore', '--no-index', '--non-matching', '-v', '-z', '--stdin'], { dir, input: nul(paths) });
+  const result = git(worktree, ['check-ignore', '--no-index', '--non-matching', '-v', '-z', '--stdin'], { input: nul(paths) });
   if (result.code !== 0 && result.code !== 1) result.check();
   const fields = records(result.out);
   if (fields.length !== paths.length * 4) throw new Error('Git returned an incomplete ignore evaluation');
@@ -192,7 +179,7 @@ export function gitIgnorePatterns(worktree: string, paths: string[], dir?: strin
 }
 
 /** Inputs are project-relative. Deletions and both ends of renames are evaluated independently. */
-export function selectGitPaths(worktree: string, scope: string, paths: Iterable<string>, tracked: Iterable<GitEntry>, dir?: string): Set<string> {
+export function selectGitPaths(worktree: string, scope: string, paths: Iterable<string>, tracked: Iterable<GitEntry>): Set<string> {
   const known = new Set(Array.from(tracked, entry => fold(entry.path)));
   const prefix = scope ? `${scope}/` : '';
   const selected = new Set<string>(), unknown = new Set<string>();
@@ -201,7 +188,7 @@ export function selectGitPaths(worktree: string, scope: string, paths: Iterable<
     if (known.has(fold(path))) selected.add(path);
     else unknown.add(path);
   }
-  const patterns = gitIgnorePatterns(worktree, Array.from(unknown, path => `${prefix}${path}`), dir);
+  const patterns = gitIgnorePatterns(worktree, Array.from(unknown, path => `${prefix}${path}`));
   for (const path of unknown) {
     const pattern = patterns.get(`${prefix}${path}`);
     if (!pattern || pattern.startsWith('!')) selected.add(path);
@@ -211,8 +198,10 @@ export function selectGitPaths(worktree: string, scope: string, paths: Iterable<
 
 export type GitEntry = { path: string; oid: string; mode: number; flag?: string; stage?: number };
 
-export function indexEntries(cwd: string, scope: string, index?: string): GitEntry[] {
-  const entries = records(git(cwd, ['ls-files', '-v', '--stage', '-z'], { index }).check());
+export function indexEntries(cwd: string, scope: string): GitEntry[] {
+  const constrained = !!scope && process.platform !== 'win32';
+  const entries = records(git(cwd, ['ls-files', '-v', '--stage', '-z', ...(constrained ? ['--', scope] : [])],
+    { literal: constrained }).check());
   return entries.flatMap(line => {
     const tab = line.indexOf('\t');
     const [flag, mode, oid, stage] = line.slice(0, tab).split(' ');
@@ -222,7 +211,10 @@ export function indexEntries(cwd: string, scope: string, index?: string): GitEnt
 }
 
 export function headEntries(repository: GitRepository, tree: string): GitEntry[] {
-  return records(git(repository.worktree, ['ls-tree', '-r', '-z', tree]).check()).flatMap(line => {
+  const { worktree, scope } = repository;
+  const constrained = !!scope && process.platform !== 'win32';
+  return records(git(worktree, ['ls-tree', '-r', '-z', tree, ...(constrained ? ['--', scope] : [])],
+    { literal: constrained }).check()).flatMap(line => {
     const tab = line.indexOf('\t');
     const [mode, , oid] = line.slice(0, tab).split(' ');
     const path = projectPath(repository.scope, line.slice(tab + 1));

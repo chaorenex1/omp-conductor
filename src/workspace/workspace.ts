@@ -1,8 +1,9 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { closeSync, fstatSync, lstatSync, openSync, readSync } from 'node:fs';
+import { closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { backend as workspaceBackend, driver, matchesWorkspaceProbe, protocol, providerPath, WorkspaceError } from '../../bin/workspace-component.mjs';
 export { workspaceBackend, WorkspaceError };
 import type { Readable } from 'node:stream';
@@ -37,7 +38,8 @@ export class WorkspaceTransportError extends WorkspaceError {
 
 type MountedRoot = { cwd: string; rootIdentity: string };
 type OpenedRoot = MountedRoot & { proof?: WorkspaceMappingProof };
-type MountRegistration = { instance: string; onSpawn: (process: { pid: number; identity: string }) => void };
+type MountRegistration = { instance: string; teamId?: string; onSpawn: (process: { pid: number; identity: string }) => void };
+export type WorkspaceWritersReleased = { groupId: string; generation: number };
 export type WorkspaceTail = { id: string; seq: number; generation: number; dirty: boolean; fingerprint: string };
 export type WorkspaceEntry = BaseEntry & { fileId: string; revision: string; baseFileId?: string };
 type SwitchEntries = readonly (BaseEntry & { fileId?: string })[];
@@ -98,8 +100,9 @@ export interface Workspace {
   status(): Promise<WorkspaceStatus>;
   stats?(): Promise<WorkspaceStats>;
   inspect(groupId: string, paths: readonly string[]): Promise<(WorkspaceFileObservation | null)[]>;
-  checkpoint(groupId: string): Promise<WorkspaceCheckpoint>;
-  capture(groupId: string): Promise<WorkspaceCheckpoint>;
+  checkpoint(groupId: string, paths?: readonly string[]): Promise<WorkspaceCheckpoint>;
+  capture(groupId: string, paths?: readonly string[]): Promise<WorkspaceCheckpoint>;
+  onWritersReleased?(listener: (event: WorkspaceWritersReleased) => void): () => void;
   snapshot(id: string, changes: readonly BaseEntry[]): Promise<string>;
   snapshotRoot?(id: string, changes: readonly BaseEntry[]): Promise<MountedRoot>;
   snapshotStatus?(id: string): Promise<MountedRoot>;
@@ -127,7 +130,7 @@ export async function assertWorkspaceAvailable(): Promise<void> {
   }
   if (!matchesWorkspaceProbe(stdout)) {
     throw new WorkspaceError('WORKSPACE_PROTOCOL',
-      'Incompatible workspace provider protocol, backend, or collector, discovery and mapping capabilities; install the matching component.');
+      'Incompatible workspace provider protocol, backend, or capabilities; install the matching component.');
   }
 }
 
@@ -254,7 +257,7 @@ class PipeReader {
   private waiting?: { resolve: (reader: Reader) => void; reject: (error: Error) => void };
   private failure?: Error;
 
-  constructor(source: Readable) {
+  constructor(source: Readable, private readonly notify: (reader: Reader) => void) {
     source.on('data', (chunk: Buffer) => this.consume(chunk));
     source.once('error', (error: Error) => this.fail(new WorkspaceTransportError(error.message)));
     source.once('close', () => this.fail(new WorkspaceTransportError('Workspace provider closed its private control stream.')));
@@ -277,10 +280,6 @@ class PipeReader {
   private consume(chunk: Buffer) {
     for (let at = 0; at < chunk.length;) {
       if (this.failure) return;
-      if (!this.waiting) {
-        this.fail(new Error('Workspace provider sent an unsolicited control response.'));
-        return;
-      }
       const target = this.packet ?? this.header;
       const count = Math.min(target.length - this.received, chunk.length - at);
       chunk.copy(target, this.received, at, at + count);
@@ -296,9 +295,18 @@ class PipeReader {
         }
         this.packet = Buffer.allocUnsafe(bytes);
       } else {
-        this.waiting.resolve(new Reader(this.packet));
-        this.waiting = undefined;
+        const packet = this.packet;
         this.packet = undefined;
+        if (packet.readUInt32LE(4) === 0) {
+          try { this.notify(new Reader(packet)); }
+          catch (error) { this.fail(error instanceof Error ? error : new Error(String(error))); }
+        } else if (this.waiting) {
+          const waiting = this.waiting;
+          this.waiting = undefined;
+          waiting.resolve(new Reader(packet));
+        } else {
+          this.fail(new Error('Workspace provider sent an unsolicited control response.'));
+        }
       }
     }
   }
@@ -315,12 +323,17 @@ class Control implements Workspace {
   private closing?: Promise<void>;
   private opens = new Map<string, Promise<OpenedRoot>>();
   private initial?: WorkspaceStatus;
+  private readonly writerListeners = new Set<(event: WorkspaceWritersReleased) => void>();
 
-  constructor(private readonly provider: ChildProcessWithoutNullStreams, private readonly epoch: number, private readonly instance: string) {
-    this.reader = new PipeReader(provider.stdout);
+  constructor(private readonly provider: ChildProcessWithoutNullStreams, private readonly epoch: number,
+    private readonly instance: string, private readonly teamId?: string) {
+    this.reader = new PipeReader(provider.stdout, r => this.writerReleased(r));
     const exit = Promise.withResolvers<number | null>();
     this.exited = exit.promise;
-    provider.once('exit', exit.resolve);
+    provider.once('exit', code => {
+      this.writerListeners.clear();
+      exit.resolve(code);
+    });
     provider.once('error', error => { this.reader.fail(new WorkspaceTransportError(error.message)); exit.resolve(null); });
     provider.stdin.on('error', error => this.reader.fail(new WorkspaceTransportError(error.message)));
     provider.stderr.setEncoding('utf8').on('data', text => { this.diagnostic = (this.diagnostic + text).slice(-4096); });
@@ -391,16 +404,35 @@ class Control implements Workspace {
 
   async start(key: string, baseline: Baseline) {
     this.initial = await this.call(Command.hello, w => {
-      w.text(key); w.text(this.instance); w.text(baseline.root); w.text(baseline.tree); w.entries(baseline.entries);
+      w.text(key); w.text(this.instance); w.text(baseline.root); w.text(baseline.tree); w.text(this.teamId ?? '');
+      w.entries(baseline.entries);
     }, r => this.decodeStatus(r));
+  }
+
+  onWritersReleased(listener: (event: WorkspaceWritersReleased) => void) {
+    this.writerListeners.add(listener);
+    return () => { this.writerListeners.delete(listener); };
+  }
+
+  private writerReleased(response: Reader) {
+    if (response.word() !== protocol || response.word() !== 0 || response.integer() !== this.epoch || response.byte() !== 0)
+      throw new Error('Workspace writer notification protocol or epoch does not match.');
+    const groupId = response.text(1024);
+    const generation = response.integer();
+    response.done();
+    if (!groupId || !generation) throw new Error('Workspace writer notification does not identify a mounted branch.');
+    if (!this.writerListeners.size) return;
+    const event = { groupId, generation };
+    queueMicrotask(() => {
+      for (const listener of this.writerListeners) listener(event);
+    });
   }
 
   private decodeStatus(response: Reader): WorkspaceStatus {
     const instance = response.text();
     const backend = response.text();
     const root = response.root();
-    const validMount = backend === 'winfsp' ? /^[A-Z]:\\$/i.test(root.cwd) :
-      isAbsolute(root.cwd) && root.cwd !== '/' && resolve(root.cwd) === root.cwd;
+    const validMount = isAbsolute(root.cwd) && dirname(root.cwd) !== root.cwd && resolve(root.cwd) === root.cwd;
     if (instance !== this.instance || backend !== workspaceBackend || !validMount ||
       !root.rootIdentity.startsWith(`${instance}:`) || (this.initial &&
         (this.initial.rootIdentity !== root.rootIdentity || this.initial.mountRoot !== root.cwd))) {
@@ -546,8 +578,19 @@ class Control implements Workspace {
     });
   }
 
-  checkpoint(groupId: string) { return this.call(Command.checkpoint, w => w.text(groupId), r => r.checkpoint()); }
-  capture(groupId: string) { return this.call(Command.capture, w => w.text(groupId), r => r.checkpoint()); }
+  checkpoint(groupId: string, paths?: readonly string[]) { return this.readCheckpoint(Command.checkpoint, groupId, paths); }
+  capture(groupId: string, paths?: readonly string[]) { return this.readCheckpoint(Command.capture, groupId, paths); }
+
+  private readCheckpoint(command: number, groupId: string, paths?: readonly string[]) {
+    return this.call(command, w => {
+      w.text(groupId);
+      w.byte(paths === undefined ? 0 : 1);
+      if (paths) {
+        w.word(paths.length);
+        for (const path of paths) w.text(path);
+      }
+    }, r => r.checkpoint());
+  }
 
   private async replaceView<T>(groupId: string, generation: number, expectedSeq: number, changes: SwitchEntries | WorkspaceEntryFile,
     token: string, proofOnly: boolean, decode: (response: Reader) => T) {
@@ -642,21 +685,35 @@ class Control implements Workspace {
   }
 }
 
-/** Mount a single native volume for this project and execution epoch. */
+/** Native journals share the project catalog but are private to each team and branch. */
+export function nativeWorkspaceGroup(groupId: string, teamId?: string): string {
+  return teamId === undefined ? groupId : `${teamId}:${groupId}`;
+}
+
+/** Mount a single native volume for the team and execution epoch. */
 export async function mountWorkspace(baseline: Baseline, epoch: number, registration?: MountRegistration): Promise<Workspace> {
   const providerExe = providerPath();
   if (!unsigned(epoch, 'run epoch')) throw new RangeError('Workspace run epoch must be positive.');
   if (directoryIdentity(baseline.root) !== baseline.rootIdentity) {
     throw new WorkspaceError('WORKSPACE_ROOT', 'The real project directory identity changed after baseline capture.');
   }
+  const teamId = registration?.teamId;
+  if (teamId !== undefined && !restoreToken.test(teamId)) throw new RangeError('Invalid workspace team identifier.');
+  const temporary = realpathSync(tmpdir());
+  const fromProject = relative(realpathSync(baseline.root), temporary);
+  if (!fromProject || !isAbsolute(fromProject) && fromProject !== '..' && !fromProject.startsWith(`..${sep}`)) {
+    throw new WorkspaceError('WORKSPACE_ROOT', 'The workspace temporary directory must be outside the real project.');
+  }
+  const env = process.platform === 'win32'
+    ? { SystemRoot: process.env.SystemRoot, TEMP: temporary, TMP: temporary }
+    : { PATH: '/usr/bin:/bin:/usr/sbin:/sbin', TMPDIR: temporary };
   const key = crypto.randomUUID();
   const instance = registration?.instance ?? crypto.randomUUID();
   const provider = spawn(providerExe, [], {
-    env: { ...(process.platform === 'win32' ? { SystemRoot: process.env.SystemRoot } : { PATH: '/usr/bin:/bin:/usr/sbin:/sbin' }),
-      OMP_WORKSPACE_PIPE_KEY: key },
+    env: { ...env, OMP_WORKSPACE_PIPE_KEY: key },
     stdio: 'pipe', windowsHide: true,
   });
-  const control = new Control(provider, epoch, instance);
+  const control = new Control(provider, epoch, instance, teamId);
   try {
     if (registration) {
       const pid = provider.pid;

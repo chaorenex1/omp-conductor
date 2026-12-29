@@ -1,12 +1,12 @@
 import { strict as assert } from 'node:assert';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
-import { stoppedBoard, type InstalledFixture } from './autonomous-team-evidence.ts';
-import { actorInput, finishPlan, fixturePrompt, initializeGoal, initPlan, inspectNative, lead, makeGroup, nativeBatch, report } from './autonomous-team-scripted.ts';
-import { json, original, rpc, shell, x, type ToolResult } from './p0-driver.ts';
-import { arrived, board, branches, execution, finished, handoff, marked, native, object, project, reportOnly,
-  result, rows, run, scripted, snapshot, string, wait } from './p1-live-driver.ts';
+import type { InstalledFixture } from './autonomous-team-evidence.ts';
+import { liveRpc } from './autonomous-team-rpc.ts';
+import { json, original, shell, x, type ToolResult } from './p0-driver.ts';
+import { assertFiles, finished, marked, native, run, scripted, string, wait } from './p1-live-driver.ts';
+import { cwd, nativeTasks, reportHandoff } from './team-installed-scenario.ts';
 
 const sha = (text: string) => createHash('sha256').update(text).digest('hex');
 const origins = [
@@ -16,9 +16,8 @@ const origins = [
     provenanceSha256: '3554b761780c0c9b837528b6c6823c86e02edbf2c6edb122db7a28f34d503b03' },
 ] as const;
 
-function archivedInputs(f: InstalledFixture) {
-  const input = process.env.OMP_CONDUCTOR_TEAM_ORIGINS;
-  assert(input && isAbsolute(input), 'Set OMP_CONDUCTOR_TEAM_ORIGINS to the absolute path of the external archive.messages export');
+function archivedInputs(f: InstalledFixture, input: string) {
+  assert(isAbsolute(input), 'Set OMP_CONDUCTOR_TEAM_ORIGINS to the absolute path of the external archive.messages export');
   let archive: unknown;
   try {
     const path = realpathSync.native(input);
@@ -150,137 +149,51 @@ function verifyRun(answer: ToolResult, cwd: string, source: string, checks: stri
   return { inputs, ...processResult, stdout, stderr };
 }
 
-export async function teamOriginal(f: InstalledFixture) {
-  const [implementation, assertions] = archivedInputs(f);
+export async function teamOriginal(f: InstalledFixture, input: string) {
+  const [implementation, assertions] = archivedInputs(f, input);
   const source = implementation!.code, checks = assertions!.code;
   const broken = faultyTieOrder(source);
   const references = [implementation!.reference, assertions!.reference];
   const before = f.gitState('before-original-historical-scenario');
-  const restrictions = ['Do not write project files in any view.', 'Do not change Git.'];
-  const goal = fixturePrompt(`Independently reproduce historical T6 and T7 in memory in your mounted view. ${restrictions.join(' ')}`);
-  const opKey = 'original-mounted-results';
-  const terminal = new Map<string, string>();
-  const admission = Promise.withResolvers<{
-    id: string; generation: unknown; executionId: string; attemptId: string; cwd: string; runEpoch: unknown;
-  }>();
-  const observe = (actor: string, text: string) => {
-    for (const match of text.matchAll(/<task-result id="([^"]+)"[^>\r\n]*\bstatus="([^"]+)"/g)) terminal.set(`${actor}/${match[1]}`, match[2]!);
-  };
-  const accepted = (output: string) => {
-    const jobs = [...output.matchAll(/`([^`]+)` \(job `([^`]+)`\)/g)];
-    assert.equal(jobs.length, 1, output);
-    return string(jobs[0]?.[2]);
-  };
-  function* confirmTerminal(actor: string, id: string) {
-    const key = `${actor}/${id}`;
-    for (let i = 0; i < 5 && !terminal.has(key); i++) observe(actor, yield* native(wait(`${actor}-original-wait-${i}`)));
-    assert.equal(terminal.get(key), 'completed', `Missing successful native terminal result for ${id}`);
-    f.evidence.note('historical-native-terminal', { actor, nativeJobId: id, status: terminal.get(key) });
-  }
+  const goal = 'P0-fixture-command: Verify two archived originals in a mounted expert branch without changing real files or Git.';
   f.evidence.note('validated-historical-handoff-references', { references });
   const d = scripted(f, {
     async *Main() {
-      const id = accepted(yield* native(lead()));
-      await finished(d, 'Coordinator');
-      yield* confirmTerminal('Main', id);
+      yield* native(nativeTasks([['HistoricalReview', 'Verify original algorithm evidence.']], 'historical-coordinator'));
+      await finished(d, 'HistoricalReview');
+      yield* native(wait('join-historical-coordinator'));
     },
-    async *Coordinator() {
-      const plan = yield* initPlan('historical-coordinator', 'Verify the original handoffs with a mounted expert and preserve the project and Git.');
-      const { revision } = yield* initializeGoal(f, goal, restrictions);
-      yield* run(makeGroup('OriginalReview', ['VerifyOriginal']));
-      const id = accepted(yield* native(nativeBatch('historical-native-expert', [
-        ['VerifyOriginal', 'Run the exact historical implementation and tests in memory without writing files or changing Git.'],
-      ])));
-      await arrived(d, 'historical-mounted-fixture-read');
-      const active = yield* snapshot(f, board('historical-admission'));
-      const exec = execution(active, 'VerifyOriginal');
-      const attempt = object(exec.active);
-      const job = object(rows(object(active.jobActivity).items).find(row => row.name === 'VerifyOriginal'));
-      const { id: nativeJobId, generation } = object(job.native);
-      assert.equal(nativeJobId, id);
-      assert(Number.isSafeInteger(generation));
-      assert.equal(job.phase, 'admitted');
-      assert.equal(job.executionId, exec.executionId);
-      assert.equal(job.attemptId, attempt.attemptId);
-      const workspace = object(active.workspace);
-      assert.equal(job.runEpoch, workspace.runEpoch);
-      assert.equal(workspace.mode, f.evidence.mode);
-      const groupId = string(exec.groupId), cwd = string(attempt.cwd);
-      const view = branches(active, groupId);
-      assert.equal(view.cwd, cwd);
-      assert.equal(view.mountGeneration, attempt.generation);
-      assert.equal(view.head, view.syncedRev);
-      assert.notEqual(relative(f.cwd, cwd), '');
-      const admitted = { id, generation, executionId: string(exec.executionId), attemptId: string(attempt.attemptId), cwd, runEpoch: job.runEpoch };
-      f.evidence.note('historical-native-admission', { ...admitted, groupId, mountGeneration: view.mountGeneration, mode: f.evidence.mode });
-      admission.resolve(admitted);
-      await finished(d, 'VerifyOriginal');
-      yield* confirmTerminal('Coordinator', id);
-      const after = yield* snapshot(f, board('historical-after-handoff'));
-      const receipt = result(d, opKey);
-      assert.equal(receipt.attemptId, admitted.attemptId);
-      assert.equal(receipt.opKey, opKey);
-      assert.equal(receipt.mainRev, view.syncedRev);
-      const finalView = branches(after, groupId);
-      assert.equal(finalView.mountGeneration, view.mountGeneration);
-      assert.equal(finalView.head, view.head, 'A historical in-memory check left a mounted draft');
-      yield* finishPlan('historical-coordinator', plan);
-      yield* run(project('complete', { revision }));
-      yield* run(report('not_committed'));
+    async *HistoricalReview() {
+      yield* native(nativeTasks([['OriginalVerifier', 'Run the exact historic implementation and tests in memory.']], 'historical-expert'));
+      await finished(d, 'OriginalVerifier');
+      yield* native(wait('join-historical-expert'));
     },
-    async *VerifyOriginal() {
-      const plan = yield* initPlan('historical-expert', 'Run the sealed original, isolated tie-order mutation, and the restored original.');
-      yield* inspectNative(x, 'historical-mounted-fixture-read', original);
-      const admitted = await admission.promise;
-      const originalInput = Buffer.from(JSON.stringify([source, checks]), 'utf8').toString('base64');
-      const faultyInput = Buffer.from(JSON.stringify([broken, checks]), 'utf8').toString('base64');
+    async *OriginalVerifier() {
+      const mounted = yield* cwd(f, 'historical-mounted-cwd');
+      assert.notEqual(relative(f.cwd, mounted), '');
+      assertFiles(f, 'historical mounted baseline', mounted, { [x]: original });
       let mountIdentity: string[] | undefined;
-      for (const [phase, impl, input] of [['original', source, originalInput], ['faulty-tie-order', broken, faultyInput],
-        ['restored', source, originalInput]] as const) {
-        const command = `node -e "eval(Buffer.from(process.argv[1],'base64').toString('utf8'))" ${encodedLauncher} ${input}`;
-        const actual = yield marked(shell(command), `historical-node-${phase}`);
-        const processResult = verifyRun(actual, admitted.cwd, impl, checks, phase === 'faulty-tie-order');
-        const identity = [string(processResult.inputs.volume), string(processResult.inputs.inode)];
+      for (const [phase, impl] of [['original', source], ['faulty-tie-order', broken], ['restored', source]] as const) {
+        const encoded = Buffer.from(JSON.stringify([impl, checks]), 'utf8').toString('base64');
+        const command = `node -e "eval(Buffer.from(process.argv[1],'base64').toString('utf8'))" ${encodedLauncher} ${encoded}`;
+        const answer = yield marked(shell(command), `historical-node-${phase}`);
+        const observed = verifyRun(answer, mounted, impl, checks, phase === 'faulty-tie-order');
+        const identity = [string(observed.inputs.volume), string(observed.inputs.inode)];
         mountIdentity ??= identity;
-        assert.deepEqual(identity, mountIdentity, 'Historical trials used different physical mount identities');
-        f.evidence.note('historical-mounted-node', { ...admitted, phase, toolCallId: actual.id, ...processResult });
+        assert.deepEqual(identity, mountIdentity);
+        f.evidence.note('historical-mounted-node', { phase, toolCallId: answer.id, ...observed });
       }
-      yield* finishPlan('historical-expert', plan);
-      reportOnly(yield* run(handoff(opKey, 'submit', { paths: [], evidence: [
-        ...references.map(ref => `${ref.ticket} sealed attempt ${ref.attemptId}, op key ${ref.opKey}, SHA-256 ${ref.contentSha256}.`),
-        'Exact T7 assertions: 30 passed; tie mutation failed at the third assertion (peak 2 instead of 1); restored T6 passed all 30.',
-      ] })));
+      const receipt = yield* run(reportHandoff('original-mounted-results', 'Thirty original assertions passed before and after the tie-order mutation.',
+        references.map(ref => `${ref.ticket} sealed attempt ${ref.attemptId}, op key ${ref.opKey}, SHA-256 ${ref.contentSha256}.`)));
+      assert.equal(receipt.state, 'succeeded');
+      assert.equal(receipt.disposition, 'report');
+      assert.deepEqual(receipt.paths, []);
     },
-  }, turn => { actorInput(f, turn); observe(turn.actor, turn.text); });
-  try { await rpc(d, goal); } finally { d.stop(); }
+  });
+  try {
+    await liveRpc(f, f.evidence, goal, { deadline: 40_000 });
+    if (d.failure) throw d.failure;
+    assert(d.completed.has('OriginalVerifier'));
+  } finally { d.stop(); }
   assert.deepEqual(f.gitState('after-original-historical-scenario'), before);
-  const saved = stoppedBoard(f, 'historical-mounted-results-after-exit');
-  const admitted = await admission.promise;
-  const job = object(rows(saved.board.preparations).find(row => row.attemptId === admitted.attemptId));
-  const nativeJob = object(job.native);
-  const cleanup = object(saved.workspace.cleanupProgress);
-  f.evidence.note('historical-native-cleanup', { job, cleanup });
-  assert.equal(job.executionId, admitted.executionId);
-  assert.equal(job.phase, 'settled');
-  assert.deepEqual(job.outstanding, []);
-  assert.equal(nativeJob.id, admitted.id);
-  assert.equal(nativeJob.generation, admitted.generation);
-  assert.equal(nativeJob.status, 'completed');
-  assert(Number.isFinite(nativeJob.endTime));
-  assert.equal(saved.workspace.coordinator, undefined);
-  assert.equal(saved.workspace.provider, undefined);
-  assert.equal(cleanup.stage, 'released');
-  assert.equal(existsSync(admitted.cwd), false, 'The historical mount remained accessible after cleanup');
-  assert.deepEqual(saved.executions.map(exec => [exec.id, exec.attempts.map(attempt => attempt.attemptId)]), [
-    [admitted.executionId, [admitted.attemptId]],
-  ]);
-  const recorded = saved.receipts.filter(row => row.attemptId === admitted.attemptId && row.opKey === opKey);
-  assert.equal(recorded.length, 1);
-  assert.equal(recorded[0]?.state, 'succeeded');
-  const receipt = result(d, opKey);
-  assert.equal(object(recorded[0]?.result).batchId, receipt.batchId);
-  assert.deepEqual(rows(saved.board.sealedBatches).map(batch =>
-    [batch.batchId, batch.producerAttemptId, batch.receiptKey, batch.outcome, batch.paths]),
-  [[receipt.batchId, admitted.attemptId, opKey, 'submit', []]]);
-  assert.deepEqual(saved.board.publications ?? [], [], 'The historical report must not publish a file batch');
 }

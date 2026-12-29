@@ -1,1 +1,1 @@
-Plan a logical workspace group
+Organize work in a planning group

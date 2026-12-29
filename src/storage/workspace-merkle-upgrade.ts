@@ -151,10 +151,11 @@ export function archivedMerkleCutovers(db: Database): ReadonlySet<string> {
   type Owner = { backup: string | null; owner_pid: number; owner_identity: string; state: string };
   for (const { goal_id } of ids) {
     const matches = db.query<ControlGoal, [string]>(`SELECT id,format,snapshot FROM goals
-      WHERE json_extract(snapshot,'$.board.workspace.goalId')=? LIMIT 2`).all(goal_id);
+      WHERE coalesce(json_extract(snapshot,'$.board.workspace.goalId'),json_extract(snapshot,'$.board.workspaceRemoved.goalId'))=? LIMIT 2`).all(goal_id);
     const [row] = matches;
     if (matches.length !== 1 || row?.format !== firstVersionGraphFormat) return fail();
-    const board = readControlBoard(row);
+    const archived = readControlBoard(row);
+    const board = archived.workspaceRemoved?.historical ?? archived;
     const ws = board.workspace!;
     if (!board.closed || !ws.baselineId || ws.coordinator || ws.provider || ws.recovery ||
       board.publicationPending || board.delivery?.state === 'pending') return fail();

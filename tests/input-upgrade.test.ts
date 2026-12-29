@@ -13,7 +13,7 @@ import { createPlanGroup } from '../src/planning/plan.ts';
 import { currentRealTree, externalFiles, mainlineSteps, settleRealInputs } from '../src/publication/external-input.ts';
 import type * as PriorInputs from '../src/publication/external-input.ts';
 import { recoveredSourceSeed, saveRecoveredSource } from '../src/publication/publication-state.ts';
-import { currentGoalFormat, firstContentObjectsFormat } from '../src/storage/control-db.ts';
+import { controlGoal, currentGoalFormat, firstContentObjectsFormat } from '../src/storage/control-db.ts';
 import type * as PriorControl from '../src/storage/control-db.ts';
 import { blobLimit, listContentObjects, readContent, writeContent } from '../src/storage/content-objects.ts';
 import { readExecutionReport } from '../src/storage/execution-reports.ts';
@@ -44,16 +44,18 @@ const upgrades = (db: Database) => db.query<{
   batch: string; state: string; backup: string | null; certification: string | null;
 }, []>('SELECT batch,state,backup,certification FROM workspace_input_upgrades ORDER BY rowid').all();
 
-function assertAuthority(db: Database, format: number, runEpoch: number, mode: string) {
+function assertAuthority(db: Database, format: number, runEpoch: number, mode?: string) {
   const row = inputGoal(db);
   const ws = JSON.parse(row.snapshot).board.workspace;
   expect(row.format).toBe(format);
-  expect(ws).toMatchObject({ runEpoch, mode });
+  expect(ws.runEpoch).toBe(runEpoch);
+  if (mode === undefined) expect(ws).not.toHaveProperty('mode');
+  else expect(ws.mode).toBe(mode);
   for (const field of ['coordinator', 'provider', 'recovery']) expect(ws[field]).toBeUndefined();
 }
 
 function checkedReadback(root: string, expected: InputUpgradeFixture) {
-  const reader = openWorkspaceStore(root, 'local');
+  const reader = openWorkspaceStore(root);
   try {
     for (const field of ['realInputs', 'externalInputs']) expect(reader.view()).not.toHaveProperty(field);
     expect(reader.view().workspace).not.toHaveProperty('realIdentities');
@@ -96,16 +98,17 @@ function checkedReadback(root: string, expected: InputUpgradeFixture) {
   } finally { reader.close(); }
 }
 
-test.each(['staging', 'cutover'] as const)('format 7 stays independently usable after a failed %s, then upgrades exactly once', boundary => {
+test.each([['staging', 'isolated'], ['cutover', 'local']] as const)(
+  'format 7 stays independently usable after a failed %s, then upgrades exactly once from %s', (boundary, mode) => {
   using project = temporaryInputProject();
-  const expected = seedInputUpgrade(project.root);
+  const expected = seedInputUpgrade(project.root, 2, mode);
   using db = new Database(controlFile(project.root), { strict: true });
   ensureInputHistory(db);
   const original = inputGoal(db);
   db.exec(`CREATE TRIGGER interrupt_input_upgrade ${boundary === 'staging' ? 'BEFORE INSERT ON workspace_input_delta_items' :
     `BEFORE UPDATE OF format ON goals WHEN OLD.format=7 AND NEW.format=${currentGoalFormat}`}
     BEGIN SELECT RAISE(ABORT, 'test interrupted at ${boundary}'); END;`);
-  const store = openWorkspaceStore(project.root, 'local');
+  const store = openWorkspaceStore(project.root);
   try {
     expect(JSON.stringify((store.view() as typeof expected.board).realInputs)).toBe(JSON.stringify(expected.realInputs));
     store.assertCoordinatorAdmission();
@@ -113,7 +116,7 @@ test.each(['staging', 'cutover'] as const)('format 7 stays independently usable 
     expect(existsSync(join(project.root, '.omp', 'conductor', 'objects.db'))).toBe(false);
     expect(() => store.claimCoordinator('interrupted')).toThrow(`test interrupted at ${boundary}`);
     expect(inputGoal(db)).toEqual(original);
-    assertAuthority(db, 7, expected.board.workspace.runEpoch, 'isolated');
+    assertAuthority(db, 7, expected.board.workspace.runEpoch, mode);
     const [abandoned] = upgrades(db);
     expect(abandoned?.state).toBe('abandoned');
     expect(!!abandoned?.certification).toBe(boundary === 'cutover');
@@ -122,7 +125,7 @@ test.each(['staging', 'cutover'] as const)('format 7 stays independently usable 
     const lease = store.claimCoordinator('replacement');
     expect(lease.runEpoch).toBe(expected.board.workspace.runEpoch + 1);
     store.releaseCoordinator(lease);
-    assertAuthority(db, currentGoalFormat, lease.runEpoch, 'local');
+    assertAuthority(db, currentGoalFormat, lease.runEpoch);
     checkedReadback(project.root, expected);
     const oldObject = expected.files[0]!.after!.object!;
     expect(listContentObjects(project.root).find(row => row.digest === oldObject)).toMatchObject({ kind: 'loose' });
@@ -178,7 +181,7 @@ test.skipIf(!formatEightLauncher)('an installed format-8 goal adopts original lo
   expect(source.format).toBe(8);
   const readSource = () => db.query('SELECT * FROM workspace_input_history').all();
   const history = readSource();
-  const store = openWorkspaceStore(root, 'local');
+  const store = openWorkspaceStore(root);
   try {
     store.view();
     expect(existsSync(cataloguePath)).toBe(false);
@@ -247,7 +250,7 @@ test.skipIf(!formatNineLauncher)('installed format 9 retains both version chains
     expect(before.shared).toHaveLength(3);
     const receipt = old.receipt(actor, 'coordinator', opKey);
     expect(receipt).toMatchObject({ state: 'succeeded', result: outcome });
-    const denied = openWorkspaceStore(root, 'local');
+    const denied = openWorkspaceStore(root);
     try {
       expect(() => denied.claimCoordinator('must-not-take-over')).toThrow(/already has a coordinator/i);
       expect(old.view().workspace?.coordinator?.session).toBe(owner.session);
@@ -264,7 +267,7 @@ test.skipIf(!formatNineLauncher)('installed format 9 retains both version chains
     const originalInputRow = db.query('SELECT * FROM workspace_input_history').get();
     const originalReceipts = db.query('SELECT * FROM workspace_receipts ORDER BY attempt_id,key').all();
     expect(original.format).toBe(9);
-    const store = openWorkspaceStore(root, 'local');
+    const store = openWorkspaceStore(root);
     try {
       db.exec(`CREATE TRIGGER stop_format_nine_cutover BEFORE UPDATE OF format ON goals
         WHEN OLD.format=9 AND NEW.format=${currentGoalFormat} BEGIN SELECT RAISE(ABORT, 'test stopped format nine cutover'); END`);
@@ -344,7 +347,7 @@ test('an input upgrade verifies and copies retained source bytes from the active
   writeFileSync(join(root, path), bytes);
   git(root, ['add', path]).check();
   git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', '-c', 'commit.gpgsign=false', 'commit', '-m', 'Retained input']).check();
-  const store = openWorkspaceStore(root, 'local');
+  const store = openWorkspaceStore(root);
   try {
     store.start('Input history with a retained object');
     const originalOwner = store.claimCoordinator('original-owner');
@@ -409,7 +412,7 @@ test.skipIf(!formatTenLauncher)('installed format 10 resumes a partial root impo
   initializeVersionStore(db);
   db.exec(`CREATE TRIGGER stop_ten_root BEFORE INSERT ON workspace_version_roots WHEN NEW.revision='${staged}'
     BEGIN SELECT RAISE(ABORT,'interrupt staged root'); END;`);
-  const store = openWorkspaceStore(root, 'local');
+  const store = openWorkspaceStore(root);
   const oldReader = old.openWorkspaceStore(root, 'isolated');
   try {
     expect(() => store.claimCoordinator('first-format-eleven-attempt')).toThrow('interrupt staged root');
@@ -468,7 +471,7 @@ test.skipIf(!formatTenLauncher)('a changed format-10 source cannot reuse a verif
   using db = new Database(controlFile(root), { strict: true });
   db.exec(`CREATE TRIGGER stop_ten_activation BEFORE UPDATE OF format ON goals WHEN OLD.format=10 AND NEW.format=${currentGoalFormat}
     BEGIN SELECT RAISE(ABORT,'interrupt format switch'); END;`);
-  const first = openWorkspaceStore(root, 'local');
+  const first = openWorkspaceStore(root);
   const original = inputGoal(db);
   try {
     expect(() => first.claimCoordinator('first-attempt')).toThrow('interrupt format switch');
@@ -479,7 +482,7 @@ test.skipIf(!formatTenLauncher)('a changed format-10 source cannot reuse a verif
   const previous = old.openWorkspaceStore(root, 'isolated');
   try {
     const owner = previous.claimCoordinator('old-coordinator-returned');
-    const other = openWorkspaceStore(root, 'local');
+    const other = openWorkspaceStore(root);
     try { expect(() => other.claimCoordinator('competing-claim')).toThrow(/already has a coordinator/i); }
     finally { other.close(); }
     writeFileSync(join(root, inputFile), 'the original coordinator advanced both references before retry\n');
@@ -493,7 +496,7 @@ test.skipIf(!formatTenLauncher)('a changed format-10 source cannot reuse a verif
     previous.releaseCoordinator(owner);
   } finally { previous.close(); }
   const updated = inputGoal(db);
-  const next = openWorkspaceStore(root, 'local');
+  const next = openWorkspaceStore(root);
   try {
     expect(() => next.claimCoordinator('new-source-attempt')).toThrow('interrupt format switch');
     expect(digestAtCursor()).not.toBe(before);
@@ -539,7 +542,7 @@ test.skipIf(!formatTenLauncher)('original scan seals reject a different physical
     .get(external.batch, external.real_revision)!.revision;
   expect(other).not.toBe(external.real_revision);
   const graph = formatTenGraphRows(db);
-  const store = openWorkspaceStore(root, 'local');
+  const store = openWorkspaceStore(root);
   try {
     const update = db.query(`UPDATE workspace_input_steps SET real_revision=?,payload=?
       WHERE batch=? AND chain='external' AND revision=?`);
@@ -584,7 +587,7 @@ test.skipIf(!formatTenLauncher)('format 10 retains an actual predecessor synthet
   finally { predecessor.close(); }
   expect(inputGoal(db).format).toBe(10);
   const source = formatTenGraphRows(db);
-  const store = openWorkspaceStore(root, 'local');
+  const store = openWorkspaceStore(root);
   try {
     const lease = store.claimCoordinator('retain-legacy-classifications');
     expect(inputGoal(db).format).toBe(currentGoalFormat);
@@ -608,7 +611,7 @@ test.skipIf(!formatTenLauncher)('an empty format-10 goal activates without synth
   } finally { previous.close(); }
   using db = new Database(controlFile(root), { strict: true });
   expect(inputGoal(db).format).toBe(10);
-  const store = openWorkspaceStore(root, 'local');
+  const store = openWorkspaceStore(root);
   try {
     const lease = store.claimCoordinator('upgraded-empty-owner');
     expect(inputGoal(db).format).toBe(currentGoalFormat);
@@ -651,7 +654,7 @@ test.skipIf(!formatTenLauncher)('recovery retires an interrupted format-10 initi
   expect(stage).not.toBeNull();
   db.exec(`CREATE TRIGGER interrupt_baseline_cleanup BEFORE DELETE ON workspace_version_entries
     BEGIN SELECT RAISE(ABORT,'interrupt baseline cleanup'); END;`);
-  const store = openWorkspaceStore(root, 'local');
+  const store = openWorkspaceStore(root);
   try {
     expect(() => store.beginEpochRecovery(() => {})).toThrow('interrupt baseline cleanup');
     expect(store.view().workspace!.baselineId).toBeUndefined();
@@ -688,7 +691,7 @@ test('a migrated MiB report is exact, leaves a compact board, and reads its arch
   db.run('UPDATE goals SET snapshot=?', [JSON.stringify({ board })]);
   const before = inputGoal(db);
   expect(Buffer.byteLength(JSON.stringify(large))).toBeGreaterThan(256 * 1024);
-  const store = openWorkspaceStore(root, 'local');
+  const store = openWorkspaceStore(root);
   try {
     const lease = store.claimCoordinator('report-reader');
     const compact = inputGoal(db);
@@ -799,7 +802,7 @@ test('partial sync resumes at its shared cursor and preserves the private draft 
   delete board.workspace.coordinator;
   db.run('UPDATE goals SET snapshot=?', [JSON.stringify({ board })]);
 
-  const store = openWorkspaceStore(project.root, 'local');
+  const store = openWorkspaceStore(project.root);
   try {
     const source = inputGoal(db);
     expect(() => store.claimCoordinator('partial-sync-no-work-projection')).toThrow(/drafts without a durable work projection/);
@@ -847,7 +850,7 @@ test('retry removes the abandoned owner-linked rows after a full staging chunk c
   db.exec(`CREATE TRIGGER stop_second_input_chunk BEFORE INSERT ON workspace_input_delta_items
     WHEN NEW.position=256 BEGIN SELECT RAISE(ABORT, 'second input chunk stopped'); END;`);
   const source = inputGoal(db);
-  const store = openWorkspaceStore(project.root, 'local');
+  const store = openWorkspaceStore(project.root);
   try {
     expect(() => store.claimCoordinator('chunk-interrupted')).toThrow('second input chunk stopped');
     expect(inputGoal(db)).toEqual(source);
@@ -894,7 +897,7 @@ test.each([
       UPDATE workspace_publication_plans SET payload=json_set(payload,'$.recovery.seal.fragments[0].member','NotTheOriginalAuthor')`);
   }
   const damaged = inputGoal(db);
-  const store = openWorkspaceStore(project.root, 'local');
+  const store = openWorkspaceStore(project.root);
   try {
     expect(() => store.claimCoordinator('must-not-repair')).toThrow(message);
     expect(inputGoal(db)).toEqual(damaged);
@@ -924,7 +927,7 @@ test.each([false, true])('a pre-handoff mixed recovery needs its original same-g
   }).immediate();
   const source = inputGoal(db);
   const archive = db.query('SELECT * FROM workspace_legacy_cutover').get();
-  const store = openWorkspaceStore(project.root, 'local');
+  const store = openWorkspaceStore(project.root);
   try {
     if (matching) {
       store.releaseCoordinator(store.claimCoordinator('archive-backed-cutover'));
@@ -946,7 +949,7 @@ test('format 7 refuses a conflicting persisted issuance receipt even when its re
     SET payload=json_set(payload,'$.receipts[0].afterIdentity','conflicting-original-identity')
     WHERE batch_id='interrupted-publication'`);
   const journal = db.query('SELECT payload FROM workspace_publication_plans').get();
-  const store = openWorkspaceStore(project.root, 'local');
+  const store = openWorkspaceStore(project.root);
   try {
     expect(() => store.claimCoordinator('do-not-rewrite-original')).toThrow(/original issuance (?:evidence|receipt)/i);
     expect(inputGoal(db)).toEqual(original);
@@ -967,6 +970,51 @@ async function waitForClaimMarker(out: ReadableStreamDefaultReader<Uint8Array>, 
   }
   if (stdout.split(/\r?\n/)[0] !== marker) throw new Error(`Claim boundary ${marker} was not reached: ${stdout}\n${await stderr}`);
 }
+
+test('another team can start and write while a stopped legacy team upgrades', async () => {
+  using project = temporaryInputProject();
+  const { root } = project;
+  const expected = seedInputUpgrade(root);
+  const goalId = expected.board.workspace.goalId;
+  const gate = join(root, '.omp', 'release-concurrent-claim');
+  using db = new Database(controlFile(root), { strict: true });
+  const original = controlGoal(db, goalId);
+  const child = Bun.spawn([process.execPath, claimScript, root, 'staged-legacy-team', gate], { stdout: 'pipe', stderr: 'pipe' });
+  const error = new Response(child.stderr).text();
+  const out = child.stdout.getReader();
+  try {
+    await waitForClaimMarker(out, 'staged', error);
+    const team = openWorkspaceStore(root);
+    try {
+      team.start('Unrelated running team');
+      const lease = team.claimCoordinator('other-coordinator');
+      const actor = { ...lease, actorSid: lease.session };
+      const bytes = Buffer.from('independent object written during upgrade');
+      const object = writeContent(root, bytes);
+      team.applyPlan(actor, 'concurrent', { object }, board => {
+        board.decisions.push(object);
+        return 'recorded';
+      });
+      expect(controlGoal(db, goalId)).toEqual(original);
+      writeFileSync(gate, 'release');
+      expect({ code: await child.exited, error: await error }).toEqual({ code: 0, error: '' });
+      expect(controlGoal(db, goalId)?.format).toBe(currentGoalFormat);
+      expect(team.receipt(actor, 'coordinator', 'concurrent')).toMatchObject({ result: 'recorded' });
+      expect(team.view().decisions).toEqual([object]);
+      expect(readContent(root, object)).toEqual(bytes);
+      const legacy = openWorkspaceStore(root, goalId);
+      try {
+        expect(legacy.view().workspace).not.toHaveProperty('mode');
+        expect(legacy.read((board, source) => externalInputs(source, board))).toEqual(expected.externalInputs);
+      } finally { legacy.close(); }
+      team.releaseCoordinator(lease);
+    } finally { team.close(); }
+  } finally {
+    if (child.exitCode === null) child.kill();
+    await child.exited;
+    out.releaseLock();
+  }
+}, 15_000);
 
 for (const scenario of ['competing claim', 'source mutation', 'referenced data mutation', 'missing source object',
   'late in-place object overwrite', 'interrupted process', 'failed lock in the same process'] as const) {
@@ -1044,7 +1092,7 @@ for (const scenario of ['competing claim', 'source mutation', 'referenced data m
         const retried = compete();
         expect({ code: retried.exitCode, diagnostic: retried.stderr.toString() }).toEqual({ code: 0, diagnostic: '' });
       }
-      assertAuthority(db, currentGoalFormat, expected.board.workspace.runEpoch + 1, 'local');
+      assertAuthority(db, currentGoalFormat, expected.board.workspace.runEpoch + 1);
       expect(upgrades(db).filter(row => row.state === 'preparing')).toEqual([]);
       expect(upgrades(db).filter(row => row.state === 'committed')).toHaveLength(1);
       if (scenario === 'source mutation') expect(JSON.parse(inputGoal(db).snapshot).board.decisions).toEqual(['independent writer']);

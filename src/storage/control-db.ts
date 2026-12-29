@@ -34,6 +34,11 @@ export function readControlBoard(row: ControlGoal): Board {
     || typeof board.paused !== 'boolean' || !Array.isArray(board.decisions) || !Array.isArray(board.tickets)) {
     throw new Error('Invalid conductor goal snapshot.');
   }
+  if (board.workspaceRemoved !== undefined && (board.workspace !== undefined || !board.closed ||
+      !board.workspaceRemoved || typeof board.workspaceRemoved.goalId !== 'string' || !board.workspaceRemoved.goalId ||
+      !Number.isSafeInteger(board.workspaceRemoved.at) || board.workspaceRemoved.at < 0)) {
+    throw new Error('Invalid removed workspace archive.');
+  }
   return board;
 }
 
@@ -85,49 +90,74 @@ export function controlLocation(cwd: string) {
 }
 
 export function latestControlGoal(db: Database) {
-  return db.query<ControlGoal, []>('SELECT id, format, snapshot FROM goals ORDER BY id DESC LIMIT 1');
+  return db.query<ControlGoal, []>(`SELECT id, format, snapshot FROM goals WHERE NOT (
+    json_extract(snapshot,'$.board.closed') IS 1
+    AND json_type(snapshot,'$.board.workspace') IS NULL
+    AND json_type(snapshot,'$.board.workspaceRemoved.goalId') IS 'text'
+    AND json_extract(snapshot,'$.board.workspaceRemoved.goalId') <> ''
+    AND json_type(snapshot,'$.board.workspaceRemoved.at') IS 'integer'
+    AND json_extract(snapshot,'$.board.workspaceRemoved.at') BETWEEN 0 AND ${Number.MAX_SAFE_INTEGER}
+  ) ORDER BY id DESC LIMIT 1`);
 }
 
-function inspectControl(db: Database, check: (row: ControlGoal) => void): void {
+const teamKey = "json_extract(snapshot, '$.board.workspace.goalId')";
+
+export function controlGoal(db: Database, goalId: string): ControlGoal | null {
+  return db.query<ControlGoal, [string]>(`SELECT id, format, snapshot FROM goals WHERE json_valid(snapshot) AND ${teamKey} = ?`).get(goalId);
+}
+
+type Selection = { teamId?: string; all?: true };
+
+function inspectControl(db: Database, check: (row: ControlGoal) => void, { teamId, all }: Selection): void {
   const schema = db.query<{ goals: number; nonempty: number }, []>(`
     SELECT count(*) FILTER (WHERE type = 'table' AND name = 'goals') AS goals, count(*) AS nonempty
     FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'
   `).get()!;
   if (!schema.goals) {
     if (schema.nonempty) throw new Error('Unknown conductor control database schema.');
+    if (teamId !== undefined) throw new Error(`Workspace team not found: ${teamId}`);
     return;
   }
-  const row = latestControlGoal(db).get();
+  if (all) {
+    for (const row of db.query<ControlGoal, []>('SELECT id, format, snapshot FROM goals ORDER BY id DESC').iterate()) check(row);
+    return;
+  }
+  const row = teamId === undefined ? latestControlGoal(db).get() : controlGoal(db, teamId);
   if (row) check(row);
+  else if (teamId !== undefined) throw new Error(`Workspace team not found: ${teamId}`);
 }
 
-export function inspectControlFile(file: string, check: (row: ControlGoal) => void): void {
-  if (!lstatSync(file, { throwIfNoEntry: false })) return;
+export function inspectControlFile(file: string, check: (row: ControlGoal) => void, selection: Selection = {}): void {
+  if (!lstatSync(file, { throwIfNoEntry: false })) {
+    if (selection.teamId !== undefined) throw new Error(`Workspace team not found: ${selection.teamId}`);
+    return;
+  }
   const db = new Database(file, { readonly: true, strict: true });
   try {
     db.exec('PRAGMA busy_timeout = 5000');
-    inspectControl(db, check);
+    inspectControl(db, check, selection);
   } finally {
     db.close();
   }
 }
 
-export function openControlDb(cwd: string, check: (row: ControlGoal) => void) {
+export function openControlDb(cwd: string, check: (row: ControlGoal) => void, selection: Selection = {}) {
   const { root, directory, file } = controlLocation(cwd);
-  inspectControlFile(file, check);
+  inspectControlFile(file, check, selection);
   if (mkdirSync(directory, { recursive: true })) {
     writeFileSync(join(directory, '.gitignore'), '*\n', { flag: 'wx' });
   }
-  const db = new Database(file, { create: true, strict: true });
+  const db = new Database(file, { create: selection.teamId === undefined, strict: true });
   try {
     db.exec('PRAGMA busy_timeout = 5000');
     db.transaction(() => {
-      inspectControl(db, check);
+      inspectControl(db, check, selection);
       db.exec(`CREATE TABLE IF NOT EXISTS goals (
         id INTEGER PRIMARY KEY,
         format INTEGER NOT NULL,
         snapshot TEXT NOT NULL
-      );`);
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS goals_team ON goals (${teamKey}) WHERE json_valid(snapshot);`);
     }).immediate();
     db.exec('PRAGMA journal_mode = WAL');
     return { root, file, db };

@@ -521,10 +521,11 @@ function hasIndex(db: Database): boolean {
   return !!db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='workspace_real_index_batches'").get();
 }
 
-export function discardRealIndex(db: Database, batch: string): void {
+export function discardRealIndex(db: Database, batch: string, goalId?: string): void {
   if (!hasIndex(db)) return;
   const tx = db.transaction((remove: () => number) => remove()).immediate;
-  if (!tx(() => db.run('UPDATE workspace_real_index_batches SET state=-1 WHERE batch=? AND state<2', [batch]).changes)) return;
+  if (!tx(() => db.run('UPDATE workspace_real_index_batches SET state=-1 WHERE batch=? AND state<2 AND (? IS NULL OR goal_id=?)',
+    [batch, goalId ?? null, goalId ?? null]).changes)) return;
   for (const [table, keys] of [
     ['workspace_real_index_paths', 'goal_id,root_identity,parent_key,name_key,sequence,batch'],
     ['workspace_real_index_dirs', 'goal_id,root_identity,path_key,sequence,batch'],
@@ -535,17 +536,18 @@ export function discardRealIndex(db: Database, batch: string): void {
   tx(() => db.run('DELETE FROM workspace_real_index_batches WHERE batch=? AND state=-1', [batch]).changes);
 }
 
-export function pendingRealIndexes(db: Database): (Marker & { batch: string })[] {
+export function pendingRealIndexes(db: Database, goalId?: string): (Marker & { batch: string })[] {
   if (!hasIndex(db)) return [];
-  return db.query<Marker & { batch: string }, []>('SELECT * FROM workspace_real_index_batches WHERE state<2').all();
+  return db.query<Marker & { batch: string }, string[]>(`SELECT * FROM workspace_real_index_batches
+    WHERE state<2${goalId === undefined ? '' : ' AND goal_id=?'}`).all(...(goalId === undefined ? [] : [goalId]));
 }
 
 export function discardOrphanedRealIndexes(db: Database, board: Board): void {
   const ws = board.workspace!;
-  for (const row of pendingRealIndexes(db)) {
-    if (row.state < 0 || row.goal_id === ws.goalId && row.root_identity === ws.rootIdentity && row.run_epoch < ws.runEpoch ||
-        processStopped(row.owner_pid, row.owner_identity)) {
-      discardRealIndex(db, row.batch);
+  for (const row of pendingRealIndexes(db, ws.goalId)) {
+    if (row.root_identity === ws.rootIdentity &&
+        (row.state < 0 || row.run_epoch < ws.runEpoch || processStopped(row.owner_pid, row.owner_identity))) {
+      discardRealIndex(db, row.batch, ws.goalId);
     }
   }
 }

@@ -15,7 +15,7 @@ function waitForFile(path: string) {
 
 if (!isMainThread) {
   const { root, session } = workerData as { root: string; session: string };
-  const store = openWorkspaceStore(root, 'local');
+  const store = openWorkspaceStore(root);
   try {
     const lease = store.claimCoordinator(session);
     store.releaseCoordinator(lease);
@@ -62,7 +62,7 @@ if (!isMainThread) {
       };
     }
   }
-  const store = openWorkspaceStore(root, 'local');
+  const store = openWorkspaceStore(root);
   let open = true;
   try {
     if (retry) {

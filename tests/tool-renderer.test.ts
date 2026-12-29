@@ -18,7 +18,7 @@ const plain = (rows: readonly string[]) => stripVTControlCharacters(rows.join('\
 
 test('a narrow board separates ticket records, executions and native jobs, safely expanding evidence', () => {
   const display = toolDisplay('board');
-  const result = response({ workspace: { mode: 'isolated' }, groups: [{ groupId: 'api' }], tickets: [
+  const result = response({ workspace: { teamId: 'search-team' }, groups: [{ groupId: 'api' }], tickets: [
     { id: 'T1', title: '验证\x1b]52;c;EXFIL\x07接口\u202e', recordStatus: 'completed' },
     { id: 'T2', title: '其他' }, { id: 'T3', title: '第三项' }, { id: 'T4', title: '第四项' },
   ], executions: [{ executionId: 'real-id', name: 'Api', status: 'starting', history: [{ report: { evidence: ['final-proof'] } }] }],
@@ -44,6 +44,40 @@ test('a narrow board separates ticket records, executions and native jobs, safel
     }
   }
   expect(result).toEqual(before);
+});
+
+test('cards distinguish project teams, branch saves and merges, partial worktree delivery and reported Git', () => {
+  const render = (name: Parameters<typeof toolDisplay>[0], data: object, args: object = {}, options = compact) =>
+    plain(toolDisplay(name).renderResult(response(data), options, theme, args).render(112));
+  const teams = render('board', { state: 'project', projectGoal: 'Modernize search', teams: [
+    { teamId: 'team-1', teamName: 'Builder', teamTask: 'Index records', coordinatorLaunch: { phase: 'cleaning', failure: 'Mount unavailable' },
+      executions: [{ name: 'Indexer', status: 'blocked' }] },
+    { teamId: 'team-2', teamName: 'Reviewer', teamTask: 'Verify index', reportedGit: { state: 'committed', commit: 'some-sha' } },
+  ] });
+  expect(teams).toMatch(/Modernize search[\s\S]*Builder[\s\S]*Mount unavailable[\s\S]*Indexer[\s\S]*Reviewer[\s\S]*some-sha/);
+  expect(teams).toContain('Conductor 未独立核验');
+  expect(render('board', { workspace: { mode: 'isolated' }, tickets: [] }, {}, expanded)).not.toMatch(/isolated|隔离/);
+
+  const merged = render('handoff', { disposition: 'merged', kind: 'files', paths: ['merged.txt'],
+    save: { head: 'saved-ref', paths: ['saved.txt'] }, push: { head: 'main-ref', paths: ['merged.txt'] } });
+  expect(merged).toMatch(/已合入虚拟主线[\s\S]*saved\.txt[\s\S]*已保存到专家分支[\s\S]*merged\.txt/);
+  expect(merged).toContain('未写入真实工作树');
+  const conflicted = render('handoff', { disposition: 'conflict', kind: 'files',
+    push: { conflicts: [{ kind: 'overlap', scope: 'main', paths: ['collision.txt'], reason: 'Different edits' }] } });
+  expect(conflicted).toMatch(/分支合入冲突[\s\S]*collision\.txt[\s\S]*Different edits/);
+  const query = render('board_query', { teamId: 'team-1',
+    conflicts: [{ groupId: 'x-a', conflicts: [{ kind: 'overlap', scope: 'draft', paths: ['draft.txt'] }] }] }, { action: 'conflicts' });
+  expect(query).toMatch(/虚拟分支冲突[\s\S]*draft\.txt[\s\S]*draft/);
+
+  for (const action of ['deliver', 'delivery']) {
+    const partial = render(action === 'deliver' ? 'project' : 'board_query',
+      { state: 'partial', written: ['landed.txt'], accepted: ['landed.txt', 'already-matched.txt'], remaining: ['kept.txt'] }, { action });
+    expect(partial).toContain('实际写入 1');
+    expect(partial).toMatch(/landed\.txt.*实际写入/);
+    expect(partial).toMatch(/already-matched\.txt.*确认范围/);
+    expect(partial).toMatch(/kept\.txt.*尚未完成/);
+    expect(partial).not.toMatch(/already-matched\.txt.*实际写入|kept\.txt.*实际写入/);
+  }
 });
 
 test('task transcripts keep native call and error rendering, including an old archived input', () => {

@@ -5,7 +5,7 @@ import { openWorkspaceStore } from '../src/storage/workspace-store.ts';
 if (import.meta.main) {
   const root = process.argv[2];
   if (!root) throw new Error('The crash fixture requires a prepared repository.');
-  const store = openWorkspaceStore(root, 'local');
+  const store = openWorkspaceStore(root);
   try {
     const lease = store.claimCoordinator('interrupted-scan');
     await reconcileRealInputs(store, { lease, onProgress(progress) {

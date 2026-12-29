@@ -2,9 +2,9 @@ import { strict as assert } from 'node:assert';
 import { openWorkspaceStore } from '../src/storage/workspace-store.ts';
 import { submitUserFeedback } from '../src/tools/feedback.ts';
 
-const [, , root, mode, main, text] = process.argv;
-assert(root && main && text && (mode === 'local' || mode === 'isolated'), 'Expected root, mode, Main session and feedback');
-const store = openWorkspaceStore(root, mode);
+const [, , root, teamId, main, text] = process.argv;
+assert(root && teamId && main && text, 'Expected root, team ID, Main session and feedback');
+const store = openWorkspaceStore(root, teamId);
 try {
   const startedAt = performance.timeOrigin + performance.now();
   const record = submitUserFeedback(store, main, text, 'direction');

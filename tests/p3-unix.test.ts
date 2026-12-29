@@ -2,8 +2,8 @@ import { expect } from 'bun:test';
 import { closeSync, fsyncSync, openSync, readFileSync, readSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { digest } from '../src/baseline/baseline-git.ts';
-import { stoppedWorkspaceTail } from '../src/workspace/workspace.ts';
-import { errno, live, modes, refusal, withUnixWorkspace } from './p3-unix-fixture.ts';
+import { nativeWorkspaceGroup, stoppedWorkspaceTail, type WorkspaceWritersReleased } from '../src/workspace/workspace.ts';
+import { errno, live, refusal, withUnixWorkspace } from './p3-unix-fixture.ts';
 
 const block = 4096;
 const initial = Buffer.alloc(1024 * 1024, 0x61);
@@ -73,8 +73,8 @@ async function startLateWriter(cwd: string, mapped = false) {
   };
 }
 
-live.each(modes)('%s: retained subprocess writer fences proofs, flushes cross-block bytes and preserves old readers through a view switch', async mode => {
-  await withUnixWorkspace(mode, root => {
+live('retained subprocess writer fences proofs, flushes cross-block bytes and preserves old readers through a view switch', async () => {
+  await withUnixWorkspace(root => {
     writeFileSync(join(root, diskName), initial);
   }, async ({ baseline, workspace }) => {
     const [a, b] = await Promise.all([workspace.openView('writer', 1), workspace.openView('other', 1)]);
@@ -91,15 +91,26 @@ live.each(modes)('%s: retained subprocess writer fences proofs, flushes cross-bl
     const peer = await workspace.checkpoint('other');
 
     const writer = await startLateWriter(a.cwd);
+    const released = Promise.withResolvers<WorkspaceWritersReleased>();
+    const unsubscribe = workspace.onWritersReleased!(event => {
+      if (event.groupId === 'writer') released.resolve(event);
+    });
     try {
       expect((await workspace.status()).views.writer.writableHandles).toBeGreaterThan(0);
       await refusal(workspace.checkpoint('writer'), 'WRITERS_PENDING');
       await refusal(workspace.capture('writer'), 'WRITERS_PENDING');
+      await refusal(workspace.checkpoint('writer', [diskName]), 'WRITERS_PENDING');
+      const selected = await workspace.checkpoint('writer', ['unrelated.txt']);
+      expect(selected.changes).toEqual([]);
       await refusal(workspace.switchView!('writer', 1, 0, peer.changes), 'WRITERS_PENDING');
       await refusal(workspace.close(), 'VIEWS_BUSY');
       expect(readFileSync(aFile).equals(initial)).toBe(true);
       await writer.writeAndExit();
-    } finally { await writer.stop(); }
+      expect(await released.promise).toEqual({ groupId: 'writer', generation: 1 });
+    } finally {
+      unsubscribe();
+      await writer.stop();
+    }
 
     const expected = Buffer.alloc(2 * block + 19);
     initial.copy(expected, 0, 0, block - 1);
@@ -129,8 +140,8 @@ live.each(modes)('%s: retained subprocess writer fences proofs, flushes cross-bl
   });
 }, 45_000);
 
-live.each(modes)('%s: a shared mapping retains its writer through late dirty pages and msync', async mode => {
-  await withUnixWorkspace(mode, root => writeFileSync(join(root, diskName), initial), async ({ baseline, workspace }) => {
+live('a shared mapping retains its writer through late dirty pages and msync', async () => {
+  await withUnixWorkspace(root => writeFileSync(join(root, diskName), initial), async ({ baseline, workspace }) => {
     const a = await workspace.openView('mapping', 1);
     const writer = await startLateWriter(a.cwd, true);
     try {
@@ -149,15 +160,15 @@ live.each(modes)('%s: a shared mapping retains its writer through late dirty pag
   });
 }, 45_000);
 
-live.each(modes)('%s: SIGKILL separates dirty, fsync-durable and confirmed checkpoint recovery', async mode => {
-  await withUnixWorkspace(mode, root => {
+live('SIGKILL separates dirty, fsync-durable and confirmed checkpoint recovery', async () => {
+  await withUnixWorkspace(root => {
     writeFileSync(join(root, 'file.txt'), 'initial\n');
-  }, async ({ baseline, workspace, mount, crash }) => {
+  }, async ({ baseline, workspace, teamId, mount, crash }) => {
     const [dirty, flushed, fixed] = await Promise.all([
       workspace.openView('dirty', 1), workspace.openView('flushed', 1), workspace.openView('fixed', 1),
     ]);
     const file = (view: { cwd: string }) => join(view.cwd, 'file.txt');
-    const tail = (group: string) => stoppedWorkspaceTail(baseline.root, baseline.tree, group);
+    const tail = (group: string) => stoppedWorkspaceTail(baseline.root, baseline.tree, nativeWorkspaceGroup(group, teamId));
     writeFileSync(file(dirty), 'previously confirmed\n');
     const prior = await workspace.checkpoint('dirty');
     writeFileSync(file(fixed), 'confirmed elsewhere\n');

@@ -80,6 +80,7 @@ export interface Execution {
   id: string;
   name: string;
   groupId: string;
+  planningGroupId?: string;
   status: Status;
   version: number;
   reason?: string;
@@ -167,6 +168,7 @@ export interface Board {
   supervision?: SupervisionState;
   workspace?: WorkspaceState;
   goal: string;
+  projectGoal?: string;
   paused: boolean;
   closed: boolean;
   decisions: string[];

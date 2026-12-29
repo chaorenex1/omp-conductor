@@ -17,7 +17,7 @@ import {
 
 function goal(goalId = 'goal', rootIdentity = 'root'): Board {
   return { goal: 'work', paused: false, closed: false, decisions: [], tickets: [], workspace: {
-    goalId, protocol: 1, mode: 'local', runEpoch: 1, goalRev: 1, root: 'worktree', rootIdentity, baselineId: 'base', head: 'base',
+    goalId, protocol: 1, runEpoch: 1, goalRev: 1, root: 'worktree', rootIdentity, baselineId: 'base', head: 'base',
   } };
 }
 

@@ -1,0 +1,583 @@
+import { strict as assert } from 'node:assert';
+import { Database } from 'bun:sqlite';
+import { closeSync, existsSync, openSync, writeFileSync, writeSync } from 'node:fs';
+import { join, parse, relative } from 'node:path';
+import { type InstalledFixture, type LiveEvidence } from './autonomous-team-evidence.ts';
+import { liveRpc, type UserCommand } from './autonomous-team-rpc.ts';
+import { call, json, original, read, shell, write, x, y, type Driver, type Json } from './p0-driver.ts';
+import { arrived, assertFiles, board, finished, marked, native, object, project, rows, run, scripted, string, wait } from './p1-live-driver.ts';
+
+const alpha = 'Request', beta = 'Response', author = 'RequestWriter', draft = 'Alternative', verifier = 'ResponseWriter';
+const tasks = { [alpha]: 'Correct the request and publish verification notes.', [beta]: 'Correct the separate response file.' };
+const a = 'request=corrected\nresponse=old\n';
+// Replace all original bytes in the request value so this overlaps the other
+// edit even when the merge can align shared characters within the same line.
+const competing = 'request=ZZZ\nresponse=old\n';
+const b = 'response=corrected\n';
+const notes = 'src/verification.txt';
+const log = 'Checks verified in the team mainline.\n';
+const user = { 'user.txt': 'user-unstaged\n', 'untracked.txt': 'user-untracked\n' };
+const goal = 'P0-fixture-command: Correct the request and response independently and deliver verified changes in separate batches. Do not commit.';
+export const expectedFixtureFailure = 'Acceptance fault after actual coordinator mount admission.';
+
+export function nativeTasks(items: readonly (readonly [name: string, text: string])[], label: string) {
+  return call('task', { context: 'Use the disposable project and preserve work outside this assignment.',
+    tasks: items.map(([name, text]) => ({ name, task: `P0Actor_${name}: ${text}`,
+    solutionSpace: 'Use the native tools in the admitted directory; preserve unrelated changes.' })) }, label);
+}
+
+export function teamBoards(f: InstalledFixture) {
+  using db = new Database(join(f.cwd, '.omp', 'conductor', 'state.db'), { readonly: true, strict: true });
+  return db.query<{ snapshot: string; format: number }, []>('SELECT snapshot, format FROM goals ORDER BY id').all()
+    .map(({ snapshot, format }) => ({ ...object(json(snapshot).board), format } as Json));
+}
+
+function workspace(team: Json) { return object(team.workspace); }
+function team(f: InstalledFixture, name: string) {
+  const found = teamBoards(f).filter(row => row.workspace && workspace(row).teamName === name);
+  assert.equal(found.length, 1, `Expected one workspace for ${name}`);
+  return found[0]!;
+}
+function id(f: InstalledFixture, name: string) { return string(workspace(team(f, name)).goalId); }
+function attempt(f: InstalledFixture, name: string, expert: string) {
+  return object(rows(team(f, name).executions).find(row => row.name === expert));
+}
+function head(f: InstalledFixture, name: string) { return string(workspace(team(f, name)).head); }
+
+export function fileHandoff(opKey: string, outcome: 'ready' | 'submit', paths?: string[]) {
+  return call('handoff', { outcome, ...(outcome === 'submit' && { kind: 'files' }), paths,
+    summary: `Verify ${opKey}.`, opKey }, opKey);
+}
+export function reportHandoff(opKey: string, summary: string, evidence?: string[]) {
+  return call('handoff', { outcome: 'submit', kind: 'report', summary, evidence, opKey }, opKey);
+}
+
+export function* cwd(f: InstalledFixture, label: string) {
+  const result = yield* native(marked(shell('node probe.cjs'), label));
+  const match = /^P0_ROOT (\{[^\r\n]+\})/m.exec(result);
+  assert(match, result);
+  const path = string(json(match[1]!).cwd);
+  f.evidence.note('actual-directory', { label, path });
+  return path;
+}
+
+function viewPath(f: InstalledFixture, name: string, groupId = 'main') {
+  return string(object(object(rows(team(f, name).groups).find(group => group.groupId === groupId)).view).cwd);
+}
+function* mounted(f: InstalledFixture, name: string, expert?: string) {
+  const path = yield* cwd(f, `${name}-${expert ?? 'mainline'}-cwd`);
+  const group = expert ? string(attempt(f, name, expert).groupId) : 'main';
+  assert.equal(relative(viewPath(f, name, group), path), '', 'Native cwd did not match its branch');
+  assert.notEqual(relative(f.cwd, path), '', 'A child entered the real project');
+  if (process.platform === 'win32') {
+    assert.equal(parse(path).root.toLowerCase(), parse(f.cwd).root.toLowerCase(), 'The provider allocated a different drive instead of a directory mount');
+  }
+  return path;
+}
+
+function* create(f: InstalledFixture, name: keyof typeof tasks) {
+  const plan = yield* run(project('create', { text: `Plan ${name}'s part.`, source: 'startup' }, `plan-${name}`));
+  const assignment = `P0Actor_${name}: ${tasks[name]}`;
+  assert.equal(plan.teamTask, assignment);
+  assert.deepEqual(plan.source, { kind: 'startup', text: assignment });
+  assert.equal(plan.projectGoal, goal);
+  assert.equal(plan.teamId, id(f, name));
+}
+
+function checkDelivery(result: Json, key: string, paths: string[]) {
+  assert.equal(result.state, 'delivered', JSON.stringify(result));
+  assert.equal(result.opKey, key);
+  assert.deepEqual(result.written, paths);
+  assert.deepEqual(result.accepted, paths);
+  assert.deepEqual(result.remaining, []);
+  assert.deepEqual(result.conflicts, []);
+  return result;
+}
+
+function* deliver(key: string, paths: string[]) {
+  return checkDelivery(yield* run(project('deliver', { paths, opKey: key }, key)), key, paths);
+}
+
+function assertSubmit(receipt: Json, disposition: string, paths: string[]) {
+  assert.equal(receipt.state, 'succeeded', JSON.stringify(receipt));
+  assert.equal(receipt.disposition, disposition);
+  assert.deepEqual(receipt.paths, paths);
+}
+
+function gitUnchanged(f: InstalledFixture, label: string, before: Json, worktree = false) {
+  const seen: Json = f.gitState(label);
+  for (const key of Object.keys(before)) {
+    if (!worktree && key === 'unstaged') continue;
+    if (!worktree && key === 'untracked') {
+      assert.deepEqual((seen[key] as string[]).filter(path => path !== notes), before[key], `${label}: ${key}`);
+      continue;
+    }
+    assert.deepEqual(seen[key], before[key], `${label}: ${key}`);
+  }
+}
+
+function release(f: InstalledFixture, label: string, names: string[], paths: string[]) {
+  const stopped = names.map(name => workspace(team(f, name)));
+  f.evidence.snapshot('board', { label, stopped });
+  for (const ws of stopped) {
+    const cleanup = object(ws.cleanupProgress);
+    assert(!ws.coordinator && !ws.provider && cleanup.stage === 'released',
+      `Workspace ${ws.teamName} did not release during normal shutdown (${cleanup.stage}): ${JSON.stringify(cleanup.blockers ?? [])}`);
+  }
+  for (const path of paths) assert.equal(existsSync(path), false, `Released branch remains accessible: ${path}`);
+}
+
+export async function installedMultiteam(f: InstalledFixture, e: LiveEvidence) {
+  const before = f.gitState('initial real repository');
+  const seen: string[] = [];
+  let command: UserCommand;
+  let aStart: string, bStart: string, past: Json, delivered: Json;
+  let d: Driver = scripted(f, {
+    async *Main() {
+      assert.equal(relative(f.cwd, yield* cwd(f, 'main-before-parallel-task')), '');
+      const launched = yield* native(nativeTasks(Object.entries(tasks), 'parallel-coordinators'));
+      assert.match(launched, /Request/);
+      assert.match(launched, /Response/);
+      await Promise.all([arrived(d, 'plan-Request'), arrived(d, 'plan-Response')]);
+      assert.equal(f.git('worktree', 'list', '--porcelain').split(/\r?\n/).filter(line => line.startsWith('worktree ')).length, 1,
+        'Coordinator admission must not create native Git worktrees');
+      const overview = yield* run(board('both-teams'));
+      assert.equal(overview.projectGoal, goal);
+      assert.deepEqual(rows(overview.teams).map(item => item.teamName).sort(), [alpha, beta]);
+      for (const name of [alpha, beta]) {
+        const detail = yield* run(call('board', { teamId: id(f, name) }, `main-board-${name}`));
+        assert.equal(detail.teamId, id(f, name));
+        assert.equal(detail.teamName, name);
+      }
+      await arrived(d, 'alpha-first');
+      await command(`/feedback ${id(f, alpha)} pause Temporarily pause the request team after its first batch.`);
+      const paused = yield* run(board('only-request-paused'));
+      for (const item of rows(paused.teams)) assert.equal(item.controlMode, item.teamName === alpha ? 'paused' : 'running');
+      await arrived(d, 'beta-first');
+      await command(`/feedback ${id(f, alpha)} resume Continue with the remaining verified notes on restart.`);
+      await arrived(d, 'beta-report');
+      const report = object(object(rows((yield* run(board('main-inspects-beta'))).teams).find(item => item.teamName === beta)).progress);
+      const inspection = yield* run(call('supervise', { action: 'inspect', teamId: id(f, beta), reportId: report.reportId }, 'beta-report-inspection'));
+      assert.equal(object(inspection.report).id, report.reportId);
+      await Promise.all([finished(d, alpha), finished(d, beta)]);
+      yield* native(wait('join-first-coordinators'));
+    },
+    async *Request() {
+      const main = yield* mounted(f, alpha); seen.push(main);
+      yield* create(f, alpha);
+      aStart = head(f, alpha);
+      yield* native(nativeTasks([[author, 'Correct the request.'], [draft, 'Try a different request correction.']], 'competing-experts'));
+      await Promise.all([finished(d, author), finished(d, draft)]);
+      yield* native(wait('join-competing-experts'));
+      yield* native(marked(write(notes, log), 'coordinator-native-edit'));
+      const saved = yield* run(project('save', { paths: [notes], opKey: 'save-notes' }, 'save-notes'));
+      assert.equal(saved.state, 'saved');
+      assert.deepEqual(saved.paths, [notes]);
+      assertFiles(f, 'before-first-writeback', f.cwd, { [x]: original, [y]: 'other\n', [notes]: null, ...user });
+      gitUnchanged(f, 'Git before first writeback', before, true);
+      delivered = yield* deliver('alpha-first', [x]);
+      await arrived(d, 'only-request-paused');
+      await arrived(d, 'beta-first');
+    },
+    async *Response() {
+      seen.push(yield* mounted(f, beta));
+      yield* create(f, beta);
+      bStart = head(f, beta);
+      assertFiles(f, 'beta captured actual dirty baseline', viewPath(f, beta), user);
+      yield* native(nativeTasks([[verifier, 'Correct only the response.']], 'response-expert'));
+      await finished(d, verifier);
+      yield* native(wait('join-response-expert'));
+      await arrived(d, 'only-request-paused');
+      assertFiles(f, 'only alpha first batch visible', f.cwd, { [x]: a, [y]: 'other\n', [notes]: null, ...user });
+      yield* deliver('beta-first', [y]);
+      yield* run(call('supervise', { action: 'report', summary: 'Response delivered; Git unchanged.', evidence: ['Independent repository inspection.'],
+        next: 'Collect the remaining request notes.', git: { state: 'not_committed' } }, 'beta-report'));
+    },
+    async *RequestWriter() {
+      const branch = yield* mounted(f, alpha, author); seen.push(branch);
+      yield* native(marked(read(x), 'author-baseline'));
+      yield* native(marked(write(x, a), 'author-edit'));
+      await arrived(d, 'alternative-edit');
+      assertFiles(f, 'same-file writes stay independent', branch, { [x]: a });
+      assertFiles(f, 'mainline before push', viewPath(f, alpha), { [x]: original });
+      assert.equal(head(f, alpha), aStart);
+      assertSubmit(yield* run(fileHandoff('author-submit', 'submit')), 'merged', [x]);
+      assertFiles(f, 'mainline after push', viewPath(f, alpha), { [x]: a });
+      assertFiles(f, 'file submit leaves real bytes alone', f.cwd, { [x]: original });
+    },
+    async *Alternative() {
+      const branch = yield* mounted(f, alpha, draft); seen.push(branch);
+      assertFiles(f, 'alternative fork', branch, { [x]: original });
+      yield* native(marked(write(x, competing), 'alternative-edit'));
+      await arrived(d, 'author-submit');
+      assertFiles(f, 'existing branch after peer push', branch, { [x]: competing });
+      assertSubmit(yield* run(fileHandoff('keep-alternative', 'ready', [x])), 'saved', [x]);
+    },
+    async *ResponseWriter() {
+      const branch = yield* mounted(f, beta, verifier); seen.push(branch);
+      assertFiles(f, 'response starts at own baseline', branch, { [x]: original });
+      yield* native(marked(write(y, b), 'beta-private-edit'));
+      assertSubmit(yield* run(fileHandoff('response-submit', 'submit')), 'merged', [y]);
+    },
+  });
+  try {
+    await liveRpc(f, e, goal, { deadline: 70_000, onStart: (_steer, send) => { command = send; } });
+    if (d.failure) throw d.failure;
+    assert(d.completed.has('Main'));
+  } finally { d.stop(); }
+  assert.equal(new Set(seen).size, 5, 'Two coordinator roots and three expert roots must be distinct');
+  assert.equal(f.git('worktree', 'list', '--porcelain').split(/\r?\n/).filter(line => line.startsWith('worktree ')).length, 1);
+  assert.notEqual(head(f, beta), bStart!);
+  const firstId = id(f, alpha), secondId = id(f, beta);
+  const firstEpoch = Number(workspace(team(f, alpha)).runEpoch);
+  const betaSnapshot = team(f, beta);
+  release(f, 'after first exit', [alpha, beta], seen);
+  past = attempt(f, alpha, draft);
+  assert.equal(object(rows(past.history).at(-1)).state, 'interrupted');
+  gitUnchanged(f, 'after both first batches', before);
+  assertFiles(f, 'first two retained deliveries', f.cwd, { [x]: a, [y]: b, [notes]: null, ...user });
+
+  seen.length = 0;
+  d = scripted(f, {
+    async *Main() {
+      yield* native(nativeTasks([[alpha, 'Resume the request team and deliver the remaining notes.']], 'same-name-reopen'));
+      await arrived(d, 'alternative-conflict');
+      const conflicts = yield* run(call('board_query', { action: 'conflicts', teamId: firstId,
+        groupId: past!.groupId }, 'request-conflict-by-team'));
+      assert.equal(conflicts.teamId, firstId);
+      assert(rows(conflicts.conflicts).some(scope => scope.groupId === past!.groupId && rows(scope.conflicts)
+        .some(item => (item.paths as string[]).includes(x))));
+      await finished(d, alpha);
+      yield* native(wait('join-resumed-request'));
+      const detail = yield* run(call('board_query', { action: 'delivery', teamId: firstId, key: 'alpha-final' }, 'inspect-final-delivery'));
+      checkDelivery(detail, 'alpha-final', [notes]);
+    },
+    async *Request() {
+      assert.equal(id(f, alpha), firstId);
+      assert(Number(workspace(team(f, alpha)).runEpoch) > firstEpoch);
+      const path = yield* mounted(f, alpha); seen.push(path);
+      assertFiles(f, 'reopened mainline', path, { [x]: a, [notes]: log });
+      const source = yield* run(project('view'));
+      assert.equal(source.teamTask, `P0Actor_${alpha}: ${tasks[alpha]}`);
+      assert.equal(source.projectGoal, goal);
+      yield* native(nativeTasks([[draft, 'Resume the same private alternative but do not merge it.']], 'same-name-expert-reopen'));
+      await finished(d, draft);
+      yield* native(wait('join-resumed-alternative'));
+      const replay = yield* run(project('deliver', { paths: [x], opKey: 'alpha-first' }, 'replay-first-batch'));
+      assert.deepEqual(replay, delivered!);
+      yield* deliver('alpha-final', [notes]);
+      yield* run(call('supervise', { action: 'report', summary: 'Request and notes delivered.', evidence: ['Only requested files were written.'],
+        next: 'Retain Git; discard the unused alternative only upon explicit confirmation.', git: { state: 'not_committed' } }, 'alpha-report'));
+    },
+    async *Alternative() {
+      const path = yield* mounted(f, alpha, draft); seen.push(path);
+      const execution = attempt(f, alpha, draft);
+      assert.equal(execution.id, past!.id);
+      assert.equal(execution.groupId, past!.groupId);
+      assert.notEqual(object(execution.active).attemptId, object(rows(past!.history).at(-1)).attemptId);
+      assertFiles(f, 'reopened private branch restored', path, { [x]: competing });
+      const conflict = yield* run(fileHandoff('alternative-conflict', 'submit', []));
+      assert.equal(conflict.disposition, 'conflict');
+      assert.equal(conflict.state, 'aborted');
+      assertFiles(f, 'conflict preserves private bytes', path, { [x]: competing });
+      assertFiles(f, 'conflict preserves mainline bytes', viewPath(f, alpha), { [x]: a, [notes]: log });
+      await arrived(d, 'request-conflict-by-team');
+      const report = yield* run(reportHandoff('unused-alternative', 'Kept the conflicting proposal private; reported the evidence instead.'));
+      assert.equal(report.disposition, 'report');
+      assert.deepEqual(report.paths, []);
+      assertFiles(f, 'report does not mutate mainline', viewPath(f, alpha), { [x]: a, [notes]: log });
+    },
+  });
+  try {
+    await liveRpc(f, e, 'P0-fixture-command: resume Request by name and leave Response unchanged.', { deadline: 70_000 });
+    if (d.failure) throw d.failure;
+    assert(d.completed.has('Main'));
+  } finally { d.stop(); }
+  release(f, 'after reopened exit', [alpha, beta], seen);
+  assert.deepEqual(team(f, beta), betaSnapshot, 'Reopening Request changed the non-selected team');
+  assertFiles(f, 'three batches in real repository', f.cwd, { [x]: a, [y]: b, [notes]: log, ...user });
+  gitUnchanged(f, 'after restart and final batch', before);
+
+  const clean = `/workspace clean ${firstId}`;
+  async function management(input: string, responses: boolean[] = []) {
+    const confirmations: string[] = [];
+    const start = e.trace.length;
+    await liveRpc(f, e, input, { deadline: 20_000, local: true, confirm(title, message) {
+      assert.match(message, new RegExp(firstId));
+      confirmations.push(title);
+      return responses[confirmations.length - 1];
+    } });
+    const notices = e.trace.slice(start).flatMap(entry => entry.event === 'rpc-frame' && object(entry.frame).method === 'notify'
+      ? [String(object(entry.frame).message)] : []).join('\n');
+    return { confirmations, notices };
+  }
+  const listing = await management('/workspace list');
+  assert.deepEqual(listing.confirmations, []);
+  assert(listing.notices.includes(firstId) && listing.notices.includes(secondId));
+  const reconcile = await management(`/reconcile status ${secondId}`);
+  assert.deepEqual(reconcile.confirmations, []);
+  assert(reconcile.notices.includes(secondId));
+  const prior = team(f, alpha);
+  const cancelled = await management(clean);
+  assert.deepEqual(cancelled.confirmations, ['Clean selected workspaces?']);
+  assert.deepEqual(team(f, alpha), prior);
+  const refused = await management(clean, [true, false]);
+  assert.deepEqual(refused.confirmations, ['Clean selected workspaces?', 'Discard undelivered workspace data?']);
+  assert.match(refused.notices, /skipped/i);
+  assert.deepEqual(team(f, alpha), prior);
+  const accepted = await management(clean, [true, true]);
+  assert.deepEqual(accepted.confirmations, refused.confirmations);
+  assert.match(accepted.notices, /: removed\b/);
+  const after = await management('/workspace list');
+  assert(!after.notices.includes(firstId) && after.notices.includes(secondId));
+  assert.deepEqual(team(f, beta), betaSnapshot);
+  assertFiles(f, 'cleanup leaves landed files and other team intact', f.cwd, { [x]: a, [y]: b, [notes]: log, ...user });
+  gitUnchanged(f, 'after confirmed cleanup', before);
+  e.note('installed-cleanup-confirmed', { removedWorkspace: firstId, retainedWorkspace: secondId });
+  seen.length = 0;
+  d = scripted(f, {
+    async *Main() {
+      yield* native(nativeTasks([[beta, 'Reopen the retained response after cleaning the unrelated request workspace.']], 'retained-team-reopen'));
+      await finished(d, beta);
+      yield* native(wait('join-retained-team'));
+    },
+    async *Response() {
+      assert.equal(id(f, beta), secondId);
+      assert(Number(workspace(team(f, beta)).runEpoch) > Number(workspace(betaSnapshot).runEpoch));
+      const mountedResponse = yield* mounted(f, beta); seen.push(mountedResponse);
+      assertFiles(f, 'the retained team restores shared and delivered content', mountedResponse, { [x]: original, [y]: b, ...user });
+    },
+  });
+  try {
+    await liveRpc(f, e, 'P0-fixture-command: reopen Response after the selected cleanup.', { deadline: 50_000 });
+    if (d.failure) throw d.failure;
+    assert(d.completed.has(beta));
+  } finally { d.stop(); }
+  release(f, 'retained workspace reopens and releases normally', [beta], seen);
+  assertFiles(f, 'retained recovery does not replay writes', f.cwd, { [x]: a, [y]: b, [notes]: log, ...user });
+  gitUnchanged(f, 'after restoring the surviving team', before);
+}
+
+export async function installedFailedFixture(f: InstalledFixture) {
+  const before = f.gitState('before deliberately failed mounted fixture');
+  const d = scripted(f, {
+    async *Main() {
+      yield* native(nativeTasks([[alpha, 'Open a mounted branch for a controlled driver failure.']], 'failure-after-mount'));
+      await finished(d, alpha);
+    },
+    async *Request() {
+      yield* mounted(f, alpha);
+      throw Error(expectedFixtureFailure);
+    },
+  });
+  try {
+    await liveRpc(f, f.evidence, goal, { deadline: 40_000 });
+    assert.fail('The deliberate mounted fixture failure did not reach the installed launcher.');
+  } finally {
+    d.stop();
+    gitUnchanged(f, 'failed fixture left the real project and Git as they were', before, true);
+  }
+}
+
+export async function installedNoGit(f: InstalledFixture) {
+  const absent = f.gitState('no baseline before launch');
+  assert.equal(absent.head, null);
+  assert(!existsSync(join(f.cwd, '.git')));
+  let denial = '';
+  const d = scripted(f, {
+    async *Main() {
+      const response = yield nativeTasks([[alpha, 'Inspect the fixture but never create a Git baseline.']], 'missing-git-task');
+      const terminal = yield wait('missing-git-result');
+      denial += `${response.text}\n${terminal.text}`;
+    },
+  }, turn => {
+    if (turn.actor === 'Main') denial = turn.text;
+  });
+  const e = f.evidence;
+  try {
+    await liveRpc(f, e, goal, { deadline: 30_000 });
+    if (d.failure) throw d.failure;
+    assert(!d.entered.has(alpha), 'A coordinator entered despite the missing Git baseline');
+  } finally { d.stop(); }
+  const db = join(f.cwd, '.omp', 'conductor', 'state.db');
+  if (existsSync(db)) {
+    for (const row of teamBoards(f)) if (row.workspace) {
+      const launch = workspace(row).coordinatorLaunch;
+      if (launch) denial += `\n${String(object(launch).failure ?? '')}`;
+    }
+  }
+  assert.match(denial, /No Git baseline|not inside an existing Git worktree/i);
+  assert(!existsSync(join(f.cwd, '.git')));
+  assert.deepEqual(f.gitState('no synthetic initial commit'), absent);
+}
+
+export async function installedExternalWrite(f: InstalledFixture) {
+  const before = f.gitState('before independent real write');
+  const external = 'request=old\nresponse=operator\n';
+  const combined = 'request=corrected\nresponse=operator\n';
+  const realConflict = 'request=external-conflict\nresponse=operator\n';
+  const localConflict = 'request=team-second-change\nresponse=old\n';
+  const d = scripted(f, {
+    async *Main() {
+      yield* native(nativeTasks([[alpha, tasks[alpha]]], 'external-coordinator'));
+      await arrived(d, 'external-save');
+      writeFileSync(join(f.cwd, x), external);
+      yield* run(board('real-edit-available'));
+      await arrived(d, 'save-overlapping-change');
+      assertFiles(f, 'disjoint real input merged into the earlier batch', f.cwd, { [x]: combined, ...user });
+      writeFileSync(join(f.cwd, x), realConflict);
+      yield* run(board('overlapping-real-edit-available'));
+      await arrived(d, 'refuse-overlapping-delivery');
+      const detail = yield* run(call('board_query', { action: 'delivery', teamId: id(f, alpha), key: 'refuse-overlapping-delivery' },
+        'inspect-overlapping-delivery'));
+      assert.deepEqual(detail.remaining, [x]);
+      assert.equal(detail.state, 'conflict');
+      await finished(d, alpha);
+      yield* native(wait('join-external-coordinator'));
+    },
+    async *Request() {
+      yield* native(marked(write(x, a), 'external-team-edit'));
+      assert.equal((yield* run(project('save', { paths: [x], opKey: 'external-save' }, 'external-save'))).state, 'saved');
+      await arrived(d, 'real-edit-available');
+      assertFiles(f, 'real external edit before deliver', f.cwd, { [x]: external });
+      yield* deliver('deliver-with-real-edit', [x]);
+      const path = viewPath(f, alpha);
+      yield* native(marked(write(x, localConflict), 'prepare-overlapping-mainline'));
+      assert.equal((yield* run(project('save', { paths: [x], opKey: 'save-overlapping-change' }, 'save-overlapping-change'))).state, 'saved');
+      await arrived(d, 'overlapping-real-edit-available');
+      const result = yield* run(project('deliver', { paths: [x], opKey: 'refuse-overlapping-delivery' }, 'refuse-overlapping-delivery'));
+      assert.equal(result.state, 'conflict');
+      assert.deepEqual(result.written, []);
+      assert.deepEqual(result.remaining, [x]);
+      assert(rows(result.conflicts).some(conflict => (conflict.paths as string[]).includes(x)));
+      assertFiles(f, 'overlap leaves the team side intact', path, { [x]: localConflict });
+    },
+  });
+  try {
+    await liveRpc(f, f.evidence, goal, { deadline: 35_000 });
+    if (d.failure) throw d.failure;
+  } finally { d.stop(); }
+  assertFiles(f, 'real overlap is preserved after the earlier merge', f.cwd, { [x]: realConflict, ...user });
+  gitUnchanged(f, 'no Git writes during three-way delivery', before);
+}
+
+export async function installedLateWriter(f: InstalledFixture) {
+  const before = f.gitState('before cancellation');
+  const gate = Promise.withResolvers<void>();
+  const pending = 'request=late-private-tail\nresponse=old\n';
+  let handle: number | undefined, path: string | undefined;
+  const d = scripted(f, {
+    async *Main() {
+      yield* native(nativeTasks([[alpha, 'Cancel the specified expert; drain late writers without delivering.']], 'late-writer-coordinator'));
+      await finished(d, alpha);
+      yield* native(wait('join-after-cancel'));
+    },
+    async *Request() {
+      yield* native(nativeTasks([[draft, 'Keep this private draft open until cancelled.']], 'start-late-writer'));
+      await arrived(d, 'late-writer-first-read');
+      const row = object(rows(team(f, alpha).preparations).find(p => p.name === draft));
+      const job = object(row.native);
+      const nativeId = string(job.id);
+      path = viewPath(f, alpha, string(attempt(f, alpha, draft).groupId));
+      handle = openSync(join(path, x), 'r+');
+      const cancelled = yield* native(marked(write(`proc://${nativeId}/kill`, ''), 'cancel-late-expert'));
+      assert.match(cancelled, /cancel/i);
+      gate.resolve();
+      yield* native(wait('wait-for-cancelled-native-job'));
+      const deadline = performance.now() + 8_000;
+      for (;;) {
+        const current = object(rows(team(f, alpha).preparations).find(p => p.name === draft));
+        const terminal = object(current.native);
+        if (terminal.status === 'cancelled' && Number.isFinite(terminal.endTime) &&
+            (current.outstanding as unknown[])?.includes('writable-handles')) {
+          assert.equal(terminal.id, nativeId);
+          assert.equal(terminal.generation, job.generation);
+          assert.equal(current.phase, 'cleaning');
+          f.evidence.note('late-writer-native-terminal-handle-retained', { job: nativeId, path, generation: terminal.generation });
+          break;
+        }
+        assert(performance.now() < deadline, 'Native cancellation settled without the still-live writer being observed');
+        await Bun.sleep(25);
+      }
+      const bytes = Buffer.from(pending);
+      assert.equal(writeSync(handle, bytes, 0, bytes.length, 0), bytes.length);
+      closeSync(handle);
+      handle = undefined;
+      f.evidence.note('late-writer-last-handle-released', { job: nativeId });
+      assertFiles(f, 'late writer has no real effect', f.cwd, { [x]: original, ...user });
+      assertFiles(f, 'late writer has no mainline effect', viewPath(f, alpha), { [x]: original });
+    },
+    async *Alternative() {
+      yield* native(marked(read(x), 'late-writer-first-read'));
+      await gate.promise;
+    },
+  });
+  try {
+    await liveRpc(f, f.evidence, goal, { deadline: 55_000 });
+    if (d.failure) throw d.failure;
+    assert(path);
+    release(f, 'provider releases the cancelled branch after the last handle', [alpha], [path]);
+    const execution = attempt(f, alpha, draft);
+    assert.equal(execution.active, undefined);
+    const preparation = object(rows(team(f, alpha).preparations).find(p => p.name === draft));
+    assert.equal(preparation.phase, 'settled');
+    assert.deepEqual(preparation.outstanding, []);
+    gitUnchanged(f, 'cancelled executor and writer did not cross Git boundary', before, true);
+  } finally {
+    gate.resolve();
+    if (handle !== undefined) closeSync(handle);
+    d.stop();
+  }
+}
+
+export async function installedNativeCommit(f: InstalledFixture) {
+  const before = f.gitState('before batch and explicit native commit');
+  let sha: string | undefined, coordinatorCwd: string | undefined;
+  const d = scripted(f, {
+    async *Main() {
+      yield* native(nativeTasks([[alpha, 'Deliver the corrected request, then commit only that delivery in the real repo.']], 'commit-coordinator'));
+      await finished(d, alpha);
+      yield* native(wait('join-commit-coordinator'));
+    },
+    async *Request() {
+      coordinatorCwd = viewPath(f, alpha);
+      yield* native(marked(write(x, a), 'commit-mainline-edit'));
+      assert.equal((yield* run(project('save', { paths: [x], opKey: 'commit-save' }, 'commit-save'))).state, 'saved');
+      yield* deliver('commit-delivery', [x]);
+      gitUnchanged(f, 'delivery has not committed or staged anything', before);
+      const output = yield* native(call('eval', { language: 'js', code: `
+const d = await commit.draft({ repo: ${JSON.stringify(f.cwd)} });
+await d.only(${JSON.stringify(x)});
+await d.take(${JSON.stringify(x)});
+await d.diff();
+const result = await d.commit('fixture: deliver corrected request');
+print('T24_COMMIT ' + JSON.stringify({ sha: result.sha, paths: result.paths, parent: result.parent }));
+` }, 'select-delivered-lines'));
+      const match = /T24_COMMIT (\{[^\r\n]+\})/m.exec(output);
+      assert(match, output);
+      const reply = json(match[1]!);
+      sha = string(reply.sha);
+      assert.equal(reply.parent, before.head);
+      assert.deepEqual(reply.paths, [x]);
+      yield* run(call('supervise', { action: 'report', summary: 'Committed only delivered request changes.',
+        evidence: [`Selected ${x} in the real repository.`], next: 'No remote actions.', git: { state: 'committed', commit: sha } }, 'actual-git-report'));
+    },
+  });
+  try {
+    await liveRpc(f, f.evidence, 'P0-fixture-command: authorize the explicit local Git commit of the delivered request only.', { deadline: 60_000 });
+    if (d.failure) throw d.failure;
+  } finally { d.stop(); }
+  const after = f.gitState('independently verified native Git report');
+  assert(sha);
+  assert.equal(after.head, sha);
+  assert.equal(after.ref, before.ref);
+  assert.equal(after.refs, `${sha} ${before.ref}`);
+  assert.equal(f.git('rev-parse', 'HEAD^').trim(), before.head);
+  assert.equal(f.git('diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD').trim(), x);
+  assert.equal(f.git('show', `HEAD:${x}`), a);
+  assert.deepEqual(after.untracked, before.untracked);
+  assert.equal(after.staged, before.staged);
+  assertFiles(f, 'unrelated user state remains intact', f.cwd, { [x]: a, ...user });
+  assert(coordinatorCwd, 'The committing coordinator never entered its mounted workspace.');
+  release(f, 'Git commit coordinator released its workspace without reconciliation', [alpha], [coordinatorCwd]);
+}

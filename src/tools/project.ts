@@ -1,15 +1,18 @@
 import type { ExtensionAPI } from '@oh-my-pi/pi-coding-agent';
 import { realpathSync } from 'node:fs';
 import { captureProject, type CaptureOptions, type InitializationSummary } from '../baseline/baseline-capture.ts';
-import type { InitializationPlan } from '../baseline/baseline.ts';
+import type { InitializationPlan } from '../baseline/baseline-legacy.ts';
 import { applyGoalDirection, revokeChangedGoalInputs } from '../planning/control.ts';
 import type { Assignment, Board } from '../planning/model.ts';
 import { effectiveGoal, goalSource, PlanError, requireActiveAttempt, type ConditionChange, type GoalConditionDefinition,
   type GoalPlan, type GoalSource, type GoalVersion } from '../planning/plan.ts';
+import { deliverTeam } from '../publication/team-delivery.ts';
 import { prompt } from '../resources/prompts.ts';
-import { initializationIntentKey, initializationReceiptDigest, pendingInitializationStatus, reconcileEpoch } from '../storage/epoch-recovery.ts';
-import type { WorkspaceIntent, WorkspaceLease, WorkspaceStore } from '../storage/workspace-store.ts';
+import { teamNameOf, type WorkspaceLease, type WorkspaceStore } from '../storage/workspace-store.ts';
 import { toolDisplay } from '../ui/tool-renderer.ts';
+import { saveBranch } from '../workspace/branch-state.ts';
+import type { Workspace } from '../workspace/workspace.ts';
+import { boardResponse } from './board-response.ts';
 import { planToolBlocker } from './plan-tools.ts';
 import { response } from './response.ts';
 
@@ -17,7 +20,8 @@ export interface ProjectAuthority {
   root: string;
   store: WorkspaceStore;
   lease: WorkspaceLease;
-  approval?: string;
+  workspace?: Workspace;
+  runTool?<T>(run: (shutdown: AbortSignal) => Promise<T>): Promise<T>;
 }
 
 type ExpertProjectAuthority = { store: WorkspaceStore; attempt: Assignment; sid: string };
@@ -31,77 +35,24 @@ declare module '../planning/model.ts' {
   }
 }
 
-/** Continue only the stopped initialization journal explicitly authorized at this launcher startup. */
-export async function recoverApprovedStartup(store: WorkspaceStore, approval?: string, options?: CaptureOptions): Promise<void> {
-  if (!approval) return;
-  options?.signal?.throwIfAborted();
-  const board = store.view();
-  if (!board.workspace?.coordinator || board.workspace.baselineId || board.closed) return;
-  const { goalId, runEpoch } = board.workspace;
-  const pending = store.read((_current, db) => pendingInitializationStatus(db, goalId));
-  if (!pending) return;
-  if (pending.digest !== approval || (pending.key !== initializationIntentKey(approval, runEpoch) && pending.key !== `initialize:${approval}`)) {
-    throw new Error('Git initialization approval does not match the pending intent.');
-  }
-  const result = await reconcileEpoch(store, async lease => {
-    const current = store.view();
-    if (current.paused || (current.control && current.control.mode !== 'running')) throw new Error('Initialization is paused.');
-    const intent = store.pendingInitialization({ goalId: lease.goalId, runEpoch: lease.runEpoch, actorSid: lease.session });
-    if (!intent || intent.opKey !== pending.key || initializationReceiptDigest(intent) !== approval) {
-      throw new Error('The stopped Git initialization intent changed before recovery.');
-    }
-    const captured = await captureProject(store, lease, { kind: 'initialize', approval }, options, intent);
-    if (captured.state !== 'prepared') throw new Error('Git initialization did not produce a baseline.');
-    return { state: 'prepared' };
-  });
-  if (!result || typeof result !== 'object' || !('state' in result) || result.state !== 'rotated') {
-    throw new Error('Git initialization still has an unresolved stopped epoch.');
-  }
-}
-
 /** Bind existing Git inputs before the coordinator can run any tools. */
-export async function prepareStartupBaseline({ root, store, lease, approval }: ProjectAuthority, options?: CaptureOptions): Promise<void> {
+export async function prepareStartupBaseline({ root, store, lease }: Pick<ProjectAuthority, 'root' | 'store' | 'lease'>,
+  options?: CaptureOptions): Promise<void> {
   options?.signal?.throwIfAborted();
   store.assertLease(lease);
   const board = store.view();
-  if (board.workspace!.baselineId || board.startupBaselineUnavailable) return;
-  if (realpathSync.native(root) !== board.workspace!.root) throw new Error('Startup baseline root does not match the coordinator workspace.');
-  const prior = board.startupInitialization;
-  if (!prior && lease.runEpoch !== 1) {
-    store.mutate(state => { state.startupBaselineUnavailable = 'not-captured'; }, lease);
-    return;
+  const ws = board.workspace!;
+  if (realpathSync.native(root) !== ws.root) throw new Error('Startup baseline root does not match the coordinator workspace.');
+  if (ws.baselineId) return;
+  if (!ws.nativeScope && lease.runEpoch !== 1) {
+    throw new Error('No Git baseline was captured at startup for this historical team; start a new team using existing Git history.');
   }
-  const captured = await captureProject(store, lease, { kind: 'startup', captureExisting: !prior }, options);
-  if (captured.state === 'existing') {
-    store.mutate(state => { state.startupBaselineUnavailable = 'initialized-after-start'; }, lease);
-    return;
-  }
-  if (captured.state === 'prepared') return;
-  if (captured.state !== 'proposal') throw new Error('Startup capture produced no baseline or proposal.');
-  const { proposal } = captured;
-  // A renewed proposal is visible for review, but an old approval never transfers.
-  if (!approval) return;
-  if (approval !== proposal.digest || (prior && prior.digest !== approval)) {
-    throw new Error('Git initialization approval is stale or does not match the startup proposal.');
-  }
-  if (proposal.blockerCount) throw new Error(proposal.blockers.join('; '));
-  const intent: WorkspaceIntent = { goalId: lease.goalId, runEpoch: lease.runEpoch, actorSid: lease.session,
-    attemptId: 'coordinator', opKey: initializationIntentKey(approval, lease.runEpoch),
-    expectedRevision: store.view().workspace!.goalRev, kind: 'initialization' };
-  options?.signal?.throwIfAborted();
-  store.beginIntent(intent, { digest: approval });
-  const prepared = await captureProject(store, lease, { kind: 'initialize', approval }, options, intent);
-  if (prepared.state !== 'prepared') throw new Error('Git initialization did not produce a baseline.');
+  await captureProject(store, lease, options);
 }
 
 function baselineIssue(board: Board) {
   if (board.workspace?.baselineId) return;
-  if (board.startupInitialization && !board.startupBaselineUnavailable) return {
-    state: 'initialization_required', message: 'Review the Git initialization proposal and explicitly approve its digest at launcher startup.',
-  };
-  return { state: 'baseline_unavailable', message: board.startupBaselineUnavailable === 'initialized-after-start' ?
-    'Git history was created outside approved startup initialization; it is not the original baseline.' :
-    'No Git baseline was captured at startup for this goal.' };
+  return { state: 'baseline_unavailable', message: 'No Git baseline was captured at startup for this team. A usable Git history is required.' };
 }
 
 function history(board: Board): GoalVersion[] {
@@ -114,14 +65,13 @@ function completion(board: Board, revision: number | undefined) {
   return board.goalCompletions?.find(item => item.revision === revision);
 }
 
-function startupText(board: Board, current: string) {
-  if (current === board.goal) return { original: board.goal };
-  return { historicalOriginal: board.goal };
+function startupText(board: Board) {
+  return { teamId: board.workspace?.goalId, teamName: teamNameOf(board), teamTask: board.goal, projectGoal: board.projectGoal ?? board.goal };
 }
 
 function currentGoal(board: Board) {
   const { text: goal, revision, source } = effectiveGoal(board);
-  return { state: revision === undefined ? 'uncreated' : 'current', goal, ...startupText(board, goal), goalPlan: board.goalPlan,
+  return { state: revision === undefined ? 'uncreated' : 'current', goal, ...startupText(board), goalPlan: board.goalPlan,
     source, completion: completion(board, revision), baselineIssue: baselineIssue(board) };
 }
 
@@ -198,6 +148,7 @@ export function registerProjectTool(pi: ExtensionAPI, authority: () => ProjectAu
   const removeConditions = z.array(exact).optional();
   const feedbackSource = z.string().regex(/^feedback:[1-9]\d*$/);
   const detailOffset = z.number().int().nonnegative().optional();
+  const selection = { paths: z.array(text).optional(), opKey: exact.optional() };
   const readActions = z.enum(['view', 'history']);
   const query = z.object({ action: readActions }).strict();
   const projectAction = z.union([
@@ -207,16 +158,19 @@ export function registerProjectTool(pi: ExtensionAPI, authority: () => ProjectAu
     z.object({ action: z.literal('update'), revision, text, source: feedbackSource, constraints: rules, exclusions: rules,
       removeConstraints: rules, removeExclusions: rules, conditions, removeConditions }).strict(),
     z.object({ action: z.literal('complete'), revision }).strict(),
+    z.object({ action: z.literal('save'), ...selection }).strict(),
+    z.object({ action: z.literal('deliver'), ...selection }).strict(),
   ]);
   // OMP providers need an object at the root; the tagged union below enforces exact action fields.
-  const parameters = role === 'expert' ? query : z.object({ action: z.enum(['baseline', 'create', 'update', 'view', 'history', 'complete']),
+  const parameters = role === 'expert' ? query : z.object({ action: z.enum(['baseline', 'create', 'update', 'view', 'history', 'complete', 'save', 'deliver']),
     text: text.optional(), revision: revision.optional(), source: z.union([z.literal('startup'), feedbackSource]).optional(),
-    constraints: rules, exclusions: rules, removeConstraints: rules, removeExclusions: rules, conditions, removeConditions, detailOffset }).strict();
+    constraints: rules, exclusions: rules, removeConstraints: rules, removeExclusions: rules, conditions, removeConditions, detailOffset,
+    ...selection }).strict();
   pi.registerTool<typeof parameters>({
     name: 'project', label: prompt('tools/project-label'), loadMode: 'essential', approval: 'write', strict: false, parameters,
     description: role === 'expert' ? 'Read the current team goal or its sourced version history.' : prompt('tools/project'),
     ...toolDisplay('project'),
-    async execute(call, args) {
+    async execute(call, args, signal) {
       const input = projectAction.parse(args);
       const current = authority();
       const { store } = current;
@@ -225,21 +179,45 @@ export function registerProjectTool(pi: ExtensionAPI, authority: () => ProjectAu
         if ('lease' in current) store.assertLease(current.lease);
         if (action === 'view' || action === 'history') return store.read(board => {
           if ('attempt' in current) requireActiveAttempt(board, current.attempt, current.sid);
-          return response(action === 'view' ? currentGoal(board) : { ...startupText(board, board.goalPlan?.text ?? board.goal),
+          return response(action === 'view' ? currentGoal(board) : { ...startupText(board),
             history: history(board).map(item => ({ ...item, completion: completion(board, item.goalPlan.revision) })) });
         });
         if (role === 'expert' || !('lease' in current)) throw new PlanError('Experts can only view the current goal and its history.');
         if (action === 'baseline') {
           const board = store.view();
           if (board.workspace!.baselineId) return response(store.baselineReport(input.detailOffset));
-          const issue = baselineIssue(board)!;
-          return response(issue.state === 'initialization_required' ? { ...issue, initialization: store.initializationReport(input.detailOffset) } : issue);
+          return response(baselineIssue(board)!);
         }
         const { goalId, runEpoch, session: actorSid } = current.lease;
+        if (input.action === 'save') {
+          const { workspace } = current;
+          if (!workspace || !current.runTool) throw new PlanError('Saving requires the coordinator’s mounted mainline.');
+          store.assertProduction(current.lease);
+          const authorize = (board: Board) => {
+            if (board.closed || board.paused || (board.control && board.control.mode !== 'running')) {
+              throw new PlanError('This team is not open for saving mainline changes.');
+            }
+            const member = board.workspace?.coordinatorMember;
+            if (!member) throw new PlanError('The active coordinator has no contribution identity.');
+            return member;
+          };
+          const contributor = store.read(authorize, current.lease);
+          const opKey = input.opKey ?? call;
+          const result = await current.runTool(shutdown => saveBranch(store, workspace, current.lease, 'main', contributor, input.paths, opKey,
+            signal ? AbortSignal.any([signal, shutdown]) : shutdown, authorize));
+          return response({ teamId: goalId, opKey, ...result });
+        }
+        if (input.action === 'deliver') {
+          if (!current.runTool) throw new PlanError('Only the active workspace owner can deliver team changes.');
+          const opKey = input.opKey ?? call;
+          const result = await current.runTool(shutdown =>
+            deliverTeam(store, current.lease, input.paths, opKey, signal ? AbortSignal.any([signal, shutdown]) : shutdown));
+          return boardResponse(result, {}, { action: 'delivery', teamId: goalId, key: opKey });
+        }
+        signal?.throwIfAborted();
         return response(store.applyPlan({ goalId, runEpoch, actorSid }, call, input, board => {
           if (input.action === 'create') {
             if (board.goalPlan) throw new PlanError('A current team goal already exists; update its current revision.');
-            if (input.text !== board.goal) throw new PlanError('The initial goal must quote the exact original Main user request.');
             const { conditions, conditionChanges } = reviseConditions([], 1, input.conditions);
             const constraints = requirements(undefined, input.constraints, undefined);
             const exclusions = requirements(undefined, input.exclusions, undefined);

@@ -3,13 +3,12 @@ import { accessSync, closeSync, constants, fchmodSync, fstatSync, fsyncSync, ftr
   statfsSync, unlinkSync, writeFileSync, writeSync, type BigIntStats } from 'node:fs';
 import { constants as os } from 'node:os';
 import { join } from 'node:path';
-import type { Baseline } from '../baseline/baseline.ts';
 import { directoryMode, executableMode, fileMode } from '../baseline/baseline-files.ts';
 import { digest, identity, stat } from '../baseline/baseline-git.ts';
 import { readContentAsync, withContentReader, writeContent, type ContentLocation } from '../storage/content-objects.ts';
 import { PosixProbeError, PosixWorktree, posixProtection } from './posix-worktree.ts';
 import { diskFingerprint, type DiskInspection, type DiskItem, type DiskOptions, type DiskReceipt, type DiskWindow,
-  type Plan, type PublicationDiskInspection, type PublicationDiskObservation } from './protected-disk.ts';
+  type Plan, type ProtectedWorktree, type PublicationDiskInspection, type PublicationDiskObservation } from './protected-disk.ts';
 import { DiskProtectionError } from './worktree-capabilities.ts';
 
 type Entry = NonNullable<Plan['delta']['before']>;
@@ -57,7 +56,7 @@ class Tree {
   private closed = false;
   private catalogueIdentity?: string;
 
-  constructor(readonly baseline: Baseline, readonly options: DiskOptions) {
+  constructor(readonly baseline: ProtectedWorktree, readonly options: DiskOptions) {
     const cap = baseline.worktreeCapabilities;
     if (!cap?.volume || cap.issue || cap.platform !== process.platform || cap.root !== baseline.root || !baseline.diskIdentities) {
       throw new DiskProtectionError('UNSUPPORTED', 'A POSIX baseline with original directory and file identities is required.');
@@ -194,7 +193,7 @@ class Tree {
   }
 }
 
-function bind<T>(baseline: Baseline, options: DiskOptions, prepare: (tree: Tree) => T): T {
+function bind<T>(baseline: ProtectedWorktree, options: DiskOptions, prepare: (tree: Tree) => T): T {
   let tree: Tree | undefined;
   try { tree = new Tree(baseline, options); return prepare(tree); }
   catch (error) {
@@ -204,7 +203,7 @@ function bind<T>(baseline: Baseline, options: DiskOptions, prepare: (tree: Tree)
   }
 }
 
-export function inspectPosix(baseline: Baseline, plans: Map<string, Plan>, options: DiskOptions): DiskInspection {
+export function inspectPosix(baseline: ProtectedWorktree, plans: Map<string, Plan>, options: DiskOptions): DiskInspection {
   return bind(baseline, options, tree => {
     const entries = new Map<string, { entry: Entry | null; identity: string | null }>();
     const absentDirs = new Set([...plans.values()].filter(p => p.directory && !p.delta.before).map(p => p.path));
@@ -241,7 +240,7 @@ function validateItem(tree: Tree, item: DiskItem, plan: Plan, index: number) {
   if (item.temporary) retirement(item.temporary);
 }
 
-export function observePosix(baseline: Baseline, plans: Map<string, Plan>, items: readonly DiskItem[], options: DiskOptions): PublicationDiskInspection {
+export function observePosix(baseline: ProtectedWorktree, plans: Map<string, Plan>, items: readonly DiskItem[], options: DiskOptions): PublicationDiskInspection {
   return bind(baseline, options, tree => {
     if (plans.size !== items.length) stale('Publication write set does not match its journal');
     const absent = new Set<string>();
@@ -332,7 +331,7 @@ function moveRetired(tree: Tree, parent: Directory, plan: Plan, source: DiskItem
   } finally { closeSync(fd); }
 }
 
-export function protectPosix(baseline: Baseline, plans: Plan[], options: DiskOptions): DiskWindow {
+export function protectPosix(baseline: ProtectedWorktree, plans: Plan[], options: DiskOptions): DiskWindow {
   return bind(baseline, options, tree => {
     const receipts = [...(options.continuation?.receipts ?? [])];
     const creating = new Set(plans.slice(receipts.length).filter(p => p.directory).map(p => p.path));

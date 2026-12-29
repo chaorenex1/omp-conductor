@@ -1,4 +1,4 @@
-// bun tests/algorithm-acceptance.ts --out <outside-worktree directory> [--scale smoke|20k|100k|1m|all] [--rounds N] [--sections range,capture,recovery] [--mount both|local|isolated|none]
+// bun tests/algorithm-acceptance.ts --out <outside-worktree directory> [--scale smoke|20k|100k|1m|all] [--rounds N] [--sections range,capture,recovery,branches] [--mount mounted|none]
 import { strict as assert } from 'node:assert';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, realpathSync, statfsSync, writeFileSync } from 'node:fs';
 import { cpus, release, tmpdir, totalmem } from 'node:os';
@@ -6,10 +6,10 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { backend, componentManifest, enabled, providerPath, target } from '../bin/workspace-component.mjs';
 import { algorithmAcceptancePlan, object, type Event, type Section, type Stratum } from './algorithm-acceptance-plan.ts';
 
-const usage = 'Usage: bun tests/algorithm-acceptance.ts --out <empty outside-worktree directory> [--scale smoke|20k|100k|1m|all] [--rounds 1..5] [--sections range,capture,recovery] [--mount both|local|isolated|none]';
-const sections = ['range', 'capture', 'recovery'] as const;
+const usage = 'Usage: bun tests/algorithm-acceptance.ts --out <empty outside-worktree directory> [--scale smoke|20k|100k|1m|all] [--rounds 1..5] [--sections range,capture,recovery,branches] [--mount mounted|none]';
+const sections = ['range', 'capture', 'recovery', 'branches'] as const;
 const scales = { smoke: [128], '20k': [20_000], '100k': [100_000], '1m': [1_000_000], all: [20_000, 100_000, 1_000_000] };
-const rawEvidenceTypes = { sample: true, failure: true, 'negative-control': true, 'first-use-cancellation': true, 'mounted-cache': true };
+const rawEvidenceTypes = { sample: true, phase: true, failure: true, 'negative-control': true, 'first-use-cancellation': true, 'mounted-cache': true };
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 
 function options(args: string[]) {
@@ -25,8 +25,8 @@ function options(args: string[]) {
   assert(/^[1-5]$/.test(count), usage);
   const chosen = (flags.get('--sections') ?? sections.join(',')).split(',');
   assert(chosen.every(value => sections.includes(value as Section)) && new Set(chosen).size === chosen.length, usage);
-  const mount = flags.get('--mount') ?? 'both';
-  assert(mount === 'both' || mount === 'local' || mount === 'isolated' || mount === 'none', usage);
+  const mount = flags.get('--mount') ?? 'mounted';
+  assert(mount === 'mounted' || mount === 'none', usage);
   return { out, scale: scale as keyof typeof scales, rounds: Number(count), sections: chosen as Section[], mount } as const;
 }
 
@@ -107,7 +107,8 @@ async function main() {
   const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) =>
     !/^GIT_/i.test(key) && key !== 'OMP_CAPTURE_STORAGE_FIXTURE')),
     GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: config, TMPDIR: temp, TMP: temp, TEMP: temp, NO_COLOR: '1' };
-  const plan = algorithmAcceptancePlan(scales[selected.scale], selected.scale === 'smoke', selected.rounds);
+  const plan = algorithmAcceptancePlan(scales[selected.scale], selected.scale === 'smoke', selected.rounds)
+    .filter(job => selected.sections.includes(job.section));
   const unsupportedSections = selected.sections.filter(section => !plan.some(job => job.section === section));
   const jobs: Array<{ id: string; section: Section; command: string[]; status: 'passed' | 'failed' | 'skipped';
     reason?: string; exitCode?: number; signal?: string | number | null; samples: number; stdout?: string; stderr?: string; junit?: string }> = [];
@@ -127,6 +128,7 @@ async function main() {
     scopes: { smoke: 'bounded workloads, not full-size evidence', range: 'logical algorithm only, not disk or provider throughput',
       capture: 'real files and production capture/discovery, not an installed package',
       recovery: 'real mounts, a separate TypeScript async cancellation control, and independent access/fault checks',
+      branches: 'independent virtual branches, actual mounted participants and explicit delivery; not OMP task scheduling',
       scaleLimit: '20k mixed and 100k small are separate on-disk workloads; 1M is logical only' },
     measurement: { physicalWrites: 'unsupported by the gate; file lengths and logical bytes are not cumulative device writes',
       memory: 'host capacity is context only; process/cache/queue counters remain separately labeled by their producing drivers',
@@ -135,15 +137,12 @@ async function main() {
       latencyTargets: 'not evaluated at this algorithm gate; installation and end-to-end targets are Step 19' } });
   for (const section of unsupportedSections) console.log(`SKIPPED ${section}: no ${selected.scale} workload scheduled for this section`);
   for (const job of plan) {
-    const command = job.mount && selected.mount !== 'both' && selected.mount !== 'none' && job.args.includes('both')
-      ? job.args.map(arg => arg === 'both' ? selected.mount : arg) : job.args;
+    const command = job.args;
     const junit = job.test ? `${job.id}.junit.xml` : undefined;
     const executable = junit ? [...command, '--reporter=junit', `--reporter-outfile=${archive(junit)}`] : command;
     const state: typeof jobs[number] = { id: job.id, section: job.section, command: [process.execPath, ...executable], status: 'skipped', samples: 0 };
     jobs.push(state);
-    if (!selected.sections.includes(job.section)) state.reason = 'section not requested';
-    else if (job.mount && (selected.mount === 'none' || (job.mode && selected.mount !== 'both' && job.mode !== selected.mount)))
-      state.reason = 'mount mode not requested';
+    if (job.mount && selected.mount === 'none') state.reason = 'real mount not requested';
     else if (job.mount && !platform.liveOptIn) state.reason = 'real mount requires OMP_CONDUCTOR_LIVE=1';
     else if (job.native && native.status === 'unavailable') state.reason = native.reason;
     if (state.reason) { console.log(`SKIPPED ${job.id}: ${state.reason}`); continue; }
@@ -179,7 +178,7 @@ async function main() {
             failures.push(JSON.stringify(row.failure ?? row.reason ?? row));
           if (row.type === 'skip' || row.status === 'skipped') skip = `driver skipped required evidence: ${JSON.stringify(row)}`;
         }
-        job.verify!(events, selected.mount === 'local' || selected.mount === 'isolated' ? [selected.mount] : ['local', 'isolated'], accepted);
+        job.verify!(events, accepted);
         assert.equal(accepted.length, events.filter(row => typeof row.type === 'string' && row.type !== 'failure' && Object.hasOwn(rawEvidenceTypes, row.type)).length,
           'A raw timing or fault-control observation was not independently validated');
         if (!failures.length && !skip) job.verifyGrowth?.(accepted);
@@ -211,8 +210,7 @@ async function main() {
   }
   const failed = jobs.filter(job => job.status === 'failed').length;
   const skipped = jobs.filter(job => job.status === 'skipped').length;
-  const unrequestedMode = selected.mount !== 'both' && plan.some(job => job.mount && selected.sections.includes(job.section));
-  const status = failed ? 'failed' : skipped || unrequestedMode || unsupportedSections.length ? 'incomplete' : 'passed';
+  const status = failed ? 'failed' : skipped || unsupportedSections.length ? 'incomplete' : 'passed';
   const rawSamplesCount = jobs.reduce((sum, job) => sum + job.samples, 0);
   const validSamples = [...groups.values()].reduce((sum, group) => sum + group.valid, 0);
   json('report.json', { status, unsupportedSections, platform, native, jobs, counts: { passed: jobs.length - failed - skipped, failed, skipped,

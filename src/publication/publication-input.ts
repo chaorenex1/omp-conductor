@@ -51,7 +51,7 @@ function readMarker(path: string) {
   return { identity: identity(info), bytes: readStable(path, info).toString('utf8') };
 }
 
-export function assertWorktreePublicationClear(baseline: Baseline): void {
+export function assertWorktreePublicationClear(baseline: Pick<Baseline, 'repository'>): void {
   if (readMarker(join(baseline.repository.gitDir, markerName))) throw new ContributionError('RECOVERY_REQUIRED',
     'A durable publication guard still exists for this Git worktree; reconcile it before continuing.');
 }

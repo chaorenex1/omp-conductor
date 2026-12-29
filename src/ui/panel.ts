@@ -8,13 +8,17 @@ import type { OmpTaskActivity } from '../supervision/reports.ts';
 import { createPanelRenderer } from './renderer.ts';
 import { prompt } from '../resources/prompts.ts';
 import { readExecutionReport } from '../storage/execution-reports.ts';
+import { controlLocation } from '../storage/control-db.ts';
+import { watchWorkspaceSignals } from '../storage/workspace-signals.ts';
+import { branchConflictScopes, teamOverview } from '../tools/plan-tools.ts';
 import { mainStartup } from '../tools/recovery.ts';
-import { createSharedPanelData, readPanelInputs, sharedPanelTabs, type PanelInputs } from './panel-data.ts';
-import type { WorkspaceStore } from '../storage/workspace-store.ts';
+import { createProjectPanelData, createSharedPanelData, readPanelInputs, sharedPanelTabs, type PanelInputs } from './panel-data.ts';
+import { teamNameOf, type WorkspaceStore } from '../storage/workspace-store.ts';
 import type { PanelPage } from './types.ts';
 
 interface PanelViewAuthority {
   mainSid: string;
+  teamId?: string;
   reportIssueAvailable?: boolean;
   mainStarting?(): boolean;
 }
@@ -36,7 +40,8 @@ export function sharedPanelSource(store: Pick<WorkspaceStore, 'readRecovery' | '
     let report: Report | undefined;
     try {
       report = store.readRecovery((board, db) => {
-        if (authority && board.hostMainSid !== authority.mainSid || board.workspace?.goalId !== goalId || board.workspace.runEpoch !== runEpoch) return;
+        if ((authority && !authority.teamId && board.hostMainSid !== authority.mainSid) ||
+            board.workspace?.goalId !== goalId || board.workspace.runEpoch !== runEpoch) return;
         const attempt = executions(board).find(execution => execution.id === executionId)?.history
           .find(item => item.attemptId === attemptId && item.batchId === batchId && item.report?.detail?.digest === digest);
         return attempt && readExecutionReport(db, board, executionId, attempt);
@@ -46,14 +51,16 @@ export function sharedPanelSource(store: Pick<WorkspaceStore, 'readRecovery' | '
     return report;
   }
   function unbound(board?: Board) {
-    const startup = mainStartup(board, authority?.mainStarting?.());
+    const startup = authority?.teamId ? { nextStep: `工作区 ${authority.teamId} 不再可用，请返回项目总览或运行 /workspace。` } :
+      mainStartup(board, authority?.mainStarting?.());
     const stamp = JSON.stringify(startup);
     if (lastStamp === stamp) return;
     lastStamp = stamp;
     lastBoard = lastRead = lastTasks = inputHistory = inputGoal = baselineId = startingCommit = undefined;
-    const guidance = { key: 'main-unbound', title: 'Main 尚未绑定', subtitle: startup.nextStep, detail: () => [startup.nextStep] };
-    return { data: (tab: number): PanelPage => ({ rows: tab === 0 ? [guidance] : [], empty: 'Main 尚未绑定，暂无可查看的团队记录。' }),
-      goal: '', members: [], state: { text: '等待绑定', tone: 'muted' as const } };
+    const guidance = { key: 'main-unbound', title: authority?.teamId ? '工作区不可用' : 'Main 尚未绑定',
+      subtitle: startup.nextStep, detail: () => [startup.nextStep] };
+    return { data: (tab: number): PanelPage => ({ rows: tab === 0 ? [guidance] : [], empty: '暂无可查看的团队记录。' }),
+      goal: '', members: [], state: { text: guidance.title, tone: 'muted' as const } };
   }
   return {
     tabs: sharedPanelTabs,
@@ -63,14 +70,17 @@ export function sharedPanelSource(store: Pick<WorkspaceStore, 'readRecovery' | '
       let hasGoal = false;
       const snapshot = store.readRecovery((board, db, format) => {
         hasGoal = true;
-        if (authority && board.hostMainSid !== authority.mainSid) return unbound(board);
+        if (authority && (authority.teamId ? board.workspace?.goalId !== authority.teamId : board.hostMainSid !== authority.mainSid)) {
+          return unbound(board);
+        }
         const ws = board.workspace!;
         // data_version excludes writes made on this connection, including plan-only changes.
         const { data_version, local_changes } = db.query<{ data_version: number; local_changes: number }, []>(
           'SELECT data_version, total_changes() AS local_changes FROM pragma_data_version').get()!;
         const owner = preparationOwnerState(board);
-        const stamp = `${ws.goalId}:${ws.runEpoch}:${data_version}:${local_changes}:${owner}`;
-        const coordinatorActive = !board.closed && owner === 'active';
+        const owned = !authority || board.hostMainSid === authority.mainSid;
+        const stamp = `${ws.goalId}:${ws.runEpoch}:${data_version}:${local_changes}:${owner}:${owned}`;
+        const coordinatorActive = owned && !board.closed && owner === 'active';
         const tasks = coordinatorActive ? observeTasks?.(board) : undefined;
         if (stamp === lastStamp && isDeepStrictEqual(lastTasks, tasks)) return;
         lastBoard = coordinatorActive ? board : undefined;
@@ -83,7 +93,7 @@ export function sharedPanelSource(store: Pick<WorkspaceStore, 'readRecovery' | '
           }
         }
         const inputs = readPanelInputs(board, db, format, inputGoal === ws.goalId ? inputHistory : undefined);
-        const data = createSharedPanelData(board, db, startingCommit, tasks, owner, inputs,
+        const data = createSharedPanelData(board, db, startingCommit, tasks, !owned && owner === 'active' ? 'unknown' : owner, inputs,
           readReport.bind(undefined, ws.goalId, ws.runEpoch), authority?.reportIssueAvailable);
         inputHistory = inputs;
         inputGoal = ws.goalId;
@@ -96,11 +106,14 @@ export function sharedPanelSource(store: Pick<WorkspaceStore, 'readRecovery' | '
         const controlMode = board.control?.mode;
         const paused = board.paused || controlMode && controlMode !== 'running';
         const unverified = !board.closed && (owner === 'unknown' || owner === 'stopped');
-        const text = board.closed ? '已归档' : unverified ? '协调者状态待核实'
+        const text = board.closed ? '已归档'
           : paused ? controlMode === 'stopping' ? '正在停止' : controlMode === 'stopped' ? '已停止' : '已暂停'
+          : !owned && owner === 'active' ? '其他会话持有 · 只读' : unverified ? '协调者状态待核实'
           : coordinatorActive ? '团队运行中' : '等待协调者';
         const tone = paused || unverified ? 'warning' : coordinatorActive ? 'success' : 'muted';
-        return { data, members, goal: board.goalPlan?.text ?? board.goal, revision: board.goalPlan?.revision,
+        const goal = board.goalPlan?.text ?? board.goal;
+        const name = authority?.teamId && (teamNameOf(board) ?? ws.goalId);
+        return { data, members, goal: name ? `${name} · ${goal}` : goal, revision: board.goalPlan?.revision,
           state: { text, tone } as const };
       });
       return hasGoal ? snapshot : unbound();
@@ -109,63 +122,96 @@ export function sharedPanelSource(store: Pick<WorkspaceStore, 'readRecovery' | '
 }
 
 interface PanelOptions {
+  teams(ctx: ExtensionCommandContext): Board[];
   tasks?(ctx: ExtensionCommandContext, board: Board): readonly OmpTaskActivity[] | undefined;
   watchJobs?(refresh: () => void): () => void;
   lifetime?: AbortSignal;
   reportIssueAvailable?(): boolean;
-  mainStarting?(): boolean;
+  mainStarting?(teamId?: string): boolean;
 }
 
 /** Registered by Main only. A routed worker or a non-interactive session must never mount UI. */
 export function registerSharedPanel(
   pi: Pick<ExtensionAPI, 'registerCommand'>,
-  getStore: (ctx: ExtensionCommandContext) => WorkspaceStore,
-  options: PanelOptions = {},
+  getStore: (ctx: ExtensionCommandContext, teamId?: string) => WorkspaceStore,
+  options: PanelOptions,
 ): void {
   pi.registerCommand('team', {
     description: prompt('commands/team'),
     async handler(args, ctx) {
       if (!isMainThread || ctx.agent.kind !== 'main' || ctx.agent.depth !== 0 || ctx.mode !== 'tui' || !ctx.hasUI) return;
-      if (args.trim()) { ctx.ui.notify('Usage: /team', 'warning'); return; }
+      const selected = args.trim() || undefined;
+      if (selected && /\s/.test(selected)) { ctx.ui.notify('Usage: /team [team-id]', 'warning'); return; }
       try {
-        const { tasks, watchJobs, lifetime } = options;
+        const { tasks, teams, watchJobs, lifetime } = options;
         if (lifetime?.aborted) return;
-        const store = getStore(ctx);
-        const source = sharedPanelSource(store, tasks && (board => tasks(ctx, board)), {
-          mainSid: ctx.sessionManager.getSessionId(), reportIssueAvailable: options.reportIssueAvailable?.() ?? false, mainStarting: options.mainStarting,
-        });
-        await ctx.ui.custom<void>((ui, _theme, _keybindings, done) =>
-          createPanelRenderer(source, ui, () => ctx.ui.theme, () => done(), () => ctx.getAsyncJobSnapshot(), refresh => {
-            let stopped = false;
-            let queued = false;
-            let boardChanged = false;
-            const wake = (changed: boolean) => {
-              boardChanged ||= changed;
-              if (queued || stopped) return;
-              queued = true;
-              queueMicrotask(() => {
-                queued = false;
+        const mainSid = ctx.sessionManager.getSessionId();
+        const file = controlLocation(ctx.cwd).file;
+        const panel = <T,>(source: (open: (value: T) => void) => Parameters<typeof createPanelRenderer>[0],
+          close: T, observe: (changed: () => void) => () => void, nativeJobs = false) =>
+          ctx.ui.custom<T>((ui, _theme, _keybindings, done) =>
+            createPanelRenderer(source(done), ui, () => ctx.ui.theme, () => done(close), () => ctx.getAsyncJobSnapshot(), refresh => {
+              let stopped = false;
+              let queued = false;
+              let boardChanged = false;
+              const wake = (changed: boolean) => {
+                boardChanged ||= changed;
+                if (queued || stopped) return;
+                queued = true;
+                queueMicrotask(() => {
+                  queued = false;
+                  if (stopped) return;
+                  const nativeOnly = !boardChanged;
+                  boardChanged = false;
+                  refresh(Date.now(), nativeOnly);
+                });
+              };
+              const stopBoard = observe(() => wake(true));
+              const stopJobs = nativeJobs ? watchJobs?.(() => wake(false)) : undefined;
+              return () => {
                 if (stopped) return;
-                const nativeOnly = !boardChanged;
-                boardChanged = false;
-                refresh(Date.now(), nativeOnly);
-              });
-            };
-            const stopBoard = store.watchSignals(signal => {
-              // A newer goal or epoch can replace the bound panel with the startup view.
-              if (signal.type === 'board') wake(true);
-            });
-            const stopJobs = watchJobs?.(() => wake(false));
-            const stop = () => {
-              if (stopped) return;
-              stopped = true;
-              stopBoard();
-              stopJobs?.();
-            };
-            return stop;
-          }, lifetime), { overlay: true, fullscreen: true });
+                stopped = true;
+                stopBoard();
+                stopJobs?.();
+              };
+            }, lifetime), { overlay: true, fullscreen: true });
+        const watchProject = (changed: () => void, teamId?: string) => watchWorkspaceSignals(file, signal => {
+          // Project-wide maintenance notifications have no run epoch.
+          if (signal.type === 'board' && (!teamId || teamId === signal.goalId || signal.runEpoch === 0)) changed();
+        });
+        const showTeam = (teamId: string, returning = false) => {
+          const store = getStore(ctx, teamId);
+          return panel(() => ({ ...sharedPanelSource(store, tasks && (board => tasks(ctx, board)), {
+            mainSid, teamId, reportIssueAvailable: options.reportIssueAvailable?.() ?? false,
+            mainStarting: () => options.mainStarting?.(teamId) ?? false,
+          }), backLabel: returning ? '团队总览' : undefined }), undefined, changed => watchProject(changed, teamId), true);
+        };
+        if (selected) {
+          await showTeam(selected);
+          return;
+        }
+        const projectStore = getStore(ctx);
+        let previous: string | undefined;
+        while (!lifetime?.aborted) {
+          const choice = await panel<string | undefined>(open => ({
+            tabs: ['团队总览'],
+            sample(nativeOnly) {
+              if (nativeOnly) return;
+              const boards = teams(ctx).filter(board => board.workspace);
+              const conflicts = boards.length ? projectStore.readRecovery((_board, db) =>
+                branchConflictScopes(db, boards.map(board => board.workspace!.goalId))) : undefined;
+              const byTeam = Map.groupBy(conflicts ?? [], conflict => conflict.teamId);
+              return createProjectPanelData(boards.map(board => teamOverview(board, mainSid, byTeam.get(board.workspace!.goalId) ?? [])),
+                id => open(id), options.mainStarting?.() ?? false, previous);
+            },
+          }), undefined, watchProject);
+          if (!choice || lifetime?.aborted) return;
+          previous = choice;
+          try { await showTeam(choice, true); }
+          catch { ctx.ui.notify('Could not inspect the selected workspace. Run /workspace to list current workspaces.', 'warning'); }
+        }
       } catch {
-        ctx.ui.notify('Could not inspect the shared workspace. No outcome was verified.', 'warning');
+        ctx.ui.notify('Could not inspect the selected workspace. Run /workspace to list current workspaces.', 'warning');
       }
     },
   });

@@ -1,5 +1,5 @@
-// bun tests/path-index-benchmark.ts [both|local|isolated] [dependency-files=20000] [large-MiB=32] [rounds=3]
-// bun tests/path-index-benchmark.ts --updates [local|isolated|both] [dependency-files=20000] [large-MiB=32] [rounds=3] [scattered-paths=100]
+// bun tests/path-index-benchmark.ts [dependency-files=20000] [large-MiB=32] [rounds=3]
+// bun tests/path-index-benchmark.ts --updates [dependency-files=20000] [large-MiB=32] [rounds=3] [scattered-paths=100]
 // bun tests/path-index-benchmark.ts --acceptance [scales=20000,100000,1000000] [rounds=3]
 import { Database } from 'bun:sqlite';
 import { strict as assert } from 'node:assert';
@@ -25,7 +25,7 @@ import { prepareStartupBaseline } from '../src/tools/project.ts';
 import { assertProjection, enumerate, pathIndexRepository } from './path-index-fixture.ts';
 import { assertDelta, assertImage, distribution as sampleDistribution, drain, measureRange, moveFrom, moveTo, observations, pointPath, rangeImage,
   rangeRequests, replayRequest, runRangeAcceptance, sqliteIntegrity, type RangeMeter, type RangeSample } from './range-benchmark-fixture.ts';
-import { confirmed, MiB, modes, pageStorage, versionRoot, writeImage, type Mode, type PageStorage } from './scan-background-fixture.ts';
+import { confirmed, MiB, pageStorage, versionRoot, writeImage, type PageStorage } from './scan-background-fixture.ts';
 import { entry } from './version-replay-fixture.ts';
 
 const path = 'src/main.ts';
@@ -49,14 +49,14 @@ function populateDependencies(repo: { root: string; write(path: string, bytes: B
 }
 
 type VersionEdge = { chain: 'real' | 'shared'; parent: string; revision: string; paths: string[] };
-type Sample = { type: 'sample'; phase: 'index_backfill' | 'unchanged_restart' | 'changed_one_path'; mode: Mode; round: number;
+type Sample = { type: 'sample'; phase: 'index_backfill' | 'unchanged_restart' | 'changed_one_path'; round: number;
   pid: number; elapsedMs: number; scan: RealScanStats; real: string; shared: string;
   newVersionRows: number; pages: PageStorage; versionEdges: VersionEdge[] };
 
-async function child(root: string, mode: Mode, round: number, phase: 'seed' | 'restart') {
+async function child(root: string, round: number, phase: 'seed' | 'restart') {
   const beforeStartup = phase === 'restart' ? confirmed(root) : undefined;
   const startup = performance.now();
-  const store = openWorkspaceStore(root, mode);
+  const store = openWorkspaceStore(root);
   try {
     if (phase === 'seed') store.start('Benchmark real input indexing and restart');
     const lease = store.claimCoordinator(phase);
@@ -126,7 +126,7 @@ async function child(root: string, mode: Mode, round: number, phase: 'seed' | 'r
         assert(scanStats.directoryEntries >= oracle.paths.size, 'Full scan did not enumerate all worktree paths.');
         if (label === 'unchanged_restart') assert.equal(scanStats.bytesVerifiedInCas, 0);
       }
-      const sample = { type: 'sample', phase: label, mode, round, pid: process.pid, elapsedMs, scan: scanStats,
+      const sample = { type: 'sample', phase: label, round, pid: process.pid, elapsedMs, scan: scanStats,
         real: after.real, shared: after.head, newVersionRows, pages, versionEdges } satisfies Sample;
       emit(sample);
     }
@@ -139,12 +139,11 @@ async function child(root: string, mode: Mode, round: number, phase: 'seed' | 'r
       await measure('changed_one_path', { paths: [path] });
     }
     const sqlite = store.read((board, db, format) => {
-      assert.equal(board.workspace!.mode, mode);
       return { format, version: db.query('SELECT sqlite_version() AS sqlite').get(),
         journal: db.query('PRAGMA journal_mode').get(), synchronous: db.query('PRAGMA synchronous').get(),
         pageSize: db.query('PRAGMA page_size').get() };
     });
-    emit({ type: 'storage', mode, round, phase, openedMs, sqlite });
+    emit({ type: 'storage', round, phase, openedMs, sqlite });
     store.releaseCoordinator(lease);
   } finally { store.close(); }
 }
@@ -175,7 +174,7 @@ function distribution(raw: number[]) {
   }) };
 }
 
-async function benchmarkUpdates(mode: Mode, count: number, largeBytes: number, rounds: number, spread: number) {
+async function benchmarkUpdates(count: number, largeBytes: number, rounds: number, spread: number) {
   const width = 128;
   const smallFiles = Math.ceil(count / payloadSizes.length);
   assert(spread <= smallFiles, `This fixture has only ${smallFiles} evenly distributable ${width}-byte dependency files`);
@@ -197,7 +196,7 @@ async function benchmarkUpdates(mode: Mode, count: number, largeBytes: number, r
   type Edit = { before: Image; after: Image };
   type Operation = { round: number; phase: typeof updatePhases[number]; edits: Edit[] };
   const expected = new Map<string, Image>();
-  const store = openWorkspaceStore(repo.root, mode);
+  const store = openWorkspaceStore(repo.root);
   using connection = { [Symbol.dispose]() { store.close(); } };
   store.start('Benchmark real same-size path updates after warm backfill');
   const lease = store.claimCoordinator('updates');
@@ -209,7 +208,6 @@ async function benchmarkUpdates(mode: Mode, count: number, largeBytes: number, r
   assert.deepEqual(warm.deferred, []);
   const baseline = store.baseline();
   const { origin, sqlite } = store.read((board, db, format) => {
-    assert.equal(board.workspace!.mode, mode);
     return { origin: readVersionRefs(db, board),
       sqlite: { format, version: db.query('SELECT sqlite_version() AS version').get(),
         journal: db.query('PRAGMA journal_mode').get(), synchronous: db.query('PRAGMA synchronous').get(),
@@ -219,7 +217,7 @@ async function benchmarkUpdates(mode: Mode, count: number, largeBytes: number, r
   assert.deepEqual(origin.shared, origin.real);
   const before = confirmed(repo.root);
   const pagesBefore = store.read((_board, db) => pageStorage(db));
-  emit({ type: 'updates_fixture', mode, rounds, dependencyFiles: count, realFiles: rewrite.length,
+  emit({ type: 'updates_fixture', rounds, dependencyFiles: count, realFiles: rewrite.length,
     filesBySize, logicalBytes, uniqueObjects: unique.size,
     uniqueBytes: [...unique.values()].reduce((total, size) => total + size, 0),
     totalPaths: original.paths.size, width, scatteredPaths: spread, warmBackfillMs, warmScan: warm.scanStats,
@@ -333,7 +331,7 @@ async function benchmarkUpdates(mode: Mode, count: number, largeBytes: number, r
       priorReal = realStep.revision;
       priorShared = sharedStep.revision;
       const whole = operation.phase === 'complete_rewrite';
-      return { mode, round: operation.round, phase: operation.phase, ...timing, changedPaths: paths.length,
+      return { round: operation.round, phase: operation.phase, ...timing, changedPaths: paths.length,
         versionEdges: whole ? versionEdges.map(({ paths, ...edge }) => ({ ...edge, changedPaths: paths.length })) : versionEdges,
         roots, images: whole ? undefined : operation.edits.map(({ before, after }) => ({
           path: after.path, before: before.object, after: after.object,
@@ -354,16 +352,16 @@ async function benchmarkUpdates(mode: Mode, count: number, largeBytes: number, r
     const { raw: rawReconcileMs, ...reconcileMs } = distribution(samples.map(sample => sample.reconcileMs));
     const phaseMs = Object.fromEntries([...segments, 'residual' as const].map(key =>
       [key, distribution(samples.map(sample => sample.phaseMs[key]))]));
-    emit({ type: 'updates_summary', mode, phase, samples: samples.length, rawReconcileMs, reconcileMs, phaseMs });
+    emit({ type: 'updates_summary', phase, samples: samples.length, rawReconcileMs, reconcileMs, phaseMs });
   }
-  emit({ type: 'updates_correctness', mode, operations: timings.length, verifiedPaths: disk.paths.size, verifiedObjects: verifiedObjects.size,
+  emit({ type: 'updates_correctness', operations: timings.length, verifiedPaths: disk.paths.size, verifiedObjects: verifiedObjects.size,
     real: evidence.finalRefs.real, shared: evidence.finalRefs.shared, pages: evidence.pages, pageGrowth: evidence.pageGrowth });
 }
 
 function indexAcceptance(count: number, meter: RangeMeter) {
   using repo = pathIndexRepository({});
   const file = controlLocation(repo.root).file;
-  const store = openWorkspaceStore(repo.root, 'local');
+  const store = openWorkspaceStore(repo.root);
   const requests = rangeRequests(count);
   const samples: RangeSample[] = [];
   const versions: { board: Board; receipt?: { batch: string; digest: string }; touched: string[] }[] = [];
@@ -422,7 +420,7 @@ function indexAcceptance(count: number, meter: RangeMeter) {
       const drainMs = performance.now() - started;
       db.close();
       writer = undefined;
-      const reopened = openWorkspaceStore(repo.root, 'local');
+      const reopened = openWorkspaceStore(repo.root);
       try {
         return reopened.read((board, state) => ({ board, drainMs,
           first: realIndexPaths(state, historical, [pointPath(0)])[0]?.entry,
@@ -471,42 +469,36 @@ function indexAcceptance(count: number, meter: RangeMeter) {
   }
 }
 
-const checkedMode = (value: string | undefined): Mode => {
-  assert(value === 'local' || value === 'isolated', 'Choose local or isolated.');
-  return value;
-};
 const integer = (text: string, name: string, min: number, max: number) => {
   const value = Number(text);
   assert(Number.isSafeInteger(value) && value >= min && value <= max, `${name} must be in ${min}–${max}.`);
   return value;
 };
 
-const [, , selection = 'both', files = '20000', large = '32', repetitions = '3', internalPhase] = process.argv;
-if (selection === '--acceptance') runRangeAcceptance('path-index',
+const [first, second, third, fourth] = process.argv.slice(2);
+if (first === '--acceptance') runRangeAcceptance('path-index',
   'production SQLite real-index staging, confirmation and bounded queries; silent is index coverage only, not a watcher/restart scan',
   'fresh store per round, history reopens the workspace and queries the old and new index bindings; OS cache not dropped',
   'real index receipts and pointer committed through WorkspaceStore; final checkpoint and control handles closed; no file-content I/O', indexAcceptance);
-else if (selection === '--child') {
-  assert(internalPhase === 'seed' || internalPhase === 'restart');
-  await child(files, checkedMode(large), integer(repetitions, 'round', 1, 15), internalPhase);
-} else if (selection === '--updates') {
-  const [mode = 'local', files = '20000', large = '32', repetitions = '3', scattered = '100'] = process.argv.slice(3);
-  for (const current of mode === 'both' ? modes : [checkedMode(mode)]) {
-    await benchmarkUpdates(current, integer(files, 'dependency-files', 1, 100_000),
-      integer(large, 'large-MiB', 0, 1024) * MiB, integer(repetitions, 'rounds', 1, 15), integer(scattered, 'scattered-paths', 1, 256));
-  }
+else if (first === '--child') {
+  assert(second && third && (fourth === 'seed' || fourth === 'restart'));
+  await child(second, integer(third, 'round', 1, 15), fourth);
+} else if (first === '--updates') {
+  const [files = '20000', large = '32', repetitions = '3', scattered = '100'] = process.argv.slice(3);
+  await benchmarkUpdates(integer(files, 'dependency-files', 1, 100_000),
+    integer(large, 'large-MiB', 0, 1024) * MiB, integer(repetitions, 'rounds', 1, 15), integer(scattered, 'scattered-paths', 1, 256));
 } else {
-  const selected = selection === 'both' ? modes : [checkedMode(selection)];
+  const files = first ?? '20000', large = second ?? '32', repetitions = third ?? '3';
   const count = integer(files, 'dependency-files', 1, 100_000);
   const largeBytes = integer(large, 'large-MiB', 0, 1024) * MiB;
   const rounds = integer(repetitions, 'rounds', 1, 15);
   const samples: Sample[] = [];
-  const run = async (cwd: string, mode: Mode, round: number, phase: 'seed' | 'restart') => {
-    const childProcess = Bun.spawn([process.execPath, fileURLToPath(import.meta.url), '--child', cwd, mode, String(round), phase],
+  const run = async (cwd: string, round: number, phase: 'seed' | 'restart') => {
+    const childProcess = Bun.spawn([process.execPath, fileURLToPath(import.meta.url), '--child', cwd, String(round), phase],
       { stdout: 'pipe', stderr: 'inherit' });
     const [output, code] = await Promise.all([new Response(childProcess.stdout).text(), childProcess.exited]);
     if (output) process.stdout.write(output);
-    assert.equal(code, 0, `${mode}/${round}/${phase} terminated unsuccessfully`);
+    assert.equal(code, 0, `${round}/${phase} terminated unsuccessfully`);
     const measured: Sample[] = [];
     for (const line of output.trim().split('\n')) {
       const value = JSON.parse(line) as Sample | { type: 'storage' };
@@ -520,41 +512,37 @@ else if (selection === '--child') {
     osRelease: release(), cpu: cpus()[0]?.model, cores: cpus().length, memoryBytes: totalmem(), rounds,
     cache: 'fresh repository per round and new process for restart; no attempt to drop the OS cache' });
   for (let round = 1; round <= rounds; round++) {
-    for (const mode of round % 2 ? selected : [...selected].reverse()) {
-      using repo = pathIndexRepository({ [path]: initial });
-      populateDependencies(repo, count, largeBytes);
-      const before = enumerate(repo.root);
-      const unique = new Map<string, number>();
-      const sizes: Record<number, number> = {};
-      let logicalBytes = 0;
-      for (const { entry } of before.paths.values()) {
-        if (!entry.object) continue;
-        unique.set(entry.object, entry.size);
-        sizes[entry.size] = (sizes[entry.size] ?? 0) + 1;
-        logicalBytes += entry.size;
-      }
-      emit({ type: 'fixture', mode, round, filesBySize: sizes, logicalBytes, uniqueObjects: unique.size,
-        uniqueBytes: [...unique.values()].reduce((total, size) => total + size, 0),
-        filesystemType: statfsSync(repo.root).type, changedPathCount: 1 });
-      const [seed] = await run(repo.root, mode, round, 'seed');
-      const [restart, mutation] = await run(repo.root, mode, round, 'restart');
-      assert(seed && restart && mutation);
-      assert.notEqual(restart.pid, seed.pid);
-      assert.equal(mutation.pid, restart.pid);
-      assert.equal(restart.real, seed.real);
-      assert.equal(restart.shared, seed.shared);
-      assert.notEqual(mutation.real, restart.real);
-      assert.notEqual(mutation.shared, restart.shared);
-      assert.equal(confirmed(repo.root).owner, undefined);
-      repo.checkGit();
+    using repo = pathIndexRepository({ [path]: initial });
+    populateDependencies(repo, count, largeBytes);
+    const before = enumerate(repo.root);
+    const unique = new Map<string, number>();
+    const sizes: Record<number, number> = {};
+    let logicalBytes = 0;
+    for (const { entry } of before.paths.values()) {
+      if (!entry.object) continue;
+      unique.set(entry.object, entry.size);
+      sizes[entry.size] = (sizes[entry.size] ?? 0) + 1;
+      logicalBytes += entry.size;
     }
+    emit({ type: 'fixture', round, filesBySize: sizes, logicalBytes, uniqueObjects: unique.size,
+      uniqueBytes: [...unique.values()].reduce((total, size) => total + size, 0),
+      filesystemType: statfsSync(repo.root).type, changedPathCount: 1 });
+    const [seed] = await run(repo.root, round, 'seed');
+    const [restart, mutation] = await run(repo.root, round, 'restart');
+    assert(seed && restart && mutation);
+    assert.notEqual(restart.pid, seed.pid);
+    assert.equal(mutation.pid, restart.pid);
+    assert.equal(restart.real, seed.real);
+    assert.equal(restart.shared, seed.shared);
+    assert.notEqual(mutation.real, restart.real);
+    assert.notEqual(mutation.shared, restart.shared);
+    assert.equal(confirmed(repo.root).owner, undefined);
+    repo.checkGit();
   }
-  for (const mode of selected) {
-    for (const phase of ['index_backfill', 'unchanged_restart', 'changed_one_path'] as const) {
-      const elapsed = samples.filter(sample => sample.mode === mode && sample.phase === phase).map(sample => sample.elapsedMs);
-      const { count, raw, median, p95, max } = sampleDistribution(elapsed);
-      emit({ type: 'summary', mode, phase, samples: count,
-        elapsedMs: { p50: median, p95, max }, rawElapsedMs: raw });
-    }
+  for (const phase of ['index_backfill', 'unchanged_restart', 'changed_one_path'] as const) {
+    const elapsed = samples.filter(sample => sample.phase === phase).map(sample => sample.elapsedMs);
+    const { count, raw, median, p95, max } = sampleDistribution(elapsed);
+    emit({ type: 'summary', phase, samples: count,
+      elapsedMs: { p50: median, p95, max }, rawElapsedMs: raw });
   }
 }

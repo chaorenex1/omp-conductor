@@ -3,7 +3,6 @@ import { readFileSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { checkRegistry } from '../src/collaboration/check-registry.ts';
 import type * as MainModule from '@oh-my-pi/pi-coding-agent/main';
-import { setInitializationApproval } from '../src/host/route.ts';
 import { assertWorkspaceAvailable } from '../src/workspace/workspace.ts';
 import { assertWorkspaceProtocol } from '../src/storage/workspace-store.ts';
 import { worktreeCapabilities } from '../src/publication/worktree-capabilities.ts';
@@ -33,7 +32,6 @@ if (checks) {
   if (!registry || typeof registry !== 'object' || Array.isArray(registry)) throw new Error('Expected a check registry object.');
   checkRegistry.current = registry;
 }
-setInitializationApproval(launchInput('--approve-init'));
 
 // Keep OMP's CLI in charge of profile selection, argument parsing and the TUI.
 // Load the settings SDK only after profile bootstrap, at the launch command boundary.
@@ -55,11 +53,10 @@ plugin({
       const { globalSession } = await import('./session.ts');
       const runRootCommand: typeof original.runRootCommand = async (args, argv, deps) => {
         const root = args.cwd ?? process.cwd();
-        const { settings, isolated, close } = await globalSession(root, args.mode);
+        const { settings, close } = await globalSession(root, args.mode);
         try {
-          process.env.OMP_CONDUCTOR_MODE = isolated ? 'isolated' : 'local';
-          if (args.addDir?.length || args.mode === 'acp' || args.fork || args.restore) {
-            throw new Error('Unsupported shared-workspace session entry or additional directory.');
+          if (args.mode === 'acp' || args.fork || args.restore) {
+            throw new Error('Unsupported Conductor session entry.');
           }
           assertWorkspaceProtocol(root);
           await assertWorkspaceAvailable();

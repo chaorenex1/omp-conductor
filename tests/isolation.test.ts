@@ -1,43 +1,56 @@
 import { expect, test } from 'bun:test';
-import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-// Exercise the real resolver in a fresh VM; registering the plugin in bun test
-// would change the imports of unrelated tests and miss preload ordering bugs.
-test('concurrent native workspaces get single-use, owner-bound receipts from the actual handles', () => {
-  const root = mkdtempSync(join(tmpdir(), 'conductor-receipt-'));
+// Test the genuine native policy resolver in a fresh VM, without modifying the global profile.
+test('native task uses directory routing while unrelated host isolation remains available', () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'conductor-isolation-test-'));
   try {
-    const git = (args: string[]) => execFileSync('git', args, { cwd: root });
-    git(['init', '-q', '--template=']);
-    git(['-c', 'user.name=Test', '-c', 'user.email=test@localhost', '-c', 'commit.gpgSign=false', 'commit', '-qm', 'base', '--allow-empty']);
-    const cwd = join(import.meta.dir, '..');
-    const run = Bun.spawnSync([process.execPath, '--preload', join(cwd, 'tests/fixtures/observe.ts'), '-e', `
-      import { nativeWorkspace } from '@oh-my-pi/pi-coding-agent/task/isolation-runner';
-      import { parseIsolationBackend } from '@oh-my-pi/pi-coding-agent/task/worktree';
-      import { takeIsolation } from './tests/fixtures/isolation.ts';
+    const root = join(import.meta.dir, '..');
+    const run = Bun.spawnSync([process.execPath, '--no-env-file', '--preload', join(root, 'bin/shared-hooks.ts'), '-e', `
       import assert from 'node:assert/strict';
-      const requests = ['rcopy', process.platform === 'darwin' ? 'projfs' : 'apfs'];
-      const receipts = await Promise.all(requests.map(async requested => {
-        const id = 'Receipt-' + crypto.randomUUID();
-        const workspace = await nativeWorkspace(parseIsolationBackend(requested))(process.env.RECEIPT_ROOT, id);
+      import { Settings } from '@oh-my-pi/pi-coding-agent/config/settings';
+      import { cfgTaskBatch, cfgTaskSteps, cfgTaskIsolationEnabled, cfgTaskMaxRecursionDepth } from '@oh-my-pi/pi-coding-agent/task/settings';
+      import { TaskTool } from '@oh-my-pi/pi-coding-agent/task';
+      import { getBundledAgent } from '@oh-my-pi/pi-coding-agent/task/agents';
+      import { resolveEffectiveSubagentPolicy } from '@oh-my-pi/pi-coding-agent/task/structured-subagent';
+      import { registerNativeParent } from './src/host/route.ts';
+      const cwd = process.env.TEST_CWD;
+      const settings = Settings.isolated();
+      cfgTaskIsolationEnabled.override(settings, true);
+      cfgTaskMaxRecursionDepth.override(settings, -1);
+      const agent = getBundledAgent('task');
+      const params = { invocationKind: 'task', assignment: 'Read a fixture file', agent: 'task', isolation: { requested: true } };
+      for (const [sid, depth] of [['native', -1], ['main', 0], ['coordinator', 1]]) {
+        const sessionManager = { getSessionId: () => sid };
+        const session = { settings, cwd, sessionManager, taskDepth: Math.max(depth, 0), getSessionSpawns: () => '*' };
+        const release = depth < 0 ? undefined : registerNativeParent({ cwd, sessionManager, agent: { id: sid, depth } }, () => {
+          throw new Error('Preflight should not prepare a mount');
+        });
         try {
-          assert.equal(takeIsolation(workspace.dir, 'wrong-member'), undefined);
-          const receipt = takeIsolation(workspace.dir, id);
-          assert.equal(takeIsolation(workspace.dir, id), undefined);
-          return receipt;
-        } finally { await workspace.cleanup(); }
-      }));
-      console.log(JSON.stringify(receipts));
-    `], { cwd, env: { ...process.env, RECEIPT_ROOT: root } });
+          const tool = TaskTool.withAgents(session, [agent]);
+          for (const batch of [false, true]) {
+            for (const steps of [false, true]) {
+              cfgTaskBatch.override(settings, batch);
+              cfgTaskSteps.override(settings, steps);
+              const item = { solutionSpace: 'Any', isolated: true,
+                ...(steps ? { steps: ['First step', 'Second step'] } : { task: 'Read a fixture file' }) };
+              const shape = item => batch ? { context: 'Fixture', tasks: [item] } : item;
+              if (depth >= 0) assert.throws(() => tool.parameters.assert(shape(item)), /name/);
+              else tool.parameters.assert(shape(item));
+              const parsed = tool.parameters.assert(shape({ ...item, name: 'Exact Recovery Name' }));
+              const spawn = batch ? parsed.tasks[0] : parsed;
+              assert.equal(spawn.name, 'Exact Recovery Name');
+              assert.equal(spawn.isolated, depth < 0 ? true : undefined);
+            }
+          }
+          assert.equal((await resolveEffectiveSubagentPolicy({ ...params, session })).isIsolated, depth < 0);
+          assert.equal((await resolveEffectiveSubagentPolicy({ ...params, session, invocationKind: 'eval' })).isIsolated, depth < 1);
+        } finally { release?.(); }
+      }
+      assert.equal(cfgTaskIsolationEnabled.get(settings), true);
+    `], { cwd: root, env: { ...process.env, TEST_CWD: cwd, PI_CODING_AGENT_DIR: cwd, PI_OFFLINE: '1' } });
     expect(run.exitCode, run.stderr.toString()).toBe(0);
-    const [direct, fallback] = JSON.parse(run.stdout.toString());
-    expect(direct).toEqual({ requestedBackend: 'rcopy', actualBackend: 'rcopy', fellBack: false, fallbackReason: null });
-    expect(fallback.requestedBackend).toBe(process.platform === 'darwin' ? 'projfs' : 'apfs');
-    expect(fallback.fellBack).toBe(true);
-    expect(fallback.actualBackend).not.toBe(fallback.requestedBackend);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-}, 15000);
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+}, 10000);

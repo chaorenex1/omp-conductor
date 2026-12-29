@@ -1,16 +1,20 @@
 import { expect, test } from 'bun:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { currentExpertAttempt } from '../src/host/peer.ts';
 import { applyGoalDirection, confirmControlStopped, feedbackProgressSnapshot, feedbackStatus, receiveFeedback,
   reportFeedback, revokeChangedGoalInputs } from '../src/planning/control.ts';
 import type { Board } from '../src/planning/model.ts';
 import { beginNativeAttempt, bindAttempt, closeAttempt, executionStatus, planExecution, requireActiveAttempt, startAttempt } from '../src/planning/plan.ts';
-import { feedbackArguments } from '../src/tools/feedback.ts';
+import { openNamedTeam, openWorkspaceStore } from '../src/storage/workspace-store.ts';
+import { deliverFeedbackProgress, feedbackArguments, submitUserFeedback } from '../src/tools/feedback.ts';
 
 const coordinator = 'coordinator';
 
 function fixture() {
   const board: Board = { goal: 'Deliver pagination', tickets: [], decisions: [], paused: false, closed: false,
-    workspace: { mode: 'local', protocol: 1, goalId: 'goal', root: 'project', rootIdentity: 'project-id',
+    workspace: { protocol: 1, goalId: 'goal', root: 'project', rootIdentity: 'project-id',
       head: 'base', baselineId: 'base', runEpoch: 2, goalRev: 0, coordinatorMember: 'Lead', coordinator: { session: coordinator, pid: process.pid } } };
   const reserve = (name: string) => beginNativeAttempt(board, { name, parentSid: coordinator, parentMember: 'Lead', role: 'task',
     callId: `call-${name}`, spawnKey: `spawn-${name}` });
@@ -85,7 +89,7 @@ test('Main pause and stop gate new work, but resume after actual drain needs no 
   const { board, reserve, start } = fixture();
   const writer = start('Writer');
   const pause = receiveFeedback(board, { intent: 'pause', text: 'Pause now' });
-  expect(() => reserve('Second')).toThrow(/paused/);
+  expect(() => reserve('Second')).toThrow(/not accepting native tasks/);
   expect(() => requireActiveAttempt(board, writer, 'sid-Writer', true)).toThrow(/not open/);
   expect(feedbackStatus(board)[0]).toMatchObject({ intent: 'pause', executed: true });
   const stop = receiveFeedback(board, { intent: 'stop', text: 'Stop instead', supersedes: pause.feedbackId });
@@ -98,9 +102,12 @@ test('Main pause and stop gate new work, but resume after actual drain needs no 
   board.publicationPending = { batchId: 'issued', state: 'applying', mainRev: 'base', sourceGroup: writer.group };
   expect(() => confirmControlStopped(board)).toThrow(/publication/);
   delete board.publicationPending;
+  board.teamDeliveryPending = { id: 'team-delivery', runEpoch: 2, state: 'recovery_required' };
+  expect(() => confirmControlStopped(board)).toThrow(/delivery/);
+  board.teamDeliveryPending.state = 'resume';
   confirmControlStopped(board);
   expect(feedbackStatus(board)[1]).toMatchObject({ feedbackId: stop.feedbackId, intent: 'stop', executed: true });
-  expect(() => reserve('Second')).toThrow(/paused/);
+  expect(() => reserve('Second')).toThrow(/not accepting native tasks/);
   receiveFeedback(board, { intent: 'resume', text: 'Continue the latest user request' });
   expect(start('Second').state).toBe('active');
   expect(() => requireActiveAttempt(board, writer, 'sid-Writer')).toThrow(/stale|closed/);
@@ -127,6 +134,48 @@ test('a direction stranded by an earlier out-of-order application can still be r
   later.appliedRevision = ++board.control!.revision;
   applyGoalDirection(board, earlier.feedbackId);
   expect(feedbackStatus(board).map(row => row.executed)).toEqual([true, true]);
+});
+
+test('a paused team and its delayed feedback reply do not affect another live team', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'conductor-control-teams-'));
+  const first = openNamedTeam(root, 'Pages', 'Fix pagination');
+  const second = openNamedTeam(root, 'Search', 'Fix search');
+  try {
+    const firstLease = first.claimCoordinator(coordinator, board => { board.hostMainSid = 'Main'; });
+    const secondLease = second.claimCoordinator(coordinator, board => { board.hostMainSid = 'OtherMain'; });
+    const pause = submitUserFeedback(first, 'Main', 'Pause only Pages', 'pause');
+    expect(() => submitUserFeedback(second, 'Main', 'Unauthorized stop', 'stop')).toThrow(/current Main/);
+    const direction = submitUserFeedback(second, 'OtherMain', 'Keep working');
+    expect(direction.feedbackId).toBe(pause.feedbackId);
+    expect(first.view().control?.mode).toBe('paused');
+    expect(second.view().control?.mode).toBe('running');
+
+    await expect(deliverFeedbackProgress(first, firstLease, second.view(), 'Main',
+      { feedbackIds: [direction.feedbackId], text: 'Acknowledged' }, async () => {
+        throw new Error('The stale reply reached native delivery.');
+      })).rejects.toThrow(/different team or run/);
+    expect(first.view().control?.feedback[0]?.replies).toEqual([]);
+
+    first.releaseCoordinator(firstLease);
+    const stop = submitUserFeedback(first, 'Main', 'Remain stopped', 'stop');
+    expect(stop.appliedRevision).toBeDefined();
+    expect(first.view().control?.mode).toBe('stopped');
+
+    const restartedMain = openWorkspaceStore(root, firstLease.goalId);
+    try {
+      expect(() => submitUserFeedback(restartedMain, 'RestartedMain', 'Not authenticated yet')).toThrow(/current Main/);
+      const resume = submitUserFeedback(restartedMain, 'RestartedMain', 'Resume Pages', 'resume');
+      expect(resume.appliedRevision).toBeDefined();
+      expect(restartedMain.view().control?.mode).toBe('running');
+      expect(() => submitUserFeedback(first, 'Main', 'Stale Main cannot stop the resumed team', 'stop')).toThrow(/current Main/);
+      expect(second.view().control?.mode).toBe('running');
+    } finally { restartedMain.close(); }
+    second.releaseCoordinator(secondLease);
+  } finally {
+    second.close();
+    first.close();
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('progress sent while stopping cannot be retroactively credited as a reply to a drained stop', () => {

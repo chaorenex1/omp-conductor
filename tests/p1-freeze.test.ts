@@ -9,7 +9,7 @@ import { submitUserFeedback } from '../src/tools/feedback.ts';
 import { prepareStartupBaseline, registerProjectTool } from '../src/tools/project.ts';
 import { reconcileWorkspace } from '../src/tools/recovery.ts';
 import { confirmControlStopped } from '../src/planning/control.ts';
-import { openWorkspaceStore } from '../src/storage/workspace-store.ts';
+import { openNamedTeam, openWorkspaceStore } from '../src/storage/workspace-store.ts';
 
 function projectTool(authority: Parameters<typeof registerProjectTool>[1]) {
   type Tool = ToolDefinition<zod.ZodLikeSchema<unknown>>;
@@ -36,10 +36,9 @@ for (const stop of [false, true]) {
     git(root, ['add', '--', 'source.txt']).check();
     git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false',
       'commit', '-qm', 'Initial']).check();
-    const store = openWorkspaceStore(root, 'local');
+    const goal = 'Keep the latest working files';
+    const store = openNamedTeam(root, 'PreserveWork', goal);
     try {
-      const goal = 'Keep the latest working files';
-      store.start(goal);
       const lease = store.claimCoordinator('owner');
       store.mutate(board => { board.hostMainSid = 'main'; board.workspace!.coordinatorMember = 'Lead'; }, lease);
       const owner = { root, store, lease };
@@ -74,7 +73,9 @@ for (const stop of [false, true]) {
       }
       checkGit();
       store.releaseCoordinator(lease);
-      const reopened = openWorkspaceStore(root, 'local');
+      const other = openNamedTeam(root, 'InspectWork', 'Inspect unrelated work');
+      const unrelated = other.view();
+      const reopened = openWorkspaceStore(root, lease.goalId);
       try {
         await reconcileWorkspace(reopened);
         await reconcileWorkspace(reopened);
@@ -82,30 +83,33 @@ for (const stop of [false, true]) {
         expect(reopened.view().freeze).toBeUndefined();
         expect(reopened.view().delivery).toBeUndefined();
         expect(reopened.view().supervision?.final).toBeUndefined();
+        expect(other.view()).toEqual(unrelated);
         checkGit();
-      } finally { reopened.close(); }
+      } finally { reopened.close(); other.close(); }
     } finally { store.close(); }
   }));
 }
 
-test('unapproved initialization remains a proposal even after target completion and recovery', () => fixture('Needs Git\n', async root => {
-  const store = openWorkspaceStore(root, 'local');
+test.each([false, true])('startup does not initialize Git or create a first commit (existing .git: %s)', unborn => fixture('Needs Git\n', async root => {
+  if (unborn) git(root, ['init', '-b', 'fixture', '--template=']).check();
+  const goal = 'Track this project';
+  const store = openNamedTeam(root, 'TrackProject', goal);
   try {
-    const goal = 'Track this project';
-    store.start(goal);
     const lease = store.claimCoordinator('owner');
     const owner = { root, store, lease };
-    await prepareStartupBaseline(owner);
+    await expect(prepareStartupBaseline(owner)).rejects.toThrow(/No Git baseline/);
     const project = projectTool(() => owner);
-    expect(await project({ action: 'baseline' })).toMatchObject({ state: 'initialization_required',
-      initialization: { digest: expect.stringMatching(/^[a-f0-9]{64}$/) } });
-    const approval = store.view().startupInitialization!.digest;
-    await expect(project({ action: 'baseline', approval })).rejects.toThrow();
-    await project({ action: 'create', text: goal, source: 'startup' });
-    expect(await project({ action: 'complete', revision: 1 })).toMatchObject({ state: 'completed' });
+    expect(await project({ action: 'baseline' })).toMatchObject({ state: 'baseline_unavailable' });
+    await expect(project({ action: 'baseline', approval: '0'.repeat(64) })).rejects.toThrow();
     store.releaseCoordinator(lease);
     await reconcileWorkspace(store);
-    expect(existsSync(join(root, '.git'))).toBe(false);
     expect(store.view().workspace?.baselineId).toBeUndefined();
+    expect(store.view().startupInitialization).toBeUndefined();
+    expect(existsSync(join(root, '.git'))).toBe(unborn);
+    if (unborn) {
+      expect(git(root, ['rev-parse', '--verify', 'HEAD']).code).not.toBe(0);
+      expect(existsSync(join(root, '.git', 'index'))).toBe(false);
+    }
+    expect(readFileSync(join(root, 'source.txt'), 'utf8')).toBe('Needs Git\n');
   } finally { store.close(); }
 }));

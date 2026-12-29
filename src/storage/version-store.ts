@@ -126,7 +126,7 @@ function rootsPresent(db: Database): boolean {
 function goalFormat(db: Database, goalId: string): number | undefined {
   if (!db.query(`SELECT 1 FROM sqlite_schema WHERE type='table' AND name='goals'`).get()) return;
   return db.query<{ format: number }, [string]>(`SELECT format FROM goals
-    WHERE json_extract(snapshot,'$.board.workspace.goalId')=?`).get(goalId)?.format;
+    WHERE coalesce(json_extract(snapshot,'$.board.workspace.goalId'),json_extract(snapshot,'$.board.workspaceRemoved.goalId'))=?`).get(goalId)?.format;
 }
 function write<T>(db: Database, fn: () => T): T {
   return db.inTransaction ? fn() : db.transaction(fn).immediate();

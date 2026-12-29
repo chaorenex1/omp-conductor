@@ -169,9 +169,13 @@ public:
     void rename(const Handle& handle, std::string_view from, std::string_view to, bool replace);
 
     void flush();
-    Checkpoint checkpoint();
+    // nullptr fences the entire view. Explicit scopes fence only intersecting paths.
+    Checkpoint checkpoint(const std::vector<std::string>* paths = nullptr);
     // Persist an immutable preflight tree without publishing it to the journal.
-    Checkpoint capture();
+    Checkpoint capture(const std::vector<std::string>* paths = nullptr);
+    // Install before publishing the live root; subsequent versions inherit the listener.
+    void onWritersReleased(std::function<void(View)> listener);
+    void flushReleasedWriters() noexcept;
     // Present only while the attested installation is still current and quiescent.
     std::optional<MappingAttestation> mappingAttestation() const;
     std::vector<uint64_t> baselineFileIds(std::string_view checkpointId, std::string_view mapping, uint64_t seq,

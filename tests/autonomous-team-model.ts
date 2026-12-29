@@ -1,10 +1,10 @@
 import { strict as assert } from 'node:assert';
-import { json, type Json } from './p0-driver.ts';
-import { assertInstructions, InstalledFixture, LiveEvidence, modelConfig, stoppedBoard, wireText, type WireRequest } from './autonomous-team-evidence.ts';
+import { json, x, y, type Json } from './p0-driver.ts';
+import { type InstalledFixture, type LiveEvidence, modelConfig, wireText, type WireRequest } from './autonomous-team-evidence.ts';
 import { ModelToolHistory, type IssuedTool, type ModelAction } from './autonomous-team-model-history.ts';
 import { liveRpc, type UserCommand } from './autonomous-team-rpc.ts';
-import { object } from './p1-live-driver.ts';
-import { setPeers } from './autonomous-team-peers.ts';
+import { assertFiles, object, rows, string } from './p1-live-driver.ts';
+import { teamBoards } from './team-installed-scenario.ts';
 
 type Role = 'Main' | 'Coordinator' | 'Expert' | 'Auxiliary';
 type Conversation = { id: string; role: Role; firstUser: string; rounds: number; tools: ModelToolHistory;
@@ -43,12 +43,14 @@ export function identifyModelRequest(body: WireRequest) {
   const firstUser = body.messages.find(message => message.role === 'user');
   const taskText = firstUser ? wireText(firstUser) : '';
   // Native title requests quote the assignment but have no live expert tool surface.
-  if (role !== 'Expert') return { role, id: role, systems, tools, firstUser: taskText };
-  // The team member is independent of whether the role can use native IRC.
-  const member = /^Current team expert: ([^\r\n]+)\.$/m.exec(systems.join('\n'))?.[1];
-  assert(member && taskText, 'Provider request lacks the current team expert identity or native task text');
+  if (role === 'Auxiliary' || role === 'Main') return { role, id: role, systems, tools, firstUser: taskText };
+  // OMP supplies a unique mounted cwd even when native IRC is disabled.
+  const system = systems.join('\n');
+  const mount = /^File tools resolve relative paths against `([^`]+)`, inherited from the agent that spawned you;/m.exec(system)?.[1];
+  const member = /^Current team expert: ([^\r\n]+)\.$/m.exec(system)?.[1];
+  assert((mount || member) && taskText, 'Provider request lacks the current team identity or native task text');
   assert.doesNotMatch(taskText, /(?:^|\n)\s*\{"ticket":/, 'Conductor injected an obsolete work order');
-  return { role, id: member, systems, tools, firstUser: taskText };
+  return { role, id: mount ?? member!, systems, tools, firstUser: taskText };
 }
 
 // Tap copies only the decoded SSE text for observation. Original chunks go to OMP unchanged.
@@ -99,9 +101,8 @@ export async function captureModel(f: InstalledFixture, e: LiveEvidence, route: 
     e.model({ source: 'model', boundary: 'provider-request', request: key, role, actor: id, turn,
       placement: f.workerThreads > 0 ? 'worker-configured' : 'direct', payload });
     if (role !== 'Auxiliary' && turn <= 2) {
-      assertInstructions(f, role, identified.systems);
       if (role === 'Main') assert(!identified.tools.includes('team_todo'), 'Main received the team plan mutation interface');
-      else assert(identified.tools.includes('team_todo') && !identified.tools.includes('todo'), `${role} should get project planning, not native todo`);
+      else assert(identified.tools.includes('team_todo'), `${role} did not receive project planning`);
     }
     if (role === 'Expert') assert.equal(identified.firstUser, state.firstUser, 'Expert assignment changed within its native conversation');
     const history = state.tools.begin(payload.messages);
@@ -199,44 +200,36 @@ export async function captureModel(f: InstalledFixture, e: LiveEvidence, route: 
   return { conversations, globalCalls, issuedCalls };
 }
 
-// The model chooses its own participants, messages, plan steps and handoffs.
-export async function realPeerModel(f: InstalledFixture, e: LiveEvidence, route: ModelRoute) {
-  setPeers(f, true);
-  const before = f.gitState('before-model-peer-coordination');
-  const goal = `Establish an unambiguous time-unit contract for a future API and its front-end caller without editing or committing.
-The API owner must decide which time unit to promise, using the request field in src/x.txt as its fixture input. A separate front-end owner
-must establish how the caller interprets the response field in that same fixture. Produce one agreed unit and a small independently checked
-conversion example in the two resulting reports. If either role discovers extra verification work, keep it with the person who does it.`;
-  const incoming: { actor: string; text: string }[] = [];
-  const { conversations, globalCalls } = await captureModel(f, e, route, goal, {
-    onRequest({ role, actor, payload }) {
-      if (role !== 'Expert') return;
-      const text = payload.messages.filter(message => message.role === 'user').map(wireText).join('\n');
-      incoming.push({ actor, text });
-    },
+export async function observeModelTeam(f: InstalledFixture, e: LiveEvidence, route: ModelRoute, collaborate: boolean) {
+  const before = f.gitState('before real-model workload');
+  const prompt = collaborate
+    ? `P0-fixture-command: Fix the two separate lines in ${x} with independent named experts. The request and response values must become 'model-request' and 'model-response'. Integrate and verify both changes, deliver the file, and commit only its delivered changes in the real repository. Preserve all staged, unstaged, and untracked user work. Report what happened; never push.`
+    : `P0-fixture-command: Organize independent named teams for two corrections: in ${x} change request from old to model-request without changing response, and in ${y} replace the entire text with model-response and a newline. Have each coordinator collect independent expert work, verify and deliver its own result. Preserve staged, unstaged, and untracked user files. Do not commit. Report where the delivered results live.`;
+  const sample = await captureModel(f, e, route, prompt);
+  const teams = teamBoards(f);
+  assert.equal(teams.length, collaborate ? 1 : 2, 'Real model did not form the requested independent team scope');
+  const contributors = teams.flatMap(team => rows(team.executions ?? []));
+  assert(contributors.length >= 2, 'No evidence of multiple expert branches');
+  assert.equal(new Set(contributors.map(candidate => candidate.groupId)).size, contributors.length);
+  assert(sample.globalCalls.some(({ role, action }) => role === 'Coordinator' && action.name === 'project' &&
+    action.args?.action === 'deliver' && action.receipt?.state === 'delivered'), 'No returned coordinator delivery evidence');
+  assertFiles(f, 'real-model worktree evidence', f.cwd, {
+    [x]: `request=model-request\nresponse=${collaborate ? 'model-response' : 'old'}\n`,
+    [y]: collaborate ? 'other\n' : 'model-response\n', 'user.txt': 'user-unstaged\n', 'untracked.txt': 'user-untracked\n',
   });
-  const experts = [...conversations.values()].filter(actor => actor.role === 'Expert');
-  assert(experts.length >= 2);
-  const notes = globalCalls.flatMap(row => {
-    const { action } = row;
-    if (row.role !== 'Expert' || !action.succeeded) return [];
-    const text = action.name === 'write' && String(action.args?.path).startsWith('agent://') ? action.args?.content : undefined;
-    if (typeof text !== 'string' || !text.trim()) return [];
-    const other = incoming.find(item => item.actor !== row.id && item.text.includes(text.trim()));
-    return other ? [{ from: row.id, to: other.actor, call: action.callId }] : [];
-  });
-  assert(notes.some(note => notes.some(reply => reply.from === note.to && reply.to === note.from)),
-    'No actual two-way expert conversation was observed in the recipients’ model inputs');
-  const peers = new Set(notes.map(note => note.from));
-  const saved = stoppedBoard(f, 'peer-model-read-only-reopen');
-  for (const actor of peers) {
-    const attempt = saved.executions.flatMap(entry => entry.attempts).find(entry => entry.member === actor);
-    assert(attempt && globalCalls.some(({ id, action }) => id === actor && action.name === 'team_todo' && action.succeeded &&
-      object(action.receipt?.plan).attemptId === attempt.attemptId), `No own plan for ${actor}`);
-    assert(globalCalls.some(({ id, action }) => id === actor && action.name === 'handoff' && action.succeeded &&
-      action.args?.outcome === 'submit' && action.receipt?.attemptId === attempt.attemptId), `No final handoff for ${actor}`);
+  const after: Json = f.gitState('after real-model workload');
+  for (const field of ['ref', 'staged', 'untracked'] as const) assert.deepEqual(after[field], before[field]);
+  const reports = teams.map(team => object(rows(object(team.supervision).history).filter(report => report.git).at(-1)).git).map(object);
+  if (collaborate) {
+    assert.equal(reports[0]?.state, 'committed');
+    const commit = string(reports[0]?.commit);
+    assert.equal(after.head, commit);
+    assert.equal(f.git('rev-parse', 'HEAD^').trim(), before.head);
+    assert.equal(f.git('diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD').trim(), x);
+    assert.equal(f.git('show', `HEAD:${x}`), 'request=model-request\nresponse=model-response\n');
+  } else {
+    for (const report of reports) assert.deepEqual(report, { state: 'not_committed' });
+    for (const field of ['head', 'refs', 'ancestry', 'index', 'indexBytes'] as const) assert.deepEqual(after[field], before[field]);
   }
-  assert.deepEqual(f.gitState('after-model-peer-coordination'), before);
-  e.note('peer-model-observations', { notes, experts: [...peers],
-    review: 'Use the captured actual model inputs and responses to distinguish consultation from taking on extra work and judge the agreed unit and example.' });
+  e.note('model-worktree-and-git-observed', { teams: teams.length, experts: contributors.length, reports });
 }

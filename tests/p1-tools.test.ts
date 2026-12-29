@@ -11,20 +11,18 @@ import { AgentRegistry } from '@oh-my-pi/pi-coding-agent/registry/agent-registry
 import { ReadTool } from '@oh-my-pi/pi-coding-agent/tools/read';
 import * as zod from '@oh-my-pi/omptype/zod';
 import { directoryIdentity, git } from '../src/baseline/baseline-git.ts';
-import { recordCollaborationInput } from '../src/collaboration/collaboration.ts';
-import { beginOperation, endOperation } from '../src/collaboration/contributions.ts';
+import { prepareBaseline } from '../src/baseline/baseline.ts';
 import { WorkspaceOwner } from '../src/host/dispatch.ts';
 import type { Board } from '../src/planning/model.ts';
-import { bindAttempt, closeAttempt, executions, logicalGroup, planExecution, requireActiveAttempt, startAttempt, type SharedAssignment } from '../src/planning/plan.ts';
-import { preparePublication } from '../src/publication/publication-state.ts';
+import { bindAttempt, closeAttempt, ensureMainBranch, executions, logicalGroup, planExecution, requireActiveAttempt, startAttempt, type SharedAssignment } from '../src/planning/plan.ts';
 import { openWorkspaceStore, type WorkspaceIntent, type WorkspaceLease, type WorkspaceStore } from '../src/storage/workspace-store.ts';
 import { issueReport } from '../src/supervision/reports.ts';
 import { registerHandoff, SharedExpert } from '../src/tools/expert.ts';
 import { deliverFeedbackProgress, submitUserFeedback } from '../src/tools/feedback.ts';
 import { registerPlanTools } from '../src/tools/plan-tools.ts';
-import { prepareStartupBaseline, registerProjectTool } from '../src/tools/project.ts';
+import { registerProjectTool } from '../src/tools/project.ts';
 import { registerRecoveryCommands } from '../src/tools/recovery.ts';
-import { fragmentHistory, ledger, ledgerTransaction, recoverGroup, writeState } from '../src/workspace/checkpoints.ts';
+import { ledgerTransaction, recoverGroup, writeState } from '../src/workspace/checkpoints.ts';
 import type { Workspace } from '../src/workspace/workspace.ts';
 import { beginExecution } from './execution-fixture.ts';
 
@@ -32,6 +30,7 @@ const lead = 'tools-coordinator';
 const main = 'tools-main';
 const member = 'Main.PlanLead';
 const goal = '  Verify tool authority and receipts. Do not commit.  ';
+const projectGoal = 'Integrate feedback and submissions from all teams.';
 const fixturePaths = ['first.txt', 'second.txt', 'carry.txt'];
 const live = test.skipIf(process.env.OMP_CONDUCTOR_LIVE !== '1');
 type Tool = ToolDefinition<zod.ZodLikeSchema<unknown>>;
@@ -53,12 +52,16 @@ async function fixture(run: (input: ReturnType<typeof registerFixture>) => Promi
     for (const path of fixturePaths) writeFileSync(join(root, path), `${path}\n`);
     git(root, ['add', '--', ...fixturePaths]).check();
     git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', '-c', 'commit.gpgSign=false', 'commit', '-qm', 'Initial']).check();
-    store = openWorkspaceStore(root, process.env.OMP_CONDUCTOR_TEST_MODE === 'local' ? 'local' : 'isolated');
-    store.start(goal);
+    store = openWorkspaceStore(root);
+    store.start(goal, projectGoal);
     const lease = store.claimCoordinator(lead);
     store.mutate(board => { board.hostMainSid = main; board.workspace!.coordinatorMember = member; }, lease);
-    await prepareStartupBaseline({ root, store, lease });
-    if (mounted) workspace = await new WorkspaceOwner(store, root, lease, member, 'Main').ensureProvider();
+    store.setBaseline(prepareBaseline(root), lease);
+    if (mounted) {
+      store.mutate(ensureMainBranch, lease);
+      workspace = await new WorkspaceOwner(store, root, lease, member, 'Main').ensureProvider();
+      await recoverGroup(store, workspace, 'main');
+    }
     await run(registerFixture(root, store, lease, workspace));
   } catch (error) {
     failure = error;
@@ -109,7 +112,7 @@ function registerFixture(root: string, store: WorkspaceStore, lease: WorkspaceLe
         { name: 'native-default', source: 'project', digest: 'b'.repeat(64) }];
     },
   })();
-  registerProjectTool(pi, () => ({ root, store, lease }));
+  registerProjectTool(pi, () => ({ root, store, lease, workspace }));
   function context(actor: string, attempt = actors.get(actor)?.attempt): ExtensionContext {
     return { cwd: attempt?.cwd ?? root, agent: { id: attempt?.member ?? actor, name: attempt?.role,
       parentId: attempt ? member : undefined, kind: actor === main ? 'main' : 'sub', depth: actor === main ? 0 : actor === lead ? 1 : 2 },
@@ -121,9 +124,7 @@ function registerFixture(root: string, store: WorkspaceStore, lease: WorkspaceLe
     if (!tool) throw new Error(`No registered tool: ${name}`);
     const parsed = tool.parameters.parse(input);
     const ctx = context(actor);
-    return registered?.session ? registered.session.execute(name, ctx.cwd,
-      () => tool.execute(call, parsed, undefined, undefined, ctx), [call, parsed, undefined, undefined]) :
-      tool.execute(call, parsed, undefined, undefined, ctx);
+    return tool.execute(call, parsed, undefined, undefined, ctx);
   }
   async function execute(name: string, call: string, input: unknown, actor = lead) {
     return (await run(name, call, input, actor)).details;
@@ -136,10 +137,12 @@ function registerFixture(root: string, store: WorkspaceStore, lease: WorkspaceLe
     const spec = { name, title: name, brief: `Record for ${name}`, ...fields };
     return recordResult.parse(await execute('ticket', `ticket-${name}`, { action: 'create', spec })).id;
   }
-  function start(name: string, view?: { cwd: string; rootIdentity: string }, job?: { id: string; generation: number }) {
+  function reserve(name: string) {
+    return store.mutate(board => beginExecution(board, { name, parentSid: lease.session }), lease);
+  }
+  function bind(claim: SharedAssignment, view: { cwd: string; rootIdentity: string }, job?: { id: string; generation: number }) {
     const attempt = store.mutate(board => {
-      const claim = beginExecution(board, { name, parentSid: lease.session });
-      const started = startAttempt(board, claim, view?.cwd ?? root, view?.rootIdentity ?? directoryIdentity(root));
+      const started = startAttempt(board, claim, view.cwd, view.rootIdentity);
       if (job) planExecution(board, started.id).active!.nativeJob = job;
       return bindAttempt(board, started, `session-${started.attemptId}`) as Expert;
     }, lease);
@@ -150,14 +153,19 @@ function registerFixture(root: string, store: WorkspaceStore, lease: WorkspaceLe
     actors.set(attempt.sid, { attempt, tools: expert.tools, session });
     return attempt;
   }
+  function start(name: string, job?: { id: string; generation: number }) {
+    return bind(reserve(name), { cwd: root, rootIdentity: directoryIdentity(root) }, job);
+  }
+  async function startMounted(name: string) {
+    const claim = reserve(name);
+    return bind(claim, await recoverGroup(store, workspace!, claim.group));
+  }
   function read(attempt: Expert, path: string) {
     const cwd = attempt.cwd!;
     const tool = new ReadTool({ cwd, settings: Settings.isolated(), hasUI: false, getSessionFile: () => null, getSessionSpawns: () => '*' });
-    const call = 'verify-mounted-input';
-    const input = { path };
-    return actors.get(attempt.sid)!.session!.execute('read', cwd, () => tool.execute(call, input), [call, input, undefined, undefined]);
+    return tool.execute('verify-mounted-input', { path });
   }
-  return { run, execute, group, ticket, start, read, store, root, lease, workspace,
+  return { run, execute, group, ticket, start, startMounted, read, store, root, lease, workspace,
     onNextRead(callback: () => void) { onRead = callback; },
     observeJobs(manager: AsyncJobManager) { jobs = manager; } };
 }
@@ -167,11 +175,6 @@ function gitSnapshot(root: string, store: WorkspaceStore) {
   return { head: git(root, ['rev-parse', 'HEAD']).text(), ref: git(root, ['rev-parse', targetRef]).text(), index: readFileSync(indexPath) };
 }
 
-async function draft(store: WorkspaceStore, workspace: Workspace, attempt: Expert, path: string, content: string) {
-  await beginOperation(store, workspace, attempt, `write-${path}`, [path]);
-  writeFileSync(join(attempt.cwd!, path), content);
-  return (await endOperation(store, workspace, attempt, `write-${path}`, true)).changes[0]!;
-}
 
 const detailVersion = zod.object({ continuation: zod.object({ next: zod.object({ detailVersion: zod.string() }) }) });
 const detailChunk = zod.object({ chunk: zod.string(), next: zod.object({ detailOffset: zod.number() }).nullable() });
@@ -231,7 +234,7 @@ test('blocked and late records do not control bound native work or personal plan
       return finish.promise;
     }, { ownerId: member, agentId });
     const job = jobs.getJob(jobId)!;
-    const author = start('Author', undefined, { id: job.id, generation: job.generation });
+    const author = start('Author', { id: job.id, generation: job.generation });
     const reader = start('Reader');
     await Promise.race([active.promise, job.promise]);
     await execute('team_todo', 'author-plan', planInit, author.sid);
@@ -258,7 +261,9 @@ test('blocked and late records do not control bound native work or personal plan
     expect(await execute('board', 'late-record', { id: late })).toMatchObject({ tickets: [{ id: late, recordStatus: 'pending' }],
       executions: [{ executionId: reader.id, active: { attemptId: reader.attemptId } }], ompTasks: [] });
     const after = store.view();
-    expect(after.workspace).toEqual(prior.workspace);
+    const { updatedAt: _afterActivity, ...afterWorkspace } = after.workspace!;
+    const { updatedAt: _priorActivity, ...priorWorkspace } = prior.workspace!;
+    expect(afterWorkspace).toEqual(priorWorkspace);
     expect(after.groups).toEqual(prior.groups);
     expect(executions(after)).toEqual(executions(prior));
     expect(requireActiveAttempt(after, author, author.sid, true)).toMatchObject({ cwd: author.cwd, rootIdentity: author.rootIdentity });
@@ -273,7 +278,7 @@ test('blocked and late records do not control bound native work or personal plan
   }
 }));
 
-test('group revision changes native membership for later launches, not the bound root (T-A88)', () => fixture(async ({
+test('planning group edits do not pause, reassign, or retire independent execution branches', () => fixture(async ({
   execute, group, start, store, lease,
 }) => {
   await group('workers', ['Author']);
@@ -291,21 +296,26 @@ test('group revision changes native membership for later launches, not the bound
   const receipt = { action: 'receipt', attemptId: 'coordinator', key: 'pause' };
   expect(await execute('board_query', 'group-receipt', receipt)).toMatchObject({ receipt: { state: 'succeeded', result: paused } });
   await expect(execute('board_query', 'foreign-group-receipt', receipt, author.sid)).rejects.toThrow(/denied/i);
-  expect(() => start('Editor')).toThrow(/paused/);
-  expect(() => requireActiveAttempt(store.view(), author, author.sid, true)).toThrow(/writes are not open/);
+  const duringPause = start('Editor');
+  expect(duringPause.group).not.toBe(author.group);
+  expect(requireActiveAttempt(store.view(), author, author.sid, true)).toMatchObject({ group: author.group, rootIdentity: author.rootIdentity });
   expect(await execute('group', 'resume', { action: 'resume', groupId: 'workers', planRev: 3 }))
-    .toMatchObject({ group: { state: 'active', planRev: 4 } });
-  expect(executions(store.view()).map(row => row.id)).toEqual([author.id]);
-  expect(requireActiveAttempt(store.view(), author, author.sid, true)).toMatchObject({ group: 'workers', rootIdentity: author.rootIdentity });
-  expect(start('Editor').group).toBe('workers');
-  expect(start('Unassigned').group).not.toBe('workers');
-  await group('conflicting', ['Editor']);
-  expect(() => start('Editor')).toThrow(/multiple groups/);
+    .toMatchObject({ group: { state: 'planning', planRev: 4 } });
+  expect(executions(store.view()).map(row => row.id)).toEqual([author.id, duringPause.id]);
+  expect(planExecution(store.view(), duringPause.id).planningGroupId).toBe('workers');
+  const unassigned = start('Unassigned');
+  expect(planExecution(store.view(), unassigned.id).planningGroupId).toBeUndefined();
+  await group('overlapping', ['Peer']);
+  await group('another', ['Peer']);
+  const unambiguousBranch = start('Peer');
+  expect(unambiguousBranch.group).toMatch(/^x-/);
+  expect(planExecution(store.view(), unambiguousBranch.id).planningGroupId).toBeUndefined();
   const discard = { action: 'discard', groupId: 'empty', planRev: 1, reason: 'No work was started here.' };
   expect(await execute('group', 'discard-empty', discard)).toMatchObject({ group: { state: 'discarded', planRev: 2 } });
-  expect(await execute('group', 'discard-active', { ...discard, groupId: 'workers', planRev: 4 }))
-    .toMatchObject({ state: 'blocked', blockers: [{ reason: 'A native attempt has not settled.' }] });
-  expect(logicalGroup(store.view(), 'workers').view?.cwd).toBe(author.cwd);
+  expect(await execute('group', 'discard-planning', { ...discard, groupId: 'workers', planRev: 4 }))
+    .toMatchObject({ group: { state: 'discarded', planRev: 5 } });
+  expect(logicalGroup(store.view(), author.group).view?.cwd).toBe(author.cwd);
+  expect(requireActiveAttempt(store.view(), author, author.sid, true).attemptId).toBe(author.attemptId);
   expect(store.view().tickets).toEqual([]);
   expect(() => store.mutate(board => beginExecution(board, { name: 'Intruder', parentSid: 'wrong-parent' }), lease))
     .toThrow(/not the current coordinator/);
@@ -320,7 +330,7 @@ test('board preserves attempt identity while a sourced goal update revokes stale
   expect(await execute('project', 'baseline-after-edit', { action: 'baseline' })).toEqual(startup);
   expect(await execute('project', 'create-goal', { action: 'create', source: 'startup', text: goal,
     constraints: ['Do not commit'], exclusions: ['vendor'] }))
-    .toMatchObject({ original: goal, source: { kind: 'startup', text: goal }, goalPlan: { revision: 1 } });
+    .toMatchObject({ teamId: lease.goalId, teamTask: goal, projectGoal, source: { kind: 'startup', text: goal }, goalPlan: { revision: 1 } });
   const author = start('Author');
   await execute('team_todo', 'author-plan', planInit, author.sid);
   const complete = { action: 'complete', revision: 1 };
@@ -357,12 +367,12 @@ test('board preserves attempt identity while a sourced goal update revokes stale
     constraints: ['Do not commit', 'Verify absent input'], exclusions: ['vendor'] }, source: { kind: 'feedback', feedbackId, text: direction } });
   expect(await execute('project', 'stale-update', update)).toMatchObject({ state: 'blocked', message: expect.stringMatching(/Stale goal/) });
   expect(await execute('project', 'stale-complete', complete)).toMatchObject({ state: 'blocked' });
-  expect(await execute('project', 'expert-history', { action: 'history' }, author.sid)).toMatchObject({ historicalOriginal: goal, history: [
+  expect(await execute('project', 'expert-history', { action: 'history' }, author.sid)).toMatchObject({ teamTask: goal, projectGoal, history: [
     { goalPlan: { revision: 1 }, source: { text: goal }, completion: { revision: 1 } }, { goalPlan: { revision: 2 }, source: { text: direction } },
   ] });
   expect(await execute('project', 'expert-view', { action: 'view' }, author.sid)).toMatchObject({ goalPlan: { revision: 2 } });
   const board = await execute('board', 'current-board', {});
-  expect(board).toMatchObject({ closed: false, goal: update.text, historicalOriginal: goal, goalPlan: { revision: 2 },
+  expect(board).toMatchObject({ closed: false, goal: update.text, teamTask: goal, projectGoal, goalPlan: { revision: 2 },
     goalSource: { kind: 'feedback', feedbackId }, userConditions: { constraints: ['Do not commit', 'Verify absent input'], exclusions: ['vendor'] },
     executions: [{ status: 'stale', active: { attemptId: author.attemptId, state: 'active', goalRevision: 1, stale: true } }],
     members: { experts: [] }, plans: [{ executionId: author.id, revision: 1 }],
@@ -379,7 +389,7 @@ test('board preserves attempt identity while a sourced goal update revokes stale
   expect(gitSnapshot(root, store)).toEqual(gitBefore);
 }));
 
-test('board lists peer addresses without disclosing another branch root or input history', () => fixture(async ({ execute, group, start, store, lease }) => {
+test('board lists peer addresses without disclosing another branch root', () => fixture(async ({ execute, group, start }) => {
   await group('alpha', ['AlphaRead']);
   await group('beta', ['BetaRead']);
   const reader = start('AlphaRead');
@@ -388,32 +398,22 @@ test('board lists peer addresses without disclosing another branch root or input
   expect(view).toMatchObject({ tickets: [], members: { experts: [
     { address: `agent://${reader.member}`, cwd: reader.cwd }, { address: `agent://${peer.member}`, attemptId: peer.attemptId },
   ] } });
-  const other = await execute('board', 'other', { groupId: 'beta', executionId: peer.id }, reader.sid);
-  expect(other).toMatchObject({ groups: [{ groupId: 'beta' }], executions: [{ executionId: peer.id, active: { member: 'BetaRead' } }] });
+  const other = await execute('board', 'other', { groupId: peer.group, executionId: peer.id }, reader.sid);
+  expect(other).toMatchObject({ groups: [{ groupId: peer.group }], executions: [{ executionId: peer.id, active: { member: 'BetaRead' } }] });
   expect(other).not.toMatchObject({ executions: [{ active: { cwd: peer.cwd } }] });
-  store.mutate((board, db) => {
-    for (const groupId of ['alpha', 'beta']) for (let i = 1; i <= 2; i++) recordCollaborationInput(board, db, {
-      kind: 'ready', groupId, key: `${groupId}-input-${i}`, summary: `${groupId} input ${i}`,
-    });
-  }, lease);
-  const page = await execute('board_query', 'page', { action: 'inputs', limit: 1 }, reader.sid);
-  expect(page).toMatchObject({ items: [{ summary: 'alpha input 1' }] });
-  const { nextCursor } = zod.object({ nextCursor: zod.number() }).parse(page);
-  expect(await execute('board_query', 'next', { action: 'inputs', cursor: nextCursor }, reader.sid))
-    .toMatchObject({ items: [{ summary: 'alpha input 2' }] });
-  await expect(execute('board_query', 'other-inputs', { action: 'inputs', groupId: 'beta' }, reader.sid)).rejects.toThrow(/another branch/);
 }));
 
 test('local diagnostics reports recorded restore progress without disclosing a different group or sending a report', () => fixture(async ({
   execute, group, start, store, lease, root,
 }) => {
   await group('alpha', ['AlphaRead']);
-  await group('beta');
+  await group('beta', ['BetaRead']);
   const author = start('AlphaRead');
+  const peer = start('BetaRead');
   const progressAt = Date.now() - 1000;
   const secret = 'private-reservation-token';
   store.mutate((board, db) => {
-    for (const groupId of ['alpha', 'beta']) {
+    for (const groupId of [author.group, peer.group]) {
       const tx = ledgerTransaction(board, db, groupId);
       tx.state.fence = { kind: 'restore', token: secret, generation: 3, epoch: lease.runEpoch };
       tx.state.restoreProgress = { phase: 'verifying_content', epoch: lease.runEpoch, generation: 3,
@@ -427,59 +427,54 @@ test('local diagnostics reports recorded restore progress without disclosing a d
   const scoped = await execute('board_query', 'scoped-diagnostics', { action: 'diagnostics' }, author.sid);
   expect(scoped).toMatchObject({ state: 'local_diagnostics', scope: 'attempt', stage: 'verifying_content', runEpoch: lease.runEpoch,
     lastProgressAt: progressAt, blocker: { category: 'RESTORE_PROOF_LOST' },
-    groups: [{ groupId: 'alpha', progress: { generation: 3, verifiedPaths: 7, verifiedPathBytes: 873 } }],
+    groups: [{ groupId: author.group, progress: { generation: 3, verifiedPaths: 7, verifiedPathBytes: 873 } }],
     nextStep: expect.stringContaining('Ask Main'), evidence: { path: '.omp/conductor/state.db', goalId: lease.goalId },
     reportIssue: { sent: false, available: false, message: expect.stringContaining('No report was sent') } });
   expect(JSON.stringify(scoped)).not.toMatch(/beta|private-reservation-token|private-provider-instance|Private native failure/);
   expect(readFileSync(join(root, '.omp', 'conductor', 'state.db')).subarray(0, 15).toString()).toBe('SQLite format 3');
-  await expect(execute('board_query', 'foreign-diagnostics', { action: 'diagnostics', groupId: 'beta' }, author.sid))
+  await expect(execute('board_query', 'foreign-diagnostics', { action: 'diagnostics', groupId: peer.group }, author.sid))
     .rejects.toThrow(/another branch/);
   const bound = await execute('board_query', 'main-diagnostics', { action: 'diagnostics' }, main);
-  expect(bound).toMatchObject({ scope: 'goal', groups: [{ groupId: 'alpha' }, { groupId: 'beta' }] });
+  expect(bound).toMatchObject({ scope: 'goal', groups: expect.arrayContaining([
+    expect.objectContaining({ groupId: author.group }), expect.objectContaining({ groupId: peer.group }),
+  ]) });
   expect(store.view()).toEqual(before);
 }));
 
-test('bound Main reads a pending publication receipt in its current run despite opening the store in a prior run', () => fixture(async ({
+test('bound Main reads a pending handoff receipt without mistaking saved changes for a merge', () => fixture(async ({
   store, lease, root,
 }) => {
-  const prior = openWorkspaceStore(root, 'local');
+  const reader = openWorkspaceStore(root, lease.goalId);
   try {
-    store.releaseCoordinator(lease);
-    const run = store.claimCoordinator(lead, board => {
-      board.workspace!.coordinatorMember = member;
-      board.hostMainSid = main;
-    });
     const attempt = store.mutate(board => {
-      const claim = beginExecution(board, { name: 'PrepareReceipt', parentSid: run.session });
+      const claim = beginExecution(board, { name: 'PrepareReceipt', parentSid: lease.session });
       return bindAttempt(board, startAttempt(board, claim, root, directoryIdentity(root)), 'receipt-author');
-    }, run);
+    }, lease);
     const workspace = store.view().workspace!;
-    const intent: WorkspaceIntent = { goalId: run.goalId, runEpoch: run.runEpoch, actorSid: attempt.sid!, kind: 'contribution',
-      attemptId: attempt.attemptId!, opKey: 'waiting-publish', expectedRevision: workspace.goalRev, authRev: attempt.authRev,
+    const intent: WorkspaceIntent = { goalId: lease.goalId, runEpoch: lease.runEpoch, actorSid: attempt.sid!, kind: 'handoff',
+      attemptId: attempt.attemptId, opKey: 'waiting-merge', expectedRevision: workspace.goalRev, authRev: attempt.authRev,
       mountGeneration: attempt.generation, rootIdentity: attempt.rootIdentity };
-    store.beginIntent(intent, {});
-    const id = 'prepared-batch';
-    store.updateContribution(intent, {}, true, (board, db) => {
-      preparePublication(board, db, { kind: 'handoff', id, intent, sourceGroup: attempt.group,
-        executor: { pid: process.pid, providerInstance: 'preparation-test' }, expectedMain: workspace.head!, treeRef: workspace.head!,
-        workRev: 0, checkpointId: 'checkpoint', durableSeq: 1, fenceToken: 'internal-token',
-        attemptIds: [intent.attemptId], selected: [], nextTree: [], remaining: [], checks: [], git: null, items: [], receipts: [], state: 'prepared' });
-      return { result: { batchId: id } };
-    });
-    expect(() => prior.read(board => board.goal)).toThrow('Workspace goal or run epoch changed.');
+    const payload = { outcome: 'submit', kind: 'files', summary: 'Submit selected code', evidence: [] };
+    store.beginIntent(intent, payload);
 
     const { pi, tools } = registry();
     const authorize = (ctx: ExtensionContext) => ({ actorSid: ctx.sessionManager.getSessionId() });
-    registerPlanTools(pi, { store: () => prior, authorize, authorizeTodo: authorize }, 'main');
+    registerPlanTools(pi, { store: () => reader, authorize, authorizeTodo: authorize }, 'main');
     const tool = tools.get('board_query')!;
     const query = tool.parameters.parse({ action: 'receipt', attemptId: intent.attemptId, key: intent.opKey });
     const read = (sid: string) => tool.execute('receipt-query', query, undefined, undefined, {
       agent: { kind: 'main', depth: 0 }, sessionManager: { getSessionId: () => sid },
     } as ExtensionContext);
-    expect((await read(main)).details).toMatchObject({ receipt: { state: 'pending',
-      result: { batchId: id, disposition: 'prepared', items: [] } } });
+    expect((await read(main)).details).toMatchObject({ receipt: { state: 'pending', result: {
+      kind: 'files', disposition: 'pending', summary: payload.summary, paths: [],
+    } } });
+    store.updateHandoff(intent, payload, () => ({ result: { kind: 'files', disposition: 'pending',
+      save: { state: 'saved', head: workspace.head, paths: ['first.txt'] } } }));
+    const saved = (await read(main)).details;
+    expect(saved).toMatchObject({ receipt: { state: 'pending', result: { save: { state: 'saved', paths: ['first.txt'] } } } });
+    expect(saved).not.toHaveProperty('receipt.result.push');
     expect((await read('foreign-main')).details).toMatchObject({ state: 'main_unbound' });
-  } finally { prior.close(); }
+  } finally { reader.close(); }
 }));
 
 test('coordinator and expert board_query schemas reject the Main-only recovery action', () => {
@@ -547,23 +542,24 @@ test('board and recovery command read archived commitments without writing live 
   expect(store.view()).toEqual(before);
 }));
 
-test('board reads its summary and inbox from the same snapshot while another connection updates inputs', () => fixture(async ({
-  execute, group, store, lease, root, onNextRead,
+test('board reads its summary and records from the same snapshot during another connection update', () => fixture(async ({
+  execute, ticket, store, lease, root, onNextRead,
 }) => {
-  await group('alpha');
+  const id = await ticket('Original title');
   const previous = store.view().workspace!.head!;
-  store.mutate((board, db) => recordCollaborationInput(board, db, {
-    kind: 'ready', groupId: 'alpha', key: 'old-input', summary: 'Current in old revision', targetRev: previous,
-  }), lease);
-  const writer = openWorkspaceStore(root, store.view().workspace!.mode);
   const next = 'new-main-revision';
+  const writer = openWorkspaceStore(root, lease.goalId);
   try {
-    onNextRead(() => writer.mutate((board, db) => {
+    onNextRead(() => writer.mutate(board => {
       board.workspace!.head = next;
-      recordCollaborationInput(board, db, { kind: 'ready', groupId: 'alpha', key: 'new-input', summary: 'Published during read', targetRev: next });
+      board.tickets.find(record => record.id === id)!.title = 'Updated title';
     }, lease));
-    expect(await execute('board', 'racing-read', {})).toMatchObject({ workspace: { head: previous }, collaboration: { items: [{ targetRev: previous }] } });
-    expect(await execute('board', 'later-read', {})).toMatchObject({ workspace: { head: next }, collaboration: { items: [{ targetRev: previous }, { targetRev: next }] } });
+    expect(await execute('board', 'racing-read', { id })).toMatchObject({
+      workspace: { head: previous }, tickets: [{ id, title: 'Original title' }],
+    });
+    expect(await execute('board', 'later-read', { id })).toMatchObject({
+      workspace: { head: next }, tickets: [{ id, title: 'Updated title' }],
+    });
   } finally { writer.close(); }
 }));
 
@@ -613,7 +609,7 @@ test('oversized board and scoped continuations preserve exact evidence and rejec
     .rejects.toThrow(/No public board detail/);
   const summary = '证据"\\\n😀'.repeat(5000);
   const head = store.view().workspace!.head!;
-  store.mutate((board, db) => recordCollaborationInput(board, db, { kind: 'ready', groupId: 'consumer', key: 'large', summary, targetRev: head }), lease);
+  store.mutate(board => { board.tickets.find(ticket => ticket.id === id)!.progress = summary; }, lease);
   submitUserFeedback(store, main, 'Verify the branch input.');
   const compact = boardWire(await run('board', 'large-board', {}));
   const version = detailVersion.parse(compact).continuation.next.detailVersion;
@@ -622,14 +618,12 @@ test('oversized board and scoped continuations preserve exact evidence and rejec
   const read = async (input: object) => boardWire(await run('board_query', 'large-detail', input));
   expect(await read({ detailPath: ['tickets', 0, 'migrationWarning'], detailVersion: version })).toMatchObject({ value: migrationWarning, next: null });
   expect(await read({ detailPath: ['supervision', 'current'], detailVersion: version })).toMatchObject({ value: expectedReport, next: null });
-  expect(await read({ action: 'inputs', groupId: 'consumer', limit: 5 })).toMatchObject({ items: [{ kind: 'ready', targetRev: head }],
-    continuation: { fields: expect.arrayContaining(['items']) } });
-  const path = ['collaboration', 'items', 0, 'summary'];
+  const path = ['tickets', 0, 'progress'];
   await expect(read({ detailPath: path, detailVersion: '' })).rejects.toThrow();
   await expect(read({ detailPath: path, detailVersion: '0'.repeat(64) })).rejects.toThrow(/Board detail changed/);
   await expect(read({ detailPath: path, detailOffset: 1 })).rejects.toThrow(/requires its returned version/);
   expect(await readLongDetail(read, path, version)).toBe(summary);
-  store.mutate((board, db) => recordCollaborationInput(board, db, { kind: 'blocked', groupId: 'consumer', key: 'after', summary: 'New input', targetRev: head }), lease);
+  store.mutate(board => { board.tickets.find(ticket => ticket.id === id)!.progress = 'Changed progress'; }, lease);
   await expect(read({ detailPath: path, detailVersion: version })).rejects.toThrow(/Board detail changed/);
 }));
 
@@ -650,7 +644,6 @@ test('historical report pages survive heartbeat changes and reconstruct an overs
   await group('elsewhere', ['Outsider']);
   const author = start('Author');
   const peer = start('Peer');
-  const verifier = start('Verifier');
   const outsider = start('Outsider');
   const original = { outcome: 'blocked' as const, summary: `Private finding 证据😀"\\\n\t\u0000${'隐私😀"\\\n'.repeat(25_000)}`,
     evidence: ['证据𠮷', '\\u0000', 'Exact terminal text\n'] };
@@ -668,8 +661,8 @@ test('historical report pages survive heartbeat changes and reconstruct an overs
   expect(snapshot.size).toBeLessThan(256 * 1024);
   const selection = { executionId: author.id };
   const selector = { action: 'report' as const, executionId: author.id, attemptId: author.attemptId };
-  const read = async (args: object, actor = peer.sid) => boardWire(await run('board_query', 'execution-report', args, actor));
-  const boardPayload = boardWire(await run('board', 'initial-report-board', selection, peer.sid));
+  const read = async (args: object, actor = lead) => boardWire(await run('board_query', 'execution-report', args, actor));
+  const boardPayload = boardWire(await run('board', 'initial-report-board', selection, lead));
   expect(boardPayload).toMatchObject({ executions: [{ history: [{ report: { outcome: 'blocked', detail: { digest: expect.any(String) } } }] }] });
   const firstLink = reportPreview.parse(boardPayload).executions[0]!.history[0]!.reportDetail!;
   const { detailVersion, ...reportSelector } = firstLink;
@@ -688,31 +681,25 @@ test('historical report pages survive heartbeat changes and reconstruct an overs
   const next = first.next!;
   await expect(read(next, outsider.sid)).rejects.toThrow(/No public board detail/);
   // This reader is authorized for a fresh report read, but not another role/attempt's in-progress page.
-  for (const actor of [main, verifier.sid]) {
-    const replay = await run('board_query', 'foreign-report-page', next, actor);
-    expect(replay.isError).toBe(true);
-    expect(boardWire(replay)).toMatchObject({ code: 'BOARD_DETAIL_CHANGED', restart: { ...selector, detailPath: ['report'], detailOffset: 0 } });
-    expect(replay.details).not.toHaveProperty('chunk');
-  }
+  const replay = await run('board_query', 'foreign-report-page', next, main);
+  expect(replay.isError).toBe(true);
+  expect(boardWire(replay)).toMatchObject({ code: 'BOARD_DETAIL_CHANGED', restart: { ...selector, detailPath: ['report'], detailOffset: 0 } });
+  expect(replay.details).not.toHaveProperty('chunk');
   expect(await read(selector, main)).toHaveProperty('reportDetail');
-  const verifierLink = reportRef.parse((await read(selector, verifier.sid) as { reportDetail: unknown }).reportDetail);
-  const verifierPage = reportPage.parse(await read(verifierLink, verifier.sid));
-  store.mutate(board => { closeAttempt(board, verifier, 'interrupt'); }, lease);
-  await expect(read(verifierPage.next!, verifier.sid)).rejects.toThrow(/active|attempt/i);
+  expect(await read(selector, peer.sid)).toEqual({ reportAvailable: false });
+  store.mutate(board => { closeAttempt(board, peer, 'interrupt'); }, lease);
+  await expect(read(selector, peer.sid)).rejects.toThrow(/active|attempt/i);
   const { detailVersion: _version, ...unguarded } = next;
   await expect(read(unguarded)).rejects.toThrow(/requires its returned version/);
   const pair = exact.indexOf('😀');
   await expect(read({ ...next, detailOffset: pair + 1 })).rejects.toThrow(/splits a UTF-16 surrogate pair/);
-  const head = ws.head!;
-  store.mutate((board, db) => {
-    issueReport(board, 'interval', { summary: 'Unrelated progress heartbeat', evidence: [], next: 'Wait' });
-    recordCollaborationInput(board, db, { kind: 'ready', groupId: 'source', key: 'large-preview',
-      summary: 'Another unrelated observation '.repeat(1000), targetRev: head });
+  store.mutate(board => {
+    issueReport(board, 'interval', { summary: 'Unrelated progress heartbeat '.repeat(1000), evidence: [], next: 'Wait' });
   }, lease);
-  const outline = boardWire(await run('board', 'compact-report-board', selection, peer.sid));
+  const outline = boardWire(await run('board', 'compact-report-board', selection, lead));
   expect(outline).toHaveProperty('continuation');
   expect(reportPreview.parse(outline).executions[0]!.history[0]!.reportDetail).toEqual(firstLink);
-  const scoped = boardWire(await run('board_query', 'scoped-report-board', { action: 'view', ...selection }, peer.sid));
+  const scoped = boardWire(await run('board_query', 'scoped-report-board', { action: 'view', ...selection }, lead));
   expect(reportPreview.parse(scoped).executions[0]!.history[0]!.reportDetail).toEqual(firstLink);
   const chunks = [first.chunk];
   let offset = first.chunk.length;
@@ -733,7 +720,7 @@ test('historical report pages survive heartbeat changes and reconstruct an overs
   // Simulate restoring a control snapshot with different visible report content for the same selector.
   const replacement = { outcome: 'blocked' as const, summary: 'Restored report', evidence: ['Original to this snapshot'] };
   store.mutate(board => { planExecution(board, author.id).history[0]!.report = replacement; }, lease);
-  const stale = await run('board_query', 'stale-report-page', next, peer.sid);
+  const stale = await run('board_query', 'stale-report-page', next, lead);
   expect(stale.isError).toBe(true);
   const restart = { ...selector, detailPath: ['report'], detailOffset: 0 };
   expect(boardWire(stale)).toMatchObject({ code: 'BOARD_DETAIL_CHANGED', restart });
@@ -753,9 +740,9 @@ test('plan ownership and read selectors resolve explicit record references, not 
   const before = store.view().workspace!.goalRev;
   await Promise.all([execute('team_todo', 'plan-a', planInit, a.sid), execute('team_todo', 'plan-b', planInit, b.sid), execute('team_todo', 'plan-lead', planInit)]);
   expect(await execute('team_todo', 'own', {}, a.sid)).toMatchObject({ plans: [{ executionId: a.id, attemptId: a.attemptId }] });
-  const row = { executionId: b.id, group: 'beta', revision: 1, attemptId: b.attemptId, historical: false };
-  for (const selectors of [{ member: 'OtherReader' }, { groupId: 'beta' }, { id: linked }, { executionId: b.id },
-    { member: 'OtherReader', groupId: 'beta', id: linked, executionId: b.id }]) {
+  const row = { executionId: b.id, group: b.group, revision: 1, attemptId: b.attemptId, historical: false };
+  for (const selectors of [{ member: 'OtherReader' }, { groupId: b.group }, { id: linked }, { executionId: b.id },
+    { member: 'OtherReader', groupId: b.group, id: linked, executionId: b.id }]) {
     const view = await execute('team_todo', 'peer-plan', selectors, a.sid);
     expect(view).toMatchObject({ plans: [row] });
     expect(JSON.stringify(view)).not.toContain(b.sid);
@@ -775,7 +762,7 @@ test('plan ownership and read selectors resolve explicit record references, not 
   expect(await execute('team_todo', 'paused-plan', {}, b.sid)).toMatchObject({ plans: [row] });
   expect(await execute('team_todo', 'paused-plan-write', { op: 'append', revision: 1, phase: 'Work', items: ['Paused'] }, b.sid))
     .toMatchObject({ state: 'blocked' });
-  expect(() => start('NotStarted')).toThrow(/paused/);
+  expect(() => start('NotStarted')).toThrow(/not accepting native tasks/);
 }));
 
 test('long plan writes and reads have scoped continuations that expire after a plan edit', () => fixture(async ({ run, execute }) => {
@@ -800,13 +787,13 @@ test('long plan writes and reads have scoped continuations that expire after a p
 }));
 
 live('report-only handoff is independent of personal plans and only the bound attempt can replay it', () => fixture(async ({
-  execute, group, start, read, store, workspace, root,
+  execute, group, startMounted, read, store, root,
 }) => {
   const names = ['NoPlan', 'PartialPlan', 'EmptyPlan', 'AbandonedPlan', 'CompletedPlan'];
   await group('readers', names);
-  const view = await recoverGroup(store, workspace!, 'readers');
-  const attempts = names.map(name => start(name, view));
-  const report = { outcome: 'submit', summary: 'Read the fixture input.', evidence: ['Observed first.txt'] };
+  const attempts = [];
+  for (const name of names) attempts.push(await startMounted(name));
+  const report = { outcome: 'submit', kind: 'report', summary: 'Read the fixture input.', evidence: ['Observed first.txt'] };
   const before = gitSnapshot(root, store);
   for (const [i, attempt] of attempts.entries()) {
     if (i > 0) {
@@ -821,7 +808,7 @@ live('report-only handoff is independent of personal plans and only the bound at
     expect(verified.isError).not.toBe(true);
     expect(verified.content).toMatchObject([{ type: 'text', text: expect.stringContaining('first.txt') }]);
     const result = await execute('handoff', 'submit', report, attempt.sid);
-    expect(result).toMatchObject({ state: 'succeeded', disposition: 'no_change', sealed: true, attemptId: attempt.attemptId, paths: [] });
+    expect(result).toMatchObject({ state: 'succeeded', disposition: 'report', attemptId: attempt.attemptId, paths: [] });
     expect(await execute('handoff', 'submit', report, attempt.sid)).toEqual(result);
     await expect(execute('handoff', 'submit', { ...report, summary: 'Different evidence' }, attempt.sid)).rejects.toThrow(/KEY_REUSED/);
     await expect(execute('handoff', 'submit-new', report, attempt.sid)).rejects.toThrow(/only an existing receipt/);
@@ -830,7 +817,7 @@ live('report-only handoff is independent of personal plans and only the bound at
   }
   await expect(execute('board_query', 'other-receipt', { action: 'receipt', attemptId: attempts[0]!.attemptId, key: 'submit' }, attempts[1]!.sid))
     .rejects.toThrow(/denied/i);
-  expect(await execute('board', 'sealed', { groupId: 'readers' })).toMatchObject({ tickets: [], executions: attempts.map(attempt => ({
+  expect(await execute('board', 'sealed', {})).toMatchObject({ tickets: [], executions: attempts.map(attempt => ({
     executionId: attempt.id, status: 'done', history: [{ state: 'sealed', attemptId: attempt.attemptId, report: { outcome: 'submit', evidence: report.evidence } }],
   })), plans: attempts.slice(1).map(attempt => ({ executionId: attempt.id, attemptId: attempt.attemptId, historical: true })) });
   expect(store.view().publications ?? []).toEqual([]);
@@ -838,82 +825,43 @@ live('report-only handoff is independent of personal plans and only the bound at
   expect(gitSnapshot(root, store)).toEqual(before);
 }, true), 15_000);
 
-live('handoff lands only selected authored files despite record edits, while blocked drafts survive pause and discard (T-A85, T-A88)', () => fixture(async ({
-  execute, group, ticket, start, store, root, lease, workspace,
+live('ticket edits and planning pause do not control an expert file submit or transfer a draft', () => fixture(async ({
+  execute, group, ticket, startMounted, store, root, workspace,
 }) => {
-  const provider = workspace!;
   await group('workers', ['Author', 'Peer']);
-  await group('consumer', ['Observer']);
-  const view = await recoverGroup(store, provider, 'workers');
-  const consumer = await recoverGroup(store, provider, 'consumer');
   const record = await ticket('Author', { assignee: 'Author', groupId: 'workers' });
-  const author = start('Author', view);
-  const peer = start('Peer', view);
-  const observer = start('Observer', consumer);
-  const authorPlan = planResult.parse(await execute('team_todo', 'author-plan', planInit, author.sid)).plan;
+  const author = await startMounted('Author');
+  const peer = await startMounted('Peer');
+  const plan = planResult.parse(await execute('team_todo', 'author-plan', planInit, author.sid)).plan;
   const before = gitSnapshot(root, store);
-  const source = await draft(store, provider, author, 'first.txt', 'First author edit\n');
-  const foreign = await draft(store, provider, peer, 'second.txt', 'Peer edit\n');
-  const report = { outcome: 'submit', summary: 'Verified bytes', evidence: ['Read the worktree input'] };
-  const ready = { ...report, outcome: 'ready', changeIds: [source.id] };
-  for (const input of [{ ...ready, share: true }, { ...ready, outputs: ['First'] }, { ...ready, paths: ['first.txt'] },
-    { ...ready, summary: '  ' }, { ...ready, evidence: ['  '] }, { ...ready, outcome: 'blocked' }]) {
-    await expect(execute('handoff', 'malformed', input, author.sid)).rejects.toThrow();
-  }
-  expect(await execute('board_query', 'malformed-receipt', { action: 'receipt', attemptId: author.attemptId, key: 'malformed' }, author.sid))
-    .toMatchObject({ receipt: null });
-  expect(await execute('handoff', 'mixed-authors', { ...ready, changeIds: [source.id, foreign.id] }, author.sid))
-    .toMatchObject({ state: 'aborted', disposition: 'blocked', code: 'INVALID_SELECTION' });
-  expect(await execute('handoff', 'pretend-report', { ...report, changeIds: [] }, author.sid))
-    .toMatchObject({ state: 'aborted', disposition: 'blocked', code: 'UNRESOLVED_DRAFTS' });
-  expect(readFileSync(join(root, 'first.txt'), 'utf8')).toBe('first.txt\n');
-  expect(readFileSync(join(root, 'second.txt'), 'utf8')).toBe('second.txt\n');
-
-  await beginOperation(store, provider, author, 'unfinished', ['carry.txt']);
-  writeFileSync(join(view.cwd, 'carry.txt'), 'Keep this private draft\n');
-  expect(await execute('ticket', 'false-completion', { action: 'status', id: record, expectedRecordRev: 1, status: 'completed' }))
-    .toMatchObject({ ticket: { recordStatus: 'completed' } });
-  const blocked = { outcome: 'blocked', summary: 'No safe completion for the remaining draft.' };
-  await expect(execute('handoff', 'active-ready', ready, author.sid)).rejects.toThrow(/terminal|attributed|writ|operation/i);
-  await expect(execute('handoff', 'active-blocked', blocked, author.sid)).rejects.toThrow(/terminal|attributed|writ|operation/i);
-  await endOperation(store, provider, author, 'unfinished', true);
-  expect(await execute('ticket', 'cancel-label', { action: 'cancel', id: record, expectedRecordRev: 2 }))
+  writeFileSync(join(author.cwd!, 'first.txt'), 'Author saved text\n');
+  writeFileSync(join(author.cwd!, 'carry.txt'), 'Author draft\n');
+  writeFileSync(join(peer.cwd!, 'second.txt'), 'Peer saved text\n');
+  const incompleteTicket = await ticket('Peer record', { executionIds: [peer.id] });
+  expect(await execute('ticket', 'cancel-label', { action: 'cancel', id: record, expectedRecordRev: 1 }))
     .toMatchObject({ ticket: { recordStatus: 'cancelled' } });
-  const planRev = logicalGroup(store.view(), 'workers').planRev;
-  expect(await execute('group', 'pause-drafts', { action: 'pause', groupId: 'workers', planRev })).toMatchObject({ group: { state: 'paused' } });
-  await expect(execute('handoff', 'paused-ready', ready, author.sid)).rejects.toThrow(/writes are not open/);
-  expect(readFileSync(join(view.cwd, 'carry.txt'), 'utf8')).toBe('Keep this private draft\n');
-  expect(readFileSync(join(root, 'carry.txt'), 'utf8')).toBe('carry.txt\n');
-  const ids = executions(store.view()).map(row => row.id);
-  expect(await execute('group', 'resume-drafts', { action: 'resume', groupId: 'workers', planRev: planRev + 1 })).toMatchObject({ group: { state: 'active' } });
-  expect(executions(store.view()).map(row => row.id)).toEqual(ids);
-
-  const landed = await execute('handoff', 'land-first', ready, author.sid);
-  expect(landed).toMatchObject({ state: 'succeeded', disposition: 'published', outcome: 'ready', paths: ['first.txt'], attemptId: author.attemptId });
-  expect(readFileSync(join(root, 'first.txt'), 'utf8')).toBe('First author edit\n');
-  expect(readFileSync(join(consumer.cwd, 'first.txt'), 'utf8')).toBe('First author edit\n');
-  expect(readFileSync(join(consumer.cwd, 'second.txt'), 'utf8')).toBe('second.txt\n');
-  expect(readFileSync(join(consumer.cwd, 'carry.txt'), 'utf8')).toBe('carry.txt\n');
-  expect(await execute('team_todo', 'still-owned', { op: 'append', revision: authorPlan.revision, phase: 'Work', items: ['Verify selected work'] }, author.sid))
-    .toMatchObject({ plan: { executionId: author.id, attemptId: author.attemptId, revision: authorPlan.revision + 1 } });
-  expect(await execute('handoff', 'report-blocked', blocked, author.sid)).toMatchObject({ state: 'succeeded', disposition: 'blocked' });
-  expect(await execute('handoff', 'land-first', ready, author.sid)).toEqual(landed);
-  const pending = await ticket('Peer has no finished record', { executionIds: [peer.id] });
-  expect(await execute('handoff', 'land-peer', { ...report, paths: ['second.txt'] }, peer.sid)).toMatchObject({
-    state: 'succeeded', disposition: 'published', sealed: true, paths: ['second.txt'], attemptId: peer.attemptId,
+  expect(await execute('group', 'pause-label', { action: 'pause', groupId: 'workers', planRev: 1 }))
+    .toMatchObject({ group: { state: 'paused' } });
+  const selection = { outcome: 'ready', paths: ['first.txt'], summary: 'Save selected text' };
+  expect(await execute('handoff', 'ready', selection, author.sid)).toMatchObject({ state: 'succeeded', disposition: 'saved' });
+  const main = (await workspace!.status()).views.main!.cwd;
+  expect(readFileSync(join(main, 'first.txt'), 'utf8')).toBe('first.txt\n');
+  expect(await execute('team_todo', 'still-owned', { op: 'append', revision: plan.revision, phase: 'Work', items: ['Verify selected work'] }, author.sid))
+    .toMatchObject({ plan: { executionId: author.id, attemptId: author.attemptId, revision: plan.revision + 1 } });
+  const submit = { outcome: 'submit', kind: 'files', summary: 'Submit file changes' };
+  expect(await execute('handoff', 'peer-submit', submit, peer.sid)).toMatchObject({
+    state: 'succeeded', disposition: 'merged', paths: ['second.txt'], attemptId: peer.attemptId,
   });
-  expect(readFileSync(join(root, 'second.txt'), 'utf8')).toBe('Peer edit\n');
-  expect(readFileSync(join(observer.cwd!, 'second.txt'), 'utf8')).toBe('Peer edit\n');
-  expect(await execute('board', 'unfinished-record', { id: pending })).toMatchObject({ tickets: [{ id: pending, recordStatus: 'pending' }],
-    executions: [{ executionId: peer.id, status: 'done' }], handoffs: [{ executionId: peer.id, attemptId: peer.attemptId, paths: ['second.txt'] }] });
-  expect(await execute('group', 'discard-unsealed', { action: 'discard', groupId: 'workers', planRev: planRev + 2, reason: 'Retire leftover work.' }))
-    .toMatchObject({ state: 'blocked', blockers: [{ reason: expect.stringMatching(/unsealed drafts/) }] });
-  expect(ledger(store, 'workers', tx => fragmentHistory(tx).filter(change => change.files.some(file => file.path === 'carry.txt'))
-    .map(({ attemptId }) => attemptId), lease)).toEqual([author.attemptId]);
-  expect(readFileSync(join(view.cwd, 'carry.txt'), 'utf8')).toBe('Keep this private draft\n');
-  expect(readFileSync(join(root, 'carry.txt'), 'utf8')).toBe('carry.txt\n');
-  expect(store.view().publications?.map(batch => ({ paths: batch.paths, authors: batch.attemptIds }))).toEqual([
-    { paths: ['first.txt'], authors: [author.attemptId] }, { paths: ['second.txt'], authors: [peer.attemptId] },
-  ]);
+  expect(await execute('handoff', 'author-submit', { ...submit, paths: [] }, author.sid)).toMatchObject({
+    state: 'succeeded', disposition: 'merged', paths: ['first.txt'], attemptId: author.attemptId,
+  });
+  expect(await execute('board', 'unfinished-record', { id: incompleteTicket })).toMatchObject({
+    tickets: [{ id: incompleteTicket, recordStatus: 'pending' }], executions: [{ executionId: peer.id, status: 'done' }],
+  });
+  expect(readFileSync(join(main, 'first.txt'), 'utf8')).toBe('Author saved text\n');
+  expect(readFileSync(join(main, 'second.txt'), 'utf8')).toBe('Peer saved text\n');
+  expect(readFileSync(join(main, 'carry.txt'), 'utf8')).toBe('carry.txt\n');
+  expect(readFileSync(join(author.cwd!, 'carry.txt'), 'utf8')).toBe('Author draft\n');
+  expect(readFileSync(join(root, 'first.txt'), 'utf8')).toBe('first.txt\n');
   expect(gitSnapshot(root, store)).toEqual(before);
-}, true), 20_000);
+}, true), 15_000);

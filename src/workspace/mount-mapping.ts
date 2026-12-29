@@ -9,7 +9,7 @@ import type { BaseEntry, Baseline } from '../baseline/baseline.ts';
 import { overlayTree, type TreeEntry } from '../collaboration/contribution-replay.ts';
 import { restoreOriginBatch, type LookupOrigins } from './mount-verification.ts';
 import { openWindowsNameOrder } from './windows-names.ts';
-import { nativeCheckpointStamp, WorkspaceError, type WorkspaceCheckpoint, type WorkspaceEntry, type WorkspaceMappingProof,
+import { nativeCheckpointStamp, stoppedWorkspaceTail, WorkspaceError, type WorkspaceCheckpoint, type WorkspaceEntry, type WorkspaceMappingProof,
   type WorkspaceTail } from './workspace.ts';
 
 const sha256 = /^[0-9a-f]{64}$/;
@@ -66,8 +66,7 @@ class MappingHash {
 type MountBaseline = { entries: readonly BaseEntry[]; digest: string };
 type SparseMountBaseline = { entriesFor(paths: ReadonlySet<string>): readonly BaseEntry[]; digest: string };
 
-/** Commit to the reserved baseline's actual metadata, including its synthetic parent directories. */
-export function mountBaseline(disk: Pick<Baseline, 'tree' | 'entries'>, signal?: AbortSignal): MountBaseline {
+function mountBaselineEntries(disk: Pick<Baseline, 'tree' | 'entries'>, signal?: AbortSignal) {
   const accepted = createHash('sha256').update('[');
   const byPath = new Map<string, BaseEntry>();
   for (const entry of disk.entries) {
@@ -93,7 +92,12 @@ export function mountBaseline(disk: Pick<Baseline, 'tree' | 'entries'>, signal?:
       byPath.set(name, directory(name));
     }
   }
-  const entries = Array.from(byPath.values()).sort(pathOrder);
+  return Array.from(byPath.values()).sort(pathOrder);
+}
+
+/** Commit to the reserved baseline's actual metadata, including its synthetic parent directories. */
+export function mountBaseline(disk: Pick<Baseline, 'tree' | 'entries'>, signal?: AbortSignal): MountBaseline {
+  const entries = mountBaselineEntries(disk, signal);
   const hash = new MappingHash('OMPBASE01');
   hash.text(disk.tree);
   hash.u64(entries.length);
@@ -165,9 +169,10 @@ function readRegular(path: string, maxBytes: number, signal?: AbortSignal) {
 }
 
 function readSeedCheckpoint(directory: string, baseline: string, group: string,
-  { id, seq, generation }: Pick<WorkspaceTail, 'id' | 'seq' | 'generation'>, signal?: AbortSignal) {
+  { id, seq, generation }: Pick<WorkspaceTail, 'id' | 'seq' | 'generation'>, signal?: AbortSignal, journalOnly = false) {
+  if (!sha256.test(id)) invalid('Invalid native restore checkpoint identity.');
   const data = readRegular(join(directory, `${id}.checkpoint`), maxManifest, signal);
-  if (digest(data) !== id || readRegular(join(directory, `${id}.receipt`), 64, signal).toString('ascii') !== id) {
+  if (digest(data) !== id || !journalOnly && readRegular(join(directory, `${id}.receipt`), 64, signal).toString('ascii') !== id) {
     invalid('The native restore checkpoint or receipt does not match its installed identity.');
   }
   let offset = 6;
@@ -186,8 +191,11 @@ function readSeedCheckpoint(directory: string, baseline: string, group: string,
     offset += size;
     return value;
   };
-  if (data.toString('ascii', 0, 6) !== 'OMPC02' || text() !== baseline || text() !== group ||
-      integer() !== generation || integer() !== seq) {
+  if (data.toString('ascii', 0, 6) !== 'OMPC02' || text() !== baseline || text() !== group) {
+    invalid('The native restore checkpoint belongs to another installation.');
+  }
+  const written = integer();
+  if (!written || (journalOnly ? written > generation : written !== generation) || integer() !== seq) {
     invalid('The native restore checkpoint belongs to another installation.');
   }
   const nextId = integer();
@@ -442,11 +450,32 @@ function legacyBaselineOrigins(root: string, entries: readonly BaseEntry[], need
   } finally { names?.close(); }
 }
 
+/** Recover a clean, hash-bound working-tree checkpoint without requiring a user-issued receipt. */
+export function readStoppedBranchCheckpoint(root: string, baseline: string, nativeGroup: string,
+  tail: WorkspaceTail, disk?: Baseline, signal?: AbortSignal): WorkspaceCheckpoint {
+  if (tail.dirty) invalid('The stopped branch has an unconfirmed writable tail.');
+  if (stoppedWorkspaceTail(root, baseline, nativeGroup)?.fingerprint !== tail.fingerprint)
+    invalid('The stopped branch tail changed before reading its checkpoint.');
+  const point = readSeedCheckpoint(join(safeControl(root, false), 'checkpoints'), baseline, nativeGroup, tail, signal, true);
+  if (disk && point.changes.length) {
+    if (disk.root !== root || disk.tree !== baseline) invalid('The stopped checkpoint belongs to a different baseline.');
+    const entries = mountBaselineEntries(disk, signal);
+    const origins = legacyBaselineOrigins(root, entries, new Set(point.changes.map(entry => entry.path)), signal);
+    for (const entry of point.changes) {
+      const origin = origins.get(entry.path);
+      if (origin) entry.baseFileId = origin;
+    }
+  }
+  if (stoppedWorkspaceTail(root, baseline, nativeGroup)?.fingerprint !== tail.fingerprint)
+    invalid('The stopped branch tail changed while reading its checkpoint.');
+  return point;
+}
+
 /** An unstaged stopped receipt must match the sealed native metadata and the reserved seed. */
 export function verifyStoppedSeed(disk: Baseline, group: string, tail: Pick<WorkspaceTail, 'id' | 'seq' | 'generation'>,
   seed: readonly TreeEntry[], installed: WorkspaceCheckpoint, source: WorkspaceCheckpoint | undefined, signal?: AbortSignal) {
   if (tail.id !== installed.id || tail.seq !== installed.seq) invalid('The stopped checkpoint does not match the native tail.');
-  const { entries } = mountBaseline(disk, signal);
+  const entries = mountBaselineEntries(disk, signal);
   const point = readSeedCheckpoint(join(safeControl(disk.root, false), 'checkpoints'), disk.tree, group, tail, signal);
   const relevant = new Set<string>();
   for (const rows of [point.changes, seed, source?.changes ?? []]) for (const { path } of rows) relevant.add(path);
@@ -601,11 +630,11 @@ export async function attestOpen(root: string, baseline: Pick<MountBaseline, 'di
 }
 
 /** Read the sealed overlay metadata once. No file contents are read by the attested path. */
-export async function attestSeed(root: string, baseline: MountBaseline | SparseMountBaseline, baselineId: string, seed: readonly TreeEntry[],
+export async function attestSeed(root: string, baseline: MountBaseline | SparseMountBaseline, baselineId: string, nativeGroup: string, seed: readonly TreeEntry[],
   source: WorkspaceCheckpoint | undefined, proof: WorkspaceMappingProof, lookup: LookupOrigins, signal?: AbortSignal) {
   const stamp = nativeCheckpointStamp(root, proof.checkpointId);
   const directory = join(safeControl(root, false), 'checkpoints');
-  const point = readSeedCheckpoint(directory, baselineId, proof.group,
+  const point = readSeedCheckpoint(directory, baselineId, nativeGroup,
     { id: proof.checkpointId, seq: proof.seq, generation: proof.generation }, signal);
   let entries: readonly BaseEntry[];
   if ('entries' in baseline) entries = baseline.entries;

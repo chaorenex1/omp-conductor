@@ -1,5 +1,3 @@
 ## Resolve the affected content
 
-Compare the latest files, versions and affected ranges with their authors over native IRC when available. Seek the coordinator's decision if the team cannot settle a trade-off. A message or decision is not permission to discard another author's work. There is no project approval or countersignature for a file conflict.
-
-Reread before editing stale content, adjust your own changes, and hand off the result on the current input. Verify the actual outcome. Keep other safe work moving; if content or authorship remains uncertain, preserve both versions and report what could not be merged.
+A file submission compares your saved branch changes and their common input with the latest mainline. Disjoint changes can merge. On conflict, the mainline does not receive part of that push. Read the affected paths, ranges and competing versions in the receipt or `board_query({action:"conflicts",groupId})` for your branch. Adjust your branch and submit with a new operation key; replaying the old key cannot publish your corrections. You can work it out yourself, consult peers or ask the coordinator to decide a trade-off. Preserve both results when the intent is unclear.

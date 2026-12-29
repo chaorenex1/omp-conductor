@@ -26,7 +26,7 @@ const scanner = new URL('../src/publication/real-scan-worker.ts', import.meta.ur
 
 function openIndexedFixture(root: string) {
   const baseline = prepareBaseline(root);
-  const store = openWorkspaceStore(baseline.root, 'local');
+  const store = openWorkspaceStore(baseline.root);
   store.start('Verify real path index visibility');
   const lease = store.claimCoordinator('fixture');
   store.setBaseline(baseline, lease);
@@ -319,7 +319,7 @@ test('a replacement with the same bytes updates only the index, and a stopped ep
     expect(index).toMatch(/^[a-f0-9]{64}$/);
     store.read((board, db) => expect(pendingRealIndexes(db).map(row => row.batch)).toContain(orphan.scan));
     store.releaseCoordinator(lease);
-    successor = openWorkspaceStore(baseline.root, 'local');
+    successor = openWorkspaceStore(baseline.root);
     const next = successor.claimCoordinator('next');
     const expected = f.rewrite(1, f.initial, [largePath]).get(largePath)!;
     await reconcileRealInputs(successor, { lease: next });
@@ -363,7 +363,7 @@ diskTest('a staged full scan cannot overwrite a later physical team receipt; res
         plan.state = 'applying';
         store.mutate((board, db) => savePublicationPlan(board, db, plan), lease);
         const authority = store.read(realScanAuthority);
-        await withPublicationRealIndex(baseline, id, authority, false, index => {
+        await withPublicationRealIndex(baseline, plan.intent.goalId, id, authority, false, index => {
           disk.verify();
           store.mutate((board, db) => {
             commitIndexFixture(db, board, baseline, plan.versionRefs!, plan, files, [receipt], index);
@@ -431,7 +431,7 @@ diskTest('partial recovery indexes only the physically verified subset of its du
       store.mutate((board, db) => savePublicationPlan(board, db, plan), lease);
       const effects = files.filter(file => file.path === receipt.path);
       const authority = store.read(realScanAuthority);
-      await withPublicationRealIndex(baseline, plan.id, authority, true, index => {
+      await withPublicationRealIndex(baseline, plan.intent.goalId, plan.id, authority, true, index => {
         inspection.verify();
         store.mutate((board, db) => {
           commitIndexFixture(db, board, baseline, plan.versionRefs!, plan, effects, [receipt], index);

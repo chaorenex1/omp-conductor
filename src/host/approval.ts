@@ -4,36 +4,41 @@ import type { ExtensionAgentIdentity, ExtensionUIContext } from '@oh-my-pi/pi-co
 import { prompt } from '../resources/prompts.ts';
 import type { Route } from './route.ts';
 
-type Approve = NonNullable<ExtensionUIContext['approve']>;
-interface ApprovalHost { approve: Approve; signal: AbortSignal }
+export type NativeApprovalRelay = NonNullable<ExtensionUIContext['approve']>;
 interface ApprovalSession {
   actor: ExtensionAgentIdentity;
   cwd: string;
   lifetime: AbortSignal;
-  host: ApprovalHost;
-  parent?: ApprovalSession;
+  approve: NativeApprovalRelay;
+  routed: boolean;
 }
 
 // OMP's preload and trusted extension load in separate module namespaces.
-// No cross-VM fallback: a worker without live interactive authority still refuses.
+// Worker sessions get only their parent's live approval callback over native RPC.
 const key = Symbol.for('omp-conductor.shared.approval');
 const host = globalThis as typeof globalThis & { [key]?: Map<string, ApprovalSession> };
 const sessions = host[key] ??= new Map();
 
-export function registerSharedApproval(ctx: ExtensionContext, route?: Route) {
+export function nativeApprovalRelay(route: Route) {
+  const parent = sessions.get(route.parentSid);
+  if (parent?.actor.id === route.parent && parent.cwd === route.parentCwd && !parent.lifetime.aborted) return parent.approve;
+}
+
+export function registerSharedApproval(ctx: ExtensionContext, route?: Route, relay?: NativeApprovalRelay) {
   const sid = ctx.sessionManager.getSessionId();
-  const lifetime = new AbortController();
-  const parent = route && sessions.get(route.parentSid);
-  let ui: ApprovalHost;
-  if (route) {
-    if (!parent || parent.actor.id !== route.parent || parent.cwd !== route.parentCwd || parent.lifetime.aborted) return;
-    ui = parent.host;
-  } else {
-    if (ctx.agent.kind !== 'main' || !ctx.hasUI || !ctx.ui.approve) return;
-    ui = { approve: ctx.ui.approve.bind(ctx.ui), signal: lifetime.signal };
-  }
+  const approve = route ? relay ?? nativeApprovalRelay(route) : ctx.agent.kind === 'main' && ctx.hasUI ? ctx.ui.approve?.bind(ctx.ui) : undefined;
+  if (!approve) return;
   if (sessions.has(sid)) throw new Error('Shared workspace approval is already bound to this session.');
-  const entry = { actor: ctx.agent, cwd: ctx.cwd, lifetime: lifetime.signal, host: ui, parent };
+  const lifetime = new AbortController();
+  const entry: ApprovalSession = { actor: ctx.agent, cwd: ctx.cwd, lifetime: lifetime.signal, routed: route !== undefined,
+    async approve(request, options) {
+      const signal = options?.signal ? AbortSignal.any([lifetime.signal, options.signal]) : lifetime.signal;
+      signal.throwIfAborted();
+      const answer = await approve(request, { ...options, signal });
+      signal.throwIfAborted();
+      return answer;
+    },
+  };
   sessions.set(sid, entry);
   return () => {
     if (sessions.get(sid) === entry) sessions.delete(sid);
@@ -44,24 +49,17 @@ export function registerSharedApproval(ctx: ExtensionContext, route?: Route) {
 export function withSharedApproval(runner: ExtensionRunner, delegated?: ExtensionAgentIdentity): ExtensionRunner {
   const routed = () => {
     const session = sessions.get(runner.sessionId);
-    if (!session?.parent || session.cwd !== runner.cwd || session.lifetime.aborted ||
-        session.parent.lifetime.aborted || session.host.signal.aborted) return;
+    if (!session?.routed || session.cwd !== runner.cwd || session.lifetime.aborted) return;
     const actor = session.actor;
     if (delegated && (delegated.id !== actor.id || delegated.kind !== actor.kind || delegated.name !== actor.name ||
         delegated.parentId !== actor.parentId || delegated.depth !== actor.depth)) return;
     return session;
   };
-  const approve: Approve = async (request, options) => {
+  const approve: NativeApprovalRelay = async (request, options) => {
     const session = routed();
-    if (!session?.parent) throw new Error('The interactive shared workspace approval is no longer available.');
-    const signal = AbortSignal.any([session.lifetime, session.parent.lifetime, session.host.signal,
-      ...(options?.signal ? [options.signal] : [])]);
-    signal.throwIfAborted();
+    if (!session) throw new Error('The interactive shared workspace approval is no longer available.');
     const scope = prompt('events/approval-scope', { member: session.actor.id, cwd: session.cwd });
-    const answer = await session.host.approve({ ...request, full: `${request.full}\n${scope}`,
-      compact: `${request.compact}\n${scope}` }, { ...options, signal });
-    signal.throwIfAborted();
-    return answer;
+    return session.approve({ ...request, full: `${request.full}\n${scope}`, compact: `${request.compact}\n${scope}` }, options);
   };
   const hasUI = () => runner.hasUI() || routed() !== undefined;
   const getUIContext = () => {

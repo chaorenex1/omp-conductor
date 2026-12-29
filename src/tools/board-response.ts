@@ -14,7 +14,7 @@ export interface BoardDetailQuery {
 }
 
 type Selectors = Record<string, string | number | boolean | undefined>;
-type ReportSelectors = { action: 'report' } & ({ executionId: string; attemptId: string } | { batchId: string });
+type ReportSelectors = { action: 'report'; teamId?: string } & ({ executionId: string; attemptId: string } | { batchId: string });
 type BoardReportDetail = ReportSelectors & { detailPath: string[]; detailOffset: number; detailVersion: string };
 function versionFor(text: string, selectors?: Selectors, scope?: string) {
   const entries = Object.entries({ ...selectors, action: selectors?.action ?? 'view' })
@@ -197,7 +197,8 @@ export function boardResponse(projection: Record<string, unknown>, query: BoardD
     return true;
   };
   if (selectors?.action === 'diagnostics') {
-    for (const key of ['state', 'scope', 'stage', 'runEpoch', 'mountGeneration', 'lastProgressAt', 'owner', 'nextStep', 'evidence', 'reportIssue']) {
+    for (const key of ['state', 'scope', 'stage', 'runEpoch', 'mountGeneration', 'lastProgressAt', 'owner', 'nextStep', 'evidence', 'reportIssue',
+      'liveJobEvidence']) {
       add(key, projection[key]);
     }
     const blocker = projection.blocker;
@@ -254,12 +255,33 @@ export function boardResponse(projection: Record<string, unknown>, query: BoardD
       }
     }
   }
-  for (const key of ['workspace', 'paused', 'closed', 'goalRevision', 'controlMode', 'archiveId', 'format', 'total', 'nextCursor']) add(key, projection[key]);
+  for (const key of ['teamId', 'teamName', 'workspace', 'paused', 'closed', 'goalRevision', 'controlMode', 'archiveId', 'format', 'total',
+    'nextCursor', 'state', 'id', 'opKey', 'revision', 'reason', 'starting', 'owned', 'liveJobEvidence']) add(key, projection[key]);
+  for (const key of ['projectGoal', 'teamTask']) {
+    const value = projection[key];
+    if (typeof value === 'string') add(key, value.slice(0, 500).toWellFormed());
+  }
+  if (Array.isArray(projection.teams)) {
+    const teams = projection.teams.slice(0, previewRows).map(team => ({
+      ...outlineRow(team, ['teamId', 'teamName', 'coordinator', 'runEpoch', 'controlMode', 'closed', 'updatedAt', 'totalExecutions']),
+      coordinatorLaunch: team.coordinatorLaunch && { phase: team.coordinatorLaunch.phase,
+        failure: typeof team.coordinatorLaunch.failure === 'string' ? team.coordinatorLaunch.failure.slice(0, 240).toWellFormed() : undefined },
+      progress: outlineRow(team.progress, ['reportId', 'at']),
+      executions: outlineRows(team.executions, ['executionId', 'name', 'groupId', 'status']),
+      branchConflicts: outlineRows(team.branchConflicts, ['groupId', 'scope', 'kind', 'path']),
+      delivery: outlineRow(team.delivery, ['id', 'state', 'written', 'accepted', 'remaining', 'conflicts']),
+      reportedGit: outlineRow(team.reportedGit, ['state', 'commit', 'reportId', 'source']),
+    }));
+    for (const count of [teams.length, 20, 5]) if (add('teams', teams.slice(0, count))) break;
+  }
+  add('delivery', outlineRow(projection.delivery, ['id', 'opKey', 'state', 'written', 'accepted', 'remaining', 'conflicts']));
+  add('deliveryPending', outlineRow(projection.deliveryPending, ['id', 'runEpoch', 'state']));
+  add('branchConflicts', outlineRows(projection.branchConflicts, ['groupId', 'scope', 'path', 'kind']));
   if (projection.supervision && typeof projection.supervision === 'object') {
     const current = outlineRow(Reflect.get(projection.supervision, 'current'), ['id', 'reason']);
     if (current) add('supervision', { current });
   }
-  add('reportedGit', outlineRow(projection.reportedGit, ['state', 'commit', 'reportId', 'at', 'coordinator', 'goalRevision']));
+  add('reportedGit', outlineRow(projection.reportedGit, ['state', 'commit', 'reportId', 'at', 'coordinator', 'goalRevision', 'source']));
   add('requiredChecks', outlineRows(projection.requiredChecks, ['name', 'scope', 'status', 'definitionDigest']));
   add('goal', projection.goal);
   add('goalPlan', outlineRow(projection.goalPlan, ['revision', 'text']));
@@ -268,7 +290,8 @@ export function boardResponse(projection: Record<string, unknown>, query: BoardD
   if (Array.isArray(projection.roles)) add('roles', projection.roles.slice(0, previewRows));
   add('completion', outlineRow(projection.completion, ['revision', 'completedAt']));
   add('feedback', outlineRows(projection.feedback, ['feedbackId', 'intent', 'disposition', 'executed', 'replied']));
-  add('groups', outlineRows(projection.groups, ['groupId', 'name', 'state', 'head', 'syncedRev', 'workRev', 'planRev']));
+  add('groups', outlineRows(projection.groups, ['groupId', 'name', 'kind', 'state', 'head', 'syncedRev', 'workRev', 'planRev',
+    'checkpointId', 'pushedHead', 'pendingMerge']));
   if (projection.members && typeof projection.members === 'object') {
     add('members', {
       coordinator: outlineRow(Reflect.get(projection.members, 'coordinator'), ['member', 'address']),

@@ -29,7 +29,7 @@ function assemble(paths: string[]) {
 
 export function sharedCoordinatorPrompt(): string {
   return assemble([
-    'coordinator', ...commonModules, 'collaboration/assignments', ...workModules, 'coordinator/workspace',
+    'coordinator', ...commonModules, 'coordinator/workspace', 'collaboration/assignments', ...workModules,
     'collaboration/supervision', 'collaboration/delivery',
   ]);
 }

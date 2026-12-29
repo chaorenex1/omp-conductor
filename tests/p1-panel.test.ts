@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { prepareBaseline } from '../src/baseline/baseline.ts';
 import { git } from '../src/baseline/baseline-git.ts';
-import { recordConflicts, recordSyncPending } from '../src/collaboration/collaboration.ts';
+import type { ChangeNotice } from '../src/collaboration/collaboration.ts';
 import { receiveFeedback } from '../src/planning/control.ts';
 import { beginNativeAttempt, bindAttempt, closeAttempt, createPlanGroup, planExecution, startAttempt } from '../src/planning/plan.ts';
 import { todoOwner } from '../src/planning/team-todo.ts';
@@ -19,6 +19,7 @@ import { issueReport, publicOmpTasks, recordFeedback, type NativeTaskRow } from 
 import { createSharedPanelData } from '../src/ui/panel-data.ts';
 import { registerSharedPanel, sharedPanelSource } from '../src/ui/panel.ts';
 import { createPanelRenderer } from '../src/ui/renderer.ts';
+import { ledgerTransaction, writeState } from '../src/workspace/checkpoints.ts';
 import { beginExecution } from './execution-fixture.ts';
 
 function fixture(check: (state: { writer: WorkspaceStore; reader: WorkspaceStore; start: string }) => void) {
@@ -30,12 +31,12 @@ function fixture(check: (state: { writer: WorkspaceStore; reader: WorkspaceStore
     writeFileSync(join(root, 'result.txt'), 'original\n');
     git(root, ['add', 'result.txt']).check();
     git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'start']).check();
-    writer = openWorkspaceStore(root, 'isolated');
+    writer = openWorkspaceStore(root);
     writer.start('Show collaboration as read-only evidence');
     const lease = writer.claimCoordinator('panel-coordinator');
     const baseline = prepareBaseline(root);
     writer.setBaseline(baseline, lease);
-    reader = openWorkspaceStore(root, 'isolated');
+    reader = openWorkspaceStore(root, lease.goalId);
     reader.read((_board, db) => db.exec('PRAGMA query_only=ON'));
     check({ writer, reader, start: baseline.head });
   } finally {
@@ -186,7 +187,7 @@ test('explicit filtering finds evidence in an oversized historical handoff befor
     expect(term.screen()).not.toContain('Handoff report preview');
   } finally { term.dispose(); }
 
-  const retiring = openWorkspaceStore(writer.view().workspace!.root, 'isolated');
+  const retiring = openWorkspaceStore(writer.view().workspace!.root, writer.view().workspace!.goalId);
   const retiredRows = (() => {
     try { return sharedPanelSource(retiring).sample()!.data(4)!.rows; }
     finally { retiring.close(); }
@@ -265,7 +266,7 @@ test('goal completion, pending disk work and a reported Git blocker can coexist 
   const delivery = view(3)!.rows;
   const gitReport = delivery.find(row => row.title === 'Git 交付');
   const pending = delivery.find(row => row.ref === 'in-flight');
-  expect(gitReport?.status).toBe('受阻');
+  expect(gitReport?.status).toBe('报告受阻');
   expect(gitReport?.detail()).toContain('Host did not enable bash');
   expect(gitReport?.detail().join('\n')).toContain('does not independently verify');
   expect(pending?.detail()).toContain('result.txt · replace · unknown');
@@ -279,7 +280,6 @@ test('goal completion, pending disk work and a reported Git blocker can coexist 
 test('disk receipt proof is shown separately from snapshot checks and an external move', () => fixture(({ writer, reader }) => {
   writer.mutate((board, db) => {
     const ws = board.workspace!;
-    const group = createPlanGroup(board, 'Backend', { memberNames: ['Author'] });
     const claim = beginExecution(board, { name: 'Author', parentSid: ws.coordinator!.session });
     const author = bindAttempt(board, startAttempt(board, claim, ws.root, ws.rootIdentity), 'published-attempt');
     closeAttempt(board, author, 'submit', 'Published the result', ['Reviewed the result file.']);
@@ -296,14 +296,14 @@ test('disk receipt proof is shown separately from snapshot checks and an externa
       mechanism: ntfsProtection.replace, volumeSerial: 'volume' };
     const checks = [{ name: 'suite', outcome: 'passed' as const, definitionDigest: 'bound', candidateTree: 'checked-tree' }];
     const prior = ws.head!;
-    const batch: SealedBatch = { batchId: 'landed', sourceGroup: group.groupId, previousRev: prior, baseRev: prior,
+    const batch: SealedBatch = { batchId: 'landed', sourceGroup: author.group, previousRev: prior, baseRev: prior,
       treeRef: 'landed-tree', sharedRev: 'landed-tree', realRev: 'landed-tree', paths: [file.path], files: [file], fragments,
       attemptIds: [author.attemptId!], checks, outcome: 'ready', producerAttemptId: author.attemptId!, ticketId: author.id, ticketVersion: 1, receiptKey: 'landed-key' };
     board.sealedBatches = [batch];
     board.publications = [{ batchId: batch.batchId, publishedRev: 'landed-tree', treeRef: 'landed-tree', previousRev: prior,
-      sourceGroup: group.groupId, paths: batch.paths, attemptIds: batch.attemptIds, files: batch.files, fragments, diskReceipts: [disk] }];
+      sourceGroup: author.group, paths: batch.paths, attemptIds: batch.attemptIds, files: batch.files, fragments, diskReceipts: [disk] }];
     const journal: PublicationPlan = { kind: 'handoff', id: batch.batchId, intent: { goalId: ws.goalId, runEpoch: ws.runEpoch,
-      actorSid: 'fixture', attemptId: author.attemptId!, kind: 'contribution', opKey: 'landed-key', expectedRevision: ws.goalRev }, sourceGroup: group.groupId,
+      actorSid: 'fixture', attemptId: author.attemptId!, kind: 'contribution', opKey: 'landed-key', expectedRevision: ws.goalRev }, sourceGroup: author.group,
       executor: { pid: 1, providerInstance: 'fixture' }, expectedMain: prior, workRev: 1, checkpointId: 'checkpoint', durableSeq: 1,
       fenceToken: 'private', attemptIds: batch.attemptIds, selected: [], nextTree: [], treeRef: 'landed-tree', remaining: [], checks, git: null,
       items: [{ ...disk, beforeIdentity: 'previous' }], receipts: [], state: 'prepared' };
@@ -347,6 +347,34 @@ test('disk receipt proof is shown separately from snapshot checks and an externa
   expect(external(changes)).toEqual([moved]);
 }));
 
+test('selected team shows saved but unmerged branch revisions and their own conflict evidence', () => fixture(({ writer, reader }) => {
+  writer.mutate((board, db) => {
+    const ws = board.workspace!;
+    ws.coordinatorMember = 'TerminalLead';
+    const attempt = beginExecution(board, { name: 'RetryWork', member: 'TerminalLead.RetryWork-98', parentSid: ws.coordinator!.session });
+    const branch = ledgerTransaction(board, db, attempt.group);
+    const from = branch.group.head;
+    branch.group.head = 'saved-branch-tip';
+    branch.group.pushedHead = 'previously-merged-tip';
+    branch.state.branchConflict = { base: from, source: branch.group.head, main: ws.head!, conflicts: [{
+      scope: 'draft', kind: 'overlap', reason: 'Retained edits disagree', path: 'result.txt', paths: ['result.txt'],
+      base: null, ours: null, theirs: null,
+    }] };
+    writeState(branch);
+  });
+  const pages = sharedPanelSource(reader).sample()!.data;
+  const branch = pages(2)!.rows.find(row => row.title === '专家分支 · RetryWork');
+  expect(branch?.detail()).toEqual(expect.arrayContaining([
+    'Saved branch revision: saved-branch-tip', 'Branch revision merged to mainline: previously-merged-tip',
+  ]));
+  expect(branch?.detail().join('\n')).not.toContain('已同步');
+  const conflict = pages(2)!.rows.find(row => row.title === '分支冲突 · result.txt');
+  expect(conflict?.detail()).toEqual(expect.arrayContaining(['Retained edits disagree', 'Scope: Retained draft']));
+  expect(conflict?.links?.()).toContainEqual(expect.objectContaining({ key: branch?.key }));
+  expect(pages(0)!.rows.some(row => row.title === 'RetryWork')).toBe(true);
+  expect(pages(0)!.rows.some(row => row.title === 'RetryWork-98')).toBe(false);
+}));
+
 test('historical virtual sharing and check evidence remain distinct from physical delivery', () => fixture(({ writer, reader }) => {
   writer.mutate(board => {
     const group = createPlanGroup(board, 'Backend');
@@ -376,7 +404,7 @@ test('historical virtual sharing and check evidence remain distinct from physica
   expect(shipcheck?.detail()).toContain('Scope: Final delivery input');
 }));
 
-test('a compared file conflict is visible without implying a decision or completed synchronization', () => fixture(({ writer, reader }) => {
+test('a historical conflict is visible without implying a decision or completed synchronization', () => fixture(({ writer, reader }) => {
   writer.mutate((board, db) => {
     const group = createPlanGroup(board, 'Backend');
     const baseRev = group.head;
@@ -384,12 +412,25 @@ test('a compared file conflict is visible without implying a decision or complet
     board.workspace!.head = targetRev;
     const input = { groupId: group.groupId, baseRev, targetRev, workRev: group.workRev };
     const base = { path: '.env', object: 'base', fileId: 'file', mode: 0o100644, size: 6 };
-    recordConflicts(board, db, { ...input, operation: 'sync', conflicts: [{
-      kind: 'overlap', path: base.path, paths: [base.path], reason: 'Two edits touch the same bytes',
-      base, ours: { ...base, object: 'ours', revision: 'local-edit' }, theirs: { ...base, object: 'other', revision: targetRev },
-      coordinates: [{ ours: { start: 1, end: 3, outputStart: 1, outputEnd: 4 } }], contributors: [],
-    }] });
-    recordSyncPending(board, db, { ...input, reason: 'Waiting for the write window' });
+    // Import retained events in their on-disk schema without calling retired collaboration writers.
+    db.exec(`CREATE TABLE workspace_collab_events (
+      seq INTEGER PRIMARY KEY, goal_id TEXT NOT NULL, event_id TEXT NOT NULL, group_id TEXT NOT NULL,
+      ticket_id TEXT NOT NULL, origin INTEGER NOT NULL, kind TEXT NOT NULL, dispute_id TEXT,
+      actor_id TEXT, call_id TEXT, payload TEXT NOT NULL,
+      UNIQUE(goal_id,event_id,group_id,ticket_id)
+    );`);
+    const notices: Omit<ChangeNotice, 'seq' | 'eventId'>[] = [
+      { ...input, kind: 'conflict', paths: [base.path], summary: 'Two edits touch the same bytes',
+        conflict: { ...input, operation: 'sync', kind: 'overlap', paths: [base.path], reason: 'Two edits touch the same bytes',
+          baseRef: base, oursRef: { ...base, object: 'ours', revision: 'local-edit' },
+          theirsRef: { ...base, object: 'other', revision: targetRev },
+          coordinates: [{ ours: { start: 1, end: 3, outputStart: 1, outputEnd: 4 } }], contributors: [] } },
+      { ...input, kind: 'pending', paths: [], summary: 'Waiting for the write window' },
+    ];
+    for (const notice of notices) {
+      db.run(`INSERT INTO workspace_collab_events(goal_id,event_id,group_id,ticket_id,origin,kind,payload)
+        VALUES (?,?,?,'',1,?,?)`, [board.workspace!.goalId, notice.kind, group.groupId, notice.kind, JSON.stringify(notice)]);
+    }
   });
   const before = reader.view();
   const data = reader.read((board, db) => createSharedPanelData(board, db));
@@ -411,7 +452,7 @@ test('report history separates advice from user instructions and is read-only', 
     board.workspace!.coordinatorMember = 'TerminalLead';
     const first = issueReport(board, 'manual', { summary: 'Earlier report', evidence: [], next: 'Continue work' }, 1);
     issueReport(board, 'manual', { summary: 'Latest report', evidence: [], next: 'Verify output' }, 2);
-    const reference = { goalId: board.workspace!.goalId, reportId: first.id };
+    const reference = { teamId: board.workspace!.goalId, reportId: first.id };
     recordFeedback(board, reference, { decision: 'adjust', summary: 'Consider switching approaches', evidence: ['Advice context'] });
     receiveFeedback(board, { text: 'Do not edit the fixtures.' });
   });
@@ -455,7 +496,7 @@ test('the open panel shows startup guidance until this exact Main is bound and h
   const original = sharedPanelSource(reader, undefined, { mainSid: 'original-main', reportIssueAvailable: false });
   const successor = sharedPanelSource(reader, undefined, { mainSid: 'successor-main', reportIssueAvailable: false });
   expect(original.sample()!.data(1)!.rows[0]!.title).toContain('Original Main evidence');
-  expect(successor.sample()!.data(0)!.rows[0]!.detail().join(' ')).toContain('check retained ownership');
+  expect(successor.sample()!.data(0)!.rows[0]!.detail().join(' ')).toContain('Do not take over an active team.');
   expect(successor.sample()).toBeUndefined();
 
   writer.mutate(board => { board.hostMainSid = 'successor-main'; });
@@ -468,7 +509,9 @@ test('the open panel shows startup guidance until this exact Main is bound and h
 test('routed experts and non-interactive Main cannot even read the panel store', async () => {
   const commands = new Map<string, Parameters<ExtensionAPI['registerCommand']>[1]>();
   registerSharedPanel({ registerCommand: (name, command) => { commands.set(name, command); } },
-    () => { throw new Error('Unexpected store access'); });
+    () => { throw new Error('Unexpected store access'); }, {
+      teams() { throw new Error('Unexpected project overview access'); },
+    });
   const handler = commands.get('team')!.handler;
   for (const ctx of [
     { agent: { kind: 'sub', depth: 1 }, hasUI: true, mode: 'tui' },

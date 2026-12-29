@@ -1,6 +1,19 @@
 import type { Json } from './p0-driver.ts';
 import { asRow, asRows, num, point, str, teamFacts, type Launch, type TeamSnapshots, type TraceRow } from './team-trace-facts.ts';
 
+/** Aggregate independently observed phases, never the enclosing process or sum of concurrent waits. */
+export function longestObservedWait(trace: readonly Json[]) {
+  let longest: { label: string; elapsedMs: number } | undefined;
+  for (const row of trace) {
+    if (row.event !== 'fixture-wait' || typeof row.label !== 'string') continue;
+    const duration = num(row.elapsedMs);
+    if (duration !== undefined && duration >= 0 && (!longest || duration > longest.elapsedMs)) {
+      longest = { label: row.label, elapsedMs: duration };
+    }
+  }
+  return longest;
+}
+
 type Point = { seq: number; tMs: number };
 type Segment = { kind: string; start: Point; end: Point; elapsedMs: number; actor?: string; ref?: string; observation: string };
 
@@ -182,32 +195,17 @@ export function teamWaitChain<T extends string>(trace: readonly Json[], snapshot
       firstMain: main && point(main), firstCoordinator: coordinator && point(coordinator), exitConfirmed: Boolean(exit) };
   });
 
-  const propagation = domain.handoffs.flatMap(received => {
-    if (!('installedObservations' in received) || !received.installedObservations || !received.durable) return [];
-    const { goalId, runEpoch } = received.durable;
-    const groups = received.installedObservations.map(group => {
-      const sampled = at.get(group.observed.seq);
-      return { groupId: group.groupId, mountGeneration: group.mountGeneration, checkpointId: group.checkpointId,
-        observation: group.observed, sampledBeforeReceipt: sampled ? sampled.seq < received.seq : undefined,
-        receiptToObservationMs: sampled && sampled.seq > received.seq ? sampled.tMs - received.tMs : undefined };
-    });
-    const slowestObserved = groups.filter(group => group.receiptToObservationMs !== undefined)
-      .reduce<(typeof groups)[number] | undefined>((slowest, group) => !slowest ||
-        group.receiptToObservationMs! > slowest.receiptToObservationMs! ? group : slowest, undefined);
-    const unconfirmed = [...new Set(domain.groupObservations.filter(group => group.goalId === goalId &&
-      group.runEpoch === runEpoch && group.cwd).map(group => group.groupId))]
-      .filter(id => !groups.some(group => group.groupId === id));
-    return [{ toolCallId: received.toolCallId, batchId: received.batchId, target: received.receipt?.treeRef,
-      groups, slowestObserved, unconfirmed, scope: 'First recorded matching installed group positions; polling and evidence collection are included.' }];
+  const mainlineIntegrations = domain.handoffs.flatMap(receipt => {
+    if (!('mainline' in receipt) || !receipt.mainline) return [];
+    const position = at.get(receipt.mainline.observed.seq);
+    return [{ toolCallId: receipt.toolCallId, teamId: receipt.goalId, runEpoch: receipt.runEpoch,
+      head: receipt.mainline.head, observed: receipt.mainline.observed,
+      receiptToObservationMs: position && position.seq > receipt.seq ? position.tMs - receipt.tMs : undefined }];
   });
-  for (const proof of of('late-writer-proved-independent-progress')) {
-    const release = of('late-writer-last-handle-released').find(row => row.busyId === proof.busyId && row.target === proof.target && row.seq > proof.seq);
-    span('verified-busy-writer-delay', proof, release, 'The busy group remained behind an already published disjoint group until its last writable handle was closed.',
-      undefined, str(proof.busyId));
-    const catchup = release && domain.groupObservations.find(group => group.groupId === proof.busyId && group.head === proof.target &&
-      group.syncedRev === proof.target && group.observed.seq > release.seq);
-    span('busy-group-release-to-catchup-observation', release, catchup && at.get(catchup.observed.seq),
-      'Last handle release to the first later observation of the exact published group revision.', undefined, str(proof.busyId));
+  for (const terminal of of('late-writer-native-terminal-handle-retained')) {
+    const release = of('late-writer-last-handle-released').find(row => row.job === terminal.job && row.seq > terminal.seq);
+    span('verified-busy-writer-delay', terminal, release, 'Native completion was observed while the branch handle could still write.',
+      undefined, str(terminal.job));
   }
   const pinned = of('sqlite-catalog-reader-pinned'), released = of('sqlite-checkpoint-released');
   if (pinned.length === 1 && released.length === 1 && of('sqlite-checkpoint-blocked-with-successful-publication').some(row =>
@@ -285,9 +283,9 @@ export function teamWaitChain<T extends string>(trace: readonly Json[], snapshot
 
   const unavailable: Record<string, string> = {
     internalQueueMountAndConflictTiming: 'Native preparation wait uses the host monotonic duration; separate host queue, mapping, conflict, and checkpoint intervals are not emitted.',
-    publicationBoundaries: 'Handoff reply is observed separately from disk and group confirmations; actual write instant and watcher detection instant are not inferred.',
+    deliveryBoundaries: 'Expert merge and real writeback are separate. Neither the tool reply nor a file sample identifies the write instant.',
     nativeExpertToolStartEnd: 'Provider tool-result delivery is an envelope, not an execution interval. RPC lifecycle and verified writer windows cover only their observed calls.',
-    exactPropagation: 'Group observation is an upper bound on when that group installed the matching revision, not an install timestamp.',
+    exactMainlineIntegration: 'An observation of team mainline is an upper bound on when the merge was installed, not an install timestamp.',
     releaseTiming: 'The post-exit shutdown certificate and absent paths verify retained resources, not the instant handles closed or mounts detached.',
     resourceCounters: 'See the separate per-invocation resource evidence for supported measurements.',
   };
@@ -314,7 +312,7 @@ export function teamWaitChain<T extends string>(trace: readonly Json[], snapshot
   const verdict: T | 'failed' = domain.receiptFailures.length ? 'failed' : status;
   return { status: verdict, elapsedMs, scope: 'Elapsed time is first launcher spawn through final launcher exit, on one driver monotonic clock.',
     launchChains: perLaunch, ...domain,
-    toolBindings, segments, completionChain, longestAttributed, longestEnvelope, longestMeasuredToolActivity, overlaps, propagation, unlinkedModelResults,
+    toolBindings, segments, completionChain, longestAttributed, longestEnvelope, longestMeasuredToolActivity, overlaps, mainlineIntegrations, unlinkedModelResults,
     attribution: 'Measured tool windows need not be on the final wait chain. An outer model or tool envelope is not counted as its own active work.',
     realModelRequests: [...modelSends.values()].map(send => {
       const id = String(send.id), headers = modelHeaders.get(id), response = responses.get(id);

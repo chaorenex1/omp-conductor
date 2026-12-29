@@ -26,7 +26,7 @@ protectedDisk('only the verified effect is eligible for a physical receipt; stal
     git(root, ['add', '--', path]).check();
     git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', '-c', 'commit.gpgsign=false', 'commit', '-m', 'fixture']).check();
     const baseline = prepareBaseline(root);
-    const control = store = openWorkspaceStore(root, 'local');
+    const control = store = openWorkspaceStore(root);
     control.start('Verify worktree receipt');
     const lease = control.claimCoordinator('fixture');
     control.setBaseline(baseline, lease);

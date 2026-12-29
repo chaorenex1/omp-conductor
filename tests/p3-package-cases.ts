@@ -1,19 +1,11 @@
 import { strict as assert } from 'node:assert';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { Database } from 'bun:sqlite';
 import { isolateDaemonForSmokeTest } from '@oh-my-pi/pi-coding-agent/daemon/client';
-import type { AgentRef } from '@oh-my-pi/pi-coding-agent/registry/agent-registry';
-import { SessionManager } from '@oh-my-pi/pi-coding-agent/session/session-manager';
-import { createPersistedSubagentReviverFactory, revivePersistedSubagent,
-  type PersistedReviveSpec, type PersistedSubagentReviveContext } from '@oh-my-pi/pi-coding-agent/task/persisted-revive';
-import { Driver, Evidence, Fixture, read, rpc, shell, terminal, x, type Json } from './p0-driver.ts';
-import { board as inspectBoard, dispatch, execution, finished, handoff, launch, marked, native, object, project,
-  reportOnly, run, savedBoard, scripted, snapshot as snapshotBoard, wait } from './p1-live-driver.ts';
-import { assertWireAccess } from './p1-live-wire.ts';
-
-export const sha256 = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+import { Driver, Evidence, Fixture, terminal } from './p0-driver.ts';
+import { sha256 } from './team-acceptance-install.ts';
 const controlFile = (f: Fixture) => join(f.cwd, '.omp', 'conductor', 'state.db');
 const privateControl = (f: Fixture) => join(f.dir, '.omp', 'conductor');
 const prompt = 'P0-fixture-command: inspect the packaged launcher fixture.';
@@ -51,12 +43,11 @@ function preserveSnapshots(f: Fixture, label: string, before: FixtureSnapshots) 
   assert.deepEqual(after, before, `${label} changed project or private Conductor state`);
 }
 
-async function withFixture(root: string, name: string, mode: Evidence['mode'], launcher: string | undefined,
-  run: (f: Fixture) => Promise<void>, config: NonNullable<ConstructorParameters<typeof Fixture>[1]> = {}) {
-  const evidence = new Evidence(root, name, mode, launcher);
-  console.log(`Package ${name} ${mode}: ${evidence.dir}`);
+async function withFixture(root: string, name: string, launcher: string, run: (f: Fixture) => Promise<void>) {
+  const evidence = new Evidence(root, name, launcher);
+  console.log(`Package ${name}: ${evidence.dir}`);
   try {
-    const fixture = new Fixture(evidence, { isolated: mode === 'isolated', ...config });
+    const fixture = new Fixture(evidence);
     try { await run(fixture); }
     finally { fixture.clean(); }
     evidence.saveStatus('observed');
@@ -66,9 +57,8 @@ async function withFixture(root: string, name: string, mode: Evidence['mode'], l
   }
 }
 
-export function refused(root: string, name: string, mode: Evidence['mode'], launcher: string,
-  reason: RegExp, setup?: (f: Fixture) => void) {
-  return withFixture(root, name, mode, launcher, async f => {
+export function refused(root: string, name: string, launcher: string, reason: RegExp, setup?: (f: Fixture) => void) {
+  return withFixture(root, name, launcher, async f => {
     setup?.(f);
     const before = fixtureSnapshots(f);
     const beforeGit = f.gitState('before-refusal');
@@ -107,25 +97,25 @@ function retiredGoal(f: Fixture, verification: boolean) {
   const rootIdentity = process.platform === 'win32' ? `${dev}:${ino}` : `${dev}:${ino}:${birthtimeNs}`;
   // These are historical disk markers, not launcher settings.
   data(f, 2, JSON.stringify({ board: { ...board, workspace: { protocol: 1, goalId: randomUUID(), runEpoch: 0,
-    goalRev: 0, mode: f.evidence.mode, root: f.cwd, rootIdentity, ...(verification ? { phase: 'P1' } : {}) } } }));
+    goalRev: 0, mode: verification ? 'isolated' : 'local', root: f.cwd, rootIdentity, ...(verification ? { phase: 'P1' } : {}) } } }));
 }
 
-export async function compatibility(root: string, mode: Evidence['mode'], launcher: string) {
-  await refused(root, 'unknown-schema', mode, launcher, /Unknown conductor control database schema/i, data);
-  await refused(root, 'unknown-format', mode, launcher, /(?:Unsupported conductor state format|不支持的协调器状态格式)[：:]\s*99/i,
+export async function compatibility(root: string, launcher: string) {
+  await refused(root, 'unknown-schema', launcher, /Unknown conductor control database schema/i, data);
+  await refused(root, 'unknown-format', launcher, /(?:Unsupported conductor state format|不支持的协调器状态格式)[：:]\s*99/i,
     f => data(f, 99, '{}'));
-  await refused(root, 'unknown-workspace-protocol', mode, launcher, /Invalid or unsupported conductor workspace protocol/i,
+  await refused(root, 'unknown-workspace-protocol', launcher, /Invalid or unsupported conductor workspace protocol/i,
     f => data(f, 5, JSON.stringify({ board: { ...board, workspace: { protocol: 99 } } })));
-  await refused(root, 'legacy-in-progress', mode, launcher, /Close the existing legacy goal with its original protocol first/i,
+  await refused(root, 'legacy-in-progress', launcher, /Close the existing legacy goal with its original protocol first/i,
     f => data(f, 1, JSON.stringify({ board })));
   const retired = /The existing workspace goal uses a retired preview or verification protocol\. Complete it with its original launcher before starting a new goal\./;
-  await refused(root, 'preview-in-progress', mode, launcher, retired, f => retiredGoal(f, false));
-  await refused(root, 'verification-in-progress', mode, launcher, retired, f => retiredGoal(f, true));
-  await legacyArchive(root, mode, launcher);
+  await refused(root, 'preview-in-progress', launcher, retired, f => retiredGoal(f, false));
+  await refused(root, 'verification-in-progress', launcher, retired, f => retiredGoal(f, true));
+  await legacyArchive(root, launcher);
 }
 
-async function legacyArchive(root: string, mode: Evidence['mode'], launcher: string) {
-  await withFixture(root, 'legacy-archive', mode, launcher, async f => {
+async function legacyArchive(root: string, launcher: string) {
+  await withFixture(root, 'legacy-archive', launcher, async f => {
     const project = `native-${randomUUID()}`;
     const repo = join(privateControl(f), 'native', project, 'versions.git');
     mkdirSync(dirname(repo), { recursive: true });
@@ -142,7 +132,7 @@ async function legacyArchive(root: string, mode: Evidence['mode'], launcher: str
     const before = f.gitState('before-archive');
     const privateBefore = snapshot(dirname(repo));
     const paths = f.git('-c', 'core.quotepath=false', 'ls-tree', '-r', '-z', '--name-only', commit).slice(0, -1).split('\0');
-    // Legacy commands intentionally reject RPC. Drive the real terminal in both profiles.
+    // Legacy commands require the real terminal.
     const stopDaemon = await isolateDaemonForSmokeTest();
     f.env.OMP_DAEMON_DIR = process.env.OMP_DAEMON_DIR!;
     const prompts = join(dirname(launcher), '..', 'prompts');
@@ -183,127 +173,3 @@ async function legacyArchive(root: string, mode: Evidence['mode'], launcher: str
   });
 }
 
-export function nativeColdRevival(root: string, mode: Evidence['mode'], launcher?: string) {
-  return withFixture(root, 'native-cold-revival', mode, launcher, async f => {
-    const originalUser = '  P0-fixture-command: Inspect the disposable project.  ';
-    const marker = 'Shared marker: inspect only.';
-    const request = 'Inspect the real mounted project and hand off a report.';
-    const coordinator = 'TranscriptLead', expert = 'TranscriptExpert';
-    const before = f.gitState('before-native-cold-revival');
-    const driver: Driver = scripted(f, {
-      async *Main() {
-        yield* native(launch(coordinator, 'Coordinate the disposable project.'));
-        await finished(driver, 'Coordinator');
-        yield* native(wait('transcript-coordinator-stopped'));
-      },
-      async *Coordinator() {
-        const actualRoot = yield* native(marked(shell('git rev-parse --show-toplevel'), 'coordinator-real-root'));
-        assert(actualRoot.includes(f.cwd.replaceAll('\\', '/')));
-        yield* native(dispatch('transcript-expert-dispatch', [{ actor: 'A', name: expert, task: request }], marker));
-        await finished(driver, 'A');
-        yield* native(wait('transcript-expert-stopped'));
-        const current = yield* snapshotBoard(f, inspectBoard('native-before-cold-revival'));
-        assert.equal(object(current.workspace).mode, mode);
-        assert.deepEqual(current.tickets, []);
-        assert.equal(execution(current, expert).status, 'done');
-      },
-      async *A() {
-        assert.match(yield* native(marked(read(x), 'transcript-mounted-read')), /request=old\nresponse=old/);
-        assert.equal((yield* run(project('view'))).original, originalUser);
-        reportOnly(yield* run(handoff('inspect-transcript', 'submit')));
-      },
-    }, turn => {
-      if (turn.index !== 0) return;
-      assertWireAccess(f, turn);
-      if (turn.actor === 'A') {
-        assert(turn.text.includes(`P0Actor_A: ${request}`));
-        assert(turn.wire.instructions.join('\n').includes(marker));
-      }
-    });
-    try { await rpc(driver, originalUser); } finally { driver.stop(); }
-    const stopped = savedBoard(f);
-    assert.equal(stopped.goal, originalUser);
-    assert.deepEqual(stopped.tickets, []);
-    const saved = readdirSync(f.profile, { recursive: true, encoding: 'utf8' });
-    const hubReviver = createPersistedSubagentReviverFactory({ session: {} } as PersistedSubagentReviveContext);
-    for (const [leaf, actor, taskDepth] of [[coordinator, 'Coordinator', 1], [expert, 'A', 2]] as const) {
-      const file = saved.find(path => path.endsWith(`${leaf}.jsonl`));
-      assert(file, `No saved transcript for ${leaf}`);
-      const sessionFile = join(f.profile, file);
-      const contract = await SessionManager.peekSessionInit(sessionFile);
-      assert.equal(contract?.init, null);
-      assert(readFileSync(sessionFile, 'utf8').includes(`P0 finished ${actor}`));
-      const ref = { id: leaf, sessionFile } as AgentRef;
-      assert.equal(await hubReviver(ref), undefined);
-      await assert.rejects(revivePersistedSubagent({ id: leaf, sessionFile, taskDepth } as PersistedReviveSpec, ref),
-        /has no persisted session contract/);
-      f.evidence.note('cold-native-revival-refused', { leaf, actor, taskDepth });
-    }
-
-    const resume = scripted(f, {
-      async *Main() {
-        yield* native(launch('ResumeTranscript', 'Resume the goal through a newly admitted coordinator.'));
-        const completed = yield* native(wait('resumed-coordinator-stopped'));
-        assert(resume.completed.has('Coordinator'), `Native coordinator did not resume: ${completed}`);
-      },
-      async *Coordinator() {
-        assert.equal((yield* run(project('view'))).original, originalUser);
-        const current = yield* snapshotBoard(f, inspectBoard('native-after-cold-restart'));
-        assert.equal(object(current.workspace).goalId, object(stopped.workspace).goalId);
-        assert.equal(execution(current, expert).status, 'done');
-        assert.deepEqual(current.tickets, []);
-      },
-    });
-    try { await rpc(resume, 'P0-fixture-command: Resume the unfinished goal.'); }
-    finally { resume.stop(); }
-    assert(!resume.entered.has('A'), 'Restart silently redispatched the original expert');
-    assert.deepEqual(f.gitState('after-native-cold-restart'), before);
-  }, { workerThreads: mode === 'isolated' ? 1 : 0, dirty: false, persistent: true });
-}
-
-export function nativeGoalRollover(root: string, mode: Evidence['mode'], launcher?: string) {
-  return withFixture(root, 'native-goal-rollover', mode, launcher, async f => {
-    const firstInput = 'P0-fixture-command: Complete the original goal without any Git change.';
-    const secondInput = '  P0-fixture-command: Begin a different goal after the original run.  ';
-    const start = launch('RolloverLead', 'Manage the current goal without changing Git.');
-    const before = f.gitState('before-native-goal-rollover');
-    const first = scripted(f, {
-      async *Main() {
-        yield* native(start);
-        await finished(first, 'Coordinator');
-        yield* native(wait('first-coordinator-stopped'));
-      },
-      async *Coordinator() {
-        yield* run(project('create', { text: firstInput, source: 'startup' }));
-        yield* run(project('complete', { revision: 1 }));
-        assert.equal((yield* snapshotBoard(f, inspectBoard('completed-current-version'))).closed, false);
-      },
-    });
-    try { await rpc(first, firstInput); } finally { first.stop(); }
-    const completed = savedBoard(f);
-    const oldWorkspace = object(completed.workspace);
-    assert.equal(completed.closed, true);
-    assert.equal(oldWorkspace.coordinator, undefined);
-    assert.equal(completed.goal, firstInput);
-
-    let successor: Json;
-    const second = scripted(f, {
-      async *Main() {
-        yield* native(start);
-        await finished(second, 'Coordinator');
-        yield* native(wait('second-coordinator-stopped'));
-      },
-      async *Coordinator() {
-        assert.equal((yield* run(project('view'))).original, secondInput);
-        successor = yield* snapshotBoard(f, inspectBoard('successor-goal'));
-      },
-    });
-    try { await rpc(second, secondInput); } finally { second.stop(); }
-    const saved = savedBoard(f);
-    assert.equal(saved.goal, secondInput);
-    assert.notEqual(object(saved.workspace).goalId, oldWorkspace.goalId);
-    assert.equal(object(saved.workspace).goalId, object(successor!.workspace).goalId);
-    assert.equal(saved.closed, false);
-    assert.deepEqual(f.gitState('after-native-goal-rollover'), before);
-  }, { dirty: false });
-}

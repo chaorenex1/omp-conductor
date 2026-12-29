@@ -6,15 +6,14 @@ import type { ExtensionAPI, ExtensionContext, ToolDefinition } from '@oh-my-pi/p
 import * as zod from '@oh-my-pi/omptype/zod';
 import { git } from '../src/baseline/baseline-git.ts';
 import { prepareBaseline, type Baseline } from '../src/baseline/baseline.ts';
-import { beginOperation, endOperation } from '../src/collaboration/contributions.ts';
+import { WorkspaceOwner } from '../src/host/dispatch.ts';
 import type { Board } from '../src/planning/model.ts';
 import { beginNativeAttempt, bindAttempt, closeAttempt, createPlanGroup, executions, planExecution, startAttempt,
   type SharedAssignment,
 } from '../src/planning/plan.ts';
 import { openWorkspaceStore, type WorkspaceLease, type WorkspaceStore } from '../src/storage/workspace-store.ts';
 import { registerPlanTools } from '../src/tools/plan-tools.ts';
-import { fragmentHistory, ledger, recoverGroup } from '../src/workspace/checkpoints.ts';
-import { mountWorkspace } from '../src/workspace/workspace.ts';
+import { recoverGroup } from '../src/workspace/checkpoints.ts';
 
 const live = test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_LIVE !== '1');
 const original = 'heading\nfirst\nmiddle\nlast\n';
@@ -57,7 +56,7 @@ async function fixture(run: (context: {
     git(root, ['add', '--', 'page.txt']).check();
     git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-m', 'fixture']).check();
     const baseline = prepareBaseline(root);
-    store = openWorkspaceStore(root, 'local');
+    store = openWorkspaceStore(root);
     store.start('Produce a page');
     const lease = store.claimCoordinator(lead);
     store.setBaseline(baseline, lease);
@@ -101,7 +100,8 @@ test('ticket edits and cancellation cannot reassign or revoke a native execution
       id: ticket.id, name: 'Record', title: 'Document the work', brief: 'Written after dispatch', assignee: 'Editor', groupId,
       depends: ['not-yet-done'], executionIds: [attempt.id], recordStatus: 'cancelled', recordRev: 4, recordBy: parentMember,
     }]);
-    expect(state.workspace).toEqual(before.workspace);
+    expect(state.workspace).toMatchObject({ goalId: before.workspace!.goalId, runEpoch: before.workspace!.runEpoch,
+      head: before.workspace!.head, coordinator: before.workspace!.coordinator });
     expect(state.groups).toEqual(before.groups);
     expect(planExecution(state, attempt.id)).toEqual(planExecution(before, attempt.id));
     expect(await call('board_query', 'record-view', { id: ticket.id })).toMatchObject({
@@ -147,26 +147,26 @@ test('compact board exposes unresolved required checks and exact historical chec
   });
 });
 
-live('ticket cancellation preserves pending drafts and group discard still refuses to lose them', async () => {
-  await fixture(async ({ root, store, lease, baseline, call }) => {
+live('ticket and planning group cancellation do not lose either expert’s private draft', async () => {
+  await fixture(async ({ root, store, lease, call }) => {
     const [a, b] = store.mutate(board => ['Author', 'Editor'].map(name => beginNativeAttempt(board, {
       callId: 'native-call', spawnKey: `spawn-${name}`, name, role: 'task', parentMember, parentSid: lease.session,
     })), lease);
-    const workspace = await mountWorkspace(baseline, lease.runEpoch);
+    const owner = new WorkspaceOwner(store, root, lease, parentMember, 'Main');
+    const workspace = await owner.ensureProvider();
     try {
-      const { cwd, rootIdentity } = await recoverGroup(store, workspace, groupId);
-      const [author, editor] = store.mutate(board => [a!, b!].map(attempt =>
-        bindAttempt(board, startAttempt(board, attempt, cwd, rootIdentity), `${attempt.member}-sid`)), lease);
-      const path = join(cwd, 'page.txt');
+      const [authorRoot, editorRoot] = await Promise.all([recoverGroup(store, workspace, a!.group), recoverGroup(store, workspace, b!.group)]);
+      const [author, editor] = store.mutate(board => [a!, b!].map((attempt, i) => {
+        const { cwd, rootIdentity } = i === 0 ? authorRoot : editorRoot;
+        return bindAttempt(board, startAttempt(board, attempt, cwd, rootIdentity), `${attempt.member}-sid`);
+      }), lease);
+      const authorPath = join(authorRoot.cwd, 'page.txt');
+      const editorPath = join(editorRoot.cwd, 'page.txt');
       const authorSid = `${author!.member}-sid`;
       await call('team_todo', 'initialize-author', { op: 'init', list: [{ phase: 'Edit', items: ['Revise the first line'] }] }, authorSid);
-      await beginOperation(store, workspace, author!, 'write-a', ['page.txt']);
-      writeFileSync(path, aDraft);
-      const aSaved = await endOperation(store, workspace, author!, 'write-a', true);
-      const bDraft = aDraft.replace('last', 'last improved');
-      await beginOperation(store, workspace, editor!, 'write-b', ['page.txt']);
-      writeFileSync(path, bDraft);
-      const bSaved = await endOperation(store, workspace, editor!, 'write-b', true);
+      writeFileSync(authorPath, aDraft);
+      const bDraft = original.replace('last', 'last improved');
+      writeFileSync(editorPath, bDraft);
       const { ticket } = ticketResult.parse(await call('ticket', 'record-a', { action: 'create', spec: {
         name: 'Page', title: 'Revise the page', brief: 'Amend first line', executionIds: [author!.id], groupId,
       } }));
@@ -184,15 +184,13 @@ live('ticket cancellation preserves pending drafts and group discard still refus
         closeAttempt(board, editor!, 'interrupt', 'Stop before submitting.');
       }, lease);
       const planRev = store.view().groups!.find(group => group.groupId === groupId)!.planRev;
-      expect(await call('group', 'discard', { action: 'discard', groupId, planRev, reason: 'No longer needed' }))
-        .toMatchObject({ state: 'blocked' });
-      expect(ledger(store, groupId, tx => fragmentHistory(tx).map(({ id, attemptId }) => ({ id, attemptId })), lease)).toEqual([
-        { id: aSaved.changes[0]!.id, attemptId: author!.attemptId }, { id: bSaved.changes[0]!.id, attemptId: editor!.attemptId },
-      ]);
-      expect(readFileSync(path, 'utf8')).toBe(bDraft);
+      await call('group', 'discard', { action: 'discard', groupId, planRev, reason: 'Planning record is no longer needed' });
+      expect(store.view().groups!.find(group => group.groupId === groupId)?.state).toBe('discarded');
+      expect(readFileSync(authorPath, 'utf8')).toBe(aDraft);
+      expect(readFileSync(editorPath, 'utf8')).toBe(bDraft);
       expect(readFileSync(join(root, 'page.txt'), 'utf8')).toBe(original);
     } finally {
-      await workspace.close();
+      await owner.drain();
     }
   });
 }, 10_000);

@@ -41,6 +41,10 @@ export type PendingInputBackup = { directory: string; pending: true };
 const sha256 = /^[a-f0-9]{64}$/;
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const failureDirectory = 'input-history-abandoned';
+const legacyEvidenceTables = ['workspace_receipts', 'workspace_publication_plans', 'workspace_publication_recovery_source',
+  'workspace_proof_state', 'workspace_proof_checkpoints', 'workspace_proof_restore_stages', 'workspace_proof_bindings',
+  'workspace_proof_calls', 'workspace_proof_fragments',
+  'workspace_proof_pending', 'workspace_proof_fragment_transitions', 'workspace_proof_recoveries', 'workspace_proof_selections'];
 
 export function inputBackupDirectory(goalRow: number, format: number, batch: string): string | undefined {
   if (Number.isSafeInteger(goalRow) && goalRow > 0 && Number.isSafeInteger(format) && format > 0 && uuid.test(batch)) {
@@ -184,6 +188,52 @@ function discardAbandonedInputBackups(db: Database, parent: string, upgrade: Inp
   }
 }
 
+/** A busy project's data_version also changes on unrelated teams' writes. Compare only the stopped source's evidence. */
+function assertOriginalRows(db: Database, backup: Database, upgrade: InputUpgrade, board: Board, baseline?: Baseline): void {
+  const { goalId, source } = upgrade;
+  const hasTable = backup.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?");
+  const changed = () => { throw new Error('The migration source changed; request a new coordinator claim.'); };
+  function match(table: string, filter: string, ...scope: Array<string | number>) {
+    if (!hasTable.get(table)) return;
+    if (!db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table)) return changed();
+    const order = backup.query<{ name: string; pk: number }, []>(`PRAGMA table_info(${table})`).all()
+      .filter(column => column.pk).sort((a, b) => a.pk - b.pk).map(column => `"${column.name}"`).join(',') || 'rowid';
+    const sql = `SELECT * FROM ${table} WHERE ${filter} ORDER BY ${order}`;
+    const live = db.query(sql).iterate(...scope)[Symbol.iterator]();
+    try {
+      for (const row of backup.query(sql).iterate(...scope)) {
+        const current = live.next();
+        if (current.done || !isDeepStrictEqual(current.value, row)) return changed();
+      }
+      if (!live.next().done) return changed();
+    } finally { live.return?.(); }
+  }
+  if (readBaselineRecord(db, goalId)?.payload !== readBaselineRecord(backup, goalId)?.payload) return changed();
+  for (const table of [...legacyEvidenceTables, 'workspace_operation_queue', 'workspace_draft_cancellations']) {
+    match(table, 'goal_id=?', goalId);
+  }
+  for (const table of ['workspace_goal_migrations', 'workspace_legacy_workflow', 'workspace_legacy_cutover']) {
+    match(table, 'goal_row_id=?', source.id);
+  }
+  if (baseline && hasTable.get('workspace_main_revisions')) {
+    const scope = [baseline.tree, baseline.workingTree.tree, baseline.rootIdentity];
+    const filter = 'baseline_tree=? AND working_tree=? AND root_identity=?';
+    match('workspace_main_revisions', filter, ...scope);
+    match('workspace_main_revision_chunks', `revision IN (SELECT revision FROM workspace_main_revisions WHERE ${filter})`, ...scope);
+  }
+  if (source.format >= firstVersionGraphFormat) {
+    for (const table of ['workspace_version_baselines', 'workspace_versions', 'workspace_version_entries',
+      'workspace_version_stages', 'workspace_version_stage_chunks']) match(table, 'goal_id=?', goalId);
+  }
+  if (source.format >= firstInputHistoryFormat) {
+    const batch = board.workspace!.inputHistory!.batch;
+    for (const part of ['history', 'steps', 'paths', 'sources', 'identities']) match(`workspace_input_${part}`, 'batch=?', batch);
+    for (const part of ['sets', 'items']) match(`workspace_input_delta_${part}`,
+      `set_id IN (SELECT set_id FROM workspace_input_steps WHERE batch=? UNION SELECT set_id FROM workspace_input_sources WHERE batch=?)`,
+      batch, batch);
+  }
+}
+
 /** The database copy is a SQLite snapshot, not a copy of a WAL database's main file. */
 export function prepareInputUpgradeBackup(db: Database, directory: string, upgrade: InputUpgrade,
   board: LegacyInputBoard, baseline: Baseline | undefined, assertSource: () => void) {
@@ -213,6 +263,8 @@ export function prepareInputUpgradeBackup(db: Database, directory: string, upgra
   if (reservation.changes !== 1) return problem(upgrade.goalId, 'The backup reservation changed.');
   mkdirSync(backupDir, { mode: 0o700 });
   const file = join(backupDir, 'state.db');
+  const dataVersion = db.query<{ data_version: number }, []>('PRAGMA data_version');
+  const originalVersion = dataVersion.get()!.data_version;
   const database = durableDatabaseBackup(db, file);
   const audit: InputBackupAudit = { goalId: upgrade.goalId, source: upgrade.source.format, sourceDigest: upgrade.sourceDigest,
     target: upgrade.target, database: database.hash, objects: [], checkpoints: [], logs: {} };
@@ -224,10 +276,10 @@ export function prepareInputUpgradeBackup(db: Database, directory: string, upgra
     artifactIdentities.set(path, info);
     if (checkpointId) audit.checkpoints.push(checkpointId);
   }
-  const copyLog = (name: string) => {
+  const copyLog = (name: string, trackOriginal = true) => {
     const path = name === 'initialization.json' ? join(directory, name) : join(directory, 'checkpoints', name);
     const info = stat(path);
-    trackArtifact(path, info);
+    if (trackOriginal) trackArtifact(path, info);
     if (!info) return;
     if (!info.isFile()) problem(upgrade.goalId, `Unsafe backup journal ${name}.`);
     const contents = readStable(path, info);
@@ -293,9 +345,7 @@ export function prepareInputUpgradeBackup(db: Database, directory: string, upgra
     visitInputHistoryObjects(backup, board, (object, size) => markObject('compact input history', object, size));
   }
   const hasTable = backup.query('SELECT 1 FROM sqlite_schema WHERE type=\'table\' AND name=?');
-  for (const table of ['workspace_receipts', 'workspace_publication_plans', 'workspace_publication_recovery_source',
-    'workspace_proof_state', 'workspace_proof_checkpoints', 'workspace_proof_restore_stages', 'workspace_proof_calls', 'workspace_proof_fragments',
-    'workspace_proof_pending', 'workspace_proof_fragment_transitions', 'workspace_proof_recoveries', 'workspace_proof_selections']) {
+  for (const table of legacyEvidenceTables) {
     if (!hasTable.get(table)) continue;
     for (const { payload } of backup.query<{ payload: string }, [string]>(`SELECT payload FROM ${table} WHERE goal_id=?`).iterate(ws.goalId)) {
       visit(JSON.parse(payload));
@@ -304,7 +354,6 @@ export function prepareInputUpgradeBackup(db: Database, directory: string, upgra
   const objectDir = join(directory, 'objects');
   const objectDirectory = stat(objectDir);
   if (objects.size && !objectDirectory?.isDirectory()) problem(ws.goalId, 'Unsafe or missing object directory.');
-  if (objects.size) trackArtifact(objectDir, objectDirectory);
   const verifiedObjects = new Map<string, BigIntStats>();
   const catalogue = join(directory, 'objects.db');
   const catalogueWal = `${catalogue}-wal`;
@@ -312,9 +361,6 @@ export function prepareInputUpgradeBackup(db: Database, directory: string, upgra
   if (upgrade.source.format >= firstContentObjectsFormat) {
     using original = new Database(catalogue, { readonly: true, strict: true });
     original.exec('PRAGMA busy_timeout = 5000');
-    original.query('SELECT digest FROM content_objects LIMIT 1').get();
-    trackArtifact(catalogue, stat(catalogue));
-    trackArtifact(catalogueWal, stat(catalogueWal));
     const copied = durableDatabaseBackup(original, catalogueBackup);
     audit.objectDatabase = copied.hash;
     trackArtifact(catalogueBackup, copied.info);
@@ -372,10 +418,8 @@ export function prepareInputUpgradeBackup(db: Database, directory: string, upgra
       audit.objects.push(object);
     }
   });
-  if (upgrade.source.format < firstContentObjectsFormat) {
-    trackArtifact(catalogue, stat(catalogue));
-    trackArtifact(catalogueWal, stat(catalogueWal));
-  }
+  const catalogueStamp = stat(catalogue);
+  const catalogueWalStamp = stat(catalogueWal);
   function registerBackup(graphSource?: string): void {
     audit.graphSource = graphSource;
     const auditText = JSON.stringify(audit);
@@ -403,9 +447,26 @@ export function prepareInputUpgradeBackup(db: Database, directory: string, upgra
   const certification = upgrade.source.format >= firstFullWorkspaceFormat || !baseline
     ? certifyLegacyInputs(backup, board, baseline, upgrade.source, versions) : undefined;
   return { certification, verify: () => {
+    if (dataVersion.get()!.data_version !== originalVersion) {
+      using original = new Database(file, { readonly: true, strict: true });
+      assertOriginalRows(db, original, upgrade, board, baseline);
+    }
     verifyNative();
-    // Only compare metadata under the write lock; the batch's content was
-    // hashed before staging. A directory stamp alone misses in-place edits.
+    const currentCatalogue = stat(catalogue);
+    const currentObjects = stat(objectDir);
+    if (!currentCatalogue?.isFile() || !catalogueStamp || identity(currentCatalogue) !== identity(catalogueStamp) ||
+        (objectDirectory && (!currentObjects?.isDirectory() || identity(currentObjects) !== identity(objectDirectory)))) {
+      problem(ws.goalId, 'The object catalogue or directory identity changed before cutover.');
+    }
+    if (audit.objectDatabase &&
+        (!sameArtifact(catalogueStamp, currentCatalogue) || !sameArtifact(catalogueWalStamp, stat(catalogueWal)))) {
+      // Other teams may append immutable objects. Only the certified source objects matter here.
+      withContentReader(ws.root, content => {
+        for (const [object, size] of objects) if (!verifiedObjects.has(join(objectDir, object))) content.verify(object, size);
+      });
+    }
+    // Loose objects and backup artifacts were hashed before staging. A directory
+    // stamp alone does not catch an in-place edit.
     for (const [path, before] of verifiedObjects) if (!sameArtifact(before, stat(path))) {
       problem(ws.goalId, `Verified object ${basename(path)} changed before cutover.`);
     }

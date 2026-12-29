@@ -1,1 +1,1 @@
-The original coordinator stopped; inspect the recovered branch before resuming.
+The previous coordinator stopped. Inspect the recovered branch and any unresolved effects before resuming this workspace.

@@ -4,18 +4,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { prepareBaseline } from '../src/baseline/baseline.ts';
 import { git } from '../src/baseline/baseline-git.ts';
-import { contributionObjects, describeDelta, type ContributionObjects, type Fragment, type TreeEntry } from '../src/collaboration/contribution-replay.ts';
-import { compare as compareView, syncConsumers, syncStatus } from '../src/collaboration/sync.ts';
-import { consumerWake } from '../src/host/wakes.ts';
-import { formatExternalPaths, watchRealInputs } from '../src/host/real-watch.ts';
+import { contributionObjects, describeDelta, type Fragment } from '../src/collaboration/contribution-replay.ts';
 import { createPlanGroup } from '../src/planning/plan.ts';
 import { captureRealImages, knownRealImages } from '../src/publication/real-files.ts';
-import { currentRealTree, mainlineSteps, publicationIdentities, reconcileRealInputs, recordRealPublication,
-  settleRealInputs } from '../src/publication/external-input.ts';
+import { currentRealTree, publicationIdentities, reconcileRealInputs, recordRealPublication, settleRealInputs } from '../src/publication/external-input.ts';
 import { preparePublication, savePublicationPlan, type Publication, type PublicationPlan } from '../src/publication/publication-state.ts';
 import { proveDisjointPublication } from '../src/publication/publication.ts';
 import { protectDisk } from '../src/publication/protected-disk.ts';
-import { externalLineage } from '../src/publication/external-lineage.ts';
 import { externalInputs, externalRealInputPathPage, orphanedInputScans, realIdentities, realInputCount, realInputs } from '../src/storage/input-history.ts';
 import { advanceVersionRefs, readVersionRefs, realVersionId } from '../src/storage/version-refs.ts';
 import { openWorkspaceStore, type WorkspaceStore } from '../src/storage/workspace-store.ts';
@@ -38,7 +33,7 @@ function fixture(ignored = false, prepare?: (root: string) => void) {
     git(root, ['add', '.']).check();
     git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'fixture']).check();
     const baseline = prepareBaseline(root);
-    const store = openWorkspaceStore(root, 'isolated');
+    const store = openWorkspaceStore(root);
     store.start('Verified real working input');
     const lease = store.claimCoordinator('real-input-test');
     store.setBaseline(baseline, lease);
@@ -58,40 +53,19 @@ function fixture(ignored = false, prepare?: (root: string) => void) {
   }
 }
 
-function noticeContaining(path: string, notices: string[]) {
-  const received = Promise.withResolvers<string>();
-  // Bound the wait for the actual OS notification; the happy path never sleeps.
-  const timeout = setTimeout(() => received.reject(new Error(`Missing notice for ${path}: ${JSON.stringify(notices)}`)), 1800);
-  const receive = (text: string) => {
-    if (text.startsWith('文件有变化：') && text.includes(path)) received.resolve(text);
-  };
-  for (const text of notices) receive(text);
-  return { receive, result: received.promise.finally(() => clearTimeout(timeout)) };
-}
-
-test('subscribes before reconciliation and follows external edits below newly created ignored directories', async () => {
+test('a direct scoped sample observes an ignored child created without any watcher', async () => {
   const f = fixture(true);
-  const notices: string[] = [];
-  const start = noticeContaining('cache/start.txt', notices);
-  const watcher = watchRealInputs(f.store, f.lease, { wake() {}, notice(text) {
-    notices.push(text);
-    start.receive(text);
-    next?.receive(text);
-  } });
-  let next: ReturnType<typeof noticeContaining> | undefined;
   try {
-    writeFileSync(join(f.root, 'cache/start.txt'), 'startup window\n');
-    expect(await start.result).toBe('文件有变化：cache/start.txt');
-    expect(f.text('cache/start.txt', true)).toBe('startup window\n');
-
-    // The callback from this save may be coalesced with directory creation.
-    next = noticeContaining('cache/nested/new.txt', notices);
+    const known = knownRealImages(f.realTree(), undefined, f.baseline.diskIdentities);
     mkdirSync(join(f.root, 'cache/nested'));
     writeFileSync(join(f.root, 'cache/nested/new.txt'), 'new ignored input\n');
-    await next.result;
-    expect(f.text('cache/nested/new.txt', true)).toBe('new ignored input\n');
-    expect(notices.every(notice => !notice.includes('.git/') && !notice.includes('.omp/conductor/'))).toBe(true);
-  } finally { await watcher.close(); f.close(); }
+    writeFileSync(join(f.root, 'unrelated.txt'), 'not requested\n');
+    const sample = await captureRealImages(f.baseline, known, new Set(), { paths: ['cache/nested/new.txt'] });
+    expect(sample.issues).toEqual([]);
+    expect(f.objects.read(sample.images.get('cache/nested/new.txt')!.entry!).toString()).toBe('new ignored input\n');
+    expect(sample.images.has('unrelated.txt')).toBe(false);
+    expect(f.text('cache/nested/new.txt', true)).toBeUndefined();
+  } finally { f.close(); }
 });
 
 test('a cancelled multi-batch scan never appears in a pinned reader or the shared tree', async () => {
@@ -357,19 +331,13 @@ test('same bytes under a new identity do not advance the real revision; a rename
     expect(latest.files.map(file => file.path).sort()).toEqual(['moved.txt', tracked]);
     expect(f.text(tracked)).toBeUndefined();
     expect(f.text('moved.txt', true)).toBe(initial);
-    expect(formatExternalPaths(['moved.txt', tracked, 'x\n\u202ename', tracked]))
-      .toBe('文件有变化：moved.txt, tracked.txt, x\\u000a\\u202ename');
   } finally { f.close(); }
 });
 
-test('only paths reserved by the pending handoff wait; verified team results do not alert the watcher', async () => {
+test('legacy sampling defers only paths reserved by an original handoff', async () => {
   const f = fixture();
-  const notices: string[] = [];
-  let watcher: ReturnType<typeof watchRealInputs> | undefined;
-  let event: ReturnType<typeof noticeContaining> | undefined;
   try {
-    const base = f.realTree();
-    const before = base.get(tracked)!;
+    const before = f.realTree().get(tracked)!;
     const team = Buffer.from('a=4; b=2; c=3\n');
     const after = { ...before, object: f.objects.write(team), size: team.length };
     writeFileSync(join(f.root, 'independent.txt'), 'separate path\n');
@@ -378,44 +346,16 @@ test('only paths reserved by the pending handoff wait; verified team results do 
       expect(captured.deferred).toEqual([tracked]);
       expect(f.text(tracked, true)).toBe(initial);
       expect(f.text('independent.txt', true)).toBe('separate path\n');
-      watcher = watchRealInputs(f.store, f.lease, { wake() {}, notice(text) { notices.push(text); event?.receive(text); } });
     });
-    await watcher!.flush();
     expect(f.text(tracked, true)).toBe(team.toString());
-    expect(notices.some(notice => notice.includes(tracked))).toBe(false);
 
-    // A user replacement restoring the exact pre-handoff bytes is not an old cached echo.
-    event = noticeContaining(tracked, notices);
     const replacement = join(f.root, '.omp/conductor/user-replacement');
     writeFileSync(replacement, initial);
     renameSync(replacement, join(f.root, tracked));
-    expect(await event.result).toBe('文件有变化：tracked.txt');
+    await reconcileRealInputs(f.store, { lease: f.lease, paths: [tracked] });
     expect(f.text(tracked, true)).toBe(initial);
     expect(f.store.read((board, db) => realInputs(db, board)).filter(input => input.files.some(file => file.path === tracked)).map(step => step.writebackId))
       .toEqual(['verified-handoff', undefined]);
-  } finally { await watcher?.close(); f.close(); }
-});
-
-test('restarting observation reconciles missed offline changes without replaying old notices', async () => {
-  const f = fixture();
-  try {
-    writeFileSync(join(f.root, tracked), 'earlier change\n');
-    await reconcileRealInputs(f.store, { lease: f.lease, paths: [tracked] });
-    const before = f.store.view().workspace!.realRev;
-    writeFileSync(join(f.root, 'offline.txt'), 'changed while unwatched\n');
-    const notices: string[] = [];
-    const event = noticeContaining('offline.txt', notices);
-    const restarted = watchRealInputs(f.store, f.lease, {
-      wake() {},
-      notice(message) { notices.push(message); event.receive(message); },
-    });
-    try {
-      expect(await event.result).toBe('文件有变化：offline.txt');
-      expect(f.text(tracked, true)).toBe('earlier change\n');
-      expect(f.text('offline.txt', true)).toBe('changed while unwatched\n');
-      expect(f.store.read((board, db) => realInputs(db, board).at(-1)?.previousRev)).toBe(before);
-      expect(notices.some(message => message.includes(tracked))).toBe(false);
-    } finally { await restarted.close(); }
   } finally { f.close(); }
 });
 
@@ -529,11 +469,6 @@ test('reconciliation retains ignored input and reports unsupported objects witho
   } finally { f.close(); }
 });
 
-function authoredDelta(objects: ContributionObjects, id: string, before: TreeEntry, after: TreeEntry): Fragment {
-  return { id, callId: id, status: 'eligible', revision: 1, seq: 1, attemptId: id, ticketId: id, member: id,
-    specRev: 1, prerequisites: [], files: [describeDelta({ path: before.path, before, after }, objects)] };
-}
-
 async function landVerifiedFixture(f: ReturnType<typeof fixture>, delta: Publication['files'][number], fragments: Fragment[], id: string,
   whileReserved?: () => Promise<void>) {
   const identities = f.store.read((board, db) => publicationIdentities(db, board, [delta]));
@@ -572,89 +507,7 @@ async function landVerifiedFixture(f: ReturnType<typeof fixture>, delta: Publica
   } finally { await disk.close(); }
 }
 
-test('restoring a real handoff retires the overlapping old draft without dropping its separate edit', async () => {
-  const f = fixture();
-  try {
-    const base = f.realTree();
-    const before = { ...base.get(tracked)!, fileId: '2' };
-    const teamBytes = Buffer.from('a=4; b=2; c=3\n');
-    const team = { ...before, size: teamBytes.length, object: f.objects.write(teamBytes) };
-    const authored = authoredDelta(f.objects, 'written-team', before, team);
-    const privateBytes = Buffer.from('a=2; b=2; c=8\n');
-    const draft = { ...before, size: privateBytes.length, object: f.objects.write(privateBytes) };
-    const privateEdit = authoredDelta(f.objects, 'busy-author', before, draft);
-    const work = new Map(base).set(tracked, draft);
-    await landVerifiedFixture(f, authored.files[0]!, [authored], 'handoff-1');
-
-    function compareCurrent() {
-      const { goalId, steps, realSteps, target } = f.store.read((board, db) => {
-        const { goalId, head: targetRev } = board.workspace!;
-        return { goalId, steps: mainlineSteps(db, board, f.baseline.tree, targetRev!), realSteps: realInputs(db, board),
-          target: revisionTree(db, f.baseline, targetRev!, goalId) };
-      });
-      return compareView({
-        base: new Map(base), work, target, drafts: [privateEdit],
-        incoming: steps.flatMap(step => 'batchId' in step ? step.fragments : externalLineage(step)),
-        verified: new Set(), externalRevisions: new Set(steps.flatMap(step => 'batchId' in step ? [] : [step.revision])),
-      }, f.baseline, realSteps, revision => f.store.read((_, db) =>
-        revisionTree(db, f.baseline, realVersionId(f.baseline.tree, revision), goalId))).result;
-    }
-
-    const teamOnly = compareCurrent();
-    expect(teamOnly.conflicts).toHaveLength(1);
-    expect(teamOnly.superseded).toEqual([]);
-
-    writeFileSync(join(f.root, tracked), initial);
-    await reconcileRealInputs(f.store, { lease: f.lease, paths: [tracked] });
-    const restored = compareCurrent();
-    expect(restored.conflicts).toEqual([]);
-    expect(f.objects.read(restored.tree.get(tracked)!).toString()).toBe('a=1; b=2; c=8\n');
-    expect(restored.superseded).toEqual([privateEdit.id]);
-    expect(restored.fragments.map(fragment => fragment.attemptId)).toEqual([privateEdit.attemptId]);
-  } finally { f.close(); }
-});
-
-test('a shared edit on a common external file merges across provider IDs but a replacement still conflicts', async () => {
-  const f = fixture();
-  try {
-    const path = 'external.txt';
-    writeFileSync(join(f.root, path), initial);
-    await reconcileRealInputs(f.store, { lease: f.lease, paths: [path] });
-    const base = f.realTree();
-    const raw = base.get(path)!;
-    const local = { ...raw, fileId: '113' };
-    const foreign = { ...raw, fileId: '109' };
-    const localBytes = Buffer.from('a=1; b=2; c=8\n');
-    const localAfter = { ...local, size: localBytes.length, object: f.objects.write(localBytes) };
-    const remoteBytes = Buffer.from('a=4; b=2; c=3\n');
-    const remoteAfter = { ...foreign, size: remoteBytes.length, object: f.objects.write(remoteBytes) };
-    const drafts = [authoredDelta(f.objects, 'receiver', local, localAfter)];
-    const work = new Map(base).set(path, localAfter);
-
-    function compareShare(after: TreeEntry) {
-      return compareView({
-        base: new Map(base), work, target: new Map(base).set(path, after), drafts,
-        incoming: [authoredDelta(f.objects, 'sender', foreign, after)],
-        verified: new Set(), externalRevisions: new Set(),
-      }, f.baseline, [], revision => f.store.read((_, db) =>
-        revisionTree(db, f.baseline, realVersionId(f.baseline.tree, revision), f.lease.goalId))).result;
-    }
-
-    const merged = compareShare(remoteAfter);
-    expect(merged.conflicts).toEqual([]);
-    const installed = merged.tree.get(path)!;
-    expect(f.objects.read(installed).toString()).toBe('a=4; b=2; c=8\n');
-    expect(installed.fileId).toBe(foreign.fileId);
-    expect(merged.fragments[0]?.files[0]).toMatchObject({ before: { fileId: foreign.fileId }, after: { fileId: foreign.fileId } });
-
-    const replacement = compareShare({ ...remoteAfter, fileId: '115' });
-    expect(replacement.conflicts).not.toHaveLength(0);
-    expect(replacement.tree.get(path)?.fileId).toBe(local.fileId);
-    expect(f.objects.read(replacement.tree.get(path)!).toString()).toBe('a=1; b=2; c=8\n');
-  } finally { f.close(); }
-});
-
-test('real input keeps disjoint shared bytes and advances every retained clean seed without a provider', async () => {
+test('legacy real input history keeps disjoint physical and shared images', async () => {
   const f = fixture();
   try {
     await reconcileRealInputs(f.store, { lease: f.lease });
@@ -689,11 +542,5 @@ test('real input keeps disjoint shared bytes and advances every retained clean s
       expect(f.objects.read(physical!.files[0]!.before!).toString()).toBe(initial);
       expect(f.objects.read(shared!.files[0]!.before!)).toEqual(team);
     });
-    expect(consumerWake(f.store, f.lease)?.key).toContain('pausedview');
-    expect(consumerWake(f.store, f.lease)?.key).toContain('retainedview');
-    await syncConsumers(f.store, undefined, { lease: f.lease });
-    for (const groupId of ['pausedview', 'retainedview']) {
-      expect(syncStatus(f.store, groupId, f.lease)).toMatchObject({ status: 'current', head: f.store.view().workspace!.head });
-    }
   } finally { f.close(); }
 });

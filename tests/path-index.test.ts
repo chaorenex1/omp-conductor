@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { prepareBaseline } from '../src/baseline/baseline.ts';
 import { identity } from '../src/baseline/baseline-git.ts';
 import { DiscoveryFlag, startDiscovery } from '../src/host/discovery-wire.ts';
-import { watchRealInputs } from '../src/host/real-watch.ts';
+import { watchRealInputs } from './real-watch-fixture.ts';
 import { reconcileRealInputs, settleRealInputs, type RealInputOptions } from '../src/publication/external-input.ts';
 import { externalInputs, realInputs } from '../src/storage/input-history.ts';
 import { readRealDiscoveryCursor } from '../src/storage/real-discovery-cursor.ts';
@@ -15,7 +15,7 @@ import { openWorkspaceStore } from '../src/storage/workspace-store.ts';
 import { within } from './discovery-fixture.ts';
 import { assertProjection, contentChanges, enumerate, pathIndexRepository } from './path-index-fixture.ts';
 import { discoveryFeed } from './real-watch-scope-fixture.ts';
-import { confirmed, modes } from './scan-background-fixture.ts';
+import { confirmed } from './scan-background-fixture.ts';
 
 const stamp = 1_700_000_000;
 const config = 'src/config.ts';
@@ -40,7 +40,7 @@ function assertBatchCounts(before: Counts, after: Counts, expected: number) {
   expect(after.revisions - before.revisions).toBe(physical + shared);
 }
 
-test.each(modes)('%s: each confirmed path batch agrees with independent enumeration, bytes, and identities', async mode => {
+test('each confirmed path batch agrees with independent enumeration, bytes, and identities', async () => {
   using repo = pathIndexRepository({ [config]: original, 'src/Case.ts': 'export {};\n', 'packages/source/old/deep/data.bin': 'contents\0',
     'packages/dest/readme.md': 'consumer\n', '.omp/user-settings.json': '{}\n' });
   const { root, write } = repo;
@@ -51,7 +51,7 @@ test.each(modes)('%s: each confirmed path batch agrees with independent enumerat
   write('copies/shared.txt', 'two hard-linked names\n');
   linkSync(join(root, 'copies/shared.txt'), join(root, 'copies/linked.txt'));
   utimesSync(join(root, config), stamp, stamp);
-  const store = openWorkspaceStore(root, mode);
+  const store = openWorkspaceStore(root);
   try {
     store.start('Verify the real path index');
     const lease = store.claimCoordinator('index-oracle');
@@ -208,7 +208,7 @@ test('a directory escape retains verified descendants, records an issue, and can
   using repo = pathIndexRepository({ 'src/lib/index.ts': original });
   using outside = pathIndexRepository({ 'index.ts': 'external secret bytes\n', 'escape-only.txt': 'outside\n' });
   const { root, write } = repo;
-  const store = openWorkspaceStore(root, 'local');
+  const store = openWorkspaceStore(root);
   try {
     store.start('Reject links outside the project');
     const lease = store.claimCoordinator('link-escape');
@@ -248,7 +248,7 @@ permissionTest('an unreadable file is not a deletion, and bytes are verified aft
   using repo = pathIndexRepository({ [config]: original });
   const { root, write } = repo;
   const file = join(root, config);
-  const store = openWorkspaceStore(root, 'isolated');
+  const store = openWorkspaceStore(root);
   try {
     store.start('Retain input when read access disappears');
     const lease = store.claimCoordinator('permission-recovery');
@@ -271,12 +271,12 @@ permissionTest('an unreadable file is not a deletion, and bytes are verified aft
   } finally { chmodSync(file, 0o644); store.close(); }
 }, 10_000);
 
-test.each(modes)('%s: restarting observation catches same stamps and ignored input changed while offline', async mode => {
+test('restarting observation catches same stamps and ignored input changed while offline', async () => {
   using repo = pathIndexRepository({ [config]: original });
   const { root, write } = repo;
   write(depFile, 'module.exports = 1;\n');
   utimesSync(join(root, config), stamp, stamp);
-  const originalStore = openWorkspaceStore(root, mode);
+  const originalStore = openWorkspaceStore(root);
   try {
     originalStore.start('Observe changes across a worktree watcher restart');
     const first = originalStore.claimCoordinator('before-restart');
@@ -292,14 +292,15 @@ test.each(modes)('%s: restarting observation catches same stamps and ignored inp
   utimesSync(join(root, config), stamp, stamp);
   write(`${dep}/offline.js`, 'module.exports = 3;\n');
   rmSync(join(root, depFile));
-  const restarted = openWorkspaceStore(root, mode);
+  const restarted = openWorkspaceStore(root);
   try {
     const lease = restarted.claimCoordinator('after-restart');
-    const notices: string[] = [];
-    const watcher = watchRealInputs(restarted, lease, { wake() {}, notice: text => { notices.push(text); } });
+    const watcher = watchRealInputs(restarted, lease, { wake() {} });
     try { await watcher.flush(); } finally { await watcher.close(); }
     assertProjection(root, restarted, enumerate(root, onDisk), { reverseIdentities: true });
-    expect(notices).toEqual(['文件有变化：node_modules/example/lib/index.js, node_modules/example/lib/offline.js, src/config.ts']);
+    expect(restarted.read((board, db) => realInputs(db, board).at(-1)?.files.map(file => file.path).sort())).toEqual([
+      'node_modules/example/lib/index.js', 'node_modules/example/lib/offline.js', 'src/config.ts',
+    ]);
     const after = confirmed(root);
     expect(after.epoch).toBe(before.epoch + 1);
     assertBatchCounts(before, after, 1);
@@ -310,7 +311,7 @@ test.each(modes)('%s: restarting observation catches same stamps and ignored inp
 test('nameless creation replay can find a first user .omp file and an ignored dependency', async () => {
   using repo = pathIndexRepository({ [config]: original });
   const { root, write } = repo;
-  const store = openWorkspaceStore(root, 'local');
+  const store = openWorkspaceStore(root);
   try {
     store.start('Resolve first .omp input and ignored dependencies by parent identity');
     const lease = store.claimCoordinator('nameless-replay');
@@ -351,7 +352,7 @@ test('an inode hint naming only a private hard link still refreshes the public a
   const publicPath = 'src/public.txt', privatePath = '.omp/conductor/private-link';
   using repo = pathIndexRepository({ [publicPath]: 'original bytes\n', 'src/sibling.txt': 'untouched\n' });
   const { root, write } = repo;
-  const store = openWorkspaceStore(root, 'local');
+  const store = openWorkspaceStore(root);
   try {
     store.start('Verify public bytes after a private hard-link event');
     const lease = store.claimCoordinator('private-link-hint');
@@ -380,7 +381,7 @@ test('an inode hint naming only a private hard link still refreshes the public a
 test('a queued real watcher overflow widens the sample, with every observed file checked against disk', async () => {
   using repo = pathIndexRepository({ [config]: original, 'other/independent.txt': 'unrelated content\n' });
   const { root, write } = repo;
-  const store = openWorkspaceStore(root, 'local');
+  const store = openWorkspaceStore(root);
   try {
     store.start('Verify overflow recovery from real filesystem events');
     const lease = store.claimCoordinator('overflow');
@@ -437,7 +438,7 @@ test('a queued real watcher overflow widens the sample, with every observed file
 test('an aborted DB batch does not expose a directory prefix or advance the active index', async () => {
   using repo = pathIndexRepository({ [config]: original });
   const { root, write } = repo;
-  const store = openWorkspaceStore(root, 'isolated');
+  const store = openWorkspaceStore(root);
   try {
     store.start('Keep staged index rows hidden from readers');
     const lease = store.claimCoordinator('cancelled-index-stage');
@@ -477,7 +478,7 @@ test('an aborted DB batch does not expose a directory prefix or advance the acti
 test('moving the same control and Git data to a different directory at the same name cannot rebind the goal', async () => {
   using repo = pathIndexRepository({ [config]: original });
   const { root } = repo;
-  const store = openWorkspaceStore(root, 'local');
+  const store = openWorkspaceStore(root);
   try {
     store.start('Pin the workspace root per goal');
     const lease = store.claimCoordinator('old-root');
@@ -496,7 +497,7 @@ test('moving the same control and Git data to a different directory at the same 
     for (const name of readdirSync(moved)) renameSync(join(moved, name), join(root, name));
     expect(enumerate(root).rootIdentity).not.toBe(originalRoot);
     expect(() => {
-      const reopened = openWorkspaceStore(root, 'local');
+      const reopened = openWorkspaceStore(root);
       try { reopened.claimCoordinator('replacement-root'); } finally { reopened.close(); }
     }).toThrow('Workspace root identity mismatch.');
     expect(confirmed(root)).toEqual(control);

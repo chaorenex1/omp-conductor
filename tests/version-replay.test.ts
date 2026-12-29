@@ -10,7 +10,7 @@ import { advanceVersionRefs, readVersionRefs, realVersionId } from '../src/stora
 import { prepareVersionStart, versionChangesSince } from '../src/storage/version-store.ts';
 import { confirmStagedRevision, discardStagedRevision, insertRevision, prepareRevision, revisionChanges, revisionChildren, revisionEntry,
   revisionTree, stageRevision } from '../src/workspace/branch-state.ts';
-import { commitWindows, fragmentHistory, ledger, readLedger } from '../src/workspace/checkpoints.ts';
+import { fragmentHistory, ledger, readLedger, recordCheckpoint } from '../src/workspace/checkpoints.ts';
 import { openWorkspaceStore, type WorkspaceStore } from '../src/storage/workspace-store.ts';
 import { assertTree, dir, directory, editImage, entry, executable, file, interruptedAdditions, saveBodies, seedReplay, sha256, tempReplay, tree,
   type Image, type ImageEntry } from './version-replay-fixture.ts';
@@ -163,7 +163,7 @@ test('returning to an empty mapping does not inherit removed files', () => {
   } finally { store.close(); }
 });
 
-test('empty group creation shares the version index; private checkpoint bytes and authors stay in their own groups after reopen', () => {
+test('empty group creation shares the version index; historical fragments and private checkpoints retain their original groups after reopen', () => {
   using temp = tempReplay();
   const shared = run([file('same.txt', 'shared\n'), file('other.txt', 'other\n'), dir('docs'), file('docs/old.txt', 'old\n')]);
   const { baseline, lease, store } = setup(temp.root, shared);
@@ -201,8 +201,11 @@ test('empty group creation shares the version index; private checkpoint bytes an
       const changes = files.map(({ path, after }) => ({ ...(after ?? { path, mode: 0, size: 0, object: null }),
         fileId: after?.fileId ?? `original-${path}`, revision: '2' }));
       const revisions = changes.map(({ path, revision }) => ({ path, revision }));
-      ledger(store, groupId, tx => commitWindows(tx, { id: checkpoint, seq: 2, changes, revisions },
-        { fragments: [fragment], results: new Map() }), lease);
+      ledger(store, groupId, tx => {
+        tx.db.run('INSERT INTO workspace_proof_fragments(goal_id,group_id,change_id,payload) VALUES (?,?,?,?)',
+          [lease.goalId, groupId, fragment.id, JSON.stringify(fragment)]);
+        recordCheckpoint(tx, { id: checkpoint, seq: 2, changes, revisions }, true, []);
+      }, lease);
       results.push({ groupId, image, fragment, checkpoint });
     }
     expect(store.read((_board, db) => versionStorage(db))).toEqual(initial);
@@ -211,7 +214,7 @@ test('empty group creation shares the version index; private checkpoint bytes an
       .map(row => row.digest).sort()).toEqual([...expectedObjects].sort());
     store.close();
     active = undefined;
-    active = openWorkspaceStore(temp.root, 'local');
+    active = openWorkspaceStore(temp.root, lease.goalId);
     active.read((board, db) => {
       const sharedTree = revisionTree(db, baseline, baseline.tree);
       assertTree(temp.root, sharedTree, shared, 'shared excludes both unreleased drafts');
@@ -224,6 +227,66 @@ test('empty group creation shares the version index; private checkpoint bytes an
       expect(readLedger(board, db, groupNames[2]!)?.state.checkpoint).toBeUndefined();
     });
   } finally { active?.close(); }
+});
+
+test('two live teams keep independent mainlines, branch versions and retries for the same paths and IDs', () => {
+  using temp = tempReplay();
+  const image = run([file('same.txt', 'first capture\n')]);
+  const { baseline, lease: first, store } = setup(temp.root, image);
+  const second = openWorkspaceStore(temp.root);
+  try {
+    second.start('Second team');
+    const other = second.claimCoordinator(first.session);
+    second.setBaseline(baseline, other);
+    const teams = [{ store, lease: first, label: 'Alpha' }, { store: second, lease: other, label: 'Beta' }];
+    const commit = (label: string, branch: string) => file('same.txt', `${label} ${branch}\n`);
+    for (const { store: team, lease, label } of teams) {
+      const actor = { ...lease, actorSid: lease.session };
+      const operation = { path: 'same.txt' };
+      const files = ['shared', 'One', 'Two'].map(branch => commit(label, branch));
+      saveBodies(temp.root, files);
+      const result = team.applyPlan(actor, 'same operation key', operation, (board, db) => {
+        const refs = readVersionRefs(db, board);
+        for (const [index, revision] of ['same-main', 'same-first-fork', 'same-second-fork'].entries()) {
+          const after = editImage(image, files[index]!);
+          insertRevision(db, prepareRevision(baseline, revision, tree(after), { goalId: lease.goalId,
+            parent: baseline.tree, before: tree(image), source: { kind: 'shared-input', id: revision } }));
+          if (index === 0) advanceVersionRefs(db, board, refs, { shared: revision });
+          else {
+            const group = createPlanGroup(board, index === 1 ? 'One' : 'Two');
+            group.head = revision;
+            group.source.head = baseline.tree;
+          }
+        }
+        return label;
+      });
+      expect(result).toBe(label);
+    }
+    for (const { lease, label } of teams) {
+      const reopened = openWorkspaceStore(temp.root, lease.goalId);
+      try {
+        const actor = { ...lease, actorSid: lease.session };
+        expect(reopened.receipt(actor, 'coordinator', 'same operation key')).toMatchObject({ result: label, state: 'succeeded' });
+        expect(reopened.applyPlan<string>(actor, 'same operation key', { path: 'same.txt' }, () => {
+          throw new Error('Committed operation should not run again.');
+        })).toBe(label);
+        reopened.read((board, db) => {
+          const refs = readVersionRefs(db, board);
+          expect(refs.real.revision).toBe(baseline.tree);
+          assertTree(temp.root, revisionTree(db, baseline, refs.shared.revision, lease.goalId),
+            editImage(image, commit(label, 'shared')), label);
+          for (const group of board.groups ?? []) {
+            expect(group.source.head).toBe(baseline.tree);
+            assertTree(temp.root, revisionTree(db, baseline, group.head, lease.goalId),
+              editImage(image, commit(label, group.groupId)), `${label}:${group.groupId}`);
+          }
+        });
+      } finally { reopened.close(); }
+    }
+  } finally {
+    second.close();
+    store.close();
+  }
 });
 
 test('real and shared reference CAS rejects stale alias and exact ABA without publishing staged rows or receipts', () => {

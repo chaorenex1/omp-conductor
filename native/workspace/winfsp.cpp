@@ -72,6 +72,8 @@ struct Api {
     FSP(FspFileSystemPreflight);
     FSP(FspFileSystemCreate);
     FSP(FspFileSystemDelete);
+    FSP(FspFileSystemSetMountPointEx);
+    FSP(FspFileSystemRemoveMountPoint);
     FSP(FspFileSystemStartDispatcher);
     FSP(FspFileSystemStopDispatcher);
     FSP(FspFileSystemAddDirInfo);
@@ -101,41 +103,6 @@ struct LocalMemory {
     void* address;
     ~LocalMemory() { if (address) LocalFree(address); }
 };
-
-void publishDrive(PWSTR volumeName, std::wstring& drive, WinHandle& link) {
-    using CreateLink = NTSTATUS (NTAPI*)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PUNICODE_STRING);
-#pragma warning(suppress: 4191)
-    const auto create = reinterpret_cast<CreateLink>(
-        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtCreateSymbolicLinkObject"));
-    if (!create) throw Failure("WINFSP_MOUNT", "Cannot publish a temporary DOS drive link.");
-    const auto drives = GetLogicalDrives();
-    if (!drives) throw Failure("WINFSP_MOUNT", "Cannot enumerate the logon session's drive letters.");
-    const auto targetBytes = static_cast<USHORT>(std::wcslen(volumeName) * sizeof(wchar_t));
-    UNICODE_STRING target{targetBytes, targetBytes, volumeName};
-    wchar_t name[] = L"\\??\\Z:";
-    UNICODE_STRING path{sizeof name - sizeof(wchar_t), sizeof name, name};
-    OBJECT_ATTRIBUTES attributes{};
-    attributes.Length = sizeof attributes;
-    attributes.ObjectName = &path;
-    attributes.Attributes = OBJ_CASE_INSENSITIVE;
-    drive = L"Z:";
-    for (wchar_t letter = L'Z'; letter >= L'D'; --letter) {
-        if (drives & (DWORD(1) << (letter - L'A'))) continue;
-        name[4] = drive[0] = letter;
-        HANDLE handle = INVALID_HANDLE_VALUE;
-        // No OBJ_OPENIF or OBJ_PERMANENT: never replace another link. Windows
-        // removes ours on the last close, without broadcasting a new drive to Explorer.
-        const auto result = create(&handle, 0, &attributes, &target);
-        if (result == STATUS_OBJECT_NAME_COLLISION) continue;
-        check(result, "WINFSP_MOUNT", "Cannot create a temporary logon-session drive link");
-        link.handle = handle;
-        wchar_t actual[MAX_PATH];
-        if (!QueryDosDeviceW(drive.c_str(), actual, MAX_PATH) || std::wcscmp(actual, volumeName) != 0)
-            throw Failure("WINFSP_MOUNT", "The temporary drive link does not resolve to the provider volume.");
-        return;
-    }
-    throw Failure("WINFSP_MOUNT", "No unused drive letter is available in this logon session.");
-}
 
 LocalMemory securityDescriptor() {
     HANDLE raw;
@@ -186,6 +153,7 @@ template<class F> NTSTATUS attempt(F run) noexcept {
     catch (...) { return STATUS_INTERNAL_ERROR; }
 }
 
+constexpr auto releaseGrace = std::chrono::milliseconds(75);
 constexpr uint64_t volumeRootId = 1;
 constexpr uint64_t rootFileId = 1;
 constexpr size_t viewBits = identityBits;
@@ -224,13 +192,13 @@ bool ioError(NTSTATUS status) noexcept {
     return status == STATUS_IO_DEVICE_ERROR || status == STATUS_FILE_CORRUPT_ERROR || status == STATUS_INTERNAL_ERROR;
 }
 
-std::wstring viewName() {
+std::wstring privateName(std::wstring_view prefix) {
     std::array<unsigned char, viewSecretBytes> bytes;
     if (!NT_SUCCESS(BCryptGenRandom(nullptr, bytes.data(), static_cast<ULONG>(bytes.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG)))
         throw Failure("WORKSPACE_RESOURCE", "Cannot generate a private workspace root name.");
     constexpr wchar_t hex[] = L"0123456789abcdef";
-    std::wstring result(viewPrefix);
-    result.reserve(viewPrefix.size() + 2 * bytes.size());
+    std::wstring result(prefix);
+    result.reserve(prefix.size() + 2 * bytes.size());
     for (const auto byte : bytes) {
         result += hex[byte >> 4];
         result += hex[byte & 15];
@@ -275,8 +243,6 @@ static uint32_t preflight() {
     uint32_t version;
     check(api().FspVersion(&version), "WINFSP_ABI", "Cannot read WinFsp runtime version");
     if ((version >> 16) != 2) throw Failure("WINFSP_ABI", "This provider requires a WinFsp 2.x runtime.");
-    check(api().FspFileSystemPreflight(device, nullptr), "WINFSP_UNAVAILABLE",
-        "WinFsp driver is unavailable or no free drive letter can be mounted");
     return version;
 }
 
@@ -286,23 +252,21 @@ struct Mount::State {
     std::atomic_bool stopped{false};
     detail::MemoryCounter handles, probeBuffers;
     detail::MemoryCounter& buffers;
-    const bool probing;
     std::mutex releaseLock;
     std::condition_variable released;
     const uint32_t driverVersion;
-    WinHandle driveLink{INVALID_HANDLE_VALUE};
     bool closing = false;
     std::shared_mutex lock;
     std::map<std::wstring, std::shared_ptr<BranchRoot>> branches;
-    std::wstring drive;
+    std::wstring directory;
     std::string instance;
     Root mounted;
     uint32_t serial;
     uint64_t time;
     LocalMemory acl{securityDescriptor()};
 
-    State(std::string instance, bool probing, detail::MemoryCounter* buffers)
-        : buffers(buffers ? *buffers : probeBuffers), probing(probing), driverVersion(preflight()), instance(std::move(instance)) {
+    State(std::string instance, detail::MemoryCounter* buffers)
+        : buffers(buffers ? *buffers : probeBuffers), driverVersion(preflight()), instance(std::move(instance)) {
         serial = static_cast<uint32_t>(std::hash<std::string>{}(this->instance));
         if (!serial) serial = 1;
         FILETIME now;
@@ -312,7 +276,9 @@ struct Mount::State {
     ~State() { unmount(); }
     void unmount() noexcept {
         if (!fs) return;
-        driveLink.close();
+        // WinFsp created the junction with a delete-on-close handle. Remove
+        // only that handle, never resolve or recursively delete its pathname.
+        api().FspFileSystemRemoveMountPoint(fs);
         if (started) api().FspFileSystemStopDispatcher(fs);
         api().FspFileSystemDelete(fs);
         fs = nullptr;
@@ -501,15 +467,13 @@ struct Mount::State {
         if (!NT_SUCCESS(status) && handle.branch) handle.branch->health.record(IoOperation::remove, status, handle.fileId);
     }
     static VOID close(FSP_FILE_SYSTEM* fs, PVOID context) noexcept {
-        delete static_cast<Open*>(context);
         auto& state = get(fs);
-        if (state.probing) {
+        {
             std::lock_guard lock(state.releaseLock);
-            state.handles.subtract(1);
-            if (!state.handles.current.load()) state.released.notify_one();
-        } else {
+            delete static_cast<Open*>(context);
             state.handles.subtract(1);
         }
+        state.released.notify_all();
     }
     static NTSTATUS read(FSP_FILE_SYSTEM*, PVOID context, PVOID bytes, UINT64 offset, ULONG length, PULONG count) noexcept {
         *count = 0;
@@ -714,10 +678,12 @@ const FSP_FILE_SYSTEM_INTERFACE& Mount::State::callbacks() {
     return table;
 }
 
-Mount::Mount(std::string instance, detail::MemoryCounter* buffers) : Mount(std::move(instance), false, buffers) {}
-Mount::Mount(std::string instance, bool probing, detail::MemoryCounter* buffers)
-    : state_(std::make_unique<State>(std::move(instance), probing, buffers)) {
+Mount::Mount(std::string instance, const std::filesystem::path& parent, detail::MemoryCounter* buffers)
+    : state_(std::make_unique<State>(std::move(instance), buffers)) {
     auto& state = *state_;
+    state.directory = (parent / privateName(L"omp-workspace-")).lexically_normal().make_preferred().wstring();
+    check(api().FspFileSystemPreflight(device, state.directory.data()), "WINFSP_UNAVAILABLE",
+        "WinFsp driver or the private directory mount point is unavailable");
     FSP_FSCTL_VOLUME_PARAMS params{};
     params.Version = sizeof params;
     params.SectorSize = 512;
@@ -736,9 +702,9 @@ Mount::Mount(std::string instance, bool probing, detail::MemoryCounter* buffers)
     state.fs->UserContext = &state;
     check(api().FspFileSystemStartDispatcher(state.fs, 0), "WINFSP_MOUNT", "Cannot start WinFsp dispatcher");
     state.started = true;
-    publishDrive(state.fs->VolumeName, state.drive, state.driveLink);
-    const auto root = state.drive + L"\\";
-    state.mounted = {narrow(root), state.identity(root, volumeRootId), nullptr};
+    check(api().FspFileSystemSetMountPointEx(state.fs, state.directory.data(), state.acl.address),
+        "WINFSP_MOUNT", "Cannot attach WinFsp to the private directory mount point");
+    state.mounted = {narrow(state.directory), state.identity(state.directory, volumeRootId), nullptr};
 }
 
 Mount::~Mount() = default;
@@ -750,37 +716,66 @@ HandleStats Mount::handles() const {
 }
 
 void Mount::verify(const Root& root) const {
-    if (state_->identity(widen(root.cwd)) != root.identity)
+    auto& state = *state_;
+    const auto path = widen(root.cwd);
+    uint64_t expected = volumeRootId;
+    if (path != state.directory) {
+        const auto prefix = state.directory.size();
+        if (path.size() <= prefix || path.compare(0, prefix, state.directory) != 0 || path[prefix] != L'\\')
+            throw Failure("PROVIDER_LOST", "Workspace root is not under its original mount.");
+        std::shared_lock lock(state.lock);
+        const auto found = state.branches.find(path.substr(prefix + 1));
+        if (found == state.branches.end() || &found->second->health != root.health.get())
+            throw Failure("PROVIDER_LOST", "Workspace root is not an issued branch capability.");
+        expected = found->second->prefix | rootFileId;
+    }
+    if (state.identity(path, expected) != root.identity)
         throw Failure("PROVIDER_LOST", "Mounted workspace root identity changed.");
+}
+
+void Mount::drainWriters(const View& view) const {
+    auto& state = *state_;
+    state.operational();
+    std::unique_lock lock(state.releaseLock);
+    state.released.wait_for(lock, releaseGrace, [&] { return state.stopped || !view.writableHandles(); });
+    state.operational();
 }
 
 Root Mount::add(std::shared_ptr<View> view) {
     auto& state = *state_;
-    state.operational();
+    verify(state.mounted);
     std::unique_lock lock(state.lock);
     const auto slot = state.branches.size() + 1;
     if (slot > UINT16_MAX) throw Failure("WORKSPACE_RESOURCE", "Too many mounted workspace roots.");
-    auto label = viewName();
-    auto path = state.drive + L"\\" + label;
+    auto label = privateName(viewPrefix);
+    auto path = state.directory + L"\\" + label;
     const auto prefix = uint64_t(slot) << viewBits;
     auto branch = std::make_shared<BranchRoot>(std::move(view), prefix);
-    if (!state.branches.emplace(std::move(label), branch).second)
-        throw Failure("WORKSPACE_RESOURCE", "Cannot assign a unique workspace root name.");
+    const auto inserted = state.branches.emplace(std::move(label), branch);
+    if (!inserted.second) throw Failure("WORKSPACE_RESOURCE", "Cannot assign a unique workspace root name.");
     lock.unlock();
-    return {narrow(path), state.identity(path, prefix | rootFileId), {branch, &branch->health}};
+    try { return {narrow(path), state.identity(path, prefix | rootFileId), {branch, &branch->health}}; }
+    catch (...) {
+        lock.lock();
+        state.branches.erase(inserted.first);
+        throw;
+    }
 }
 
 std::pair<std::shared_ptr<View>, Checkpoint> Mount::switchView(const Root& root, Engine& engine, std::string_view group,
         uint64_t generation, uint64_t expectedSeq, const std::vector<Entry>& changes, std::string_view restoreToken) {
     auto& state = *state_;
+    verify(root);
     std::shared_ptr<BranchRoot> branch;
     {
         std::shared_lock lock(state.lock);
         const auto path = widen(root.cwd);
-        const auto found = state.branches.find(path.substr(state.drive.size() + 1));
-        if (found == state.branches.end()) throw Failure("PROVIDER_LOST", "The mounted root no longer exists.");
+        const auto found = state.branches.find(path.substr(state.directory.size() + 1));
+        if (found == state.branches.end() || &found->second->health != root.health.get())
+            throw Failure("PROVIDER_LOST", "The mounted root is not an issued branch capability.");
         branch = found->second;
     }
+    drainWriters(*branch->current());
     auto result = engine.switchView(group, generation, expectedSeq, changes, restoreToken);
     branch->install(result.first);
     return result;
@@ -801,7 +796,7 @@ void Mount::close() {
 }
 
 uint32_t probe() {
-    Mount mount("probe", true, nullptr);
+    Mount mount("probe", std::filesystem::temp_directory_path());
     auto& state = *mount.state_;
     {
         // The mount's root-identity check closes its Win32 handle synchronously,

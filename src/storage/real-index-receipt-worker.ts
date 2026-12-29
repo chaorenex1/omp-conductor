@@ -8,11 +8,11 @@ import { diskFingerprint, type DiskReceipt } from '../publication/protected-disk
 import { serveBackground } from '../workspace/background.ts';
 import { revisionTree } from '../workspace/branch-state.ts';
 import { ContributionError } from '../workspace/checkpoints.ts';
-import { currentGoalFormat, latestControlGoal, readControlBoard } from './control-db.ts';
+import { controlGoal, currentGoalFormat, readControlBoard } from './control-db.ts';
 import { discardOrphanedRealIndexes, discardRealIndex, stageRealIndex, type RealIndexObservation } from './real-index.ts';
 
 export type ReceiptIndexRequest = ControlSource & {
-  batch: string; id: string; authority: string; partial: boolean; operation: 'prepare' | 'discard';
+  goalId: string; batch: string; id: string; authority: string; partial: boolean; operation: 'prepare' | 'discard';
 };
 
 function* receiptObservations(plan: PublicationPlan, priorMain: Tree | undefined): IterableIterator<RealIndexObservation> {
@@ -57,9 +57,9 @@ serveBackground<ReceiptIndexRequest, string | undefined>((request, { signal }) =
   using db = new Database(request.file, { readwrite: true, strict: true });
   checkedControlSource(request);
   db.exec('PRAGMA busy_timeout=5000');
-  if (request.operation === 'discard') { discardRealIndex(db, request.batch); return; }
+  if (request.operation === 'discard') { discardRealIndex(db, request.batch, request.goalId); return; }
   const { board, plan, priorMain } = db.transaction(() => {
-    const row = latestControlGoal(db).get();
+    const row = controlGoal(db, request.goalId);
     const board = row?.format === currentGoalFormat ? readControlBoard(row) : undefined;
     if (!board?.workspace || board.publicationPending?.batchId !== request.id || realScanAuthority(board, db) !== request.authority ||
         board.workspace.rootIdentity !== request.rootIdentity || board.workspace.root !== request.root) {
@@ -81,7 +81,7 @@ serveBackground<ReceiptIndexRequest, string | undefined>((request, { signal }) =
     signal.throwIfAborted();
     return digest;
   } catch (error) {
-    discardRealIndex(db, request.batch);
+    discardRealIndex(db, request.batch, request.goalId);
     throw error;
   }
 });

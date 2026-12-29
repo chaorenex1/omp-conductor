@@ -1,26 +1,22 @@
 import { BroadcastChannel } from 'node:worker_threads';
 import type { BaseEntry } from '../baseline/baseline.ts';
-import type { RealInputScope } from '../host/real-watch.ts';
-import type { RealInputSettlement } from '../publication/external-input.ts';
-import type { WorkspaceIntent } from '../storage/workspace-store.ts';
-import { isWorkspaceEntryFile, WorkspaceError, type Workspace, type WorkspaceStatus } from './workspace.ts';
+import type { BranchPushResult } from './branch-state.ts';
+import { WorkspaceError, type Workspace, type WorkspaceStatus } from './workspace.ts';
 
-type RealSampleRequest = RealInputScope & { intent: WorkspaceIntent };
-type RealSampler = (request: RealSampleRequest, signal?: AbortSignal) => Promise<RealInputSettlement>;
+export type PushFromBranch = (opKey: string, signal?: AbortSignal) => Promise<BranchPushResult>;
+export type CoordinatorProvider = Workspace & { disconnect(): void };
+export interface ProviderRelay { capability: string; close(): void }
 
 declare module './workspace.ts' {
-  interface Workspace { sampleRealInputs?: RealSampler }
+  interface Workspace {
+    pushFromBranch?: PushFromBranch;
+  }
 }
 
-const timeout = 35_000;
-type RequestBody =
-  | { op: 'status' | 'capture' | 'checkpoint' | 'departed' | 'published' }
-  | { op: 'snapshot'; candidate: string; changes: readonly BaseEntry[] }
-  | { op: 'switch'; generation: number; expectedSeq: number; changes: readonly (BaseEntry & { fileId?: string })[] }
-  | { op: 'inspect'; paths: readonly string[] }
-  | ({ op: 'sample-real' } & RealSampleRequest);
-type Request = (RequestBody | { op: 'cancel-real' }) & { id: string };
+type WriterRelease = { groupId: string; generation: number };
+type Request = { id: string; op: string; args: unknown[] };
 type Reply = { id: string; value: unknown } | { id: string; error: string; code: string };
+type Event = { released: WriterRelease };
 
 export function assertHealthyView(status: WorkspaceStatus, group: string) {
   const fault = status.views[group]?.ioFault;
@@ -28,151 +24,169 @@ export function assertHealthyView(status: WorkspaceStatus, group: string) {
     `WORKSPACE_IO_FAULT: ${fault.operation} fault in ${group} at workspace sequence ${fault.seq} (status ${fault.status}). The result is unverified.`);
 }
 
-// Node's worker_threads BroadcastChannel is process-local. The random channel
-// name is a capability transported only in the executor's private route data.
-// A capability cannot open another group, replace the mount or close the provider.
-function relay(validate: (data: RequestBody) => void, handle: (data: RequestBody, signal?: AbortSignal) => unknown) {
-  const capability = `conductor-workspace:${crypto.randomUUID()}`;
-  const channel = new BroadcastChannel(capability);
-  channel.unref();
-  const samples = new Map<string, AbortController>();
-  let closed = false;
-  channel.onmessage = async ({ data }: { data: Request }) => {
-    if (data.op === 'cancel-real') { samples.get(data.id)?.abort(); return; }
-    let reply: Reply;
-    const sample = data.op === 'sample-real' ? new AbortController() : undefined;
-    try {
-      validate(data);
-      if (sample) samples.set(data.id, sample);
-      const value = await handle(data, sample?.signal);
-      sample?.signal.throwIfAborted();
-      validate(data);
-      reply = { id: data.id, value };
-    } catch (error) {
-      reply = { id: data.id, error: error instanceof Error ? error.message : String(error),
-        code: error instanceof WorkspaceError ? error.code : 'WORKSPACE_RELAY' };
-    } finally { if (sample) samples.delete(data.id); }
-    if (!closed) channel.postMessage(reply);
-  };
-  return { capability, close() {
-    closed = true;
-    for (const sample of samples.values()) sample.abort();
-    channel.close();
-  } };
-}
-
 function denied(): never {
   throw new WorkspaceError('WORKSPACE_RELAY', 'Provider relay operation is not authorized.');
 }
 
-export function serveProvider(workspace: Workspace, group: string, validate: (operation: RequestBody['op']) => void, departed?: () => void,
-  onPublished?: () => void | Promise<void>, authorizeSnapshot?: (id: string, changes: readonly BaseEntry[]) => void,
-  validateNotification = validate, sampleRealInputs?: RealSampler) {
-  return relay(data => {
-    if (data.op === 'published' || data.op === 'departed') validateNotification(data.op);
-    else validate(data.op);
-  }, async (data, signal) => {
-    switch (data.op) {
+// Worker BroadcastChannel names are capabilities passed only in authenticated route data.
+function serve(workspace: Workspace, validate: (op: string) => void, handle: (request: Request, signal?: AbortSignal) => unknown,
+  group?: string): ProviderRelay {
+  const capability = `conductor-workspace:${crypto.randomUUID()}`;
+  const channel = new BroadcastChannel(capability);
+  channel.unref();
+  const pendingPushes = new Map<string, AbortController>();
+  let closed = false;
+  const detach = workspace.onWritersReleased?.(released => {
+    if (!closed && (!group || group === released.groupId)) channel.postMessage({ released } satisfies Event);
+  });
+  channel.onmessage = async ({ data }: { data: Request }) => {
+    if (!data || typeof data.id !== 'string' || typeof data.op !== 'string' || !Array.isArray(data.args)) return;
+    if (data.op === 'cancel') { pendingPushes.get(data.id)?.abort(); return; }
+    const controller = data.op === 'push' ? new AbortController() : undefined;
+    let response: Reply;
+    try {
+      validate(data.op);
+      if (controller) pendingPushes.set(data.id, controller);
+      const value = await handle(data, controller?.signal);
+      response = { id: data.id, value };
+    } catch (error) {
+      const code = error && typeof error === 'object' && 'code' in error && typeof error.code === 'string' ? error.code : 'WORKSPACE_RELAY';
+      response = { id: data.id, error: error instanceof Error ? error.message : String(error), code };
+    } finally { if (controller) pendingPushes.delete(data.id); }
+    if (!closed) channel.postMessage(response);
+  };
+  return { capability, close() {
+    if (closed) return;
+    closed = true;
+    detach?.();
+    for (const controller of pendingPushes.values()) controller.abort();
+    channel.close();
+  } };
+}
+
+const coordinatorOperations = { openView: true, status: true, stats: true, inspect: true, capture: true, checkpoint: true,
+  snapshot: true, snapshotRoot: true, snapshotStatus: true, inspectSnapshot: true, switchView: true, installRestoreView: true,
+  restoreBaseIds: true, releaseRestoreView: true, close: true } satisfies Partial<Record<keyof Workspace, true>>;
+
+export function serveCoordinatorProvider(workspace: Workspace, validate: () => void) {
+  return serve(workspace, validate, ({ op, args }) => {
+    if (!Object.hasOwn(coordinatorOperations, op)) return denied();
+    const fn = workspace[op as keyof Workspace];
+    if (typeof fn !== 'function') return denied();
+    return Reflect.apply(fn, workspace, args);
+  });
+}
+
+export function serveProvider(workspace: Workspace, group: string, validate: (operation: string) => void,
+  controls: { departed?: () => void; push?: PushFromBranch } = {}) {
+  return serve(workspace, validate, async ({ op, args }, signal) => {
+    switch (op) {
       case 'status': {
         const status = await workspace.status();
         const live = status.views[group];
         if (!live) return { ...status, views: {} };
-        // The expert relay exposes observations, not the owner's restore token.
         const { proof: _proof, reservation: _reservation, ...view } = live;
         return { ...status, views: { [group]: view } };
       }
-      case 'departed': return departed?.();
-      case 'sample-real':
-        if (!sampleRealInputs) return denied();
-        if ((data.paths?.length ?? 0) + (data.namespaces?.length ?? 0) > 256) {
-          throw new WorkspaceError('WORKSPACE_RESOURCE', 'Too many paths in one real input request.');
-        }
-        return sampleRealInputs(data, signal);
-      case 'capture': return workspace.capture(group);
-      case 'checkpoint': return workspace.checkpoint(group);
-      case 'inspect':
-        if (data.paths.length > 256) throw new WorkspaceError('WORKSPACE_RESOURCE', 'Too many paths in one observation request.');
-        return workspace.inspect(group, data.paths);
-      case 'snapshot':
-        authorizeSnapshot?.(data.candidate, data.changes);
-        return workspace.snapshot(data.candidate, data.changes);
-      case 'switch':
-        if (!onPublished || !workspace.switchView || !Array.isArray(data.changes)) return denied();
-        return workspace.switchView(group, data.generation, data.expectedSeq, data.changes);
-      case 'published':
-        if (!onPublished) return denied();
-        return onPublished();
+      case 'departed': return controls.departed?.();
+      case 'capture': return workspace.capture(group, args[0] as readonly string[] | undefined);
+      case 'checkpoint': return workspace.checkpoint(group, args[0] as readonly string[] | undefined);
+      case 'inspect': return workspace.inspect(group, args[0] as readonly string[]);
+      case 'push':
+        if (!controls.push || typeof args[0] !== 'string') return denied();
+        return controls.push(args[0], signal);
       default: return denied();
     }
-  });
+  }, group);
 }
 
-export function connectProvider(capability: string, group: string) {
+function connect(capability: string) {
   const channel = new BroadcastChannel(capability);
   channel.unref();
-  let closed = false;
   const calls = new Map<string, (response: Reply) => void>();
-  channel.onmessage = ({ data }: { data: Reply }) => calls.get(data.id)?.(data);
-  async function request<T>(params: RequestBody, signal?: AbortSignal): Promise<T> {
+  const writers = new Set<(event: WriterRelease) => void>();
+  let closed = false;
+  channel.onmessage = ({ data }: { data: Reply | Event }) => {
+    if ('released' in data) for (const listener of writers) listener(data.released);
+    else calls.get(data.id)?.(data);
+  };
+  async function request<T>(op: string, args: unknown[] = [], signal?: AbortSignal): Promise<T> {
     if (closed) throw new WorkspaceError('PROVIDER_LOST', 'Provider relay is closed.');
     signal?.throwIfAborted();
     const id = crypto.randomUUID();
     const { promise, resolve, reject } = Promise.withResolvers<T>();
-    const cancelSample = () => {
-      if (params.op === 'sample-real' && !closed) channel.postMessage({ op: 'cancel-real', id });
-    };
-    const cancelled = () => { cancelSample(); reject(signal!.reason); };
+    const cancel = () => { if (!closed && op === 'push') channel.postMessage({ op: 'cancel', args: [], id } satisfies Request); };
+    const aborted = () => { cancel(); reject(signal!.reason); };
     const timer = setTimeout(() => {
-      cancelSample();
+      cancel();
       reject(new WorkspaceError('PROVIDER_LOST', 'Workspace owner did not answer the provider relay.'));
-    }, timeout);
-    signal?.addEventListener('abort', cancelled, { once: true });
+    }, 35_000);
+    signal?.addEventListener('abort', aborted, { once: true });
     calls.set(id, reply => {
       if ('error' in reply) reject(new WorkspaceError(reply.code, reply.error));
       else resolve(reply.value as T);
     });
     try {
-      channel.postMessage({ ...params, id });
+      channel.postMessage({ op, args, id } satisfies Request);
       return await promise;
     } finally {
       clearTimeout(timer);
       calls.delete(id);
-      signal?.removeEventListener('abort', cancelled);
+      signal?.removeEventListener('abort', aborted);
     }
   }
-  const workspace: Workspace & { departed(): Promise<void> } = {
-    async openView() { throw new WorkspaceError('WORKSPACE_RELAY', 'Only the workspace owner may open or restore views.'); },
-    status() { return request({ op: 'status' }); },
-    departed() { return request({ op: 'departed' }); },
-    capture(id) {
-      if (id !== group) throw new WorkspaceError('WORKSPACE_RELAY', 'Attempt is not authorized for this group.');
-      return request({ op: 'capture' });
-    },
-    checkpoint(id) {
-      if (id !== group) throw new WorkspaceError('WORKSPACE_RELAY', 'Attempt is not authorized for this group.');
-      return request({ op: 'checkpoint' });
-    },
-    inspect(id, paths) {
-      if (id !== group) throw new WorkspaceError('WORKSPACE_RELAY', 'Attempt is not authorized for this group.');
-      return request({ op: 'inspect', paths });
-    },
-    snapshot(candidate, changes) { return request({ op: 'snapshot', candidate, changes }); },
-    async switchView(id, generation, expectedSeq, changes) {
-      if (id !== group) throw new WorkspaceError('WORKSPACE_RELAY', 'Attempt is not authorized for this group.');
-      if (isWorkspaceEntryFile(changes)) return denied();
-      return request({ op: 'switch', generation, expectedSeq, changes });
-    },
-    notifyPublished() { return request({ op: 'published' }); },
-    sampleRealInputs(input, signal) { return request({ op: 'sample-real', ...input }, signal); },
-    async close() {
-      if (closed) return;
-      closed = true;
-      for (const [id, settle] of calls) {
-        channel.postMessage({ op: 'cancel-real', id });
-        settle({ id, code: 'PROVIDER_LOST', error: 'Provider relay closed with a request in flight.' });
-      }
-      channel.close();
-    },
+  function disconnect() {
+    if (closed) return;
+    closed = true;
+    for (const [id, settle] of calls) {
+      channel.postMessage({ op: 'cancel', args: [], id } satisfies Request);
+      settle({ id, code: 'PROVIDER_LOST', error: 'Provider relay closed with a request in flight.' });
+    }
+    writers.clear();
+    channel.close();
+  }
+  return { request, disconnect, onWritersReleased(listener: (event: WriterRelease) => void) {
+    writers.add(listener);
+    return () => { writers.delete(listener); };
+  } };
+}
+
+export function connectCoordinatorProvider(capability: string): CoordinatorProvider {
+  const { request, onWritersReleased, disconnect } = connect(capability);
+  return {
+    openView: (...args) => request('openView', args),
+    status: () => request('status'),
+    stats: () => request('stats'),
+    inspect: (...args) => request('inspect', args),
+    capture: (...args) => request('capture', args),
+    checkpoint: (...args) => request('checkpoint', args),
+    snapshot: (...args) => request('snapshot', args),
+    snapshotRoot: (...args) => request('snapshotRoot', args),
+    snapshotStatus: (...args) => request('snapshotStatus', args),
+    inspectSnapshot: (...args) => request('inspectSnapshot', args),
+    switchView: (...args) => request('switchView', args),
+    installRestoreView: (...args) => request('installRestoreView', args),
+    restoreBaseIds: (...args) => request('restoreBaseIds', args),
+    releaseRestoreView: (...args) => request('releaseRestoreView', args),
+    onWritersReleased,
+    disconnect,
+    async close() { await request('close'); disconnect(); },
   };
-  return workspace;
+}
+
+export function connectProvider(capability: string, group: string): Workspace & { departed(): Promise<void> } {
+  const { request, onWritersReleased, disconnect } = connect(capability);
+  const check = (id: string) => { if (id !== group) denied(); };
+  return {
+    async openView() { return denied(); },
+    status: () => request('status'),
+    departed: () => request('departed'),
+    capture(id, paths) { check(id); return request('capture', [paths]); },
+    checkpoint(id, paths) { check(id); return request('checkpoint', [paths]); },
+    inspect(id, paths) { check(id); return request('inspect', [paths]); },
+    async snapshot(_candidate: string, _changes: readonly BaseEntry[]) { return denied(); },
+    pushFromBranch: (key, signal) => request('push', [key], signal),
+    onWritersReleased,
+    async close() { disconnect(); },
+  };
 }

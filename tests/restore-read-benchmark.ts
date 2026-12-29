@@ -1,4 +1,4 @@
-// OMP_CONDUCTOR_LIVE=1 bun tests/restore-read-benchmark.ts [both|local|isolated] [256,2048,20000] [rounds=1]
+// OMP_CONDUCTOR_LIVE=1 bun tests/restore-read-benchmark.ts [256,2048,20000] [rounds=1]
 import { strict as assert } from 'node:assert';
 import { readFileSync, readdirSync, statSync, writeSync } from 'node:fs';
 import { cpus, release, totalmem } from 'node:os';
@@ -10,24 +10,23 @@ import type { BaseEntry, Baseline } from '../src/baseline/baseline.ts';
 import { directoryMode, executableMode, fileMode } from '../src/baseline/baseline-files.ts';
 import { git } from '../src/baseline/baseline-git.ts';
 import { WorkspaceOwner } from '../src/host/dispatch.ts';
-import { createPlanGroup } from '../src/planning/plan.ts';
+import { ensureMainBranch } from '../src/planning/plan.ts';
 import { withContentWriter } from '../src/storage/content-objects.ts';
 import { processStopped } from '../src/storage/process-identity.ts';
 import { openWorkspaceStore, type WorkspaceLease, type WorkspaceStore } from '../src/storage/workspace-store.ts';
 import { ledger, readLedger, recordCheckpoint, recoverGroup, verifyRoot, type DurableCheckpoint } from '../src/workspace/checkpoints.ts';
-import { assertWorkspaceAvailable, stoppedWorkspaceTail, type Workspace, type WorkspaceMappingProof,
+import { assertWorkspaceAvailable, mountWorkspace, nativeWorkspaceGroup, stoppedWorkspaceTail, type Workspace, type WorkspaceMappingProof,
   type WorkspaceStats } from '../src/workspace/workspace.ts';
 import { contentBaseline, contentBytes, contentCatalog, contentCatalogPath, contentDigest, contentFixture } from './content-interoperability-fixture.ts';
 import { databasePath, inspectSqlite } from './scan-background-fixture.ts';
 
-type Mode = 'local' | 'isolated';
 type Workload = 'first-read' | 'first-traversal';
 type Image = { files: (BaseEntry & { object: string })[]; dirs: BaseEntry[]; entries: BaseEntry[] };
 type MountedRoot = { cwd: string; rootIdentity: string };
 type Traversal = { dirs: string[]; files: Map<string, Buffer> };
 type Fault = 'catalog-digest-mismatch' | 'catalog-content-missing';
 type Timings = { readyMs: number; nativeOpenMs: number; nativeInstallProofMs: number; consumerMs: number; closeMs: number };
-const group = 'RestoreProof';
+const group = 'main';
 const context = { getAsyncJobSnapshot: () => null } as unknown as ExtensionContext;
 const perDirectory = 128;
 const bodySize = 128;
@@ -109,19 +108,18 @@ function databaseFileBytes(root: string) {
   return { state: bytes(state), stateWal: bytes(`${state}-wal`), objects: bytes(objects), objectsWal: bytes(`${objects}-wal`) };
 }
 
-async function withProvider<T>(root: string, mode: Mode, session: string,
+async function withProvider<T>(root: string, session: string,
   run: (store: WorkspaceStore, lease: WorkspaceLease, provider: Workspace) => Promise<T>, baseline?: Baseline) {
-  const store = openWorkspaceStore(root, mode);
+  const store = openWorkspaceStore(root);
   let owner: WorkspaceOwner | undefined;
   let value: T;
   let closeMs = 0;
   try {
     if (baseline) store.start('Mounted restore read benchmark');
     const lease = store.claimCoordinator(session);
-    assert.equal(store.view().workspace?.mode, mode);
     if (baseline) {
       store.setBaseline(baseline, lease);
-      store.mutate(board => { createPlanGroup(board, group).state = 'active'; }, lease);
+      store.mutate(ensureMainBranch, lease);
     }
     owner = new WorkspaceOwner(store, root, lease, 'RestoreBenchmark', 'Main');
     value = await run(store, lease, await owner.ensureProvider());
@@ -175,10 +173,10 @@ async function measuredRefusal(operation: () => Promise<unknown>, code: string) 
   return detectedMs;
 }
 
-async function defaultSample(root: string, mode: Mode, round: number, workload: Workload, prior: DurableCheckpoint,
+async function defaultSample(root: string, round: number, workload: Workload, prior: DurableCheckpoint,
   retired: MountedRoot, image: Image, testRetired: boolean) {
   const restartStart = performance.now();
-  return withProvider(root, mode, `restart-${round}-${workload}`, async (store, lease, provider) => {
+  return withProvider(root, `restart-${round}-${workload}`, async (store, lease, provider) => {
     const { view, proof, readyMs, nativeOpenMs } = await recoverMeasured(store, provider, restartStart);
     // Reading cumulative counters issues a metadata-only RPC, not an access to a consumer path.
     const atReady = await stats(provider);
@@ -229,9 +227,9 @@ async function defaultSample(root: string, mode: Mode, round: number, workload: 
   });
 }
 
-async function faultReader(root: string, mode: Mode, index: number, checkpointId: string, fault: Fault) {
+async function faultReader(root: string, index: number, checkpointId: string, fault: Fault) {
   const restartStart = performance.now();
-  const store = openWorkspaceStore(root, mode);
+  const store = openWorkspaceStore(root);
   try {
     const lease = store.claimCoordinator('fault-reader');
     const owner = new WorkspaceOwner(store, root, lease, 'RestoreBenchmark', 'Main');
@@ -271,10 +269,10 @@ async function faultReader(root: string, mode: Mode, index: number, checkpointId
   } finally { store.close(); }
 }
 
-async function corruptionControl(mode: Mode, fault: Fault) {
+async function corruptionControl(fault: Fault) {
   using fixture = contentFixture();
   const { root } = fixture;
-  const { prior, image } = await prepareFixture(root, mode, 2);
+  const { prior, image } = await prepareFixture(root, 2);
   const index = image.files.length - 1;
   const entry = image.files[index]!;
   {
@@ -291,7 +289,7 @@ async function corruptionControl(mode: Mode, fault: Fault) {
   }
   // A faulted mount cannot earn a clean shutdown receipt. End its control
   // pipe in an isolated process, and wait for the registered provider to exit.
-  const child = Bun.spawn([process.execPath, import.meta.path, '--fault-reader', root, mode, String(index), prior.id, fault], {
+  const child = Bun.spawn([process.execPath, import.meta.path, '--fault-reader', root, String(index), prior.id, fault], {
     stdout: 'pipe', stderr: 'pipe', windowsHide: true, signal: AbortSignal.timeout(30_000),
   });
   const [exit, text, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
@@ -306,15 +304,15 @@ async function corruptionControl(mode: Mode, fault: Fault) {
   }
   assert.equal(exit, 0, stderr);
   assert(sample, 'No fault exposure sample was returned');
-  emit({ type: 'negative-control', scenario: fault, mode, changedFiles: image.files.length, outcome: 'refused-read',
+  emit({ type: 'negative-control', scenario: fault, changedFiles: image.files.length, outcome: 'refused-read',
     cleanup: 'isolated-provider-exited', ...JSON.parse(sample) });
 }
 
-async function prepareFixture(root: string, mode: Mode, count: number) {
+async function prepareFixture(root: string, count: number) {
   const baseline = contentBaseline(root, new Map([[keep.path, keep.bytes], [removed.path, removed.bytes]]));
   const staged = git(root, ['ls-files', '--stage']).text();
   const image = prepareChanges(root, count);
-  const original = await withProvider(root, mode, 'prepare', async (store, lease, provider) => {
+  const original = await withProvider(root, 'prepare', async (store, lease, provider) => {
     const view = await recoverGroup(store, provider, group);
     const current = (await provider.status()).views[group]!;
     assert.equal(current.writableHandles, 0);
@@ -328,32 +326,42 @@ async function prepareFixture(root: string, mode: Mode, count: number) {
   return { baseline, staged, image, ...original.value, originalCloseMs: original.closeMs };
 }
 
-async function unconfirmedTailControl(mode: Mode) {
+async function unconfirmedTailControl() {
   using fixture = contentFixture();
   const { root } = fixture;
-  const { baseline, prior, image } = await prepareFixture(root, mode, 2);
-  const advanced = await withProvider(root, mode, 'native-only-advance', async (store, _lease, provider) => {
-    const tail = stoppedWorkspaceTail(root, baseline.tree, group)!;
-    const generation = tail.generation + 1;
-    // Deliberately bypass ledger confirmation to create the native-only tail, not to measure restore.
-    const view = await provider.openView(group, generation, prior.id);
-    const [first, other] = image.files;
-    const changes = image.entries.map(entry => entry.path === first!.path ? { ...entry, object: other!.object } : entry);
-    const native = await provider.switchView!(group, generation, prior.seq, changes);
-    assert(native.id !== prior.id && native.seq === prior.seq + 1 && confirmed(store).id === prior.id);
-    assert(readFileSync(join(view.cwd, first!.path)).equals(body(1)), 'The native-only checkpoint did not install the changed bytes');
-    return native;
-  });
-  const tail = stoppedWorkspaceTail(root, baseline.tree, group)!;
-  assert(tail.id === advanced.value.id && tail.seq === advanced.value.seq && !tail.dirty);
-  const rejected = await withProvider(root, mode, 'unconfirmed-tail', async (store, _lease, provider) => {
+  const { baseline, prior, image } = await prepareFixture(root, 2);
+  const nativeGroup = await (async () => {
+    const store = openWorkspaceStore(root);
+    try {
+      const lease = store.claimCoordinator('native-only-advance');
+      const teamId = store.view().workspace!.nativeScope!;
+      const scoped = nativeWorkspaceGroup(group, teamId);
+      const generation = stoppedWorkspaceTail(root, baseline.tree, scoped)!.generation + 1;
+      // Fault injection bypasses the coordinator's clean shutdown proof as well as ledger confirmation.
+      const provider = await mountWorkspace(baseline, lease.runEpoch, { instance: crypto.randomUUID(), teamId, onSpawn() {} });
+      try {
+        const view = await provider.openView(group, generation, prior.id);
+        const [first, other] = image.files;
+        const changes = image.entries.map(entry => entry.path === first!.path ? { ...entry, object: other!.object } : entry);
+        const native = await provider.switchView!(group, generation, prior.seq, changes);
+        assert(native.id !== prior.id && native.seq === prior.seq + 1 && confirmed(store).id === prior.id);
+        assert(readFileSync(join(view.cwd, first!.path)).equals(body(1)), 'The native-only checkpoint did not install the changed bytes');
+        const tail = stoppedWorkspaceTail(root, baseline.tree, scoped)!;
+        assert(tail.id === native.id && tail.seq === native.seq && !tail.dirty);
+      } finally { await provider.close(); }
+      store.releaseCoordinator(lease);
+      return scoped;
+    } finally { store.close(); }
+  })();
+  const tail = stoppedWorkspaceTail(root, baseline.tree, nativeGroup)!;
+  const rejected = await withProvider(root, 'unconfirmed-tail', async (store, _lease, provider) => {
     const unconfirmedTailRejectMs = await measuredRefusal(() => recoverGroup(store, provider, group), 'UNCONFIRMED_TAIL');
     assert.equal((await provider.status()).views[group], undefined, 'Unconfirmed tail installed a view');
-    assert.deepEqual(stoppedWorkspaceTail(root, baseline.tree, group), tail, 'Rejected recovery changed the native tail');
+    assert.deepEqual(stoppedWorkspaceTail(root, baseline.tree, nativeGroup), tail, 'Rejected recovery changed the native tail');
     assert.equal(confirmed(store).id, prior.id);
     return unconfirmedTailRejectMs;
   });
-  emit({ type: 'negative-control', scenario: 'native-only-tail', mode, changedFiles: 2, outcome: 'refused-open',
+  emit({ type: 'negative-control', scenario: 'native-only-tail', changedFiles: 2, outcome: 'refused-open',
     nativeTailUnchanged: true, checkpointUnchanged: true, unconfirmedTailRejectMs: rejected.value });
 }
 
@@ -365,15 +373,15 @@ function distribution(raw: number[]) {
     p95: values[Math.ceil(values.length * 0.95) - 1], max: values.at(-1) };
 }
 
-async function run(mode: Mode, count: number, rounds: number, negative: boolean) {
+async function run(count: number, rounds: number, negative: boolean) {
   using fixture = contentFixture();
   const { root } = fixture;
-  const { baseline, staged, image, prior, view, originalCloseMs } = await prepareFixture(root, mode, count);
-  emit({ type: 'fixture', mode, changedFiles: count, baselineDiskFiles: 2, changedDirectories: image.dirs.length,
+  const { baseline, staged, image, prior, view, originalCloseMs } = await prepareFixture(root, count);
+  emit({ type: 'fixture', changedFiles: count, baselineDiskFiles: 2, changedDirectories: image.dirs.length,
     checkpointId: prior.id, checkpointSequence: prior.seq, originalCloseMs });
   const samples: Record<Workload, Timings[]> = { 'first-read': [], 'first-traversal': [] };
   function failControl(scenario: string, changedFiles: number, error: unknown): never {
-    emit({ type: 'failure', valid: false, phase: 'negative-control', scenario, mode, changedFiles, reason: String(error) });
+    emit({ type: 'failure', valid: false, phase: 'negative-control', scenario, changedFiles, reason: String(error) });
     throw error;
   }
   let retired = view;
@@ -381,20 +389,20 @@ async function run(mode: Mode, count: number, rounds: number, negative: boolean)
     const order: Workload[] = round % 2 ? ['first-read', 'first-traversal'] : ['first-traversal', 'first-read'];
     for (const workload of order) {
       const checkRetired = negative && round === 1 && workload === 'first-read';
-      const sample = await defaultSample(root, mode, round, workload, prior, retired, image, checkRetired).catch((error: unknown) => {
-        emit({ type: 'failure', valid: false, mode, changedFiles: count, workload, round, reason: String(error) });
+      const sample = await defaultSample(root, round, workload, prior, retired, image, checkRetired).catch((error: unknown) => {
+        emit({ type: 'failure', valid: false, changedFiles: count, workload, round, reason: String(error) });
         throw error;
       });
       const { view: mounted, timings, retiredRootControl, ...result } = sample.value;
       retired = mounted;
       samples[workload].push({ ...timings, closeMs: sample.closeMs });
       const { consumerMs, ...startup } = timings;
-      emit({ type: 'sample', scenario: 'production-default', mode, changedFiles: count, workload, round, valid: true, ...startup,
+      emit({ type: 'sample', scenario: 'production-default', changedFiles: count, workload, round, valid: true, ...startup,
         [workload === 'first-read' ? 'firstReadMs' : 'firstTraversalMs']: consumerMs, ...result, closeMs: sample.closeMs,
         databaseAfterClose: databaseFileBytes(root) });
       if (retiredRootControl) {
         if ('error' in retiredRootControl) failControl('retired-root', count, retiredRootControl.error);
-        emit({ type: 'negative-control', scenario: 'retired-root', mode, changedFiles: count, outcome: 'refused-stale-root',
+        emit({ type: 'negative-control', scenario: 'retired-root', changedFiles: count, outcome: 'refused-stale-root',
           retiredRootRejectMs: retiredRootControl.retiredRootRejectMs });
       }
     }
@@ -409,25 +417,25 @@ async function run(mode: Mode, count: number, rounds: number, negative: boolean)
     assert.deepEqual(db.query('PRAGMA integrity_check').values(), [['ok']]);
     assert.deepEqual(inspectSqlite(root, db => db.query('PRAGMA integrity_check').values()), [['ok']]);
   } catch (error) {
-    emit({ type: 'failure', valid: false, mode, changedFiles: count, phase: 'fixture-validation', reason: String(error) });
+    emit({ type: 'failure', valid: false, changedFiles: count, phase: 'fixture-validation', reason: String(error) });
     throw error;
   }
   if (negative) {
-    await unconfirmedTailControl(mode).catch((error: unknown) => failControl('native-only-tail', 2, error));
+    await unconfirmedTailControl().catch((error: unknown) => failControl('native-only-tail', 2, error));
     for (const fault of ['catalog-digest-mismatch', 'catalog-content-missing'] as const) {
-      await corruptionControl(mode, fault).catch((error: unknown) => failControl(fault, 2, error));
+      await corruptionControl(fault).catch((error: unknown) => failControl(fault, 2, error));
     }
   }
   for (const workload of ['first-read', 'first-traversal'] as const) {
     const rows = samples[workload];
-    emit({ type: 'summary', scenario: 'production-default', mode, changedFiles: count, workload, samples: rows.length,
+    emit({ type: 'summary', scenario: 'production-default', changedFiles: count, workload, samples: rows.length,
       readyMs: distribution(rows.map(row => row.readyMs)),
       nativeOpenMs: distribution(rows.map(row => row.nativeOpenMs)),
       nativeInstallProofMs: distribution(rows.map(row => row.nativeInstallProofMs)),
       closeMs: distribution(rows.map(row => row.closeMs)),
       [workload === 'first-read' ? 'firstReadMs' : 'firstTraversalMs']: distribution(rows.map(row => row.consumerMs)) });
   }
-  emit({ type: 'correctness', mode, changedFiles: count, originalWorktreeUnchanged: true,
+  emit({ type: 'correctness', changedFiles: count, originalWorktreeUnchanged: true,
     priorCheckpointId: prior.id, controlAndObjectIntegrity: 'ok', testedNegativeControls: negative });
 }
 
@@ -439,27 +447,25 @@ function integer(text: string, min: number, max: number) {
 
 assert(enabled && backend, `No supported shared workspace provider for ${target}.`);
 assert.equal(process.env.OMP_CONDUCTOR_LIVE, '1', 'Set OMP_CONDUCTOR_LIVE=1 to use real mounts.');
-const [, , selection = 'both', sizes = '256,2048,20000', repetitions = '1', index, checkpointId, fault] = process.argv;
-if (selection === '--fault-reader') {
-  assert((repetitions === 'local' || repetitions === 'isolated') && index && checkpointId &&
-    (fault === 'catalog-digest-mismatch' || fault === 'catalog-content-missing'));
+const [first, second, third, fourth, fifth] = process.argv.slice(2);
+if (first === '--fault-reader') {
+  assert(second && third && fourth && (fifth === 'catalog-digest-mismatch' || fifth === 'catalog-content-missing'));
   try {
-    await faultReader(sizes, repetitions, integer(index, 1, 19_999), checkpointId, fault);
+    await faultReader(second, integer(third, 1, 19_999), fourth, fifth);
     process.exit(0);
   } catch (error) {
     writeSync(2, `${error instanceof Error ? error.stack : error}\n`);
     process.exit(1);
   }
 }
-assert(process.argv.length <= 5 && (selection === 'both' || selection === 'local' || selection === 'isolated'),
-  'Usage: bun tests/restore-read-benchmark.ts [both|local|isolated] [files,...] [rounds]');
+assert(!third, 'Usage: bun tests/restore-read-benchmark.ts [files,...] [rounds]');
+const sizes = first ?? '256,2048,20000', repetitions = second ?? '1';
 const counts = sizes.split(',').map(text => integer(text, 2, 20000));
 assert.equal(new Set(counts).size, counts.length, 'Use distinct sizes');
 const rounds = integer(repetitions, 1, 10);
-const modes: Mode[] = selection === 'both' ? ['local', 'isolated'] : [selection];
 await assertWorkspaceAvailable();
 emit({ type: 'environment', scenario: 'production-default', os: process.platform, release: release(), arch: process.arch, backend, protocol,
-  bun: Bun.version, cpu: cpus()[0]?.model, logicalCpus: cpus().length, memoryBytes: totalmem(), counts, rounds, modes,
+  bun: Bun.version, cpu: cpus()[0]?.model, logicalCpus: cpus().length, memoryBytes: totalmem(), counts, rounds, mount: 'directory',
   readyScope: 'Store/lease/provider startup through confirmed recoverGroup; no benchmark sweep or read before readiness.',
   openScope: 'Host wall time of the native open RPC; includes the independently timed native installation proof, not additive.',
   proofScope: 'Native measurement of the installed mapping projection and digest, not a scan of file bodies.',
@@ -467,7 +473,6 @@ emit({ type: 'environment', scenario: 'production-default', os: process.platform
   accounting: { database: 'Absolute database/WAL file sizes only', nativeMemory: 'Provider counters, reported separately by category',
     unsupported: ['private process memory', 'physical write bytes', 'physical read bytes'] },
   faultScope: 'Elapsed rejection time excludes fault setup. Completed samples are emitted immediately; a nonzero exit invalidates the run even when it contains completed samples.',
-  modesScope: 'Real control-store launch modes; does not measure OMP task isolation startup.',
   prototypeEvidence: 'The .specs/workspace-performance/results/*/restore.jsonl inline/deferred samples used eager native validation with a relocated mounted sweep.' });
 const smallest = Math.min(...counts);
-for (const mode of modes) for (const count of counts) await run(mode, count, rounds, count === smallest);
+for (const count of counts) await run(count, rounds, count === smallest);

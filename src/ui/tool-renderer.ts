@@ -25,6 +25,7 @@ interface Summary {
 
 const actions: Record<string, string> = {
   create: '创建', revise: '修订', cancel: '取消', status: '更新状态', pause: '暂停', resume: '恢复', discard: '废弃',
+  save: '保存虚拟主线', deliver: '交付到真实工作树', delivery: '真实工作树交付回执',
   baseline: '查看起点', update: '更新目标', complete: '登记目标完成', history: '查看历史', changes: '文件变更', inputs: '组内输入',
   conflicts: '内容冲突', receipt: '操作回执', ready: '中间交件', submit: '最终交件', blocked: '报告阻塞', view: '查看',
   plans: '团队计划', plan: '个人计划', roles: 'OMP 角色', inspect: '查看报告与证据', report: '发布报告', recovery: '恢复状态', diagnostics: '本地诊断',
@@ -42,6 +43,17 @@ const recoveryOwners: Record<string, string> = {
 const gitStates: Record<string, string> = {
   committed: '报告已本地提交', no_change: '报告无净变更', not_committed: '报告按用户要求未提交', blocked: '报告 Git 交付受阻',
 };
+const launchStates: Record<string, string> = {
+  preparing: '准备中', ready: '已就绪，待入会', admitted: '已入会', cleaning: '正在清理', settled: '已结清',
+};
+const deliveryTitles: Record<string, string> = {
+  delivered: '团队交付已确认', no_change: '无新增工作树交付', conflict: '工作树交付冲突',
+  partial: '团队交付未全部完成', recovery_required: '团队交付需恢复',
+};
+const branchTitles: Record<string, string> = {
+  saved: '已保存虚拟版本', merged: '已合入虚拟主线', no_change: '虚拟版本无变化', conflict: '分支合入冲突',
+  pending: '分支操作待结算', report: '纯报告已记录 · 未改变文件', blocked: '阻塞报告已记录 · 未写入工作树',
+};
 const checkStates: Record<string, string> = {
   missing_definition: '缺少绑定的检查定义', missing_evidence: '未记录检查证据',
   historical_evidence_only: '仅有历史检查证据', evidence_recorded: '已记录快照证据',
@@ -51,19 +63,20 @@ function callParts(name: Tool, a: Fields) {
   const action = label(actions, text(a.action));
   switch (name) {
     case 'supervise': return [a.action === 'feedback' ? a.decision === 'confirm' ? 'Main 确认已读' : 'Main 建议（不阻塞）' : action,
-      a.reportId ? `#${text(a.reportId)}` : '', text(a.summary)];
-    case 'board': return [text(a.groupId), text(a.executionId), text(a.id), a.id ? '按工单查看' :
-      a.executionId ? '按执行查看' : a.groupId ? '按组查看' : '团队总览'];
+      text(a.teamId), a.reportId ? `#${text(a.reportId)}` : '', text(a.summary)];
+    case 'board': return [text(a.teamId), text(a.groupId), text(a.executionId), text(a.id), a.id ? '按工单查看' :
+      a.executionId ? '按执行查看' : a.groupId ? '按组查看' : a.teamId ? '团队详情' : '总览'];
     case 'team_todo': return [label(planActions, text(a.op) || 'view'), a.all ? '全队' : text(a.member), text(a.groupId),
       text(a.executionId), text(a.id), revision(a.revision), text(a.phase ?? a.itemId)];
     case 'board_query': return [a.action === 'report' ? '读取原报告' : a.view ? label(actions, text(a.view)) :
-      a.action === 'history' ? '旧版承诺' : action || '查看', text(a.groupId), text(a.executionId), text(a.attemptId ?? a.batchId),
+      a.action === 'history' ? '旧版承诺' : action || '查看', text(a.teamId), text(a.groupId), text(a.executionId), text(a.attemptId ?? a.batchId),
       text(a.id), text(a.member), text(a.key), a.all ? '全队' : '',
       Array.isArray(a.detailPath) ? a.detailPath.map(text).join('.') || '完整详情' : '', a.cursor !== undefined ? `游标 ${text(a.cursor)}` : ''];
-    case 'project': return [action, revision(a.revision), text(a.source), text(a.text)];
+    case 'project': return [action, revision(a.revision), text(a.source), text(a.text), text(a.opKey)];
     case 'group': return [action, text(a.groupId ?? a.name), revision(a.planRev)];
     case 'ticket': return [action, text(a.id), revision(a.expectedRecordRev), label(recordStates, text(a.status)), text(fields(a.spec).title)];
-    case 'handoff': return [label(actions, text(a.outcome)), text(a.batchId), text(a.summary)];
+    case 'handoff': return [label(actions, text(a.outcome)), a.kind === 'report' ? '纯报告' : a.kind === 'files' ? '文件' : '',
+      text(a.opKey ?? a.batchId), text(a.summary)];
   }
 }
 
@@ -76,6 +89,92 @@ function preview(items: unknown[], describe: (item: Fields) => string) {
 function gitSummary(git: Fields) {
   const state = text(git.state);
   return state ? `${label(gitStates, state)}${state === 'committed' ? ` · ${text(git.commit)}` : ''}（Conductor 未独立核验）` : '';
+}
+
+function projectOverview(data: Fields, expanded: boolean, join: Join): Summary {
+  const teams = list(data.teams);
+  const visible = expanded ? teams : teams.slice(0, 4);
+  const rows = visible.flatMap(item => {
+    const team = fields(item), progress = fields(team.progress), launch = fields(team.coordinatorLaunch);
+    const state = team.closed ? '已归档' : team.controlMode === 'stopped' ? '已停止' :
+      team.controlMode === 'paused' ? '已暂停' : team.controlMode === 'stopping' ? '正在停止' :
+        label(launchStates, text(launch.phase)) || '未确认在线';
+    const blocked = list(team.executions).map(fields).filter(execution => execution.status === 'blocked');
+    const conflicts = list(team.branchConflicts);
+    const delivery = fields(team.delivery);
+    return [
+      heading(join(text(team.teamName ?? team.teamId), state)),
+      ...[text(team.teamTask), team.teamName ? `工作区 ID：${text(team.teamId)}` : '',
+        team.owned === false ? '只读记录 · 实时作业未核实' : '',
+        text(launch.failure) && `启动失败：${text(launch.failure)}`,
+        progress.reportId === undefined ? '' : join(`报告 #${text(progress.reportId)}`, text(progress.summary)),
+        blocked.length ? `受阻：${blocked.slice(0, 3).map(item => text(item.name)).join(', ')}` : '',
+        team.totalExecutions === undefined ? '' : `实际执行：${text(team.totalExecutions)} 项`,
+        conflicts.length ? `分支冲突：${conflicts.length} 项` : '',
+        ...deliveryLines(delivery, join),
+        gitSummary(fields(team.reportedGit)),
+        team.recovery ? `待恢复：/reconcile status ${text(team.teamId)}` : '',
+      ].filter(Boolean).map(value => line(value, 2)),
+    ];
+  });
+  if (teams.length > visible.length) rows.push(line(`另有 ${teams.length - visible.length} 个团队`));
+  rows.push(line('/team 查看团队详情；/workspace 列出工作区或预览清理'));
+  return { title: '项目团队总览', tone: 'info', meta: [data.continuation ? '详情需分页读取' : `${teams.length} 个团队`],
+    lines: [text(data.projectGoal), data.starting ? '正在准备团队工作区' : ''].filter(Boolean), blocks: rows };
+}
+
+function deliveryLines(delivery: Fields, join: Join): string[] {
+  const count = (value: unknown) => Array.isArray(value) ? value.length : typeof value === 'number' ? value : undefined;
+  const written = count(delivery.written), accepted = count(delivery.accepted), remaining = count(delivery.remaining), conflicts = count(delivery.conflicts);
+  return [join(delivery.state ? label(deliveryTitles, text(delivery.state)) : '',
+    written === undefined ? '' : `实际写入 ${written}`, accepted === undefined ? '' : `已确认 ${accepted}`,
+    remaining === undefined ? '' : `未完成 ${remaining}`, conflicts === undefined ? '' : `冲突 ${conflicts}`)].filter(Boolean);
+}
+
+function deliverySummary(data: Fields, expanded: boolean, join: Join): Summary {
+  const state = text(data.state);
+  return { title: data.delivery === null ? '没有此团队交付回执' : label(deliveryTitles, state) || '真实工作树交付回执',
+    tone: state === 'delivered' ? 'success' : state && state !== 'no_change' ? 'warning' : 'info',
+    meta: [text(data.teamId), text(data.opKey), data.continuation ? '详情需分页读取' : ''],
+    lines: [...deliveryLines({ ...data, state: undefined }, join), text(data.reason),
+      state === 'recovery_required' && data.teamId ? `/reconcile status ${text(data.teamId)}` : ''].filter(Boolean),
+    blocks: [
+      ...fileBlocks(list(data.written), 'applied', '实际写入', expanded),
+      ...fileBlocks(list(data.accepted), 'accepted', '确认范围（含原已相符）', expanded),
+      ...fileBlocks(list(data.remaining), 'pending', '尚未完成', expanded),
+      ...conflictBlocks(list(data.conflicts), expanded),
+      line('真实工作树交付不等于 Git 提交或 Git 验证。'),
+    ],
+  };
+}
+
+function conflictBlocks(conflicts: unknown[], expanded: boolean): CardBlock[] {
+  const visible = expanded ? conflicts : conflicts.slice(0, 5);
+  return [...(visible.length ? [heading('冲突证据'), ...changeBlocks(visible.map(value => {
+    const conflict = fields(value);
+    return { ...conflict, kind: 'conflict', reason: [text(conflict.scope), text(conflict.kind), text(conflict.reason)].filter(Boolean).join(' · ') };
+  }), expanded).blocks] : []), ...(conflicts.length > visible.length ? [line(`另有 ${conflicts.length - visible.length} 项冲突`)] : [])];
+}
+
+function branchSummary(data: Fields, args: Fields, expanded: boolean, join: Join, work: 'main' | 'expert' | 'query'): Summary {
+  const state = text(data.disposition ?? data.state);
+  const save = fields(data.save), push = fields(data.push);
+  const affected = list(data.paths);
+  const savePaths = state === 'saved' && !list(save.paths).length ? affected : list(save.paths);
+  const mergePaths = state === 'merged' && !list(push.paths).length ? affected : list(push.paths);
+  return { title: work === 'main' && state === 'saved' ? '虚拟主线已保存' : label(branchTitles, state) || '分支操作回执',
+    tone: state === 'conflict' || state === 'pending' || state === 'blocked' ? 'warning' : state === 'merged' || state === 'saved' ? 'success' : 'info',
+    meta: [text(data.teamId ?? args.teamId), text(data.opKey ?? args.key), text(save.commitId ?? data.commitId)],
+    lines: [text(data.reason), text(data.summary),
+      push.head || save.head || data.head ? join('虚拟版本', text(push.head ?? save.head ?? data.head)) : ''].filter(Boolean),
+    blocks: [
+      ...fileBlocks(savePaths, 'saved', work === 'main' ? '已保存到主线' : '已保存到专家分支', expanded),
+      ...fileBlocks(mergePaths, 'applied', '已合入虚拟主线', expanded),
+      ...conflictBlocks(list(push.conflicts ?? data.conflicts), expanded),
+      ...evidenceBlocks('报告人陈述', data.evidence, expanded),
+      line('此回执未写入真实工作树，也未改变 Git。'),
+    ],
+  };
 }
 
 function attemptSummary(execution: Fields, join: (...parts: string[]) => string) {
@@ -131,6 +230,7 @@ function jobLines(activityValue: unknown, join: (...parts: string[]) => string, 
 
 function overview(data: Fields, args: Fields, expanded: boolean, join: Join): Summary {
   const workspace = fields(data.workspace);
+  if (data.state === 'project' || Array.isArray(data.teams)) return projectOverview(data, expanded, join);
   if (data.goal === '' && !data.workspace) return { tone: 'info', title: '尚未启动团队' };
   const tickets = list(data.tickets), executions = list(data.executions), tasks = list(data.ompTasks);
   const paused = data.paused || data.controlMode === 'paused';
@@ -184,15 +284,26 @@ function overview(data: Fields, args: Fields, expanded: boolean, join: Join): Su
   if (checks.length) lines.push(...preview(checks, check => join(`必需检查：${text(check.name)}`,
     check.scope === 'candidate' ? '最终输入' : '开发输入', label(checkStates, text(check.status)))));
   const report = fields(fields(data.supervision).current);
-  const coordinator = text(fields(fields(data.members).coordinator).member ?? workspace.coordinatorMember);
+  const coordinator = text(data.teamName ?? workspace.teamName ?? fields(fields(data.members).coordinator).member ?? workspace.coordinatorMember);
   const experts = fields(data.members).experts;
-  const meta = [data.continuation ? '详情需分页读取' : `${tickets.length} 张工单`, report.id ? `报告 #${text(report.id)}` : '',
-    workspace.mode ? (workspace.mode === 'isolated' ? '隔离' : '本地') : ''];
+  const launch = fields(workspace.coordinatorLaunch);
+  const teamId = text(data.teamId ?? workspace.goalId ?? args.teamId);
+  const meta = [text(data.teamName ?? workspace.teamName), data.continuation ? '详情需分页读取' : `${tickets.length} 张工单`,
+    report.id ? `报告 #${text(report.id)}` : ''];
   if (expanded && coordinator) lines.push(`协调者：${coordinator}`);
+  if (data.liveJobEvidence === 'unverified') lines.push('只读记录 · 当前会话未核实此团队的实时作业');
   if (expanded && report.summary) lines.push(`最新报告：${text(report.summary)}`);
-  return { tone: paused ? 'warning' : 'info', title: data.closed ? '已归档' : paused ? '已暂停' : data.continuation ? '精简概览' :
-    join(`${list(data.groups).length} 组`, Array.isArray(experts) ? `${experts.length} 名当前专家` : ''), meta, lines,
-    blocks: boardBlocks(data, args, expanded) };
+  if (launch.phase) lines.push(`协调者启动：${label(launchStates, text(launch.phase))}`);
+  if (launch.failure) lines.push(`启动失败：${text(launch.failure)}`);
+  if (workspace.head) lines.push(`已保存主线：${text(workspace.head)}`);
+  if (data.recovery || data.deliveryPending) lines.push(`有未结操作 · /reconcile status ${teamId}`.trimEnd());
+  const conflicts = list(data.branchConflicts);
+  if (conflicts.length) lines.push(`分支冲突：${conflicts.length} 项 · board_query conflicts`);
+  lines.push(...deliveryLines(fields(data.delivery), join));
+  return { tone: paused || conflicts.length || launch.failure ? 'warning' : 'info',
+    title: data.closed ? '已归档' : paused ? '已暂停' : data.continuation ? '精简概览' :
+      join(`${list(data.groups).length} 组`, Array.isArray(experts) ? `${experts.length} 名当前专家` : ''), meta, lines,
+    blocks: [...boardBlocks(data, args, expanded), ...conflictBlocks(conflicts, expanded)] };
 }
 
 function planSummary(data: Fields, args: Fields, expanded: boolean, join: Join): Summary {
@@ -269,6 +380,19 @@ function summarize(name: Tool, data: Fields, args: Fields, options: Options, err
   const expanded = options.expanded;
   const failure = fields(data.failure);
   const state = text(data.disposition ?? data.state);
+  if (!error && !options.isPartial) {
+    if ((name === 'project' && (args.action === 'deliver' || 'written' in data && 'remaining' in data)) ||
+        (name === 'board_query' && args.action === 'delivery' && !('value' in data) && data.format !== 'json')) {
+      return deliverySummary(data, expanded, join);
+    }
+    if (name === 'project' && (state === 'saved' || state === 'no_change' && (args.action === 'save' || 'paths' in data && 'head' in data))) {
+      return branchSummary(data, args, expanded, join, 'main');
+    }
+    if (name === 'handoff' && (data.kind === 'files' || data.kind === 'report' ||
+        state === 'report' || state === 'saved' || state === 'merged')) {
+      return branchSummary(data, args, expanded, join, 'expert');
+    }
+  }
   if (state === 'main_unbound' || state === 'local_diagnostics') {
     const blocked = fields(data.blocker);
     const evidence = text(fields(data.evidence).path);
@@ -330,8 +454,9 @@ function summarize(name: Tool, data: Fields, args: Fields, options: Options, err
     const feedback = Array.isArray(report.feedback) ? report.feedback.toReversed() : report.feedback ? [report.feedback] : [];
     const next = text(report.next);
     return { title: report.id ? `报告 #${text(report.id)}` : '进度汇报', tone: 'info',
-      meta: [text(report.coordinator), data.changedSinceReport ? '报告后有变更' : ''],
+      meta: [text(data.teamName ?? report.coordinator), data.changedSinceReport ? '报告后有变更' : ''],
       lines: [text(report.summary), data.goalRevision === undefined ? '' : join(`当前目标 ${revision(data.goalRevision)}`, text(data.goal)),
+        data.liveJobEvidence === 'unverified' ? '只读记录 · 当前会话未核实此团队的实时作业' : '',
         ...jobLines(data.jobActivity ?? report.jobActivity, join, data.jobActivity ? '当前原生作业' : '报告时的原生作业'),
         gitSummary(fields(report.git)), ...preview(feedback, item => join(
         item.decision === 'adjust' ? 'Main 建议（不阻塞）' : 'Main 确认已读', text(item.summary))),
@@ -349,6 +474,9 @@ function summarize(name: Tool, data: Fields, args: Fields, options: Options, err
       const result = fields(receipt.result);
       const disposition = text(result.disposition ?? result.state);
       const next = text(result.nextAction ?? list(result.nextActions)[0]);
+      if (result.kind === 'files' || result.kind === 'report' || ['saved', 'merged', 'report'].includes(disposition)) {
+        return branchSummary(result, args, expanded, join, 'expert');
+      }
       return { tone: !data.receipt || ['recovery_required', 'aborted_partial', 'blocked'].includes(disposition) ? 'warning' : 'info',
         title: data.receipt ? '已记录回执' : '未找到回执',
         meta: [text(receipt.kind), label(states, text(receipt.state)), receipt.legacy ? '历史格式' : '', publicationLabel(result, disposition)],
@@ -363,9 +491,11 @@ function summarize(name: Tool, data: Fields, args: Fields, options: Options, err
       const field = text(path[0]);
       if (!original && 'value' in data) {
         if (!path.length && Object.keys(value).some(key => [
-          'tickets', 'executions', 'jobActivity', 'plan', 'plans', 'roles', 'items', 'commitments', 'receipt', 'state',
+          'teams', 'tickets', 'executions', 'jobActivity', 'plan', 'plans', 'roles', 'items', 'commitments', 'receipt', 'state',
+          'operations', 'operation', 'conflicts',
         ].includes(key))) return summarize(name, value, args, options, false, '', join);
-        if (path.length === 1 && ['groups', 'tickets', 'executions', 'roles', 'items', 'commitments', 'plans', 'plan', 'receipt', 'jobActivity'].includes(field)) {
+        if (path.length === 1 && ['teams', 'groups', 'tickets', 'executions', 'roles', 'items', 'commitments', 'plans', 'plan',
+          'receipt', 'jobActivity', 'operations', 'operation', 'conflicts'].includes(field)) {
           return summarize(name, { [field]: data.value }, args, options, false, '', join);
         }
       }
@@ -376,7 +506,8 @@ function summarize(name: Tool, data: Fields, args: Fields, options: Options, err
       return { tone: 'info', title: data.next ? '详情分块' : '详情已读取',
         meta: [data.next ? `下一偏移 ${text(fields(data.next).detailOffset)}` : text(data.value), text(data.version).slice(0, 10)] };
     }
-    if ('tickets' in data || 'executions' in data || 'groups' in data || 'goal' in data || 'requiredChecks' in data || 'jobActivity' in data) {
+    if ('teams' in data || state === 'project' || 'tickets' in data || 'executions' in data || 'groups' in data || 'goal' in data ||
+        'requiredChecks' in data || 'jobActivity' in data) {
       return overview(data, args, expanded, join);
     }
     if (Array.isArray(data.roles)) return { tone: 'info', title: 'OMP 角色定义',
@@ -390,7 +521,32 @@ function summarize(name: Tool, data: Fields, args: Fields, options: Options, err
     const continued = list(fields(data.continuation).fields);
     if ('plan' in data || 'plans' in data || continued.some(key => key === 'plans' || key === 'plan')) return planSummary(data, args, expanded, join);
     const view = text(args.view ?? args.action);
-    const meta = [data.continuation ? '详情需分页读取' : '', data.nextCursor != null ? `游标 ${text(data.nextCursor)}` : ''];
+    const meta = [text(data.teamId ?? args.teamId), data.continuation ? '详情需分页读取' : '',
+      data.nextCursor != null ? `游标 ${text(data.nextCursor)}` : ''];
+    if ('operation' in data) {
+      return data.operation ? branchSummary(fields(data.operation), args, expanded, join, 'query') :
+        { tone: 'info', title: '未找到分支合入回执', meta };
+    }
+    if (Array.isArray(data.operations)) {
+      const operations = data.operations as unknown[];
+      return { tone: 'info', title: '分支保存与合入回执', meta, blocks: operations.slice(0, expanded ? undefined : 4).flatMap(value => {
+        const operation = fields(value);
+        return [heading(join(text(operation.groupId), label(branchTitles, text(operation.state)))), line(text(operation.key)),
+          ...fileBlocks(list(operation.paths), text(operation.state), '回执路径', expanded)];
+      }) };
+    }
+    if (Array.isArray(data.conflicts)) {
+      const conflicts = data.conflicts.flatMap(value => {
+        const item = fields(value);
+        return Array.isArray(item.conflicts) ? item.conflicts.map(conflict => ({ ...fields(conflict), groupId: item.groupId })) : [item];
+      });
+      return { tone: conflicts.length ? 'warning' : 'info', title: conflicts.length ? '虚拟分支冲突' : '未记录虚拟分支冲突',
+        meta, blocks: conflictBlocks(conflicts, expanded) };
+    }
+    if (view === 'inputs' && data.mainRev) {
+      return { tone: 'info', title: '虚拟主线与分支起点', meta,
+        lines: [`主线 ${text(data.mainRev)}`, text(data.baselineId)], blocks: groupBlocks(fields(data.group)) };
+    }
     if (Array.isArray(data.items) || ['changes', 'inputs', 'conflicts'].includes(view) && data.continuation) {
       const items = list(data.items);
       const { count, blocks } = changeBlocks(items, expanded);
@@ -492,7 +648,11 @@ export function toolDisplay(name: Tool) {
         if (options.expanded && !options.cancelled) {
           if (structured && Object.keys(data).length) {
             rows.push(clip(theme.style('muted', '记录详情')));
-            detailRows(data, theme, width, rows);
+            const workspace = fields(data.workspace);
+            if (Object.hasOwn(workspace, 'mode')) {
+              const { mode: _legacyMode, ...details } = workspace;
+              detailRows({ ...data, workspace: details }, theme, width, rows);
+            } else detailRows(data, theme, width, rows);
           }
           // A historical tool error can also contain text after its structured result.
           for (let i = 0; i < result.content.length; i++) {

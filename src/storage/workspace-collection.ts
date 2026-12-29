@@ -4,19 +4,19 @@ import { closeSync, fsyncSync, fstatSync, readdirSync, unlinkSync, type BigIntSt
 import { join, parse } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { readBaselineRecord } from '../baseline/baseline-capture.ts';
+import type { Baseline } from '../baseline/baseline.ts';
 import { checkPath, decode, digest, directoryIdentity, identity, isControl, stat } from '../baseline/baseline-git.ts';
 import { directoryMode, executableMode, fileMode, readStable } from '../baseline/baseline-files.ts';
-import type { InitializationJournal } from '../baseline/baseline-init.ts';
+import type { InitializationJournal } from '../baseline/baseline-legacy.ts';
 import type { Board, Ticket } from '../planning/model.ts';
-import { executions } from '../planning/plan.ts';
 import { PosixWorktree } from '../publication/posix-worktree.ts';
 import { NtfsHandles, type NtfsObject } from '../publication/protected-ntfs.ts';
 import { assertWorktreePublicationClear } from '../publication/publication-input.ts';
-import { stoppedWorkspaceTail } from '../workspace/workspace.ts';
+import { nativeWorkspaceGroup, stoppedWorkspaceTail } from '../workspace/workspace.ts';
 import { listContentObjects, objectCollectionSpace, removeContentObjectRow, removeContentObjectRows, verifyLegacyContent,
   withContentReader, type ContentMetadata } from './content-objects.ts';
 import { controlLocation, currentGoalFormat, firstContentObjectsFormat, firstExecutionFormat, firstInputHistoryFormat,
-  firstMerkleFormat, firstVersionGraphFormat, firstWorkspaceFormat, isWorkspaceFormat, latestControlGoal, readControlBoard, type ControlGoal } from './control-db.ts';
+  firstMerkleFormat, firstVersionGraphFormat, firstWorkspaceFormat, isWorkspaceFormat, controlGoal, readControlBoard, type ControlGoal } from './control-db.ts';
 import { executionReportStampTable } from './execution-reports.ts';
 import { inputHistoryTables, visitDeltas, visitInputHistoryObjects } from './input-history.ts';
 import { pageDigest } from './merkle-page-codec.ts';
@@ -26,6 +26,7 @@ import { realIndexTables } from './real-index.ts';
 import { inputBackupDirectory, verifyInputBackupDatabase, type InputBackupAudit, type InputBackupReference,
   type PendingInputBackup } from './workspace-input-upgrade.ts';
 import type { WorkspaceStore } from './workspace-store.ts';
+import type { CollectionAnchor, RetiredCheckpoint } from './workspace-management.ts';
 import { assertObjectWritersStopped, contentSpoolTable, contentWriterTable, maintenanceStopped, objectBootstrapTable, ownsObjectMaintenance,
   readObjectMaintenance, reserveObjectMaintenance } from './workspace-object-maintenance.ts';
 import { readRevisionPayload } from './version-legacy.ts';
@@ -37,10 +38,11 @@ type LooseCandidate = { identity: string; mtime: string; ctime: string };
 type Candidate = { digest: string; size: number; row: ContentMetadata | null; loose?: LooseCandidate };
 type PageCandidate = Pick<Candidate, 'digest' | 'size'>;
 type CollectionPlan = { approval: string; goalId: string; runEpoch: number; goalRev: number; rootIdentity: string;
-  objectIdentity: string; catalogueIdentity: string; archive?: string; candidates: Candidate[]; pages?: PageCandidate[]; cutovers?: string[] };
+  objectIdentity: string; catalogueIdentity: string; archive?: string; candidates: Candidate[]; pages?: PageCandidate[];
+  deltaSets?: PageCandidate[]; cutovers?: string[] };
 type CountAndBytes = { candidates: number; bytes: number };
 type StorageStats = { bytes: number; byKind: Record<'blob' | 'loose' | 'retained', CountAndBytes> };
-type MerkleSweepStats = { merklePages: CountAndBytes; abandonedMerkleCutovers: number };
+type MerkleSweepStats = { merklePages: CountAndBytes; inputDeltaSets: CountAndBytes; abandonedMerkleCutovers: number };
 type CollectionPreview = StorageStats & MerkleSweepStats & { candidates: number; approval: string; recovering: boolean };
 type CollectionResult = StorageStats & MerkleSweepStats & { collected: number; reusablePages: number; reusableBytes: number;
   releasedFileBytes: { database: number; wal: number; loose: number; total: number } };
@@ -54,7 +56,7 @@ const maxBatch = 128;
 const indexedTables = new Set<string>([...inputHistoryTables, ...realIndexTables, ...versionTables, 'workspace_refs',
   'workspace_input_upgrades', merkleUpgradeTable, 'workspace_execution_reports', executionReportStampTable, 'workspace_main_revisions', 'workspace_main_revision_chunks',
   'workspace_baselines', 'workspace_baseline_payloads', 'workspace_object_maintenance', contentWriterTable, contentSpoolTable, objectBootstrapTable,
-  'workspace_signals', 'member_counts',
+  'workspace_signals', 'member_counts', 'workspace_team_delivery_identities', 'workspace_team_delivery_steps',
   'workspace_collab_draft_keys', 'workspace_collab_save_cursor', 'workspace_operation_queue']);
 const imageColumns: Readonly<Record<string, string>> = {
   workspace_receipts: 'payload', workspace_baseline_captures: 'payload', workspace_baseline_reviews: 'payload',
@@ -65,7 +67,8 @@ const imageColumns: Readonly<Record<string, string>> = {
   workspace_proof_bindings: 'payload', workspace_proof_calls: 'payload', workspace_proof_fragments: 'payload',
   workspace_proof_pending: 'payload', workspace_proof_fragment_transitions: 'payload', workspace_proof_recoveries: 'payload',
   workspace_proof_selections: 'payload', workspace_read_observations: 'payload',
-  workspace_save_events: 'changes', workspace_record_receipts: 'result',
+  workspace_save_events: 'changes', workspace_record_receipts: 'result', workspace_branch_operations: 'result',
+  workspace_team_deliveries: 'payload', workspace_team_delivery_paths: 'payload',
 };
 const derivedTables = new Set(['workspace_collab_draft_keys', 'workspace_collab_save_cursor', 'workspace_execution_reports', executionReportStampTable,
   'workspace_main_revision_chunks', 'workspace_input_identities', 'workspace_input_paths', 'workspace_input_scan_identities',
@@ -81,7 +84,7 @@ const legacyTables = new Set([
 
 type MarkObject = (object: string, size?: number) => void;
 type NativeManifest = { baseline: string; group: string; generation: bigint; seq: bigint };
-function visitFileImages(value: unknown, mark: MarkObject): void {
+export function visitFileImages(value: unknown, mark: MarkObject): void {
   if (!value || typeof value !== 'object') return;
   if (Array.isArray(value)) {
     for (const child of value) visitFileImages(child, mark);
@@ -102,7 +105,7 @@ function visitFileImages(value: unknown, mark: MarkObject): void {
   for (const child of Object.values(record)) visitFileImages(child, mark);
 }
 
-function manifestObjects(data: Buffer, id: string, mark: MarkObject): NativeManifest {
+export function manifestObjects(data: Buffer, id: string, mark: MarkObject): NativeManifest {
   const invalid = (): never => { throw new Error(`Unverified native manifest ${id}; refusing collection.`); };
   let at = 6;
   function number() {
@@ -201,17 +204,263 @@ function pageSweep(db: Database) {
   };
 }
 
-/** Conservative sweep: every archived checkpoint, notice, draft, journal and receipt is a root. */
-export function collectWorkspaceObjects(store: WorkspaceStore): CollectionPreview;
-export function collectWorkspaceObjects(store: WorkspaceStore, approval: string): CollectionResult;
-export function collectWorkspaceObjects(store: WorkspaceStore, approval?: string): CollectionPreview | CollectionResult {
-  const baseline = store.baseline();
+function inputDeltaSweep(db: Database) {
+  const hasTable = db.query('SELECT 1 FROM sqlite_schema WHERE type=\'table\' AND name=?');
+  if (!hasTable.get('workspace_input_delta_sets')) return;
+  const scans = hasTable.get('workspace_input_scans') ? `
+    UNION SELECT real_set FROM workspace_input_scans WHERE real_set IS NOT NULL
+    UNION SELECT external_set FROM workspace_input_scans WHERE external_set IS NOT NULL` : '';
+  const unused = `SELECT set_id AS digest,byte_length AS size FROM workspace_input_delta_sets WHERE set_id NOT IN (
+    SELECT set_id FROM workspace_input_steps
+    UNION SELECT set_id FROM workspace_input_sources WHERE set_id IS NOT NULL ${scans})`;
+  return {
+    candidates: () => db.query<PageCandidate, [number]>(`${unused} ORDER BY digest LIMIT ?`).all(maxBatch),
+    retire(sets: readonly PageCandidate[]) {
+      if (!sets.length) return;
+      const ids = JSON.stringify(sets.map(set => set.digest));
+      const actual = db.query<PageCandidate, [string]>(`SELECT * FROM (${unused})
+        WHERE digest IN (SELECT value FROM json_each(?)) ORDER BY digest`).all(ids);
+      if (!isDeepStrictEqual(actual, sets)) throw new Error('An unreferenced input delta set changed before retirement.');
+      db.run('DELETE FROM workspace_input_delta_items WHERE set_id IN (SELECT value FROM json_each(?))', [ids]);
+      db.run('DELETE FROM workspace_input_delta_sets WHERE set_id IN (SELECT value FROM json_each(?))', [ids]);
+    },
+  };
+}
+
+export function workspaceArtifactStamp(info: BigIntStats): string {
+  return `${identity(info)}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+}
+
+function ntfsControlDirectory(nt: NtfsHandles, root: string, directory: string, rootIdentity: string) {
+  const drive = parse(root).root;
+  let parent = nt.drive(drive);
+  for (const part of root.slice(drive.length).split('\\').filter(Boolean)) parent = nt.child(parent, part, part, true, 'read', false);
+  if (parent.identity !== rootIdentity) throw new Error('Workspace root identity changed.');
+  const omp = nt.child(parent, '.omp', '.omp', true, 'content-directory');
+  return nt.child(omp, 'conductor', directory, true, 'content-directory');
+}
+
+function checkpointDirectory(nt: NtfsHandles, root: string, directory: string, rootIdentity: string) {
+  const control = ntfsControlDirectory(nt, root, directory, rootIdentity);
+  return nt.child(control, 'checkpoints', join(directory, 'checkpoints'), true, 'content-directory');
+}
+
+function assertNativeLeaseStopped(root: string, directory: string, name: string, journal: boolean): void {
+  const parent = journal ? join(directory, 'checkpoints') : directory;
+  const path = join(parent, name);
+  const folder = stat(parent);
+  if (!folder) return;
+  if (!folder.isDirectory()) throw new Error('Unsafe native lease directory.');
+  const lease = stat(path);
+  if (!lease) return;
+  if (!lease.isFile() || !lease.ino || lease.nlink !== 1n || lease.size !== 0n) throw new Error('Invalid native journal lease.');
+  try {
+    if (process.platform === 'win32') {
+      const handles = new NtfsHandles();
+      try {
+        const rootIdentity = directoryIdentity(root);
+        const dir = journal ? checkpointDirectory(handles, root, directory, rootIdentity) : ntfsControlDirectory(handles, root, directory, rootIdentity);
+        const file = handles.child(dir, name, path, false, 'read');
+        if (file.identity !== identity(lease) || handles.check(file, false) !== 0n) throw new Error('Replaced native journal lease.');
+      } finally { handles.close(); }
+    } else {
+      const dir = new PosixWorktree(parent);
+      try {
+        const fd = dir.child(dir.rootFd, name, 'update');
+        if (fd === undefined) throw new Error('Missing native journal lease.');
+        try {
+          if (workspaceArtifactStamp(fstatSync(fd, { bigint: true })) !== workspaceArtifactStamp(lease)) throw new Error('Replaced native journal lease.');
+          dir.serialize(fd);
+        } finally { closeSync(fd); }
+      } finally { dir.close(); }
+    }
+  } catch (cause) { throw new Error(`Cannot prove that the native ${journal ? 'journal' : 'provider'} lease ${name} is unowned.`, { cause }); }
+}
+
+export function assertWorkspaceJournalStopped(root: string, baseline: string, nativeGroup: string): void {
+  const { directory } = controlLocation(root);
+  assertNativeLeaseStopped(root, directory, `${digest(`${baseline}\0${nativeGroup}`)}.lease`, true);
+}
+
+export function assertWorkspaceProviderStopped(root: string, scope?: string): void {
+  const { directory } = controlLocation(root);
+  if (scope !== undefined && !/^[a-zA-Z0-9-]+$/.test(scope)) throw new Error('Invalid native workspace lease scope.');
+  assertNativeLeaseStopped(root, directory, scope === undefined ? 'workspace.lock' : `workspace-${scope}.lock`, false);
+}
+
+function protectedBackupCheckpoints(db: Database, directory: string): Set<string> {
+  const files = new Set<string>();
+  if (!db.query("SELECT 1 FROM sqlite_schema WHERE name='workspace_input_upgrades'").get()) return files;
+  for (const record of db.query<{ backup: string; state: string }, []>(
+    'SELECT backup,state FROM workspace_input_upgrades WHERE backup IS NOT NULL').iterate()) {
+    const ref = JSON.parse(record.backup) as InputBackupReference | PendingInputBackup;
+    if ('pending' in ref) {
+      if (record.state === 'abandoned' && ref.pending === true) continue; // No certified evidence was published.
+      throw new Error('An obstructed historical backup must settle before retiring native checkpoints.');
+    }
+    if (!/^\d+-\d+-[a-z0-9-]+$/i.test(ref.directory)) throw new Error('Unsafe historical backup directory.');
+    const folder = join(directory, 'input-history-backups', ref.directory);
+    const file = join(folder, 'audit.json'), info = stat(file);
+    if (!stat(folder)?.isDirectory() || !info?.isFile() || info.size > maxManifest) throw new Error('Unverified historical backup audit.');
+    const bytes = readStable(file, info);
+    if (digest(bytes) !== ref.auditDigest) throw new Error('Unverified historical backup audit.');
+    const audit = JSON.parse(bytes.toString()) as InputBackupAudit;
+    for (const id of audit.checkpoints) {
+      files.add(`${id}.checkpoint`);
+      files.add(`${id}.receipt`);
+    }
+    for (const name of Object.keys(audit.logs)) if (/^[a-f0-9]{64}\.tail$/.test(name)) {
+      files.add(name);
+      files.add(name.replace(/\.tail$/, '.lease'));
+    }
+  }
+  return files;
+}
+
+/** Replay only private checkpoint files authorized by the durable cleanup record. */
+export function reclaimWorkspaceCheckpoints(cwd: string) {
+  const { root, file, directory } = controlLocation(cwd);
+  if (!stat(file)) return { released: 0, pending: [] as { id: string; reason: string }[] };
+  using db = new Database(file, { readwrite: true, strict: true });
+  if (!db.query("SELECT 1 FROM sqlite_schema WHERE name='goals'").get()) return { released: 0, pending: [] as { id: string; reason: string }[] };
+  db.exec('PRAGMA busy_timeout=5000');
+  const records = db.query<ControlGoal, []>(`SELECT id,format,snapshot FROM goals
+    WHERE json_type(snapshot,'$.board.workspaceRemoved.checkpoints')='array'`).all();
+  const checkpoints = join(directory, 'checkpoints');
+  const pending: { id: string; reason: string }[] = [];
+  let released = 0;
+  for (const row of records) {
+    const board = readControlBoard(row), removed = board.workspaceRemoved!;
+    try {
+      db.transaction(() => {
+        if (db.query<{ snapshot: string }, [number]>('SELECT snapshot FROM goals WHERE id=?').get(row.id)?.snapshot !== row.snapshot) return;
+        if (readObjectMaintenance(db)) throw new Error('Finish interrupted object collection before retiring native checkpoints.');
+        const scope = removed.native;
+        if (board.workspace || !board.closed || !scope || !removed.anchor || removed.anchor.root !== root ||
+            removed.anchor.rootIdentity !== directoryIdentity(root) || scope.scope !== undefined && scope.scope !== removed.goalId) {
+          throw new Error('The removed workspace no longer has a verified native identity.');
+        }
+        assertWorkspaceProviderStopped(root, scope.scope);
+        const names = new Set<string>();
+        const groups = new Set<string>();
+        for (const group of scope.groups) {
+          const nativeGroup = nativeWorkspaceGroup(group, scope.scope);
+          assertWorkspaceJournalStopped(root, scope.baseline, nativeGroup);
+          groups.add(nativeGroup);
+          const key = digest(`${scope.baseline}\0${nativeGroup}`);
+          names.add(`${key}.tail`);
+          names.add(`${key}.lease`);
+        }
+        // Historical namespaces can overlap; a surviving board may still own the same native group.
+        for (const retained of db.query<ControlGoal, [number]>('SELECT id,format,snapshot FROM goals WHERE id<>?').all(row.id)) {
+          const current = readControlBoard(retained), ws = current.workspace;
+          if (ws?.baselineId === scope.baseline && current.groups?.some(group => groups.has(nativeWorkspaceGroup(group.groupId, ws.nativeScope)))) {
+            throw new Error('A surviving workspace still owns this native checkpoint scope.');
+          }
+        }
+        const keep = protectedBackupCheckpoints(db, directory);
+        const inventory = removed.checkpoints!;
+        const paths = new Set(inventory.map(entry => entry.name));
+        for (const item of inventory) {
+          if (!/^[a-f0-9]{64}\.(?:checkpoint|receipt|tail|lease)$/.test(item.name) ||
+              !Number.isSafeInteger(item.size) || item.size < 0 || typeof item.stamp !== 'string') {
+            throw new Error('Invalid archived native retirement inventory.');
+          }
+          const stem = item.name.slice(0, 64);
+          if (item.name.endsWith('.checkpoint')) {
+            const path = join(checkpoints, item.name), info = stat(path);
+            if (info) {
+              if (!info.isFile() || workspaceArtifactStamp(info) !== item.stamp) throw new Error(`Checkpoint ${item.name} has changed.`);
+              const point = manifestObjects(readStable(path, info), stem, () => {});
+              if (point.baseline !== scope.baseline || !groups.has(point.group)) throw new Error('Native checkpoint ownership changed.');
+            }
+          } else if (item.name.endsWith('.receipt') ? !paths.has(`${stem}.checkpoint`) : !names.has(item.name)) {
+            throw new Error('Native artifact is not owned by the archived scope.');
+          }
+        }
+        const folder = stat(checkpoints);
+        if (folder) {
+          if (!folder.isDirectory()) throw new Error('Unsafe native checkpoint directory.');
+          const nt = process.platform === 'win32' ? new NtfsHandles() : undefined;
+          const posix = nt ? undefined : new PosixWorktree(checkpoints);
+          try {
+            const parent = nt && checkpointDirectory(nt, root, directory, removed.anchor.rootIdentity);
+            const retire = (item: RetiredCheckpoint) => {
+              if (keep.has(item.name)) return;
+              const path = join(checkpoints, item.name), info = stat(path);
+              if (!info) return; // Interrupted after unlink and before the control commit.
+              if (!info.isFile() || info.nlink !== 1n || workspaceArtifactStamp(info) !== item.stamp) {
+                throw new Error(`Native artifact ${item.name} was replaced; it was not removed.`);
+              }
+              if (nt && parent) {
+                const retirement = new NtfsHandles();
+                try {
+                  const handle = retirement.child(parent, item.name, path, false, 'retire');
+                  if (handle.identity !== identity(info) || retirement.check(handle, false, true) !== info.size) {
+                    throw new Error(`Native artifact ${item.name} changed before retirement.`);
+                  }
+                  retirement.retireObject(handle);
+                } finally { retirement.close(); }
+                nt.assertAbsent(parent, item.name, path);
+              } else {
+                posix!.verify();
+                unlinkSync(path);
+              }
+              released += item.size;
+            };
+            // Retire pointers before their targets so an interruption never leaves a new dangling tail.
+            for (const suffix of ['.tail', '.receipt', '.checkpoint', '.lease']) {
+              for (const item of inventory) if (item.name.endsWith(suffix)) retire(item);
+            }
+            if (posix) fsyncSync(posix.rootFd);
+          } finally { try { posix?.close(); } finally { nt?.close(); } }
+        }
+        delete removed.checkpoints;
+        db.run('UPDATE goals SET snapshot=? WHERE id=?', [JSON.stringify({ board }), row.id]);
+      }).immediate();
+    } catch (error) { pending.push({ id: removed.goalId, reason: error instanceof Error ? error.message : String(error) }); }
+  }
+  return { released, pending };
+}
+
+export function workspaceControlSpace(cwd: string) {
+  const { file, directory } = controlLocation(cwd);
+  const databaseBytes = Number(stat(file)?.size ?? 0n);
+  const walBytes = Number(stat(`${file}-wal`)?.size ?? 0n);
+  const hasCatalogue = !!stat(join(directory, 'objects.db'));
+  if (!databaseBytes) return { databaseBytes, walBytes, reusableBytes: 0, hasCatalogue };
+  using db = new Database(file, { readonly: true, strict: true });
+  const pages = db.query<{ freelist_count: number }, []>('PRAGMA freelist_count').get()!.freelist_count;
+  const pageSize = db.query<{ page_size: number }, []>('PRAGMA page_size').get()!.page_size;
+  return { databaseBytes, walBytes, reusableBytes: pages * pageSize, hasCatalogue };
+}
+
+function collectionAnchor(cwd: string) {
+  const { root, file } = controlLocation(cwd);
+  using db = new Database(file, { readonly: true, strict: true });
+  for (const row of db.query<ControlGoal, []>(`SELECT id,format,snapshot FROM goals
+    ORDER BY json_type(snapshot, '$.board.workspaceRemoved') IS NOT NULL DESC,id DESC`).iterate()) {
+    const board = readControlBoard(row), ws = board.workspace, removed = board.workspaceRemoved;
+    const anchor: CollectionAnchor | undefined = ws?.repository ? { root: ws.root, rootIdentity: ws.rootIdentity, repository: ws.repository }
+      : removed?.anchor;
+    if (anchor?.root === root && row.format >= firstContentObjectsFormat) return { baseline: anchor, row };
+  }
+  throw new Error('The object catalogue has no recorded workspace baseline.');
+}
+
+/** Conservative sweep: every remaining checkpoint, notice, draft, journal and receipt is a root. */
+export function collectWorkspaceObjects(source: WorkspaceStore | string): CollectionPreview;
+export function collectWorkspaceObjects(source: WorkspaceStore | string, approval: string): CollectionResult;
+export function collectWorkspaceObjects(source: WorkspaceStore | string, approval?: string): CollectionPreview | CollectionResult {
+  const project = typeof source === 'string' ? collectionAnchor(source) : undefined;
+  const store = typeof source === 'string' ? undefined : source;
+  const baseline = project?.baseline ?? store!.baseline();
   const { root, file, directory } = controlLocation(baseline.root);
   const objectDir = join(directory, 'objects');
   const checkpoints = join(directory, 'checkpoints');
-  const current = store.view().workspace!;
-  // The store connection observes short-lived external reader/producer admissions even after their rows settle.
-  const controlVersion = store.readRecovery((_board, control) =>
+  const current = store?.view().workspace;
+  // A retained store also observes short-lived external reader/producer admissions after their rows settle.
+  const controlVersion = store?.readRecovery((_board, control) =>
     control.query<{ data_version: number }, []>('PRAGMA data_version').get()!.data_version);
   const worktree = process.platform === 'win32' ? undefined : new PosixWorktree(baseline.repository.worktree);
   try {
@@ -228,13 +477,16 @@ export function collectWorkspaceObjects(store: WorkspaceStore, approval?: string
     const dataVersion = db.query<{ data_version: number }, []>('PRAGMA data_version');
     const hasTable = db.query('SELECT 1 FROM sqlite_schema WHERE type=\'table\' AND name=?');
     const eligibility = () => {
-      const row = latestControlGoal(db).get();
-      if (!row || !isWorkspaceFormat(row.format)) throw new Error('Collection requires a closed workspace.');
+      const row = current ? controlGoal(db, current.goalId)
+        : db.query<ControlGoal, [number]>('SELECT id,format,snapshot FROM goals WHERE id=?').get(project!.row.id);
+      if (!row || !isWorkspaceFormat(row.format) || (project && row.snapshot !== project.row.snapshot)) {
+        throw new Error('Collection requires an unchanged workspace baseline.');
+      }
       const board = readControlBoard(row);
-      const ws = board.workspace;
-      if (!ws || !board.closed || board.delivery?.state === 'pending' || ws.coordinator || ws.provider || ws.recovery ||
-          board.publicationPending || (row.format < firstExecutionFormat ? board.tickets as Ticket[] : executions(board)).some(attempt => attempt.active) ||
-          ws.goalId !== current.goalId || ws.runEpoch !== current.runEpoch ||
+      const ws = board.workspace ?? (board.workspaceRemoved && {
+        ...baseline, goalId: board.workspaceRemoved.goalId, runEpoch: 0, goalRev: 0,
+      });
+      if (!ws || current && (ws.goalId !== current.goalId || ws.runEpoch !== current.runEpoch) ||
           ws.rootIdentity !== directoryIdentity(root) || db.query(`SELECT 1 FROM goals WHERE
             (format <> 1 AND format NOT BETWEEN ${firstWorkspaceFormat} AND ${currentGoalFormat}) OR
             json_extract(snapshot, '$.board.closed') IS NOT 1 OR
@@ -242,6 +494,9 @@ export function collectWorkspaceObjects(store: WorkspaceStore, approval?: string
             json_type(snapshot, '$.board.workspace.provider')='object' OR
             json_type(snapshot, '$.board.workspace.recovery')='object' OR
             json_type(snapshot, '$.board.publicationPending')='object' OR
+            json_type(snapshot, '$.board.teamDeliveryPending')='object' OR
+            (json_extract(snapshot, '$.board.workspace.coordinatorLaunch.runEpoch')=json_extract(snapshot, '$.board.workspace.runEpoch') AND
+             json_extract(snapshot, '$.board.workspace.coordinatorLaunch.phase')<>'settled') OR
             json_extract(snapshot, '$.board.delivery.state')='pending' OR EXISTS (
               SELECT 1 FROM json_each(snapshot, CASE WHEN format < ${firstExecutionFormat} THEN '$.board.tickets' ELSE '$.board.executions' END)
               WHERE json_type(value, '$.active')='object'
@@ -249,6 +504,9 @@ export function collectWorkspaceObjects(store: WorkspaceStore, approval?: string
           db.query(`SELECT 1 FROM workspace_receipts WHERE
             COALESCE(json_extract(payload, '$.state'),'') NOT IN ('succeeded','aborted') LIMIT 1`).get()) {
         throw new Error('Collection requires all writers, pending intents and mounts to have been settled.');
+      }
+      if (hasTable.get('workspace_team_deliveries') && db.query(`SELECT 1 FROM workspace_team_deliveries WHERE state<>'done' LIMIT 1`).get()) {
+        throw new Error('Collection requires all team delivery journals to have been settled.');
       }
       if (db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='workspace_publication_plans'").get() &&
           db.query(`SELECT 1 FROM workspace_publication_plans WHERE
@@ -265,7 +523,7 @@ export function collectWorkspaceObjects(store: WorkspaceStore, approval?: string
           (hasTable.get('workspace_proof_calls') && db.query(`SELECT 1 FROM workspace_proof_calls
             WHERE COALESCE(phase,'') NOT IN ('settled','abandoned') LIMIT 1`).get()) ||
           (hasTable.get('workspace_proof_state') && db.query(`SELECT 1 FROM workspace_proof_state
-            WHERE json_type(payload,'$.fence')='object' OR json_type(payload,'$.restoreIntent')='object' LIMIT 1`).get())) {
+            WHERE json_type(payload,'$.fence')='object' OR json_type(payload,'$.restoreIntent')='object' OR json_type(payload,'$.branchInstall')='object' LIMIT 1`).get())) {
         throw new Error('Collection requires all workspace operations to have been settled.');
       }
       if (hasTable.get('workspace_version_snapshots')) for (const owner of db.query<{ owner_pid: number; owner_identity: string }, []>(`
@@ -280,6 +538,9 @@ export function collectWorkspaceObjects(store: WorkspaceStore, approval?: string
           throw new Error(owner.target_format >= firstMerkleFormat ? 'Collection requires the interrupted Merkle migration to settle.'
             : 'Collection requires all input-history upgrade writers to have stopped.');
         }
+      }
+      for (const name of readdirSync(directory)) if (/^workspace(?:-[a-zA-Z0-9-]+)?\.lock$/.test(name)) {
+        assertNativeLeaseStopped(root, directory, name, false);
       }
       assertObjectWritersStopped(db);
       if (versionPins(db).some(pin => processOwnerState(pin.owner_pid, pin.owner_identity) !== 'stopped')) {
@@ -362,16 +623,26 @@ export function collectWorkspaceObjects(store: WorkspaceStore, approval?: string
         const backupTails: { name: string; id: string; seq: bigint; generation: bigint }[] = [];
         const boards = new Map<string, Board>();
         const baselines = new Set<string>();
+        const retiredScopes = new Map<string, string>();
         const nativePoints: { baseline: string; group: string; id: string; seq?: number; generation?: number; receipt: boolean }[] = [];
         const ownerStopped = (owner: { pid?: number; identity?: string } | undefined) => !owner ||
           typeof owner.pid === 'number' && processOwnerState(owner.pid, owner.identity) === 'stopped';
         const sweep = pageSweep(db);
-        const { pages, cutovers } = db.transaction(() => {
+        const deltaSweep = inputDeltaSweep(db);
+        const { pages, deltaSets, cutovers } = db.transaction(() => {
           eligibility();
           const cutovers = archivedMerkleCutovers(db);
           for (const archived of db.query<ControlGoal, []>('SELECT id,format,snapshot FROM goals ORDER BY id').iterate()) {
-            const board = readControlBoard(archived);
+            const archivedBoard = readControlBoard(archived);
+            const board = archivedBoard.workspaceRemoved?.historical ?? archivedBoard;
             bind(archived);
+            const removed = archivedBoard.workspaceRemoved;
+            if (removed?.native) {
+              baselines.add(removed.native.baseline);
+              for (const groupId of removed.native.groups) {
+                retiredScopes.set(`${removed.native.baseline}\0${nativeWorkspaceGroup(groupId, removed.native.scope)}`, removed.native.baseline);
+              }
+            }
             if (archived.format < firstInputHistoryFormat) markLegacy(archived.snapshot);
             visitFileImages(board, markInputObject);
             const ws = board.workspace;
@@ -386,7 +657,7 @@ export function collectWorkspaceObjects(store: WorkspaceStore, approval?: string
             if (ws.baselineId) {
               baselines.add(ws.baselineId);
               for (const group of board.groups ?? []) {
-                if (group.checkpointId) nativePoints.push({ baseline: ws.baselineId, group: group.groupId,
+                if (group.checkpointId) nativePoints.push({ baseline: ws.baselineId, group: nativeWorkspaceGroup(group.groupId, ws.nativeScope),
                   id: group.checkpointId, generation: group.mountGeneration, receipt: true });
               }
             }
@@ -416,7 +687,7 @@ export function collectWorkspaceObjects(store: WorkspaceStore, approval?: string
                 const reference = String(row.payload);
                 const record = readBaselineRecord(db, String(row.goal_id), { payload: reference })!;
                 if (record.payload !== reference) bind(record.payload);
-                const source = JSON.parse(record.payload) as typeof baseline;
+                const source = JSON.parse(record.payload) as Baseline;
                 for (const entries of [source.entries, source.index.entries, source.headTree.entries]) visitFileImages(entries, markInputObject);
               } else if (name === 'workspace_main_revisions') {
                 visitFileImages(readRevisionPayload(db, String(row.revision), String(row.payload)).overlay, markInputObject);
@@ -427,8 +698,9 @@ export function collectWorkspaceObjects(store: WorkspaceStore, approval?: string
                 const payload: unknown = JSON.parse(String(row[column]));
                 visitFileImages(payload, markInputObject);
                 if (name === 'workspace_proof_checkpoints' || name === 'workspace_proof_restore_stages' || name === 'workspace_proof_state') {
-                  const base = boards.get(String(row.goal_id))?.workspace?.baselineId;
-                  const group = String(row.group_id);
+                  const owner = boards.get(String(row.goal_id))?.workspace;
+                  const base = owner?.baselineId;
+                  const group = nativeWorkspaceGroup(String(row.group_id), owner?.nativeScope);
                   const point = payload as { id?: string; seq?: number; generation?: number; checkpointId?: string; restoreCheckpointId?: string };
                   if (name !== 'workspace_proof_state') {
                     if (!base || typeof point.id !== 'string' ||
@@ -517,7 +789,7 @@ export function collectWorkspaceObjects(store: WorkspaceStore, approval?: string
             for (const object of audit.objects) markInputObject(object);
           }
           if (backupNames.size) throw new Error('Unregistered input history backup; refusing collection.');
-          return { pages: maintenance ? [] : sweep.candidates(), cutovers };
+          return { pages: maintenance ? [] : sweep.candidates(), deltaSets: maintenance ? [] : deltaSweep?.candidates() ?? [], cutovers };
         }).deferred();
         const initialization = join(directory, 'initialization.json');
         if (track(initialization)) {
@@ -611,10 +883,14 @@ export function collectWorkspaceObjects(store: WorkspaceStore, approval?: string
           const baseline = board.workspace?.baselineId;
           if (!baseline) continue;
           for (const group of board.groups ?? []) {
-            const key = `${baseline}\0${group.groupId}`;
+            const nativeGroup = nativeWorkspaceGroup(group.groupId, board.workspace?.nativeScope);
+            const key = `${baseline}\0${nativeGroup}`;
             const required = !!((group.view || group.checkpointId) && group.state !== 'discarded') || !!tailScopes.get(key)?.required;
-            tailScopes.set(key, { baseline, group: group.groupId, required });
+            tailScopes.set(key, { baseline, group: nativeGroup, required });
           }
+        }
+        for (const [key, baseline] of retiredScopes) {
+          if (!tailScopes.has(key)) tailScopes.set(key, { baseline, group: key.slice(baseline.length + 1), required: false });
         }
         for (const [key, { baseline, group, required }] of tailScopes) {
           const name = `${digest(key)}.tail`;
@@ -664,6 +940,7 @@ export function collectWorkspaceObjects(store: WorkspaceStore, approval?: string
               plan.catalogueIdentity !== catalogueIdentity || !Array.isArray(plan.candidates) ||
               (plan.archive !== undefined && plan.archive !== archive) || plan.candidates.length > maxBatch ||
               (plan.pages !== undefined && (!Array.isArray(plan.pages) || plan.pages.length > maxBatch)) ||
+              (plan.deltaSets !== undefined && (!Array.isArray(plan.deltaSets) || plan.deltaSets.length > maxBatch || !deltaSweep)) ||
               JSON.stringify(plan.cutovers ?? []) !== JSON.stringify(cutoverIds) ||
               !Number.isSafeInteger(position) || position < 0 || position > plan.candidates.length ||
               plan.candidates.slice(position).some(item => !sha256.test(item.digest) || requiredRoots.has(item.digest) || legacyRoots.has(item.digest) ||
@@ -696,13 +973,15 @@ export function collectWorkspaceObjects(store: WorkspaceStore, approval?: string
           }
           const key = { goalId: ws.goalId, runEpoch: ws.runEpoch, goalRev: ws.goalRev, rootIdentity: ws.rootIdentity,
             objectIdentity, catalogueIdentity, archive, candidates, ...(pages.length ? { pages } : {}),
-            ...(cutoverIds.length ? { cutovers: cutoverIds } : {}) };
+            ...(deltaSets.length ? { deltaSets } : {}), ...(cutoverIds.length ? { cutovers: cutoverIds } : {}) };
           plan = { ...key, approval: digest(JSON.stringify(key)) };
         }
         const pageCandidates = plan.pages ?? [];
         for (const page of pageCandidates) sweep.verify(page);
         const merklePages = { candidates: pageCandidates.length, bytes: pageCandidates.reduce((total, page) => total + page.size, 0) };
-        const merkleStats = { merklePages, abandonedMerkleCutovers: cutoverIds.length };
+        const deltaCandidates = plan.deltaSets ?? [];
+        const inputDeltaSets = { candidates: deltaCandidates.length, bytes: deltaCandidates.reduce((total, set) => total + set.size, 0) };
+        const merkleStats = { merklePages, inputDeltaSets, abandonedMerkleCutovers: cutoverIds.length };
         const remaining = plan.candidates.slice(position);
         const stats = storageStats(remaining);
         function inventory(rows: ReadonlyMap<string, ContentMetadata>) {
@@ -719,7 +998,7 @@ export function collectWorkspaceObjects(store: WorkspaceStore, approval?: string
         if (approval === undefined) return { candidates: remaining.length, ...stats, ...merkleStats, approval: receipt, recovering: !!maintenance };
         if (approval !== receipt) throw new Error('The archive or unreferenced objects changed; request a fresh collection.');
         const before = objectCollectionSpace(root);
-        if (!remaining.length && !merklePages.candidates && !cutoverIds.length && !maintenance) return {
+        if (!remaining.length && !merklePages.candidates && !inputDeltaSets.candidates && !cutoverIds.length && !maintenance) return {
           collected: 0, ...stats, ...merkleStats, reusablePages: before.reusablePages,
           reusableBytes: before.reusablePages * before.pageSize, releasedFileBytes: { database: 0, wal: 0, loose: 0, total: 0 } };
         const token = maintenance?.token ?? crypto.randomUUID();
@@ -829,6 +1108,7 @@ export function collectWorkspaceObjects(store: WorkspaceStore, approval?: string
             checkArchive();
             retireArchivedMerkleCutovers(db, cutovers);
             sweep.retire(pageCandidates);
+            deltaSweep?.retire(deltaCandidates);
             db.run('DELETE FROM workspace_object_maintenance WHERE token=?', [token]);
           }).immediate();
           settled = true;

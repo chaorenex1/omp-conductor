@@ -1,13 +1,12 @@
 import { strict as assert } from 'node:assert';
 
-export type Section = 'range' | 'capture' | 'recovery';
+export type Section = 'range' | 'capture' | 'recovery' | 'branches';
 export type Event = Record<string, unknown>;
 export type Stratum = Record<string, unknown>;
-type MountMode = 'local' | 'isolated';
 type Sample = { row: Event; stratum: Stratum; metrics: Record<string, number> };
 export type EvidenceJob = {
-  id: string; section: Section; args: string[]; native?: true; mount?: true; mode?: MountMode; test?: string;
-  verify?: (rows: Event[], modes: MountMode[], samples: Sample[]) => void;
+  id: string; section: Section; args: string[]; native?: true; mount?: true; test?: string;
+  verify?: (rows: Event[], samples: Sample[]) => void;
   verifyGrowth?: (samples: Sample[]) => void;
 };
 
@@ -158,7 +157,7 @@ function rangeJob(driver: RangeDriver, paths: number, rounds: number, verifyGrow
   const script = driver === 'merkle' ? 'merkle-update-benchmark' : `${driver}-benchmark`;
   return { id: `${driver}-${paths}`, section: 'range', args: [`tests/${script}.ts`, '--acceptance', String(paths), String(rounds)],
     verifyGrowth: verifyGrowth && (samples => verifyGrowth(driver, paths, samples)),
-    verify(rows, _modes, samples) {
+    verify(rows, samples) {
       const env = oneEnvironment(rows);
       assert.equal(env.driver, driver);
       assert.deepEqual(env.paths, [paths]);
@@ -213,7 +212,7 @@ function captureJob(driver: 'native-capture' | 'discovery', files: number, round
   const discovery = driver === 'discovery';
   const args = discovery ? [String(files), String(rounds)] : ['evidence', String(files), String(rounds), mix!, String(largeMiB)];
   return { id: `${driver}-${files}${mix ? `-${mix}` : ''}`, section: 'capture', args: [`tests/${driver}-benchmark.ts`, ...args], native: true,
-    verify(rows, _modes, samples) {
+    verify(rows, samples) {
       const env = oneEnvironment(rows);
       assert.equal(env[discovery ? 'count' : 'files'], files, 'Wrong physical fixture size');
       assert.equal(env.rounds, rounds);
@@ -308,12 +307,12 @@ function captureJob(driver: 'native-capture' | 'discovery', files: number, round
 
 function restoreJob(sizes: number[], rounds: number): EvidenceJob {
   return { id: 'restore-real-mounts', section: 'recovery', native: true, mount: true,
-    args: ['tests/restore-read-benchmark.ts', 'both', sizes.join(','), String(rounds)],
-    verify(rows, modes, samples) {
+    args: ['tests/restore-read-benchmark.ts', sizes.join(','), String(rounds)],
+    verify(rows, samples) {
       const env = oneEnvironment(rows);
       assert.deepEqual(env.counts, sizes);
-      assert.deepEqual(env.modes, modes);
       assert.equal(env.rounds, rounds);
+      assert.equal(env.mount, 'directory');
       for (const row of rows.filter(row => row.type === 'sample')) {
         passed(row);
         const firstRead = row.workload === 'first-read';
@@ -335,12 +334,12 @@ function restoreJob(sizes: number[], rounds: number): EvidenceJob {
         else assert.equal(bytes, imageBytes, 'Measured traversal did not consume the entire image');
         assert(duration(validated.validatedObjects, 'validated consumer objects') >= files);
         assert(duration(validated.validatedObjectBytes, 'validated consumer bytes') >= bytes);
-        samples.push({ row, stratum: { scope: 'mounted-recovery', driver: 'restore', backend: env.backend, mode: row.mode,
+        samples.push({ row, stratum: { scope: 'mounted-recovery', driver: 'restore', backend: env.backend,
           files: row.changedFiles, workload: row.workload, cache: 'fresh provider, OS cache not flushed', durability: 'confirmed production reopen' },
         metrics: metricsFrom(row, ['readyMs', 'nativeOpenMs', 'nativeInstallProofMs', access, 'closeMs']) });
       }
-      keys(samples.map(({ row }) => key(row.mode, row.changedFiles, row.round, row.workload)), modes.flatMap(mode =>
-        sizes.flatMap(size => perRound(rounds, round => restoreWorkloads.map(workload => key(mode, size, round, workload))))), 'restore samples');
+      keys(samples.map(({ row }) => key(row.changedFiles, row.round, row.workload)),
+        sizes.flatMap(size => perRound(rounds, round => restoreWorkloads.map(workload => key(size, round, workload)))), 'restore samples');
       const controls = rows.filter(row => row.type === 'negative-control');
       for (const row of controls) {
         let metrics: Record<string, number>;
@@ -358,12 +357,12 @@ function restoreJob(sizes: number[], rounds: number): EvidenceJob {
           assert.equal(row.cleanup, 'isolated-provider-exited');
           metrics = metricsFrom(row, ['readyDespiteCorruptionMs', 'firstReadErrorMs']);
         }
-        samples.push({ row, stratum: { scope: 'mounted-recovery-fault', driver: 'restore', backend: env.backend, mode: row.mode,
+        samples.push({ row, stratum: { scope: 'mounted-recovery-fault', driver: 'restore', backend: env.backend,
           files: row.changedFiles, fault: row.scenario }, metrics });
       }
-      keys(controls.map(row => key(row.mode, row.scenario)), modes.flatMap(mode => restoreControls.map(name => key(mode, name))), 'restore fault controls');
+      keys(controls.map(row => key(row.scenario)), restoreControls.map(name => key(name)), 'restore fault controls');
       const audits = rows.filter(row => row.type === 'correctness');
-      keys(audits.map(row => key(row.mode, row.changedFiles)), modes.flatMap(mode => sizes.map(size => key(mode, size))), 'restore final audits');
+      keys(audits.map(row => key(row.changedFiles)), sizes.map(size => key(size)), 'restore final audits');
       for (const row of audits) {
         assert.equal(row.originalWorktreeUnchanged, true);
         assert.equal(row.controlAndObjectIntegrity, 'ok');
@@ -373,11 +372,12 @@ function restoreJob(sizes: number[], rounds: number): EvidenceJob {
 }
 
 function lazyJob(rounds: number): EvidenceJob {
-  return { id: 'lazy-content-real-mounts', section: 'recovery', native: true, mount: true, mode: 'local',
+  return { id: 'lazy-content-real-mounts', section: 'recovery', native: true, mount: true,
     args: ['tests/lazy-object-benchmark.ts', 'production', String(rounds)],
-    verify(rows, _modes, samples) {
+    verify(rows, samples) {
       const env = oneEnvironment(rows);
       assert.equal(env.rounds, rounds);
+      assert.equal(env.mountMode, 'directory');
       assert.equal(env.files, 100, 'Exactly 100 files are required for the 1% workload');
       const expandedBytes = duration(env.expandedBytes, 'full file bytes');
       const sourceBytes = duration(env.sourceBytes, 'full compressed source bytes');
@@ -406,7 +406,7 @@ function lazyJob(rounds: number): EvidenceJob {
           'providerStartMs', 'groupOpenMs', 'readMs', 'closeMs'], ['firstPairMs']);
         metrics.beforeMountDrainMs = duration(object(row.beforeMountDrain, 'pre-open drain').totalMs, 'pre-open drain');
         metrics.finalDrainMs = duration(object(row.finalDrain, 'final object drain').totalMs, 'final object drain');
-        samples.push({ row, stratum: { scope: 'mounted-source-cache', driver: 'lazy-content', backend: env.backend, mode: env.mountMode,
+        samples.push({ row, stratum: { scope: 'mounted-source-cache', driver: 'lazy-content', backend: env.backend,
           files: row.files, layout: row.layout, consumer: row.consumer, accessPercent: row.percent,
           cache: 'fresh fixture and providers; OS cache not flushed', durability: 'production capture and final drain' },
         metrics });
@@ -461,12 +461,92 @@ function lazyJob(rounds: number): EvidenceJob {
       const metrics = metricsFrom(cache, ['captureMs', 'providerStartMs', 'groupOpenMs', 'firstReadMs', 'crossGroupHitMs', 'pressureMs', 'reloadMs', 'closeMs']);
       metrics.finalDrainMs = duration(object(cache.finalDrain, 'cache final drain').totalMs, 'cache final drain');
       samples.push({ row: cache, stratum: { scope: 'mounted-source-control', driver: 'lazy-content', backend: env.backend,
-        mode: env.mountMode, files: cache.files, control: 'eviction-and-reload' },
-      metrics });
+        files: cache.files, control: 'eviction-and-reload' }, metrics });
     } };
 }
 
-function fault(section: Section, id: string, file: string, test: string, platform: { native?: true; mount?: true; mode?: MountMode } = {}): EvidenceJob {
+function branchJob(driver: 'scaling' | 'propagation', smoke: boolean, rounds: number): EvidenceJob {
+  const scaling = driver === 'scaling';
+  const workloads = scaling ? smoke ? ['same-byte'] : ['empty-draft', 'same-byte', 'different-file', 'directory'] :
+    smoke ? ['contention', 'different-files'] :
+      ['empty-branch', 'different-files', 'same-line', 'contention', 'directory-replace', 'dependency-reinstall', 'user-during-landing'];
+  const sizes = smoke ? scaling ? [2] : [1] : [1, 10, 100];
+  const indexFiles = smoke ? 8 : 20_000;
+  const args = scaling ? smoke ? ['--smoke', String(rounds)] : [sizes.join(','), String(indexFiles), String(rounds)] :
+    smoke ? ['--smoke', workloads.join(','), String(rounds)] : [sizes.join(','), '8,16,32', '1,2', workloads.join(','), String(rounds)];
+  return { id: `branch-${driver}`, section: 'branches', native: true, mount: true, args: [`tests/branch-${driver}-benchmark.ts`, ...args],
+    verify(rows, samples) {
+      if (scaling) {
+        const caseKey = (value: unknown) => {
+          const { groups, indexFiles: files, round, workload } = object(value, 'scaling case');
+          return key(groups, files, round, workload);
+        };
+        const audits = rows.filter(row => row.type === 'correctness');
+        keys(audits.map(row => caseKey(row.case)), perRound(rounds, round =>
+          sizes.flatMap(n => workloads.map(workload => key(n, indexFiles, round, workload)))), 'scaling cases');
+        const timings = rows.filter(row => row.type === 'phase');
+        for (const audit of audits) {
+          const sample = object(audit.case, 'scaling case');
+          const { groups, workload } = sample;
+          const reuse = object(audit.referenceCreation, 'read-only fork reuse');
+          assert.equal(reuse.newContentObjects, 0);
+          assert.equal(reuse.copiedFileIndexRows, 0);
+          assert.deepEqual(audit.cleanup, { coordinator: true, provider: true });
+          assert(Array.isArray(audit.commits) && audit.commits.length === groups);
+          assert.equal(new Set(audit.commits).size, workload === 'empty-draft' ? 1 : groups);
+          assert(Array.isArray(audit.checkpointReceipts) && audit.checkpointReceipts.length === groups);
+          const phases = ['fork', 'provider_bootstrap', 'first_mount', 'first_list', 'first_read_blob', 'warm_read_blob',
+            'first_read_loose', 'warm_read_loose', 'virtual_commit', 'provider_close', 'stopped_checkpoint_proof', 'reopen_control_store',
+            'reopen_provider', 'reopen_mount', 'reopened_capture', 'reopened_provider_close'];
+          if (workload !== 'empty-draft') phases.push('private_write');
+          const relevant = timings.filter(row => caseKey(row.case) === caseKey(sample));
+          keys(relevant.map(row => label(row.phase, 'scaling phase')), phases, 'scaling timings');
+          for (const row of relevant) {
+            const operationMs = row.operationMs;
+            assert(Array.isArray(operationMs) && operationMs.length === row.operations && operationMs.length > 0);
+            const elapsed = operationMs.reduce((sum, ms) => sum + duration(ms, 'scaling operation'), 0);
+            assert.equal(row.elapsedMs, elapsed);
+            samples.push({ row, stratum: { scope: 'mounted-branch-scaling', groups, indexFiles, workload, phase: row.phase },
+              metrics: { elapsedMs: elapsed, longestOperationMs: Math.max(...operationMs) } });
+          }
+        }
+      } else {
+        const observed: string[] = [];
+        for (const row of rows.filter(row => row.type === 'sample')) {
+          passed(row);
+          const { branches, active, teams, round, workload } = object(row.sample, 'propagation case');
+          observed.push(key(branches, active, teams, round, workload));
+          const validation = object(row.validation, 'propagation validation');
+          for (const proof of ['readOnlyForksReused', 'independentCommits', 'completeImages', 'gitUnchanged', 'recoveredCommittedAndDraft', 'unmounted'])
+            assert.equal(validation[proof], true, proof);
+          const metrics: Record<string, number> = {};
+          const maxTeam = duration(teams, 'team count');
+          assert(Array.isArray(row.timings) && Array.isArray(row.receipts));
+          for (const team of Array.from({ length: maxTeam }, (_, i) => i)) {
+            const receipts = row.receipts.map(receipt => object(receipt, 'branch receipt')).filter(receipt => receipt.team === team);
+            keys(receipts.map(receipt => label(receipt.kind, 'receipt kind')),
+              ['push', 'delivery', 'recovery', ...(workload === 'contention' ? ['last_writer_released'] : [])], 'branch receipts');
+            const spans = row.timings.map(span => object(span, 'branch timing')).filter(span => span.team === team);
+            const phaseRequired = new Set(['capture', 'provider_start', 'main_mount', 'fork', 'fork_mount', 'virtual_commit', 'push',
+              'real_delivery', 'recovery', 'provider_release', ...(workload === 'contention' ? ['conflict_resolution'] : [])]);
+            for (const span of spans) {
+              const phase = label(span.phase, 'branch phase');
+              phaseRequired.delete(phase);
+              const elapsed = duration(duration(span.returnedAt, 'returnedAt') - duration(span.startedAt, 'startedAt'), 'branch operation time');
+              metrics[`${phase}.maxMs`] = Math.max(metrics[`${phase}.maxMs`] ?? 0, elapsed);
+            }
+            assert.deepEqual([...phaseRequired], [], 'Missing propagation phase');
+          }
+          samples.push({ row, stratum: { scope: 'mounted-branch-propagation', branches, active, teams, workload }, metrics });
+        }
+        keys(observed, perRound(rounds, round => workloads.flatMap(workload => smoke ?
+          [key(1, workload === 'different-files' ? 4 : 2, workload === 'different-files' ? 2 : 1, round, workload)] :
+          sizes.flatMap(n => [8, 16, 32].flatMap(active => [1, 2].map(teams => key(n, active, teams, round, workload)))))), 'propagation cases');
+      }
+    } };
+}
+
+function fault(section: Section, id: string, file: string, test: string, platform: { native?: true; mount?: true } = {}): EvidenceJob {
   const escaped = test.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   return { id, section, args: ['test', `tests/${file}.test.ts`, '--test-name-pattern', `^${escaped}$`], test, ...platform };
 }
@@ -488,9 +568,9 @@ export function algorithmAcceptancePlan(sizes: number[], smoke: boolean, rounds:
   if (smoke || sizes.includes(20_000)) {
     plan.push(restoreJob(smoke ? [2] : [256, 2048, 20_000], rounds), lazyJob(rounds),
       ...(['wrong object path', 'missing tombstone', 'wrong directory'] as const).map((scenario, index) => fault('recovery',
-        `restore-wrong-mapping-${index + 1}`, 'p2-epoch-mount', `restore refuses an actual native mapping with a ${scenario}`, { native: true, mount: true, mode: 'local' })),
-      fault('recovery', 'restore-damaged-version', 'p2-epoch-mount', 'a healthy native proof cannot authorize a restore against a damaged durable version entry', { native: true, mount: true, mode: 'local' }),
-      fault('recovery', 'restore-stale-generation', 'p2-epoch-mount', 'a proof from the previous mounted generation cannot confirm a current reopen', { native: true, mount: true, mode: 'local' }),
+        `restore-wrong-mapping-${index + 1}`, 'p2-epoch-mount', `restore refuses an actual native mapping with a ${scenario}`, { native: true, mount: true })),
+      fault('recovery', 'restore-damaged-version', 'p2-epoch-mount', 'a healthy native proof cannot authorize a restore against a damaged durable version entry', { native: true, mount: true }),
+      fault('recovery', 'restore-stale-generation', 'p2-epoch-mount', 'a proof from the previous mounted generation cannot confirm a current reopen', { native: true, mount: true }),
       fault('recovery', 'history-bad-page', 'version-merkle', 'a damaged child fails affected reads without walking unrelated subtrees on a scoped write'),
       fault('recovery', 'history-missing-page', 'version-merkle', 'a missing child fails affected reads without walking unrelated subtrees on a scoped write'),
       fault('recovery', 'history-old-reader', 'version-merkle', 'wide directories split and collapse without changing historical cursors or the comparison of different page layouts'),
@@ -499,12 +579,17 @@ export function algorithmAcceptancePlan(sizes: number[], smoke: boolean, rounds:
       fault('recovery', 'authority-stale-coordinator', 'workspace-store', 'released coordinator and stale handles cannot write, while a successor can inspect old receipts'),
       fault('recovery', 'gc-old-root', 'version-store', 'GC traversal retains historical, staged and pinned objects across shared roots'),
     );
-    for (const mode of ['local', 'isolated'] as const) {
-      plan.push(fault('recovery', `restore-lost-${mode}-reply`, 'p2-epoch-mount',
-        `${mode} restore preserves protection only once opening was issued, even if the reply is lost`, { native: true, mount: true, mode }));
-      if (process.platform === 'linux' || process.platform === 'darwin') plan.push(fault('recovery', `native-old-reader-${mode}`, 'p3-unix',
-        `${mode}: retained subprocess writer fences proofs, flushes cross-block bytes and preserves old readers through a view switch`, { native: true, mount: true, mode }));
-    }
+    plan.push(fault('recovery', 'restore-lost-reply', 'p2-epoch-mount',
+      'restore preserves protection only once opening was issued, even if the reply is lost', { native: true, mount: true }),
+    fault('recovery', 'gc-reference-collection', 'p2-collection',
+      'confirms current typed roots, not incidental hashes, and fails closed on writers and corrupt references', { native: true }),
+    fault('recovery', 'delivery-interrupted-prefix', 'p2-publication',
+      'stopped recovery keeps a confirmed prefix and replays only the unfinished paths at the original revision', { native: true }),
+    fault('recovery', 'delivery-unwitnessed-effect', 'p2-publication',
+      'an unwitnessed replacement remains unknown without blocking another team on unrelated paths', { native: true }),
+    branchJob('scaling', smoke, rounds), branchJob('propagation', smoke, rounds));
+    if (process.platform === 'linux' || process.platform === 'darwin') plan.push(fault('recovery', 'native-old-reader', 'p3-unix',
+      'retained subprocess writer fences proofs, flushes cross-block bytes and preserves old readers through a view switch', { native: true, mount: true }));
   }
   return plan;
 }

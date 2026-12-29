@@ -332,6 +332,22 @@ windows('competing destination aborts a move without clobbering the target or lo
   expect(readFileSync(join(root, disk.items[0].temporary!), 'utf8')).toBe('before');
 }));
 
+test.skipIf(!posixP2 && !(process.platform === 'win32' && process.arch === 'x64'))(
+  'a materialized move does not retire the source when the destination is occupied before issuance',
+  () => fixture(async baseline => {
+    const { root } = baseline;
+    const source = 'parent/b.txt';
+    const destination = 'destination.txt';
+    const disk = await protectDisk(baseline, [delta(baseline, source, null), delta(baseline, destination, 'merged')],
+      { createBeforeDelete: true });
+    try {
+      writeFileSync(join(root, destination), 'external', { flag: 'wx' });
+      await expect(disk.apply(0)).rejects.toThrow();
+    } finally { await disk.close(); }
+    expect(readFileSync(join(root, source), 'utf8')).toBe('before');
+    expect(readFileSync(join(root, destination), 'utf8')).toBe('external');
+  }));
+
 windows('serializes disjoint goals with different project roots on the same real worktree', () => fixture(async baseline => {
   const nested = prepareBaseline(join(baseline.root, 'parent'));
   const first = delta(baseline, 'a.txt', '');

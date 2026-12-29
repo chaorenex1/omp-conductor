@@ -35,7 +35,7 @@ test('the real provider follows hard links, a first user .omp path, and a direct
   write(dep, 'module.exports = 1;\n');
   linkSync(join(root, file), join(root, alias));
   utimesSync(join(root, file), stamp, stamp);
-  const store = openWorkspaceStore(root, 'local');
+  const store = openWorkspaceStore(root);
   try {
     store.start('Verify real observer changes against a full disk walk');
     const lease = store.claimCoordinator('native-online');
@@ -83,7 +83,7 @@ test.skipIf(process.platform === 'win32' || process.geteuid?.() === 0)(
     using repo = pathIndexRepository({ [file]: 'original\n' });
     const { root, write } = repo;
     const target = join(root, file);
-    const store = openWorkspaceStore(root, 'local');
+    const store = openWorkspaceStore(root);
     try {
       store.start('Preserve input on actual filesystem access loss');
       const lease = store.claimCoordinator('native-permissions');
@@ -119,7 +119,7 @@ test.skipIf(process.platform !== 'linux')('Linux flush finds writes through a ha
   const { root } = repo;
   mkdirSync(join(root, 'moving'));
   linkSync(join(root, file), join(root, alias));
-  const store = openWorkspaceStore(root, 'local');
+  const store = openWorkspaceStore(root);
   try {
     store.start('Verify links whose other name moved outside the worktree');
     const lease = store.claimCoordinator('external-alias');
@@ -152,7 +152,7 @@ test.skipIf(process.platform !== 'linux')('Linux queued name reuse cannot associ
   const file = 'src/indexed.txt', temporary = 'temporary.txt';
   using repo = pathIndexRepository({ [file]: 'before\n' });
   const { root } = repo;
-  const store = openWorkspaceStore(root, 'local');
+  const store = openWorkspaceStore(root);
   try {
     store.start('Verify both inodes when a queued path is reused');
     const lease = store.claimCoordinator('queued-name-reuse');
@@ -196,7 +196,7 @@ test.skipIf(process.platform !== 'linux' || process.geteuid?.() === 0)(
     const ancestor = join(scratch, 'unlistable'), root = join(ancestor, 'repo');
     mkdirSync(ancestor);
     renameSync(repo.root, root);
-    const store = openWorkspaceStore(root, 'local');
+    const store = openWorkspaceStore(root);
     try {
       store.start('Verify readable inputs when recursive watcher registration is denied');
       const lease = store.claimCoordinator('execute-only-ancestor');
@@ -230,7 +230,7 @@ test.skipIf(process.platform !== 'win32')('a writable handle predating subscript
   const target = join(root, file);
   utimesSync(target, stamp, stamp);
   const original = lstatSync(target, { bigint: true });
-  const store = openWorkspaceStore(root, 'local');
+  const store = openWorkspaceStore(root);
   try {
     store.start('Do not certify a cursor across a pre-existing write handle');
     const lease = store.claimCoordinator('ntfs-existing-writer');
@@ -276,7 +276,7 @@ test.skipIf(process.platform !== 'win32')('NTFS flush verifies repeated writes t
   const { root } = repo;
   const target = join(root, file);
   const fileId = identity(lstatSync(target, { bigint: true }));
-  const store = openWorkspaceStore(root, 'local');
+  const store = openWorkspaceStore(root);
   try {
     store.start('Verify held-open NTFS writes before certifying a journal prefix');
     const lease = store.claimCoordinator('ntfs-held-writer');
@@ -326,7 +326,7 @@ test.skipIf(process.platform !== 'darwin')('APFS restart catches a completed wri
   const device = execFileSync('/bin/df', ['-P', root], { encoding: 'utf8' }).trim().split('\n').at(-1)!.split(/\s+/)[0]!;
   const filesystem = execFileSync('/usr/sbin/diskutil', ['info', '-plist', device], { encoding: 'utf8' });
   expect(filesystem).toMatch(/<key>FilesystemType<\/key>\s*<string>apfs<\/string>/i);
-  const store = openWorkspaceStore(root, 'local');
+  const store = openWorkspaceStore(root);
   try {
     store.start('Do not infer APFS continuity across a still-open write');
     const lease = store.claimCoordinator('apfs-held-writer');

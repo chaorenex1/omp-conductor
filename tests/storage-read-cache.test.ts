@@ -27,7 +27,7 @@ const index = { tree, workingTree: { tree }, rootIdentity: 'root', entries: [
 
 function reports(db: Database) {
   const board: Board = { goal: '', closed: false, paused: false, decisions: [], tickets: [], workspace: {
-    goalId, root: 'root', rootIdentity: index.rootIdentity, protocol: 1, runEpoch: 1, goalRev: 0, mode: 'local',
+    goalId, root: 'root', rootIdentity: index.rootIdentity, protocol: 1, runEpoch: 1, goalRev: 0,
     inputHistory: { batch: 'input', realCount: 0, externalCount: 0, identitySequence: 0 },
   } };
   ensureExecutionReports(db);

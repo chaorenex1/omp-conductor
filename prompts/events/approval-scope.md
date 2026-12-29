@@ -1,1 +1,1 @@
-Shared workspace: {{member}} ({{cwd}})
+Workspace member: {{member}} ({{cwd}})

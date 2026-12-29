@@ -67,7 +67,7 @@ export function assertProjection(root: string, store: WorkspaceStore, oracle: Or
     assert.equal(ws.realIndex?.rootIdentity, oracle.rootIdentity);
     assert.equal(realIndexCoverage(board), true);
     const committed = currentRealTree(db, board, baseline);
-    const shared = revisionTree(db, baseline, ws.head!);
+    const shared = revisionTree(db, baseline, ws.head!, ws.goalId);
     const identities = realIdentities(db, board);
     const rows = realIndexPaths(db, board, [''], { subtrees: true });
     const live = new Map(rows.filter(row => row.entry !== null && row.path !== '').map(row => [row.path, row]));

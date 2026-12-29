@@ -1,14 +1,17 @@
 import { test, expect } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { dlopen, ptr } from 'bun:ffi';
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, renameSync,
+  rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import { grep } from '@oh-my-pi/pi-natives';
 import { protocol } from '../bin/workspace-component.mjs';
 import { prepareBaseline, type Baseline } from '../src/baseline/baseline.ts';
 import { git } from '../src/baseline/baseline-git.ts';
-import { assertWorkspaceAvailable, mountWorkspace, type Workspace } from '../src/workspace/workspace.ts';
+import { readStoppedBranchCheckpoint } from '../src/workspace/mount-mapping.ts';
+import { assertWorkspaceAvailable, mountWorkspace, nativeWorkspaceGroup, stoppedWorkspaceTail, type Workspace,
+  type WorkspaceWritersReleased } from '../src/workspace/workspace.ts';
 
 const live = test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_LIVE !== '1');
 
@@ -44,9 +47,9 @@ async function withWorkspace(run: (workspace: Workspace, baseline: Baseline) => 
   }
 }
 
-async function expectRefusal(promise: Promise<unknown>, code: string) {
+async function expectRefusal(promise: Promise<unknown>, code: string, scope?: string) {
   const error = await promise.then(() => { throw new Error(`Expected ${code}, but the operation succeeded.`); }, (reason: unknown) => reason);
-  expect(error).toMatchObject({ code });
+  expect(error).toMatchObject({ code, ...(scope && { message: expect.stringContaining(scope) }) });
 }
 
 async function childRead(cwd: string, file: string) {
@@ -248,7 +251,7 @@ live('keeps shared switched directories independent across WinFsp handles and re
   });
 }, 20_000);
 
-live('opens the temporary drive from Node and refuses to unmount a held directory', async () => {
+live('opens the directory mount from Node and refuses to unmount a held directory', async () => {
   await withWorkspace(async workspace => {
     const view = await workspace.openView('group-a', 1);
     const child = Bun.spawn(['node', '-e', `
@@ -494,6 +497,102 @@ live('rejects an incompatible control header before touching a project', async (
   expect(reply.toString('utf8', 25, 25 + reply.readUInt32LE(21))).toBe('WORKSPACE_PROTOCOL');
 });
 
+live('an ordinary directory mount starts from visible input, not HEAD or the index', async () => {
+  const { root } = fixture();
+  let workspace: Workspace | undefined;
+  try {
+    const tracked = join(root, 'shared.txt');
+    writeFileSync(tracked, 'staged bytes');
+    git(root, ['add', 'shared.txt']).check();
+    writeFileSync(tracked, 'unstaged bytes');
+    writeFileSync(join(root, 'untracked.txt'), 'visible without staging');
+    const baseline = prepareBaseline(root);
+    workspace = await mountWorkspace(baseline, 1);
+    const { cwd } = await workspace.openView('main', 1);
+    expect(readFileSync(join(cwd, 'shared.txt'), 'utf8')).toBe('unstaged bytes');
+    expect(readFileSync(join(cwd, 'untracked.txt'), 'utf8')).toBe('visible without staging');
+    expect(existsSync(join(cwd, '.omp', 'conductor'))).toBe(false);
+    expect((await workspace.checkpoint('main')).changes).toEqual([]);
+    expect(git(root, ['show', 'HEAD:shared.txt']).text()).toBe('original');
+    expect(git(root, ['show', ':shared.txt']).text()).toBe('staged bytes');
+    expect(readFileSync(tracked, 'utf8')).toBe('unstaged bytes');
+  } finally {
+    await workspace?.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 10_000);
+
+live('WinFsp directory mounts give teams independent leases, captures and crash checkpoints', async () => {
+  const baseline = fixture();
+  const teamA = crypto.randomUUID(), teamB = crypto.randomUUID();
+  const kernel = dlopen('kernel32.dll', { GetLogicalDrives: { args: [], returns: 'u32' } });
+  const mount = (teamId: string, epoch: number) => mountWorkspace(baseline, epoch, {
+    teamId, instance: crypto.randomUUID(), onSpawn: ({ pid }) => expect(pid).toBeGreaterThan(0),
+  });
+  let first: Workspace | undefined, second: Workspace | undefined;
+  try {
+    const drives = kernel.symbols.GetLogicalDrives();
+    await assertWorkspaceAvailable();
+    first = await mount(teamA, 1);
+    second = await mount(teamB, 1);
+    await expectRefusal(mount(teamA, 2), 'WORKSPACE_ALREADY_MOUNTED');
+    const [viewA, viewB] = await Promise.all([first.openView('main', 1), second.openView('main', 1)]);
+    const mountA = (await first.status()).mountRoot, mountB = (await second.status()).mountRoot;
+    expect(mountA).not.toBe(mountB);
+    for (const [point, view] of [[mountA, viewA], [mountB, viewB]] as const) {
+      expect(isAbsolute(point)).toBe(true);
+      expect(basename(point)).toMatch(/^omp-workspace-[a-f\d]{32}$/);
+      expect(dirname(view.cwd)).toBe(point);
+      expect(statSync(point).isDirectory()).toBe(true);
+    }
+    expect(kernel.symbols.GetLogicalDrives()).toBe(drives);
+    const held = openSync(join(viewA.cwd, 'mapped.bin'), 'r+');
+    const released = Promise.withResolvers<WorkspaceWritersReleased>();
+    const unsubscribe = first.onWritersReleased!(released.resolve);
+    try {
+      writeFileSync(join(viewA.cwd, 'shared.txt'), 'team A draft');
+      await expectRefusal(first.checkpoint('main'), 'WRITERS_PENDING', 'at mapped.bin');
+      await expectRefusal(first.checkpoint('main', ['mapped.bin']), 'WRITERS_PENDING', 'at mapped.bin');
+      const selected = await first.checkpoint('main', ['shared.txt']);
+      expect(selected.changes).toEqual([expect.objectContaining({ path: 'shared.txt' })]);
+      expect((await second.checkpoint('main')).changes).toEqual([]);
+      expect(readFileSync(join(viewB.cwd, 'shared.txt'), 'utf8')).toBe('original');
+      writeFileSync(held, 'last writer changed these bytes');
+    } finally { closeSync(held); }
+    try { expect(await released.promise).toEqual({ groupId: 'main', generation: 1 }); }
+    finally { unsubscribe(); }
+    const afterRelease = stoppedWorkspaceTail(baseline.root, baseline.tree, nativeWorkspaceGroup('main', teamA))!;
+    expect(afterRelease.dirty).toBe(false);
+    await first.close();
+    expect(existsSync(mountA)).toBe(false);
+    expect(readFileSync(join(viewB.cwd, 'shared.txt'), 'utf8')).toBe('original');
+    const group = nativeWorkspaceGroup('main', teamA);
+    const manifest = join(baseline.root, '.omp', 'conductor', 'checkpoints', `${afterRelease.id}.checkpoint`);
+    const original = readFileSync(manifest);
+    const damaged = Buffer.from(original);
+    damaged[damaged.length - 1] ^= 1;
+    writeFileSync(manifest, damaged);
+    try {
+      expect(() => readStoppedBranchCheckpoint(baseline.root, baseline.tree, group, afterRelease, baseline)).toThrow(/checkpoint or receipt/);
+    } finally { writeFileSync(manifest, original); }
+    const durable = readStoppedBranchCheckpoint(baseline.root, baseline.tree, group, afterRelease, baseline);
+    expect(durable.changes).toEqual(expect.arrayContaining([
+      expect.objectContaining({ path: 'shared.txt', baseFileId: expect.any(String) }),
+      expect.objectContaining({ path: 'mapped.bin', baseFileId: expect.any(String) }),
+    ]));
+    first = await mount(teamA, 2);
+    const restored = await first.openView('main', 2, durable.id, false, crypto.randomUUID());
+    expect(restored.proof?.checkpointId).toBe(durable.id);
+    expect(readFileSync(join(restored.cwd, 'shared.txt'), 'utf8')).toBe('team A draft');
+    expect(readFileSync(join(restored.cwd, 'mapped.bin'), 'utf8').startsWith('last writer changed these bytes')).toBe(true);
+    expect(kernel.symbols.GetLogicalDrives()).toBe(drives);
+  } finally {
+    await Promise.all([first?.close(), second?.close()]);
+    kernel.close();
+    rmSync(baseline.root, { recursive: true, force: true });
+  }
+}, 15_000);
+
 live('does not reuse cached control success after the owning WinFsp provider dies', async () => {
   const baseline = fixture();
   try {
@@ -501,15 +600,13 @@ live('does not reuse cached control success after the owning WinFsp provider die
     const view = await workspace.openView('group-a', 1);
     const status = await workspace.status();
     const kernel = dlopen('kernel32.dll', {
-      QueryDosDeviceW: { args: ['ptr', 'ptr', 'u32'], returns: 'u32' },
       OpenProcess: { args: ['u32', 'bool', 'u32'], returns: 'u64' },
       WaitForSingleObject: { args: ['u64', 'u32'], returns: 'u32' },
       CloseHandle: { args: ['u64'], returns: 'bool' },
     });
     try {
-      const drive = Buffer.from(`${status.mountRoot.slice(0, 2)}\0`, 'utf16le');
-      const target = Buffer.alloc(1024);
-      expect(kernel.symbols.QueryDosDeviceW(ptr(drive), ptr(target), target.length / 2)).toBeGreaterThan(0);
+      expect(statSync(status.mountRoot).isDirectory()).toBe(true);
+      expect(dirname(view.cwd)).toBe(status.mountRoot);
       expect(await childRead(view.cwd, 'shared.txt')).toBe('original');
       const provider = kernel.symbols.OpenProcess(0x00100000, false, status.pid);
       expect(BigInt(provider)).not.toBe(0n);
@@ -519,7 +616,6 @@ live('does not reuse cached control success after the owning WinFsp provider die
       } finally { kernel.symbols.CloseHandle(provider); }
       await expectRefusal(workspace.status(), 'PROVIDER_LOST');
       await expectRefusal(workspace.openView('group-a', 1), 'PROVIDER_LOST');
-      expect(kernel.symbols.QueryDosDeviceW(ptr(drive), ptr(target), target.length / 2)).toBe(0);
       expect(existsSync(status.mountRoot)).toBe(false);
     } finally { kernel.close(); }
   } finally { rmSync(baseline.root, { recursive: true, force: true }); }

@@ -3,6 +3,7 @@ import { preparationOwnerState, projectPreparations, type PreparationProjection,
 import { attemptSuperseded } from '../planning/control.ts';
 import type { Assignment, Board } from '../planning/model.ts';
 import { publicPlans } from '../planning/team-todo.ts';
+import { teamNameOf } from '../storage/workspace-store.ts';
 import { executions, executionStatus, goalSource, type GoalSource } from '../planning/plan.ts';
 
 export type ReportedGit = { state: 'committed'; commit: string } | { state: 'no_change' | 'not_committed' | 'blocked' };
@@ -76,8 +77,8 @@ function boundedOmpTasks(board: Board, jobs?: readonly NativeTaskRow[]) {
 
 type ReportJobActivity = PreparationProjection & { itemsOmitted?: number; blockersOmitted?: number };
 
-function boundedJobActivity(board: Board): ReportJobActivity {
-  const activity = projectPreparations(board, preparationOwnerState(board));
+function boundedJobActivity(board: Board, recordedOnly = false): ReportJobActivity {
+  const activity = projectPreparations(board, recordedOnly ? 'unknown' : preparationOwnerState(board));
   const limit = 12;
   const { items, blockers, counts } = activity;
   if (items.length <= limit && blockers.length <= limit) return activity;
@@ -146,9 +147,9 @@ function sourceReference(source: GoalSource | undefined) {
   if (source) return { kind: source.kind, feedbackId: source.feedbackId };
 }
 
-type ReportReference = { goalId: string; reportId: number };
-function reportById(board: Board, { goalId, reportId }: ReportReference) {
-  if (board.workspace?.goalId !== goalId) throw new Error('This supervision report belongs to a different workspace goal.');
+type ReportReference = { teamId: string; reportId: number };
+function reportById(board: Board, { teamId, reportId }: ReportReference) {
+  if (board.workspace?.goalId !== teamId) throw new Error('This supervision report belongs to a different team.');
   const state = board.supervision;
   const report = state?.current?.id === reportId ? state.current : state?.history.findLast(row => row.id === reportId);
   if (!report) throw new Error('No supervision report has that ID. Read board.supervision for available IDs.');
@@ -157,7 +158,7 @@ function reportById(board: Board, { goalId, reportId }: ReportReference) {
 
 // The report is a claim. Inspection reads independent evidence from the current
 // board, not text or purported counts supplied by its author.
-export function inspectReport(board: Board, reference: ReportReference, jobs?: readonly NativeTaskRow[]) {
+export function inspectReport(board: Board, reference: ReportReference, jobs?: readonly NativeTaskRow[], recordedOnly = false) {
   const report = reportById(board, reference);
   const ws = board.workspace!;
   const tickets = board.tickets;
@@ -168,12 +169,14 @@ export function inspectReport(board: Board, reference: ReportReference, jobs?: r
   const completion = board.goalCompletions?.find(item => item.revision === currentGoal?.revision);
   const groups = board.groups ?? [];
   const plans = publicPlans(board);
-  const jobActivity = boundedJobActivity(board);
+  const jobActivity = boundedJobActivity(board, recordedOnly);
   const reportGoalSource = report.goalRevision === undefined ? undefined : sourceReference(goalSource(board, report.goalRevision));
   return {
-    goalId: ws.goalId, report, revision: ws.goalRev, mainRev: ws.head,
+    teamId: ws.goalId, teamName: teamNameOf(board), teamTask: board.goal, projectGoal: board.projectGoal ?? board.goal,
+    report, revision: ws.goalRev, mainRev: ws.head,
+    owned: !recordedOnly, liveJobEvidence: jobs ? 'observed' : 'unverified',
     changedSinceReport: report.epoch !== ws.runEpoch || report.revision !== ws.goalRev || report.goalRevision !== currentGoal?.revision ||
-      !!report.jobActivity && JSON.stringify(report.jobActivity) !== JSON.stringify(jobActivity),
+      !recordedOnly && !!report.jobActivity && JSON.stringify(report.jobActivity) !== JSON.stringify(jobActivity),
     ...boundedOmpTasks(board, jobs),
     jobActivity,
     goal: (currentGoal?.text ?? board.goal).slice(0, 500),
@@ -209,6 +212,7 @@ export function inspectReport(board: Board, reference: ReportReference, jobs?: r
       issuerSuperseded: b.issuerSuperseded, referencedBatchId: b.referencedBatchId, paths: b.paths.slice(0, 10) })),
     publications: shared.slice(-3).map(b => ({ batch: b.batchId, group: b.sourceGroup,
       revision: b.publishedRev, paths: b.paths.slice(0, 10) })),
+    delivery: board.teamDelivery, deliveryPending: board.teamDeliveryPending,
     pending: board.publicationPending,
     ...(tickets.length > 12 || members.length > 12 || groups.length > 12 || batches.length > 3 || shared.length > 3 || plans.length > 12 ||
       (currentGoal?.conditions.length ?? 0) > 12

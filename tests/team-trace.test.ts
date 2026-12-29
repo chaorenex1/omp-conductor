@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import type { Json } from './p0-driver.ts';
-import { teamWaitChain } from './team-trace.ts';
+import { longestObservedWait, teamWaitChain } from './team-trace.ts';
 import type { TeamSnapshots, TraceRow } from './team-trace-facts.ts';
 
 function recording() {
@@ -13,6 +13,16 @@ function recording() {
   };
   return { trace, snapshots, note };
 }
+
+test('longest wait measures observed phases rather than enclosing process lifetime', () => {
+  expect(longestObservedWait([
+    { event: 'rpc-exit', wallMs: 120, label: 'not an attributed wait' },
+    { event: 'fixture-wait', label: 'prepare named team', elapsedMs: 24 },
+    { event: 'fixture-wait', label: 'drain late writer', elapsedMs: 48 },
+    { event: 'fixture-wait', label: 'no observed completion', elapsedMs: Infinity },
+    { event: 'fixture-wait', elapsedMs: 100 },
+  ])).toEqual({ label: 'drain late writer', elapsedMs: 48 });
+});
 
 test('native job ID reuse does not give a cancelled preparation the new attempt or its entry', () => {
   const { trace, snapshots, note } = recording();
@@ -27,12 +37,14 @@ test('native job ID reuse does not give a cancelled preparation the new attempt 
   const acceptance = note(7, 'tool-result', { ...task, id: 'new-call', text: '`Expert` (job `native-1`)' });
   note(8, 'tool-issued', { id: 'read-call', actor: 'Expert', name: 'read', args: { path: 'src/x.txt' } });
   note(9, 'tool-result', { id: 'read-call', actor: 'Expert', name: 'read', args: { path: 'src/x.txt' }, text: 'contents' });
-  note(10, 'tool-issued', { id: 'deliver', actor: 'Expert', name: 'handoff', args: { opKey: 'submit', outcome: 'submit' } });
-  const reply = { state: 'succeeded', outcome: 'submit', attemptId: 'attempt-2', opKey: 'submit',
-    batchId: 'batch-2', disposition: 'published', treeRef: 'shared-2' };
+  note(10, 'tool-issued', { id: 'deliver', actor: 'Expert', name: 'handoff', args: { opKey: 'submit', outcome: 'submit', kind: 'files' } });
+  const reply = { state: 'succeeded', outcome: 'submit', attemptId: 'attempt-2', opKey: 'submit', kind: 'files',
+    disposition: 'merged', push: { state: 'merged', head: 'main-2', paths: ['src/x.txt'] } };
   note(11, 'tool-result', { id: 'deliver', actor: 'Expert', name: 'handoff', text: JSON.stringify(reply) });
-  const group = { groupId: 'group-1', cwd: '/mount/group-1', head: 'shared-2', syncedRev: 'shared-2', mountGeneration: 4 };
-  note(12, 'durable-group-observed', { workspace: { goalId: 'goal-1', runEpoch: 2 }, groups: [group] });
+  const group = { groupId: 'group-1', kind: 'branch', cwd: '/mount/group-1', head: 'private-2', mountGeneration: 4 };
+  const main = { groupId: 'main', kind: 'main', cwd: '/mount/main', head: 'main-2', mountGeneration: 4 };
+  const peer = { groupId: 'group-2', kind: 'branch', cwd: '/mount/group-2', head: 'main-2', mountGeneration: 4 };
+  note(12, 'durable-group-observed', { workspace: { goalId: 'goal-1', runEpoch: 2 }, groups: [group, peer, main] });
   note(13, 'tool-issued', { id: 'wrong-receipt', actor: 'Expert', name: 'handoff', args: { opKey: 'submit-again' } });
   const wrongReply = { ...reply, attemptId: 'another-attempt', opKey: 'unrequested' };
   note(14, 'tool-result', { id: 'wrong-receipt', actor: 'Expert', name: 'handoff', text: JSON.stringify(wrongReply) });
@@ -51,9 +63,10 @@ test('native job ID reuse does not give a cancelled preparation the new attempt 
     executions: [{ id: 'execution-2', groupId: 'group-1', attempts: [{ attemptId: 'attempt-2', nativeJob: native, runEpoch: 2,
       cwd: group.cwd, generation: group.mountGeneration }] }],
     receipts: [
-      { attemptId: 'attempt-2', opKey: 'submit', kind: 'contribution', runEpoch: 2, result: reply, state: 'succeeded' },
-      { attemptId: 'another-attempt', opKey: 'unrequested', kind: 'contribution', runEpoch: 2, result: wrongReply, state: 'succeeded' },
-      { attemptId: 'attempt-2', opKey: 'bad-tree', kind: 'contribution', runEpoch: 2, result: { ...wrongTreeReply, treeRef: 'different' }, state: 'succeeded' },
+      { attemptId: 'attempt-2', opKey: 'submit', kind: 'handoff', runEpoch: 2, result: reply, state: 'succeeded' },
+      { attemptId: 'another-attempt', opKey: 'unrequested', kind: 'handoff', runEpoch: 2, result: wrongReply, state: 'succeeded' },
+      { attemptId: 'attempt-2', opKey: 'bad-tree', kind: 'handoff', runEpoch: 2,
+        result: { ...wrongTreeReply, push: { ...wrongTreeReply.push, head: 'different' } }, state: 'succeeded' },
     ],
   });
 
@@ -70,8 +83,10 @@ test('native job ID reuse does not give a cancelled preparation the new attempt 
     { toolCallId: 'wrong-receipt', reasons: ['issuing attempt', 'issued operation key'] },
     { toolCallId: 'wrong-durable', reasons: ['no exact durable success receipt'] },
   ]);
-  expect(result.propagation).toHaveLength(1);
-  expect(result.propagation[0]?.slowestObserved).toMatchObject({ groupId: 'group-1', receiptToObservationMs: 1 });
+  expect(result.mainlineIntegrations).toEqual([
+    { toolCallId: 'deliver', teamId: 'goal-1', runEpoch: 2, head: 'main-2', observed: { seq: 13, label: undefined, stream: 'trace' },
+      receiptToObservationMs: 1 },
+  ]);
 });
 
 test('parallel activity is not added to the causal exit chain or counted as overlapping execution', () => {

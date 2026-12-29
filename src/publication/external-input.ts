@@ -200,10 +200,10 @@ const receiptIndexer = new URL('../storage/real-index-receipt-worker.ts', import
 export type PreparedPublicationIndex = { batch: string; digest: string; authority: string };
 
 /** The Worker reads the durable receipt by ID; the protected window still verifies disk before confirmation. */
-export async function withPublicationRealIndex<T>(baseline: Baseline, id: string, authority: string, partial: boolean,
+export async function withPublicationRealIndex<T>(baseline: Baseline, goalId: string, id: string, authority: string, partial: boolean,
   confirm: (index: PreparedPublicationIndex) => T | Promise<T>): Promise<T> {
   const request = { ...controlSource(baseline.root, baseline.rootIdentity), batch: crypto.randomUUID(),
-    id, authority, partial, operation: 'prepare' } satisfies ReceiptIndexRequest;
+    goalId, id, authority, partial, operation: 'prepare' } satisfies ReceiptIndexRequest;
   try {
     const digest = await runBackground<string>(receiptIndexer, request, {});
     checkedControlSource(request);

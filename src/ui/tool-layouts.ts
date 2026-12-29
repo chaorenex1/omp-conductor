@@ -146,7 +146,9 @@ export function ticketBlocks(ticket: Fields): CardBlock[] {
 
 export function groupBlocks(group: Fields): CardBlock[] {
   return facts([['分组', text(group.name ?? group.groupId)], ['分组状态', label(states, text(group.state))], ['目的', text(group.purpose)],
-    ['成员配置', Array.isArray(group.memberNames) ? group.memberNames.map(text).join(', ') || '无' : ''], ['原因', text(group.reason)]]);
+    ['成员配置', Array.isArray(group.memberNames) ? group.memberNames.map(text).join(', ') || '无' : ''], ['原因', text(group.reason)],
+    ['保存的虚拟版本', group.kind ? text(group.head) : ''], ['分支起点', text(group.fork)], ['已合入主线的分支版本', text(group.pushedHead)],
+    ['成果状态', group.pendingMerge ? '已保存，尚未合入主线' : '']]);
 }
 
 export function fileBlocks(paths: unknown[], state: string, status: string, expanded: boolean): CardBlock[] {

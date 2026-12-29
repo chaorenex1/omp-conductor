@@ -32,6 +32,8 @@ export interface PreparationRecord {
   noticeAt?: number;
   cancelRequestedAt?: number;
   admittedAt?: number;
+  plannedExecutionId?: string;
+  plannedAttemptId?: string;
   executionId?: string;
   attemptId?: string;
   settledAt?: number;
@@ -171,21 +173,27 @@ export class Preparations {
     }
   }
 
-  request(task: PreparationIdentity, registration: boolean, announce?: (text: string) => void, claim?: SharedAssignment) {
+  request(task: PreparationIdentity, registration: boolean, announce?: (text: string) => void) {
     const at = this.clock.wall();
     const requested = this.clock.now();
     const { callId, member, itemIndex, name, role } = task;
     const row: PreparationRecord = { callId, member, itemIndex, name, role, id: crypto.randomUUID(), goalId: this.lease.goalId, runEpoch: this.lease.runEpoch,
-      parentSid: this.lease.session, ownerId: this.ownerId, group: claim?.group, phase: 'requested', stage: 'awaiting-native',
+      parentSid: this.lease.session, ownerId: this.ownerId, phase: 'requested', stage: 'awaiting-native',
       requestedAt: at, progressAt: at, waitMs: 0, outstanding: registration ? ['registration'] : [] };
     this.store.editPreparations(this.lease, rows => {
-      if (rows.some(old => old.runEpoch === row.runEpoch && old.parentSid === row.parentSid && old.callId === row.callId && old.member === row.member)) {
-        throw new Error('The native task request was already used. Inspect the original preparation.');
+      for (const old of rows) {
+        if (old.runEpoch !== row.runEpoch || old.parentSid !== row.parentSid) continue;
+        if (old.callId === row.callId && old.itemIndex === row.itemIndex) {
+          throw new Error('The native task request was already used. Inspect the original preparation.');
+        }
+        if (old.name === row.name && old.phase !== 'settled') {
+          throw new Error(`Expert ${name} already has a live preparation.`);
+        }
       }
       rows.push(row);
     });
     const pending: WaitingPreparation = { id: row.id, row, abort: new AbortController(), requested, progress: requested,
-      warned: false, blocked: false, announce, claim };
+      warned: false, blocked: false, announce };
     this.live.set(row.id, pending);
     this.arm(pending);
     return pending;

@@ -1,1 +1,1 @@
-Inspect team records, native activity, file evidence and reported Git delivery
+Inspect project teams or open /team <team-id> directly

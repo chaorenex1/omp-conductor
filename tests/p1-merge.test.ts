@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { digest } from '../src/baseline/baseline-git.ts';
 import { describeDelta, diffSpans, fragmentPrerequisites, overlayTree, portableDelta, proveReplay, provenSpans, treeDeltas, type FileDelta,
   type Fragment, type Tree, type TreeEntry } from '../src/collaboration/contribution-replay.ts';
-import { mergeTrees, rebaseDrafts } from '../src/collaboration/merge.ts';
+import { mergeBranchTrees, mergeTrees, rebaseDrafts } from '../src/collaboration/merge.ts';
 
 function fixture() {
   const stored = new Map<string, Buffer>();
@@ -26,6 +26,31 @@ function fixture() {
   };
   return { objects, file, dir, tree, bytes, add };
 }
+
+test('virtual merges preserve disjoint byte changes and reject a replaced identity without author history', () => {
+  const { objects, file, tree, bytes } = fixture();
+  const base = tree(file('x', '2', 'left=0; right=0'));
+  const ours = tree(file('x', '2', 'left=1; right=0'));
+  const theirs = tree(file('x', '2', 'left=0; right=2'));
+  const merged = mergeBranchTrees(base, ours, theirs, objects);
+  expect(bytes(merged.tree).toString()).toBe('left=1; right=2');
+  const replaced = tree(file('x', '3', 'left=0; right=0'));
+  const refused = mergeBranchTrees(base, ours, replaced, objects);
+  expect(refused.files).toEqual([]);
+  expect(refused.conflicts).toMatchObject([{ path: 'x', kind: 'identity', theirs: { fileId: '3' } }]);
+});
+
+test('physical merge compares in-place edits only when no contradictory identity is supplied', () => {
+  const { objects, file, tree, bytes } = fixture();
+  const base = tree(file('x', '2', 'left=0; right=0'));
+  const ours = tree(file('x', '2', 'left=1; right=0'));
+  const disk = tree(file('x', undefined, 'left=0; right=2'));
+  const merged = mergeBranchTrees(base, ours, disk, objects, { physicalPaths: true });
+  expect(bytes(merged.tree).toString()).toBe('left=1; right=2');
+  const replacement = tree(file('x', '3', 'left=0; right=2'));
+  expect(mergeBranchTrees(base, ours, replacement, objects, { physicalPaths: true }).conflicts)
+    .toMatchObject([{ kind: 'identity', theirs: { fileId: '3' } }]);
+});
 
 test('canonical text merge preserves original UTF-8 and line endings and returns target byte coordinates', () => {
   const { objects, file, tree, bytes } = fixture();

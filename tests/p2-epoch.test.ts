@@ -1,20 +1,20 @@
 import { afterEach, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { git } from '../src/baseline/baseline-git.ts';
-import { analyzeProject, prepareBaseline } from '../src/baseline/baseline.ts';
+import { prepareBaseline } from '../src/baseline/baseline.ts';
 import { epochRecoveryStatus, initializationIntentKey, reconcileEpoch } from '../src/storage/epoch-recovery.ts';
 import { receiveFeedback } from '../src/planning/control.ts';
-import { recoverApprovedStartup } from '../src/tools/project.ts';
 import { reconcileWorkspace } from '../src/tools/recovery.ts';
 import { processIdentity } from '../src/storage/process-identity.ts';
 import { currentGoalFormat, firstContentObjectsFormat, firstInputHistoryFormat } from '../src/storage/control-db.ts';
-import { assertWorkspaceProtocol, openWorkspaceStore, type WorkspaceLease, type WorkspaceStore } from '../src/storage/workspace-store.ts';
+import { assertWorkspaceProtocol, openNamedTeam, openWorkspaceStore, type WorkspaceLease, type WorkspaceStore } from '../src/storage/workspace-store.ts';
 import { ContributionError } from '../src/workspace/checkpoints.ts';
 import { recoveryCommand } from './p2-recovery-fixture.ts';
 import { removeFixtureVersionRefs, retainLooseFixtureObjects } from './input-upgrade-fixture.ts';
+import { legacyInitializationPlan, writeLegacyInitialization } from './fixtures/legacy-baseline.ts';
 
 const windows = test.skipIf(process.platform !== 'win32' || process.arch !== 'x64');
 const handles = new Set<WorkspaceStore>();
@@ -28,16 +28,17 @@ afterEach(() => {
 });
 
 function open(root: string) {
-  const store = openWorkspaceStore(root, 'local');
+  const store = openWorkspaceStore(root);
   handles.add(store);
   return store;
 }
 
-function fixture() {
+function fixture(teamName?: string) {
   const root = mkdtempSync(join(tmpdir(), 'omp-p2-epoch-'));
   roots.add(root);
-  const store = open(root);
-  store.start('Recover verified work');
+  const store = teamName ? openNamedTeam(root, teamName, 'Recover verified work') : open(root);
+  if (teamName) handles.add(store);
+  else store.start('Recover verified work');
   return { root, store };
 }
 
@@ -47,7 +48,7 @@ function departed(root: string, setup: string): WorkspaceLease {
     import { bindAttempt, closeAttempt, startAttempt } from ${JSON.stringify(import.meta.resolve('../src/planning/plan.ts'))};
     import { beginExecution } from ${JSON.stringify(import.meta.resolve('./execution-fixture.ts'))};
     import { openWorkspaceStore } from ${JSON.stringify(import.meta.resolve('../src/storage/workspace-store.ts'))};
-    const store = openWorkspaceStore(${JSON.stringify(root)}, 'local');
+    const store = openWorkspaceStore(${JSON.stringify(root)});
     const lease = store.claimCoordinator('previous-coordinator');
     const actor = { goalId: lease.goalId, runEpoch: lease.runEpoch, actorSid: lease.session };
     store.mutate(board => { board.hostMainSid = 'authorized-main'; }, lease);
@@ -114,11 +115,11 @@ windows('unverifiable process identity retains the original recovery protection'
   expect(store.view()).toEqual(before);
 });
 
-windows('ownerless recovery distinguishes resuming the existing goal from orphaned pending work', async () => {
-  const { root, store } = fixture();
+windows('ownerless recovery distinguishes resuming the named team from orphaned pending work', async () => {
+  const { root, store } = fixture('RecoveryLead');
   const clean = store.view();
   expect(await statusCommand(root, store)).toMatchObject({
-    kind: 'info', text: expect.stringMatching(/continue the previous goal/i),
+    kind: 'info', text: expect.stringMatching(/ready_to_resume[\s\S]*coordinator name "RecoveryLead" in native task/i),
   });
   expect(store.view()).toEqual(clean);
 
@@ -183,24 +184,15 @@ windows.each([5, 6, 7, 8, firstContentObjectsFormat, currentGoalFormat] as const
   git(root, ['config', 'user.name', 'Fixture']).check();
   git(root, ['config', 'user.email', 'fixture@example.invalid']).check();
   git(root, ['config', 'commit.gpgsign', 'false']).check();
-  const hooks = join(root, '.git', 'hooks');
-  mkdirSync(hooks, { recursive: true });
-  git(root, ['config', 'core.hooksPath', hooks]).check();
-  const hook = join(hooks, 'pre-commit');
-  writeFileSync(hook, '#!/bin/sh\necho stop-first-initialization >&2\nexit 1\n', { mode: 0o755 });
   writeFileSync(join(root, 'source.txt'), 'Approved source\n');
-  const approval = analyzeProject(root).initialization!.digest;
+  const historical = legacyInitializationPlan(root);
+  const approval = historical.digest;
   const key = format === 5 ? `initialize:${approval}` : initializationIntentKey(approval, 1);
   const prior = departed(root, `
     store.beginIntent({ ...actor, kind: 'initialization', attemptId: 'coordinator', opKey: ${JSON.stringify(key)},
       expectedRevision: store.view().workspace.goalRev }, { digest: ${JSON.stringify(approval)} });
-    try {
-      prepareBaseline(${JSON.stringify(root)}, ${JSON.stringify(approval)});
-      throw new Error('Expected the test pre-commit hook to stop this attempt.');
-    } catch (error) { if (!error.message.includes('stop-first-initialization')) throw error; }
   `);
-  rmSync(hook);
-  expect(analyzeProject(root).recovering).toBe(true);
+  writeLegacyInitialization(historical);
   if (format !== currentGoalFormat) {
     using db = new Database(join(root, '.omp', 'conductor', 'state.db'), { strict: true });
     retainLooseFixtureObjects(root);
@@ -213,19 +205,22 @@ windows.each([5, 6, 7, 8, firstContentObjectsFormat, currentGoalFormat] as const
     expect(epochRecoveryStatus(store)?.blockers.join(' ')).toMatch(expected);
     expect(() => store.assertCoordinatorAdmission()).toThrow(expected);
     await expect(reconcileWorkspace(store)).rejects.toThrow(expected);
-    await expect(recoverApprovedStartup(store, approval)).rejects.toThrow(expected);
     expect(stored()).toEqual(before);
     expect(git(root, ['rev-parse', '--verify', 'HEAD']).code).not.toBe(0);
     return;
   }
   const store = open(root);
-  const before = store.view().workspace!;
-  await expect(reconcileWorkspace(store)).rejects.toThrow(/Restart with --approve-init/);
-  await expect(recoverApprovedStartup(store, 'a'.repeat(64))).rejects.toThrow(/does not match/);
   expect(git(root, ['rev-parse', '--verify', 'HEAD']).code).not.toBe(0);
-  expect(store.view().workspace!.runEpoch).toBe(before.runEpoch);
-  await recoverApprovedStartup(store, approval);
+  git(root, ['add', 'source.txt']).check();
+  git(root, ['commit', '-m', 'Historical initialization']).check();
+  const journal = writeLegacyInitialization(historical, { sealed: true });
   const head = git(root, ['rev-parse', 'HEAD']).text();
+  const actor = { goalId: prior.goalId, runEpoch: prior.runEpoch, actorSid: prior.session };
+  await expect(reconcileEpoch(store, async lease => {
+    const pending = store.pendingInitialization(actor)!;
+    const baseline = prepareBaseline(root);
+    store.setBaseline({ ...baseline, initialization: journal.receipt! }, lease, pending);
+  })).resolves.toMatchObject({ state: 'rotated' });
   expect(git(root, ['rev-list', '--count', 'HEAD']).text()).toBe('1');
   expect(store.baseline().initialization).toMatchObject({ plan: approval, head });
   const next = store.claimCoordinator('replacement');
@@ -233,7 +228,6 @@ windows.each([5, 6, 7, 8, firstContentObjectsFormat, currentGoalFormat] as const
   expect(store.receipt({ ...next, actorSid: next.session }, 'coordinator', key)).toMatchObject({
     state: 'succeeded', result: { plan: approval, head },
   });
-  await recoverApprovedStartup(store, approval);
   expect(git(root, ['rev-parse', 'HEAD']).text()).toBe(head);
 });
 

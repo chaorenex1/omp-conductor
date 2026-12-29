@@ -3,13 +3,13 @@ import { dirname, join } from 'node:path';
 import type { ExtensionContext } from '@oh-my-pi/pi-coding-agent';
 import { prepareBaseline } from '../src/baseline/baseline.ts';
 import { git } from '../src/baseline/baseline-git.ts';
-import { contributionObjects, overlayTree, type TreeEntry } from '../src/collaboration/contribution-replay.ts';
+import { contributionObjects, overlayTree, treeDeltas, type TreeEntry } from '../src/collaboration/contribution-replay.ts';
 import { WorkspaceOwner } from '../src/host/dispatch.ts';
 import { createPlanGroup } from '../src/planning/plan.ts';
-import { openWorkspaceStore, type WorkspaceLease, type WorkspaceStore } from '../src/storage/workspace-store.ts';
+import { listTeams, openWorkspaceStore, teamNameOf, type WorkspaceLease, type WorkspaceStore } from '../src/storage/workspace-store.ts';
 import { advanceBranch, insertRevision, prepareRevision, revisionTree } from '../src/workspace/branch-state.ts';
 import { advanceVersionRefs, readVersionRefs } from '../src/storage/version-refs.ts';
-import { ledger, markUnknown, putCall, recoverGroup, snapshotDeltas, writeState } from '../src/workspace/checkpoints.ts';
+import { ledger, recoverGroup, writeState, type OperationRecord } from '../src/workspace/checkpoints.ts';
 import { WorkspaceError, WorkspaceTransportError } from '../src/workspace/workspace.ts';
 import { waitForReleasedWriters } from './p2-recovery-fixture.ts';
 
@@ -34,7 +34,7 @@ export function startOwner(store: WorkspaceStore, root: string, session: string)
   const lease = store.claimCoordinator(session);
   store.setBaseline(prepareBaseline(root), lease);
   store.mutate(board => { createPlanGroup(board, branch).state = 'active'; }, lease);
-  return new WorkspaceOwner(store, root, lease, 'RecoveryLead', 'Main');
+  return new WorkspaceOwner(store, root, lease, teamNameOf(store.view()) ?? 'RecoveryLead', 'Main');
 }
 
 export function seedPublishedInput(store: WorkspaceStore, lease: WorkspaceLease, bytes: Buffer | null = Buffer.from(publishedText),
@@ -59,12 +59,16 @@ export function tailPath(root: string) {
 }
 
 if (import.meta.main) {
-  const [, , root, mode, scenario] = process.argv;
-  if (!root || (mode !== 'local' && mode !== 'isolated') ||
+  const [, , root, scenario] = process.argv;
+  if (!root ||
       (scenario !== 'draft' && scenario !== 'installed' && scenario !== 'installed-loose' && scenario !== 'installed-unknown' &&
         scenario !== 'superseded' && scenario !== 'root-mismatch' && scenario !== 'missing-source' &&
         scenario !== 'scoped-discard')) throw new Error('Invalid fixture arguments.');
-  const store = openWorkspaceStore(root, mode);
+  // This child is shared by single-team restore tests. Do not silently act on
+  // a newer workspace if the fixture setup ever creates more than one.
+  const teams = listTeams(root);
+  if (teams.length !== 1) throw new Error(`Expected one restore workspace, found ${teams.length}.`);
+  const store = openWorkspaceStore(root, teams[0]!.workspace!.goalId);
   try {
     const owner = startOwner(store, root, 'departed');
     const provider = await owner.ensureProvider();
@@ -86,7 +90,7 @@ if (import.meta.main) {
         await owner.drain({ getAsyncJobSnapshot: () => null } as unknown as ExtensionContext);
         unlinkSync(join(dirname(tail), `${checkpointId}.checkpoint`));
         const lease = store.claimCoordinator('interrupted-reopen');
-        const reopening = await new WorkspaceOwner(store, root, lease, 'RecoveryLead', 'Main').ensureProvider();
+        const reopening = await new WorkspaceOwner(store, root, lease, owner.member, 'Main').ensureProvider();
         try {
           const result = await recoverGroup(store, reopening, branch).catch((error: unknown) => error);
           if (!(result instanceof Error) || !/manifest|checkpoint/i.test(result.message)) {
@@ -106,17 +110,22 @@ if (import.meta.main) {
         const token = crypto.randomUUID();
         ledger(store, branch, tx => {
           const prior = tx.state.checkpoint!;
-          markUnknown(tx, capture, snapshotDeltas(baseline, prior, capture));
+          const files = treeDeltas(overlayTree(baseline.entries, prior.changes),
+            overlayTree(baseline.entries, capture.changes), capture.changes);
+          tx.state.issue = { id: capture.id, seq: capture.seq, files,
+            anomalies: files.map(({ path }) => ({ path, reason: 'unknown-author' })) };
           tx.state.fence = { token, kind: 'checkpoint', epoch: tx.epoch, generation: tx.group.mountGeneration };
           writeState(tx);
           for (const { callId, paths } of [
             { callId: 'scoped-writer', paths: ['scoped-operation.txt'] }, { callId: 'unknown-writer', paths: null },
           ]) {
-            putCall(tx, { callId, paths, start: { id: prior.id, seq: prior.seq }, phase: 'terminal',
+            const call: OperationRecord = { callId, paths, start: { id: prior.id, seq: prior.seq }, phase: 'terminal',
               terminalSeq: capture.seq, success: true, attempt: {
                 id: 'fixture-writer', member: 'FixtureWriter', role: 'task', session: owner.lease.session, phase: 'work',
                 group: branch, attemptId: 'fixture-attempt', version: 1, runEpoch: tx.epoch,
-              } });
+              } };
+            tx.db.run('INSERT INTO workspace_proof_calls VALUES (?,?,?,?,?,?)',
+              [tx.key.goalId, branch, call.attempt.attemptId!, callId, call.phase, JSON.stringify(call)]);
           }
         }, owner.lease);
         console.log(JSON.stringify({ token }));

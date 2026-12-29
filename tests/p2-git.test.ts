@@ -1,8 +1,11 @@
 import { expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { captureProject } from '../src/baseline/baseline-capture.ts';
 import { git } from '../src/baseline/baseline-git.ts';
+import { readContent } from '../src/storage/content-objects.ts';
+import { revisionChanges, revisionTree } from '../src/storage/version-store.ts';
 import { openWorkspaceStore } from '../src/storage/workspace-store.ts';
 import { issueReport, latestGitReport } from '../src/supervision/reports.ts';
 import { prepareStartupBaseline } from '../src/tools/project.ts';
@@ -27,7 +30,79 @@ async function fixture(exercise: (root: string, scope: string) => Promise<void>)
   } finally { rmSync(root, { recursive: true, force: true }); }
 }
 
-test('a scoped native commit uses worktree values and leaves unrelated index entries; reconciliation does not repeat it', () => fixture(async (root, scope) => {
+test('startup captures the requested team even when a newer team exists', () => fixture(async (root, scope) => {
+  const one = openWorkspaceStore(scope);
+  one.start('First team');
+  const oneLease = one.claimCoordinator('first');
+  const two = openWorkspaceStore(scope);
+  try {
+    two.start('Second team');
+    const twoLease = two.claimCoordinator('second');
+
+    const source = join(scope, 'source.txt');
+    writeFileSync(source, 'Staged value\n');
+    git(scope, ['add', '--', 'source.txt']).check();
+    writeFileSync(source, 'First snapshot\n');
+    writeFileSync(join(scope, 'extra.txt'), 'Untracked input\n');
+    writeFileSync(join(scope, 'ignored.txt'), 'Visible ignored input\n');
+    const internal = join(scope, '.omp', 'conductor', 'mounts', 'test');
+    mkdirSync(internal, { recursive: true });
+    writeFileSync(join(internal, 'other-team.txt'), 'Another branch\n');
+    const indexPath = join(root, '.git', 'index');
+    const index = readFileSync(indexPath);
+    const head = git(root, ['rev-parse', 'HEAD']).text();
+
+    await captureProject(one, oneLease);
+    expect(two.view().workspace!.baselineId).toBeUndefined();
+    writeFileSync(source, 'Second snapshot\n');
+    await captureProject(two, twoLease);
+
+    for (const [store, content] of [[one, 'First snapshot\n'], [two, 'Second snapshot\n']] as const) {
+      const baseline = store.baseline();
+      expect(baseline.head).toBe(head);
+      expect(baseline.targetRef).toBe('refs/heads/team');
+      const staged = baseline.index.entries.find(entry => entry.path === 'source.txt')!;
+      expect(readContent(scope, staged.object!, staged.size).toString()).toBe('Staged value\n');
+      store.read((board, db) => {
+        const { goalId, head: mainline } = board.workspace!;
+        const tree = revisionTree(db, baseline, mainline!, goalId);
+        const bytes = (path: string) => {
+          const entry = tree.get(path)!;
+          return readContent(scope, entry.object!, entry.size).toString();
+        };
+        expect(bytes('source.txt')).toBe(content);
+        expect(bytes('extra.txt')).toBe('Untracked input\n');
+        expect(bytes('ignored.txt')).toBe('Visible ignored input\n');
+        expect(tree.has('.omp')).toBeFalse();
+        expect(revisionChanges(db, baseline, baseline.tree, mainline!, goalId)).toEqual([]);
+      });
+    }
+    expect(readFileSync(indexPath)).toEqual(index);
+    expect(git(root, ['rev-parse', 'HEAD']).text()).toBe(head);
+  } finally {
+    two.close();
+    one.close();
+  }
+}));
+
+test('worker startup reports missing Git history without creating it', async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'conductor-no-git-')));
+  try {
+    writeFileSync(join(root, 'source.txt'), 'Existing input\n');
+    const store = openWorkspaceStore(root);
+    try {
+      store.start('Needs an existing baseline');
+      const lease = store.claimCoordinator('owner');
+      await expect(captureProject(store, lease)).rejects.toThrow(/No Git baseline/);
+      expect(store.view().workspace!.baselineId).toBeUndefined();
+      expect(existsSync(join(root, '.git'))).toBeFalse();
+      expect(existsSync(join(root, '.gitignore'))).toBeFalse();
+      expect(readFileSync(join(root, 'source.txt'), 'utf8')).toBe('Existing input\n');
+    } finally { store.close(); }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('recording an externally committed scoped result does not repeat it during reconciliation', () => fixture(async (root, scope) => {
   const source = join(scope, 'source.txt');
   writeFileSync(source, 'Staged middle value\n');
   writeFileSync(join(root, 'outside.txt'), 'Unrelated staged value\n');
@@ -35,16 +110,18 @@ test('a scoped native commit uses worktree values and leaves unrelated index ent
   writeFileSync(source, 'Final user and team value\n');
   writeFileSync(join(scope, 'new.txt'), 'Eligible new file\n');
   writeFileSync(join(scope, 'ignored.txt'), 'Local ignored file\n');
-  const store = openWorkspaceStore(scope, 'isolated');
+  const oldIndex = readFileSync(join(root, '.git', 'index'));
+  const startingHead = git(root, ['rev-parse', 'HEAD']).text();
+  const store = openWorkspaceStore(scope);
   try {
     store.start('Keep the scoped final files');
     const lease = store.claimCoordinator('owner');
     store.mutate(board => { board.workspace!.coordinatorMember = 'Lead'; }, lease);
     await prepareStartupBaseline({ root: scope, store, lease });
     const baseline = store.baseline();
-    const oldIndex = readFileSync(baseline.repository.indexPath);
     const outside = git(root, ['ls-files', '--stage', '--', 'outside.txt']).check();
-    expect(git(root, ['rev-parse', 'HEAD']).text()).toBe(baseline.head);
+    expect(baseline.head).toBe(startingHead);
+    expect(git(root, ['rev-parse', 'HEAD']).text()).toBe(startingHead);
     expect(readFileSync(baseline.repository.indexPath)).toEqual(oldIndex);
 
     // These are explicit Git calls, not Conductor delivery actions.
@@ -69,7 +146,7 @@ test('a scoped native commit uses worktree values and leaves unrelated index ent
     expect(store.view().closed).toBeFalse();
     expect(store.view().goalCompletions).toBeUndefined();
     store.releaseCoordinator(lease);
-    const reopened = openWorkspaceStore(scope, 'isolated');
+    const reopened = openWorkspaceStore(scope, lease.goalId);
     try {
       await reconcileWorkspace(reopened);
       await reconcileWorkspace(reopened);
@@ -82,9 +159,9 @@ test('a scoped native commit uses worktree values and leaves unrelated index ent
   } finally { store.close(); }
 }));
 
-test.each(['blocked', 'no_change'] as const)('reporting %s does not try a Git commit on exit or recovery', state => fixture(async (root, scope) => {
+test.each(['blocked', 'no_change', 'not_committed'] as const)('reporting %s does not try a Git commit on exit or recovery', state => fixture(async (root, scope) => {
   const source = join(scope, 'source.txt');
-  const store = openWorkspaceStore(scope, 'local');
+  const store = openWorkspaceStore(scope);
   try {
     store.start('Review scoped Git changes');
     const lease = store.claimCoordinator('owner');
@@ -97,12 +174,15 @@ test.each(['blocked', 'no_change'] as const)('reporting %s does not try a Git co
       expect(git(scope, ['-c', 'diff.autoRefreshIndex=false', 'diff', '--exit-code', 'HEAD', '--', 'source.txt']).code).toBe(0);
     } else {
       writeFileSync(source, 'Uncommitted final value\n');
-      expect(git(scope, ['commit', '-qm', 'Fails on missing path', '--only', '--', 'does-not-exist']).code).not.toBe(0);
+      if (state === 'blocked') {
+        expect(git(scope, ['commit', '-qm', 'Fails on missing path', '--only', '--', 'does-not-exist']).code).not.toBe(0);
+      }
     }
     const base = store.baseline();
     const before = readFileSync(base.repository.indexPath);
     const bytes = readFileSync(source);
-    store.updateSupervision(lease, board => issueReport(board, 'manual', { summary: state === 'blocked' ? 'Git rejected the commit' : 'No net change',
+    const summary = { blocked: 'Git rejected the commit', no_change: 'No net change', not_committed: 'No commit authorized' }[state];
+    store.updateSupervision(lease, board => issueReport(board, 'manual', { summary,
       evidence: ['Compared worktree and parent'], next: 'Report the outcome', git: { state } }));
     store.releaseCoordinator(lease);
     await reconcileWorkspace(store);

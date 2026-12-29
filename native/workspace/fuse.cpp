@@ -441,7 +441,7 @@ struct Mount::State {
             }
             if (info.mode == directoryMode) require(!resize, EISDIR);
             else if (resize || mode) {
-                auto local = open ? Handle{} : view.open(node->path(), resize);
+                auto local = open ? Handle{} : view.open(node->path(), true);
                 auto& handle = open ? open->file : local;
                 journal(*node->branch->health, IoOperation::write, info.fileId, [&] {
                     if (resize) view.truncate(handle, static_cast<uint64_t>(attr->st_size));

@@ -1,1 +1,1 @@
-Read the Git baseline and manage the current goal
+Read the baseline, manage the team goal, save or deliver

@@ -59,7 +59,7 @@ export function teamFacts(events: TraceRow[], snapshots: TeamSnapshots, launches
   const nativeDispatch = new Map<string, TraceRow[]>();
   for (const row of issued.values()) {
     const id = str(row.wireToolCallId ?? row.id);
-    if (!id || row.name !== 'task' || row.actor !== 'Coordinator') continue;
+    if (!id || row.name !== 'task' || row.actor === 'Main') continue;
     const matching = nativeDispatch.get(id);
     if (matching) matching.push(row);
     else nativeDispatch.set(id, [row]);
@@ -75,7 +75,7 @@ export function teamFacts(events: TraceRow[], snapshots: TeamSnapshots, launches
     const tasks = asRow(dispatch?.args)?.tasks;
     const instruction = Array.isArray(tasks) && jobIndex !== undefined ? asRow(tasks[jobIndex]) : undefined;
     const actor = dispatch && str(instruction?.name)?.trim() === name && typeof instruction?.task === 'string'
-      ? dispatch.source === 'real-model' ? str(member) : /\bP0Actor_([A-Za-z0-9_]+):/.exec(instruction.task)?.[1] : undefined;
+      ? dispatch.source === 'real-model' ? str(attempt?.row.cwd) ?? str(member) : /\bP0Actor_([A-Za-z0-9_]+):/.exec(instruction.task)?.[1] : undefined;
     const admissionVerified = str(attemptId) !== undefined && num(row.admittedAt) !== undefined && exactAttempt?.id === native?.id &&
       num(exactAttempt?.generation) !== undefined && exactAttempt?.generation === native?.generation && attempt?.groupId === groupId &&
       (attempt?.row.runEpoch === undefined || attempt.row.runEpoch === runEpoch);
@@ -117,7 +117,7 @@ export function teamFacts(events: TraceRow[], snapshots: TeamSnapshots, launches
     if (!id || !goal) return [];
     const view = asRow(group.view);
     const cwd = str(group.cwd) ?? (view?.epoch === workspace?.runEpoch && view?.generation === group.mountGeneration ? str(view?.cwd) : undefined);
-    return [{ groupId: id, goalId: goal, runEpoch: workspace?.runEpoch, head: group.head, syncedRev: group.syncedRev, target: workspace?.head,
+    return [{ groupId: id, kind: group.kind, goalId: goal, runEpoch: workspace?.runEpoch, head: group.head, fork: group.fork, target: workspace?.head,
       checkpointId: group.checkpointId, mountGeneration: group.mountGeneration, cwd, state: group.state,
       observed: { ...evidenceRef(row), stream: row.event === 'durable-group-observed' ? 'trace' : 'board' } }];
   }));
@@ -169,14 +169,11 @@ export function teamFacts(events: TraceRow[], snapshots: TeamSnapshots, launches
       const { synchronization: _durableSync, ...saved } = result;
       return isDeepStrictEqual(returned, { ...saved, state: row.state, attemptId: row.attemptId, opKey: row.opKey });
     }) : undefined;
-    const target = str(received.receipt?.treeRef);
-    if (received.receipt?.disposition !== 'published' || !target || !durable?.goalId) return { ...received, durable };
-    const installed = new Map<string, (typeof groups)[number]>();
-    for (const group of groups) {
-      if (group.goalId === durable.goalId && (group.runEpoch === durable.runEpoch || durable.runEpoch === undefined) && group.cwd &&
-          group.head === target && group.syncedRev === target && !installed.has(group.groupId)) installed.set(group.groupId, group);
-    }
-    return { ...received, durable, installedObservations: [...installed.values()] };
+    const target = str(asRow(received.receipt?.push)?.head);
+    if (received.receipt?.disposition !== 'merged' || !target || !durable?.goalId) return { ...received, durable };
+    const mainline = groups.find(group => group.goalId === durable.goalId && group.runEpoch === durable.runEpoch &&
+      group.groupId === 'main' && group.kind === 'main' && group.cwd && group.head === target);
+    return { ...received, durable, mainline };
   });
   const goals = boards.flatMap(({ row, workspace, goal }) => row.goalPlan || row.goalHistory || row.feedback || row.completion || row.goalCompletions
     ? [{ goalId: goal, runEpoch: workspace?.runEpoch, coordinator: asRow(row.members)?.coordinator ?? workspace?.coordinatorMember,
@@ -184,7 +181,6 @@ export function teamFacts(events: TraceRow[], snapshots: TeamSnapshots, launches
       snapshot: evidenceRef(row) }] : []);
   const plans = boards.flatMap(({ row, workspace, goal }) => asRows(row.plans).map(plan => ({ ...plan, goalId: goal,
     runEpoch: plan.runEpoch ?? workspace?.runEpoch, observed: evidenceRef(row) })));
-  const syncStatus = boards.flatMap(({ row, goal }) => asRows(row.syncStatus).map(sync => ({ ...sync, goalId: goal, observed: evidenceRef(row) })));
   const mountedEvidence = events.filter(row => ['provider-mount-observed', 'historical-mounted-node', 'verified-integration-node-result',
     'external-input-settled-before-native-reads', 'publication-settled-before-consumer-reads', 'installed-native-id-reuse-probe',
     'late-writer-native-terminal-handle-retained', 'late-writer-proved-independent-progress', 'late-writer-last-handle-released',
@@ -198,7 +194,7 @@ export function teamFacts(events: TraceRow[], snapshots: TeamSnapshots, launches
     if (row.issueBound) reasons.push('no exact durable success receipt');
     return [{ toolCallId: row.toolCallId, reasons }];
   });
-  return { jobs, jobForTool, goals, plans, groupObservations: groups, syncStatus, publications, handoffs, receiptFailures, durableReceipts, mountedEvidence,
+  return { jobs, jobForTool, goals, plans, groupObservations: groups, publications, handoffs, receiptFailures, durableReceipts, mountedEvidence,
     nativeAccepted: registered.map(({ row, member, id }) => ({ ...point(row), toolCallId: row.id, parent: row.actor, member, id })),
     nativeTerminals: terminal.map(({ row, id, status }) => ({ ...point(row), toolCallId: row.id, receivedOn: row.receivedOn, parent: row.actor, id, status })),
     fileObservations: snapshots.files.map(row => ({ ...evidenceRef(row), root: row.root, paths: Object.keys(asRow(row.files) ?? {}) })),

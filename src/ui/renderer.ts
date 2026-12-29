@@ -46,6 +46,7 @@ type Snapshot = {
 type PanelSource = {
   tabs: readonly string[];
   drillDown?: boolean;
+  backLabel?: string;
   sample(nativeOnly?: boolean): Snapshot | undefined;
 };
 
@@ -59,7 +60,8 @@ export function createPanelRenderer(
   lifetime?: AbortSignal,
 ): ExtensionRows {
   let snapshot: Snapshot;
-  const { tabs, drillDown } = source;
+  const { tabs, drillDown, backLabel } = source;
+  const closeKey = backLabel ? `Esc ${backLabel}` : 'Esc 关闭';
   const trail: { tab: number; nav: Navigation }[] = [];
   let picker: { links: PanelLink[]; index: number } | undefined;
   let readFailed = false;
@@ -221,7 +223,7 @@ export function createPanelRenderer(
     const { state, revision } = snapshot;
     const status = (revision ? `目标 r${revision}  ` : '') + clean(state.text);
     const heading = pair(style('strong accent', '/team') + '  ' + clean(snapshot.goal), style(state.tone, status), width);
-    if (height < 4) return [heading, style('muted', truncate('Esc 关闭', width))].slice(0, height);
+    if (height < 4) return [heading, style('muted', truncate(closeKey, width))].slice(0, height);
 
     if (picker) {
       const count = height - 3;
@@ -267,9 +269,9 @@ export function createPanelRenderer(
       const warning = readFailed ? '暂时读不到最新状态，保留上次快照' : listCache?.unavailable ? '部分原文不可读' : '';
       header.push(style(warning ? 'warning' : 'muted', pair(warning || active, '只读', width)));
     }
-    const escape = focused || trail.length ? 'Esc 返回' : nav.query ? 'Esc 清除筛选' : 'Esc 关闭';
+    const escape = focused || trail.length ? 'Esc 返回' : nav.query ? 'Esc 清除筛选' : closeKey;
     const help = filterMode ? 'Esc 取消  Enter 搜索原文  Ctrl+U 清空'
-      : `${escape}  ${focused ? '↑↓ 滚动  Enter 列表' : '↑↓ 选择  Enter 详情'}`;
+      : `${escape}  ${focused ? '↑↓ 滚动  Enter 列表' : selected?.open ? '↑↓ 选择  Enter 打开  Tab 详情' : '↑↓ 选择  Enter 详情'}`;
     const more = `←→ 切换视图  / 筛选${drillDown ? '  L 关联项' : ''}`;
     header.push(style('muted', truncate(!filterMode && !extraHelp ? `${help}  ${more}` : help, width)));
     if (extraHelp) header.push(style('muted', truncate(more, width)));
@@ -356,6 +358,10 @@ export function createPanelRenderer(
           const links = availableLinks();
           if (links.length) picker = { links, index: 0 };
           continue;
+        }
+        if (id === 'enter' && nav.focus === 'list') {
+          const open = rows[nav.index]?.open;
+          if (open) { dispose(); open(); return; }
         }
         if ((id === 'tab' || id === 'shift+tab' || id === 'enter') && rows.length) {
           nav.focus = nav.focus === 'list' ? 'detail' : 'list';

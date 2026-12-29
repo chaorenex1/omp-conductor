@@ -1,38 +1,34 @@
 import { strict as assert } from 'node:assert';
 import { Database } from 'bun:sqlite';
-import { analyzeProject, prepareBaseline } from '../src/baseline/baseline.ts';
-import { controlLocation } from '../src/storage/control-db.ts';
+import { prepareBaseline } from '../src/baseline/baseline.ts';
+import { controlGoal, controlLocation } from '../src/storage/control-db.ts';
+import { initializationIntentKey } from '../src/storage/epoch-recovery.ts';
 import { openWorkspaceStore } from '../src/storage/workspace-store.ts';
-import { prepareStartupBaseline } from '../src/tools/project.ts';
+import { legacyInitializationPlan, writeLegacyInitialization } from './fixtures/legacy-baseline.ts';
 
 export const initial = 'Original user file\n';
 
-if (import.meta.main) await interrupt(...process.argv.slice(2) as [string, string, string]);
-
-export async function interrupt(root: string, mode: string, boundary: string) {
-  assert(mode === 'local' || mode === 'isolated');
-  const store = openWorkspaceStore(root, mode);
-  store.start('Preserve the working files');
+if (import.meta.main) {
+  const [, , root, teamId, boundary] = process.argv;
+  assert(root && teamId && boundary);
+  const store = openWorkspaceStore(root, teamId);
   const lease = store.claimCoordinator('interrupted');
   if (boundary === 'legacy-pending') {
     store.setBaseline(prepareBaseline(root), lease);
-    store.close();
     using db = new Database(controlLocation(root).file);
-    db.run(`UPDATE goals SET format=5, snapshot=json_set(snapshot,'$.board.delivery',json(?))`, [JSON.stringify({
+    db.run(`UPDATE goals SET format=5, snapshot=json_set(json_remove(snapshot,'$.board.workspace.inputHistory',
+      '$.board.workspace.nativeScope', '$.board.workspace.teamName'),'$.board.delivery',json(?)) WHERE id=?`, [JSON.stringify({
       state: 'pending', key: 'old-finish', journal: { stage: 'prepared' },
-    })]);
-    process.exit(73);
+    }), controlGoal(db, teamId)!.id]);
+  } else {
+    assert(boundary === 'init-no-journal' || boundary === 'init-unsealed' || boundary === 'init-sealed');
+    const plan = legacyInitializationPlan(root);
+    store.mutate(board => { board.startupInitialization = plan; }, lease);
+    store.beginIntent({ goalId: teamId, runEpoch: lease.runEpoch, actorSid: lease.session, kind: 'initialization',
+      attemptId: 'coordinator', opKey: initializationIntentKey(plan.digest, lease.runEpoch),
+      expectedRevision: store.view().workspace!.goalRev }, { digest: plan.digest });
+    if (boundary !== 'init-no-journal') writeLegacyInitialization(plan, { sealed: boundary === 'init-sealed' });
   }
-  assert(['initialize', 'initialized', 'init-before-ref', 'init-after-ref'].includes(boundary));
-  if (boundary === 'initialize') {
-    const beginIntent = store.beginIntent.bind(store);
-    store.beginIntent = (...args) => {
-      beginIntent(...args);
-      process.exit(73);
-    };
-  }
-  if (boundary === 'initialized') store.setBaseline = () => process.exit(73);
-  const approval = analyzeProject(root).initialization!.digest;
-  await prepareStartupBaseline({ root, store, lease, approval });
-  throw new Error(`Missed initialization boundary ${boundary}`);
+  store.close();
+  process.exit(73);
 }

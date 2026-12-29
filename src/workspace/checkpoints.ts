@@ -6,34 +6,30 @@ import { isDeepStrictEqual } from 'node:util';
 import { checkPath, digest, isControl, order } from '../baseline/baseline-git.ts';
 import { directoryMode } from '../baseline/baseline-files.ts';
 import type { Baseline } from '../baseline/baseline.ts';
-import { groupAtSyncedRevision, revisionChanges, revisionChildren } from './branch-state.ts';
+import { groupAtSyncedRevision, revisionChanges, revisionChildren, type BranchConflictInput, type BranchInstall } from './branch-state.ts';
 import { ContributionError } from './contribution-error.ts';
-import { recordSaves } from '../collaboration/collaboration.ts';
-import { contributionObjects, coversPath, describeDelta, fragmentFiles, fragmentPrerequisites, overlayTree,
-  relatedPaths, treeDeltas, type FileDelta, type Fragment, type TreeEntry } from '../collaboration/contribution-replay.ts';
+import type { FileDelta, Fragment, TreeEntry } from '../collaboration/contribution-replay.ts';
 import type { Assignment, Board } from '../planning/model.ts';
 import { executions, logicalGroup, type LogicalGroup } from '../planning/plan.ts';
 import { recoveredSourceSeed } from '../publication/publication-state.ts';
-import { assertStoppedWorkspaceCheckpoint, nativeCheckpointStamp, stoppedWorkspaceTail, workspaceBackend, WorkspaceTransportError,
+import { assertStoppedWorkspaceCheckpoint, nativeCheckpointStamp, nativeWorkspaceGroup, stoppedWorkspaceTail, workspaceBackend, WorkspaceTransportError,
   type Workspace, type WorkspaceCheckpoint, type WorkspaceMappingProof, type WorkspaceRestoreRelease, type WorkspaceStatus, type WorkspaceTail } from './workspace.ts';
 import { stageEvidence, verificationDirectory, verifyMount, type AttestedOpen, type ColdSeedReference, type MountVerification, type PreparedColdRestore,
   type PreparedRestore, type RestoreReference, type RestoreScope,
   type StoppedRestoreProof } from './mount-verification.ts';
-import { withContentReader } from '../storage/content-objects.ts';
 import { acquireVersionPin, releaseVersionPin } from '../storage/version-store.ts';
-import { noteWorkspaceSignal } from '../storage/workspace-signals.ts';
 import type { WorkspaceLease, WorkspaceState, WorkspaceStore } from '../storage/workspace-store.ts';
 
 type CallPhase = 'running' | 'held' | 'terminal' | 'settled' | 'abandoned';
-// Keep historical reasons readable; new fragments do not classify by an estimated write scope or by Git ignore.
-export interface OperationAnomaly { path: string; reason: 'unknown-author' | 'outside-resources' | 'ignored-output' | 'private-path' | 'mixed-generated'; }
-export interface OperationResult {
+// These fields belong to historical write windows; only recovery reads them.
+interface OperationAnomaly { path: string; reason: 'unknown-author' | 'outside-resources' | 'ignored-output' | 'private-path' | 'mixed-generated'; }
+interface OperationResult {
   status: 'pending' | 'succeeded' | 'failed' | 'unknown';
   changes: Fragment[];
   anomalies: OperationAnomaly[];
   checkpointId?: string;
 }
-export interface OperationJob {
+interface OperationJob {
   ids: string[];
   owner?: string;
   foregroundSuccess?: boolean;
@@ -48,7 +44,7 @@ export interface OperationRecord {
 export interface DurableCheckpoint extends WorkspaceCheckpoint {
   generation: number; epoch: number; head: string; workRev: number; operationRefs: string[];
 }
-interface NativeRoot { cwd: string; rootIdentity: string; generation: number; seq: number; writableHandles: number; instance?: string; }
+export interface NativeRoot { cwd: string; rootIdentity: string; generation: number; seq: number; writableHandles: number; instance?: string; }
 interface Fence { token: string; epoch: number; kind: 'checkpoint' | 'restore' | 'advance'; generation?: number; }
 interface Issue { id: string; seq: number; anomalies: OperationAnomaly[]; files: FileDelta[]; }
 type RestorePhase = 'reserved' | 'opening' | 'building_tree' | 'installing' | 'verifying_mapping' | 'verifying_objects' |
@@ -122,6 +118,8 @@ export interface LedgerState {
   issue?: Issue;
   triedGeneration?: number;
   draftTransition?: boolean;
+  branchInstall?: BranchInstall;
+  branchConflict?: BranchConflictInput;
 }
 type StoredLedger = Omit<LedgerState, 'checkpoint'> & { checkpointId?: string };
 type CheckpointBinding = Pick<DurableCheckpoint, 'id' | 'epoch' | 'generation' | 'head' | 'workRev' | 'operationRefs'>;
@@ -164,11 +162,6 @@ function schema(db: Database) {
     position INTEGER PRIMARY KEY, goal_id TEXT NOT NULL, group_id TEXT NOT NULL, change_id TEXT NOT NULL, payload TEXT NOT NULL,
     UNIQUE(goal_id,group_id,change_id)
   ); CREATE INDEX IF NOT EXISTS workspace_proof_history ON workspace_proof_fragments(goal_id,group_id,position);
-  CREATE TABLE IF NOT EXISTS workspace_save_events (
-    seq INTEGER PRIMARY KEY, goal_id TEXT NOT NULL, group_id TEXT NOT NULL, work_rev INTEGER NOT NULL,
-    checkpoint_ref TEXT NOT NULL, changes TEXT NOT NULL,
-    UNIQUE(goal_id,group_id,work_rev)
-  ); CREATE INDEX IF NOT EXISTS workspace_save_event_cursor ON workspace_save_events(goal_id,seq);
   CREATE TABLE IF NOT EXISTS workspace_proof_pending (
     goal_id TEXT NOT NULL, group_id TEXT NOT NULL, slot INTEGER NOT NULL, payload TEXT NOT NULL,
     PRIMARY KEY(goal_id,group_id,slot)
@@ -179,9 +172,6 @@ function schema(db: Database) {
   CREATE TABLE IF NOT EXISTS workspace_proof_recoveries (
     goal_id TEXT NOT NULL, group_id TEXT NOT NULL, generation INTEGER NOT NULL, payload TEXT NOT NULL,
     PRIMARY KEY(goal_id,group_id,generation)
-  ); CREATE TABLE IF NOT EXISTS workspace_proof_selections (
-    goal_id TEXT NOT NULL, group_id TEXT NOT NULL, selection_id TEXT NOT NULL, payload TEXT NOT NULL,
-    PRIMARY KEY(goal_id,group_id,selection_id)
   );`);
 }
 
@@ -288,45 +278,10 @@ function storeLedger({ db, key, state }: LedgerTransaction, checkpointId: string
     DO UPDATE SET payload=excluded.payload`, [key.goalId, key.groupId, JSON.stringify(stored)]);
 }
 
-export function getCall({ db, key }: LedgerTransaction, attemptId: string, callId: string): OperationRecord | undefined {
-  const row = db.query<{ payload: string }, [string, string, string, string]>(
-    'SELECT payload FROM workspace_proof_calls WHERE goal_id=? AND group_id=? AND attempt_id=? AND call_id=?',
-  ).get(key.goalId, key.groupId, attemptId, callId);
-  return row ? JSON.parse(row.payload) as OperationRecord : undefined;
-}
-
-export function putCall({ db, key, board }: LedgerTransaction, call: OperationRecord) {
-  const previousTerminal = call.phase === 'terminal' && db.query(`SELECT 1 FROM workspace_proof_calls
-    WHERE goal_id=? AND group_id=? AND attempt_id=? AND call_id=? AND phase='terminal'`
-  ).get(key.goalId, key.groupId, call.attempt.attemptId!, call.callId);
-  db.run(`INSERT INTO workspace_proof_calls VALUES (?,?,?,?,?,?) ON CONFLICT(goal_id,group_id,attempt_id,call_id)
-    DO UPDATE SET phase=excluded.phase,payload=excluded.payload WHERE phase<>excluded.phase OR payload<>excluded.payload`,
-  [key.goalId, key.groupId, call.attempt.attemptId!, call.callId, call.phase, JSON.stringify(call)]);
-  if (call.phase === 'terminal' && !previousTerminal) noteWorkspaceSignal(db, board.workspace!, 'branch-terminal', key.groupId);
-}
-
-export function unfinished({ db, key }: LedgerTransaction, attemptId?: string): OperationRecord[] {
-  const params = [key.goalId, key.groupId];
-  if (attemptId !== undefined) params.push(attemptId);
-  return db.query<{ payload: string }, string[]>(`SELECT payload FROM workspace_proof_calls WHERE goal_id=? AND group_id=?
-    ${attemptId === undefined ? '' : 'AND attempt_id=?'} AND phase IN ('running','held','terminal') ORDER BY rowid`)
-    .all(...params).map(row => JSON.parse(row.payload) as OperationRecord);
-}
-
-export function hasHeldOperation({ db, key }: LedgerTransaction): boolean {
-  return db.query(`SELECT 1 FROM workspace_proof_calls WHERE goal_id=? AND group_id=? AND phase='held' LIMIT 1`)
-    .get(key.goalId, key.groupId) !== null;
-}
-
-export function terminalWindowGroups(store: WorkspaceStore, lease: WorkspaceLease, groups?: ReadonlySet<string>): string[] {
-  if (groups?.size === 0) return [];
-  return store.read((board, db) => {
-    const mounted = board.groups?.filter(group => group.view?.epoch === lease.runEpoch && (!groups || groups.has(group.groupId)));
-    if (!mounted?.length || !db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='workspace_proof_calls'").get()) return [];
-    const terminal = db.query(`SELECT 1 FROM workspace_proof_calls WHERE goal_id=?1 AND group_id=?2 AND phase='terminal'
-      AND NOT EXISTS (SELECT 1 FROM workspace_proof_calls WHERE goal_id=?1 AND group_id=?2 AND phase IN ('running','held')) LIMIT 1`);
-    return mounted.flatMap(({ groupId }) => terminal.get(lease.goalId, groupId) ? [groupId] : []);
-  }, lease);
+export function unfinished({ db, key }: LedgerTransaction): OperationRecord[] {
+  return db.query<{ payload: string }, [string, string]>(`SELECT payload FROM workspace_proof_calls WHERE goal_id=? AND group_id=?
+    AND phase IN ('running','held','terminal') ORDER BY rowid`)
+    .all(key.goalId, key.groupId).map(row => JSON.parse(row.payload) as OperationRecord);
 }
 
 export function fragmentHistory({ db, key, state }: LedgerTransaction): Fragment[] {
@@ -334,23 +289,6 @@ export function fragmentHistory({ db, key, state }: LedgerTransaction): Fragment
     'SELECT payload FROM workspace_proof_pending WHERE goal_id=? AND group_id=? ORDER BY slot' :
     'SELECT payload FROM workspace_proof_fragments WHERE goal_id=? AND group_id=? ORDER BY position',
   ).all(key.goalId, key.groupId).map(row => JSON.parse(row.payload) as Fragment);
-}
-
-export function workspaceSaves(db: Database, goalId: string, after: number, limit = 128):
-  { seq: number; groupId: string; workRev: number; head: string; checkpointId: string; fragments: Fragment[] }[] {
-  schema(db);
-  const fragment = db.query<{ payload: string }, [string, string, string]>(`SELECT payload FROM workspace_proof_fragments
-    WHERE goal_id=? AND group_id=? AND change_id=?`);
-  return db.query<{ seq: number; groupId: string; workRev: number; changes: string; binding: string }, [string, number, number]>(`
-    SELECT event.seq, event.group_id AS groupId, event.work_rev AS workRev, event.changes, point.payload AS binding
-    FROM workspace_save_events event JOIN workspace_proof_bindings point
-      ON point.goal_id=event.goal_id AND point.group_id=event.group_id AND point.ref=event.checkpoint_ref
-    WHERE event.goal_id=? AND event.seq>? ORDER BY event.seq LIMIT ?
-  `).all(goalId, after, limit).map(({ seq, groupId, workRev, changes, binding }) => {
-    const { id: checkpointId, head } = JSON.parse(binding) as CheckpointBinding;
-    return { seq, groupId, workRev, head, checkpointId,
-      fragments: (JSON.parse(changes) as string[]).map(id => JSON.parse(fragment.get(goalId, groupId, id)!.payload)) };
-  });
 }
 
 function archiveFragment({ db, key }: LedgerTransaction, fragment: Fragment) {
@@ -400,7 +338,6 @@ export function replaceDrafts(tx: LedgerTransaction, previous: readonly Fragment
 
 export function normalizedPaths(paths: string[]): string[] {
   const result = [...new Set(paths.map(path => path.replaceAll('\\', '/')))];
-  if (!result.length) throw new ContributionError('INVALID_PATHS', guidance.specifyWindow);
   for (const path of result) {
     checkPath(path);
     if (isControl(path)) throw new ContributionError('INVALID_PATHS', `The control directory is not a workspace resource: ${path}`);
@@ -408,29 +345,17 @@ export function normalizedPaths(paths: string[]): string[] {
   return result.sort();
 }
 
-export function windowsOverlap(a: string[] | null, b: string[] | null): boolean {
-  return !a || !b || a.some(path => b.some(other => relatedPaths(path, other)));
-}
-
-export function matches(call: OperationRecord, file: FileDelta): boolean {
-  // A file save may create its missing parents, but does not own unrelated
-  // entries there or gain permission to replace existing ancestor directories.
-  const scaffolding = !file.before && file.after?.mode === directoryMode;
-  return !call.paths || call.paths.some(scope => coversPath(scope, file.path) || scaffolding && coversPath(file.path, scope));
-}
-
-export function mountedRoot(tx: LedgerTransaction, attempt?: Assignment): NativeRoot {
+export function mountedRoot(tx: LedgerTransaction): NativeRoot {
   const { group, epoch } = tx;
   const view = group.view;
-  if (!view || view.epoch !== epoch || view.generation !== group.mountGeneration ||
-    (attempt && (attempt.runEpoch !== epoch || attempt.generation !== view.generation || attempt.cwd !== view.cwd ||
-      attempt.rootIdentity !== view.rootIdentity))) {
+  if (!view || view.epoch !== epoch || view.generation !== group.mountGeneration) {
     throw new ContributionError('STALE_WORKSPACE', 'The operation does not own the current workspace root.');
   }
-  return { ...view, seq: tx.state.checkpoint?.seq ?? 0, writableHandles: 0 };
+  return { ...view, seq: tx.state.checkpoint?.seq ?? 0, writableHandles: 0,
+    instance: tx.board.workspace!.provider?.instance };
 }
 
-export type CheckpointWorkspace = Pick<Workspace, 'status' | 'capture' | 'checkpoint'>;
+type CheckpointWorkspace = Pick<Workspace, 'status' | 'capture' | 'checkpoint'>;
 
 export async function verifyRoot(workspace: Pick<Workspace, 'status'>, groupId: string, epoch: number, expected: NativeRoot) {
   const status = await workspace.status();
@@ -444,7 +369,7 @@ export async function verifyRoot(workspace: Pick<Workspace, 'status'>, groupId: 
   return { live, instance: status.instance };
 }
 
-export async function checkedCapture(workspace: CheckpointWorkspace, groupId: string, epoch: number, root: NativeRoot, durable: boolean) {
+async function checkedCapture(workspace: CheckpointWorkspace, groupId: string, epoch: number, root: NativeRoot, durable: boolean) {
   const before = await verifyRoot(workspace, groupId, epoch, root);
   if (before.live.writableHandles) throw new ContributionError('WRITERS_PENDING', `Writable handles remain in ${groupId}.`);
   const point = await (durable ? workspace.checkpoint(groupId) : workspace.capture(groupId));
@@ -457,6 +382,42 @@ export async function checkedCapture(workspace: CheckpointWorkspace, groupId: st
     throw new ContributionError(durable ? 'AUDIT_UNKNOWN' : 'WRITERS_PENDING', 'The provider admitted a write during capture.');
   }
   return point;
+}
+
+export async function captureBranchPoint(workspace: Workspace, groupId: string, epoch: number, root: NativeRoot,
+  paths: readonly string[] | undefined, durable = true): Promise<WorkspaceCheckpoint> {
+  const { live } = await verifyRoot(workspace, groupId, epoch, root);
+  let point: WorkspaceCheckpoint;
+  try {
+    point = await (durable ? workspace.checkpoint(groupId, paths) : workspace.capture(groupId, paths));
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'WRITERS_PENDING') {
+      throw new ContributionError('WRITERS_PENDING', error.message, { paths });
+    }
+    throw error;
+  }
+  const after = await verifyRoot(workspace, groupId, epoch, { ...root, seq: live.seq });
+  if (!Number.isSafeInteger(point.seq) || point.seq < live.seq || point.seq > after.live.seq || !/^[0-9a-f]{64}$/.test(point.id)) {
+    throw new ContributionError('AUDIT_UNKNOWN', 'The native checkpoint does not belong to the current workspace sequence.');
+  }
+  return point;
+}
+
+/** Save a recovery point for the mounted tree, with no commit or contributor. */
+export async function checkpointBranch(store: WorkspaceStore, workspace: Workspace, lease: WorkspaceLease, groupId: string,
+  signal?: AbortSignal): Promise<WorkspaceCheckpoint> {
+  const root = ledger(store, groupId, mountedRoot, lease);
+  signal?.throwIfAborted();
+  const point = await captureBranchPoint(workspace, groupId, lease.runEpoch, root, []);
+  return ledger(store, groupId, tx => {
+    const live = mountedRoot(tx);
+    if (live.rootIdentity !== root.rootIdentity || live.generation !== root.generation || live.instance !== root.instance ||
+        tx.state.branchInstall || tx.state.fence) {
+      throw new ContributionError('STALE_WORKSPACE', 'The branch changed while its recovery point was captured.');
+    }
+    const prior = tx.state.checkpoint;
+    return prior && prior.seq >= point.seq ? prior : recordCheckpoint(tx, point, true, []);
+  }, lease);
 }
 
 function checkpointBinding({ group, epoch }: LedgerTransaction, id: string, operationRefs: string[], generation = group.mountGeneration): CheckpointBinding {
@@ -497,131 +458,6 @@ function publishCheckpointBinding(tx: LedgerTransaction, binding: CheckpointBind
   delete state.restoreCheckpointId;
   delete state.fence;
   storeLedger(tx, binding.id);
-}
-
-export function baselineFileIds({ db, key }: LedgerTransaction, current: WorkspaceCheckpoint, paths: ReadonlySet<string>) {
-  const ids = new Map<string, string>();
-  const remember = (point: WorkspaceCheckpoint) => {
-    for (const { path, baseFileId } of point.changes) {
-      if (baseFileId && paths.has(path) && !ids.has(path)) ids.set(path, baseFileId);
-    }
-  };
-  remember(current);
-  if (ids.size < paths.size) {
-    // A later operation can return the entire subtree to baseline, dropping its live overlay records.
-    const history = db.query<{ payload: string }, [string, string, string]>(`SELECT payload FROM workspace_proof_checkpoints
-      WHERE goal_id=? AND group_id=? AND checkpoint_id<>? ORDER BY rowid DESC`);
-    for (const { payload } of history.iterate(key.goalId, key.groupId, current.id)) {
-      remember(JSON.parse(payload));
-      if (ids.size === paths.size) break;
-    }
-  }
-  return ids;
-}
-
-export function markUnknown(tx: LedgerTransaction, capture: WorkspaceCheckpoint, files: FileDelta[]): Issue {
-  const issue: Issue = { id: capture.id, seq: capture.seq, files, anomalies: files.map(file => ({ path: file.path, reason: 'unknown-author' })) };
-  tx.state.issue = issue;
-  writeState(tx);
-  return issue;
-}
-
-export function snapshotDeltas(baseline: Baseline, checkpoint: WorkspaceCheckpoint | undefined, point: WorkspaceCheckpoint): FileDelta[] {
-  return treeDeltas(overlayTree(baseline.entries, checkpoint?.changes ?? []), overlayTree(baseline.entries, point.changes), point.changes);
-}
-
-export function verifyPreimages(baseline: Baseline, point: WorkspaceCheckpoint) {
-  const entries = overlayTree(baseline.entries, point.changes).values();
-  const verified = new Map<string, number>();
-  withContentReader(baseline.root, reader => {
-    for (const { path, object, size } of entries) {
-      if (!object || verified.get(object) === size) continue;
-      try { reader.verify(object, size); }
-      catch {
-        throw new ContributionError('PREIMAGE_UNAVAILABLE', `Cannot verify the durable preimage for ${path}.`, { path, object });
-      }
-      verified.set(object, size);
-    }
-  });
-}
-
-interface FinishedWindows { fragments: Fragment[]; results: Map<OperationRecord, OperationResult>; }
-
-export function prepareWindows(key: LedgerKey, baseline: Baseline, previous: WorkspaceCheckpoint | undefined,
-  history: Fragment[], point: WorkspaceCheckpoint, calls: OperationRecord[]): FinishedWindows {
-  const tree = overlayTree(baseline.entries, point.changes);
-  const deltas = treeDeltas(overlayTree(baseline.entries, previous?.changes ?? []), tree, point.changes);
-  const objects = contributionObjects(baseline.root);
-  const results = new Map<OperationRecord, OperationResult>(calls.map(call => [call, {
-    status: call.success ? 'succeeded' : 'failed', changes: [], anomalies: [], checkpointId: point.id,
-  }]));
-  const revisions = new Map(point.revisions.map(entry => [entry.path, BigInt(entry.revision)]));
-  const checkpointSeq = BigInt(point.seq);
-  const fragments: Fragment[] = [];
-  for (const piece of fragmentFiles(deltas)) {
-    let unique: OperationRecord | undefined;
-    for (const file of piece) {
-      const revision = revisions.get(file.path);
-      const owners = revision === undefined || revision > checkpointSeq ? [] : calls.filter(call =>
-        matches(call, file) && call.terminalSeq !== undefined &&
-        revision > BigInt(call.start.seq) && revision <= BigInt(call.terminalSeq));
-      if (owners.length !== 1 || (unique && owners[0] !== unique)) {
-        unique = undefined;
-        break;
-      }
-      unique = owners[0];
-    }
-    const paths = unique?.paths;
-    if (paths && !piece.some(file => paths.some(scope => coversPath(scope, file.path)))) {
-      // A matching ancestor alone cannot prove this call caused the directory to be created.
-      unique = undefined;
-    }
-    const first = piece[0]!;
-    const fragment: Fragment = {
-      id: digest(JSON.stringify([key.goalId, key.groupId, point.id, unique?.attempt.attemptId, unique?.callId, first.path])),
-      revision: 1, callId: unique?.callId ?? 'unattributed', attemptId: unique?.attempt.attemptId ?? null,
-      ticketId: unique?.attempt.id ?? null, member: unique?.attempt.member ?? null, specRev: unique?.attempt.version ?? null,
-      seq: point.seq, files: piece.map(file => describeDelta(file, objects)), prerequisites: [],
-      status: !unique ? 'unknown' : unique.success ? 'eligible' : 'failed',
-    };
-    fragment.prerequisites = fragmentPrerequisites(history, fragment);
-    history.push(fragment);
-    fragments.push(fragment);
-    if (unique) results.get(unique)!.changes.push(fragment);
-    else {
-      // With no unique author, expose the incident without assigning it to any of the writers.
-      const anomalies = piece.map(({ path }): OperationAnomaly => ({ path, reason: 'unknown-author' }));
-      for (const result of results.values()) {
-        result.status = 'unknown';
-        result.anomalies.push(...anomalies);
-      }
-    }
-  }
-  return { fragments, results };
-}
-
-function stateSlot({ db, key, state }: LedgerTransaction, count: number): number | undefined {
-  if (!state.draftTransition || !count) return;
-  return db.query<{ slot: number }, [string, string]>(`SELECT COALESCE(MAX(slot)+1,0) AS slot FROM workspace_proof_pending
-    WHERE goal_id=? AND group_id=?`).get(key.goalId, key.groupId)!.slot;
-}
-
-export function commitWindows(tx: LedgerTransaction, point: WorkspaceCheckpoint, finished: FinishedWindows) {
-  const { db, key } = tx;
-  let slot = stateSlot(tx, finished.fragments.length);
-  for (const fragment of finished.fragments) {
-    archiveFragment(tx, fragment);
-    if (slot !== undefined) db.run('INSERT INTO workspace_proof_pending VALUES (?,?,?,?)',
-      [key.goalId, key.groupId, slot++, JSON.stringify(fragment)]);
-  }
-  recordCheckpoint(tx, point, finished.fragments.length > 0,
-    [...finished.results.keys()].map(call => `${call.attempt.attemptId}/${call.callId}`));
-  if (finished.fragments.length) {
-    db.run('INSERT INTO workspace_save_events(goal_id,group_id,work_rev,checkpoint_ref,changes) VALUES (?,?,?,?,?)',
-      [key.goalId, key.groupId, tx.group.workRev, tx.state.checkpointRef!, JSON.stringify(finished.fragments.map(fragment => fragment.id))]);
-    recordSaves(tx.board, db);
-  }
-  for (const [call, result] of finished.results) putCall(tx, { ...call, phase: 'settled', result });
 }
 
 function restoreBinding({ group, state }: LedgerTransaction): RestoreBinding {
@@ -695,8 +531,8 @@ function releaseObserved(status: WorkspaceStatus, ref: RestoreReference, mount: 
   return true;
 }
 
-function checkRestoreTail(ref: RestoreReference, point: RestorePoint, stamp?: string) {
-  const tail = stoppedWorkspaceTail(ref.root, ref.baseline, ref.groupId);
+function checkRestoreTail(ref: RestoreReference, point: RestorePoint, scope: string | undefined, stamp?: string) {
+  const tail = stoppedWorkspaceTail(ref.root, ref.baseline, nativeWorkspaceGroup(ref.groupId, scope));
   if (!tail || tail.dirty || tail.generation !== ref.generation || tail.id !== point.id || tail.seq !== point.seq) {
     throw new ContributionError('UNCONFIRMED_TAIL', 'The native durable tail does not match the checkpoint returned for confirmation.');
   }
@@ -844,15 +680,18 @@ function completeRestore(tx: LedgerTransaction, intent: RestoreIntent, progress:
     const evidence = { checkpointId: progress.previous?.id, seq: progress.previous?.seq ?? 0, issue: state.issue,
       operations: operations.map(call => ({ callId: call.callId, start: call.start, paths: call.paths, attemptId: call.attempt.attemptId })) };
     db.run('INSERT INTO workspace_proof_recoveries VALUES (?,?,?,?)', [key.goalId, key.groupId, progress.generation, JSON.stringify(evidence)]);
-    for (const call of operations) putCall(tx, { ...call, phase: 'abandoned', result: {
-      status: 'unknown', changes: [], anomalies: state.issue?.anomalies ?? [], checkpointId: progress.previous?.id,
-    } });
+    const abandon = db.query(`UPDATE workspace_proof_calls SET phase='abandoned',payload=?
+      WHERE goal_id=? AND group_id=? AND attempt_id=? AND call_id=?`);
+    for (const call of operations) {
+      const result: OperationResult = { status: 'unknown', changes: [], anomalies: state.issue?.anomalies ?? [], checkpointId: progress.previous?.id };
+      abandon.run(JSON.stringify({ ...call, phase: 'abandoned', result }), key.goalId, key.groupId, call.attempt.attemptId!, call.callId);
+    }
     delete state.issue;
     delete tx.board.workspace!.epochDiscards![key.groupId];
   }
   const checkpoint = pointIdentity(point);
   restoredProgress(progress, 'confirmed', { installed: checkpoint, pending: undefined, failure: undefined,
-    pendingSync: group.syncedRev !== tx.board.workspace!.head });
+    pendingSync: !group.kind && group.syncedRev !== tx.board.workspace!.head });
   state.restoreReceipt = { key: digest(intent.token), checkpoint };
   delete state.restoreIntent;
   if ('stamp' in point) {
@@ -911,7 +750,7 @@ function stoppedRestoreSource(tx: LedgerTransaction, tail: WorkspaceTail | null,
   if (!manifest || !tail || !baselineId || !previous || manifest.id !== id ||
       previous.id !== manifest.id || previous.seq !== manifest.seq || manifest.seq > tail.seq) throw unavailable();
   try {
-    if (verify) assertStoppedWorkspaceCheckpoint(root, baselineId, key.groupId,
+    if (verify) assertStoppedWorkspaceCheckpoint(root, baselineId, nativeWorkspaceGroup(key.groupId, board.workspace!.nativeScope),
       { id: manifest.id, seq: manifest.seq, generation: tail.generation }, true);
   } catch {
     throw unavailable();
@@ -995,9 +834,9 @@ export function stoppedRestoreBinding(tx: LedgerTransaction, tail: WorkspaceTail
 /** Revalidate the matching Worker proof before retiring the original epoch. */
 export function settleStoppedRestore(tx: LedgerTransaction, tail: WorkspaceTail | null, proof: StoppedRestoreProof): boolean {
   const checked = stoppedRestoreBinding(tx, tail, false);
-  const { root, baselineId } = tx.board.workspace!;
+  const { root, baselineId, nativeScope } = tx.board.workspace!;
   if (!checked || checked.binding !== proof.binding || (tail?.fingerprint ?? null) !== proof.tail ||
-      (stoppedWorkspaceTail(root, baselineId!, tx.key.groupId)?.fingerprint ?? null) !== proof.tail ||
+      (stoppedWorkspaceTail(root, baselineId!, nativeWorkspaceGroup(tx.key.groupId, nativeScope))?.fingerprint ?? null) !== proof.tail ||
       checked.native.length !== proof.native.length || checked.native.some(({ point }, i) => {
         const verified = proof.native[i]!;
         return point.id !== verified.id || nativeCheckpointStamp(root, point.id) !== verified.stamp;
@@ -1132,7 +971,7 @@ async function openGroup(store: WorkspaceStore, workspace: Workspace, groupId: s
     const outstanding = unfinished(tx);
     const { root, baselineId } = board.workspace!;
     if (!baselineId) throw new ContributionError('AUDIT_UNKNOWN', 'The workspace baseline is not fixed.');
-    const before = stoppedWorkspaceTail(root, baselineId, groupId);
+    const before = stoppedWorkspaceTail(root, baselineId, nativeWorkspaceGroup(groupId, board.workspace!.nativeScope));
     if (discard && ((before?.fingerprint ?? null) !== discard.tail || group.head !== discard.head ||
       group.workRev !== discard.workRev || group.mountGeneration !== discard.generation)) {
       throw new ContributionError('UNCONFIRMED_TAIL', 'The approved native tail changed before branch restoration.');
@@ -1257,7 +1096,7 @@ async function openGroup(store: WorkspaceStore, workspace: Workspace, groupId: s
       if (!authorized || !verified || !isDeepStrictEqual(pending, pointIdentity(verifiedPoint(verified)))) {
         throw new ContributionError('STALE_WORKSPACE', 'The accepted restore changed before readiness.');
       }
-      checkRestoreTail(ref, pending, authorized.stamp);
+      checkRestoreTail(ref, pending, tx.board.workspace!.nativeScope, authorized.stamp);
       const point = 'stage' in verified ? verified.stage : 'source' in verified
         ? tx.state.checkpoint ?? readNativeCheckpoint(tx.db, tx.key, verified.source.id) : verified.checkpoint;
       if (!point || ('source' in verified && ('stamp' in point || !isDeepStrictEqual(pointIdentity(point), verified.source) ||
@@ -1296,7 +1135,7 @@ async function openGroup(store: WorkspaceStore, workspace: Workspace, groupId: s
     update('opening', { scope }, (tx, current) => {
       assertNoRestoreWriters(tx, generation);
       restoreInputs(tx, current);
-      if ((stoppedWorkspaceTail(ref.root, ref.baseline, groupId)?.fingerprint ?? null) !== (intent.before?.fingerprint ?? null)) {
+      if ((stoppedWorkspaceTail(ref.root, ref.baseline, nativeWorkspaceGroup(groupId, ws.nativeScope))?.fingerprint ?? null) !== (intent.before?.fingerprint ?? null)) {
         throw new ContributionError('UNCONFIRMED_TAIL', 'The native tail changed before the restore could be opened.');
       }
       current.openIssued = true;
@@ -1416,7 +1255,7 @@ async function openGroup(store: WorkspaceStore, workspace: Workspace, groupId: s
       if (!isDeepStrictEqual(current.verified, receipt) || !isDeepStrictEqual(progress.pending, pending)) {
         throw new ContributionError('STALE_WORKSPACE', 'The verified checkpoint changed before confirmation.');
       }
-      const accepted = checkRestoreTail(ref, pending, stamp);
+      const accepted = checkRestoreTail(ref, pending, ws.nativeScope, stamp);
       if (stagedCheckpoint) promoteRestoreStage(tx, current.token, stagedCheckpoint);
       current.authorized = { stamp: accepted, proof: proof && { mapping: proof.mapping, allocations: proof.allocations } };
     });

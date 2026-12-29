@@ -1,1 +1,1 @@
-Record user feedback: [direction|pause|stop|resume] [--supersedes=N] text. Use direction to change scope; pause, stop and resume only change team control.
+Record user feedback: /feedback <team-id> [direction|pause|stop|resume] [--supersedes=N] [text]. Direction requires text; pause, stop and resume change team control, not scope.

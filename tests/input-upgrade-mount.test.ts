@@ -6,24 +6,14 @@ import type { NonSharedBuffer } from 'node:buffer';
 import { expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-import type * as LegacyBaseline from '../src/baseline/baseline.ts';
+import { dirname, join } from 'node:path';
 import { git } from '../src/baseline/baseline-git.ts';
-import type * as LegacyContributions from '../src/collaboration/contributions.ts';
 import { WorkspaceOwner } from '../src/host/dispatch.ts';
-import type * as LegacyDispatch from '../src/host/dispatch.ts';
-import type { Board } from '../src/planning/model.ts';
-import type * as LegacyPlan from '../src/planning/plan.ts';
 import { currentGoalFormat, latestControlGoal } from '../src/storage/control-db.ts';
 import { listContentObjects } from '../src/storage/content-objects.ts';
-import type * as LegacyControl from '../src/storage/control-db.ts';
-import type * as LegacyEpoch from '../src/storage/epoch-recovery.ts';
 import { processStopped } from '../src/storage/process-identity.ts';
-import { openWorkspaceStore, type WorkspaceLease, type WorkspaceStore } from '../src/storage/workspace-store.ts';
-import type * as LegacyStore from '../src/storage/workspace-store.ts';
-import type * as LegacyRecovery from '../src/tools/recovery.ts';
+import { openWorkspaceStore, type WorkspaceStore } from '../src/storage/workspace-store.ts';
 import { fragmentHistory, readLedger, recoverGroup } from '../src/workspace/checkpoints.ts';
-import type * as LegacyCheckpoints from '../src/workspace/checkpoints.ts';
 import { assertStoppedWorkspaceCheckpoint, stoppedWorkspaceTail, type Workspace } from '../src/workspace/workspace.ts';
 import { posixP2, rejectedOperation, waitForReleasedWriters } from './p2-recovery-fixture.ts';
 import { branch, earlierTailPath, initialize, originalText, tailPath, tracked } from './p2-restore-fixture.ts';
@@ -56,16 +46,73 @@ async function fixture(mode: Mode, run: (root: string, mode: Mode, legacy: Legac
   expect(existsSync(join(root, secondDraft))).toBe(false);
 }
 
+type LegacyLease = { goalId: string; session: string; runEpoch: number };
+type LegacyAttempt = { attemptId: string };
+type LegacyGroup = { head: string; syncedRev: string; workRev: number; checkpointId?: string; state: string };
+type LegacyWorkspaceState = {
+  goalId: string; runEpoch: number; baselineId?: string; epochReady?: boolean; inputHistory?: unknown;
+  coordinator?: unknown; coordinatorMember?: string; provider?: unknown; recovery?: unknown;
+  epochDiscards?: Record<string, { tail: string; generation: number }>;
+};
+type LegacyBoard = { workspace?: LegacyWorkspaceState; groups?: LegacyGroup[]; executions?: unknown };
+type LegacyTail = { id: string; fingerprint: string; seq: number; generation: number };
+type LegacyCheckpoint = {
+  id: string; operationRefs?: string[]; changes: { path: string; fileId: string; object: string | null }[];
+};
+type LegacyLedger = { group: LegacyGroup; state: { checkpoint?: LegacyCheckpoint } };
+type LegacyFragment = { attemptId: string; files: { after?: { fileId?: string } | null }[] };
+
+interface LegacyProvider {
+  status(): Promise<{ instance: string; epoch: number; views: Record<string, { rootIdentity: string; writableHandles: number }> }>;
+  inspect(group: string, paths: readonly string[]): Promise<({ fileId: string } | null)[]>;
+  close(): Promise<void>;
+}
+
+interface LegacyStore {
+  start(goal: string): void;
+  claimCoordinator(session: string, configure: (board: LegacyBoard) => void): LegacyLease;
+  releaseCoordinator(lease: LegacyLease): void;
+  clearProvider(lease: LegacyLease, instance: string): void;
+  setBaseline(baseline: unknown, lease: LegacyLease): void;
+  mutate<T>(fn: (board: LegacyBoard) => T, lease: LegacyLease): T;
+  read<T>(fn: (board: LegacyBoard, db: Database) => T): T;
+  view(): LegacyBoard;
+  close(): void;
+}
+
+interface LegacyContributions {
+  beginOperation(store: LegacyStore, provider: LegacyProvider, attempt: LegacyAttempt, callId: string,
+    paths: string[]): Promise<unknown>;
+  endOperation(store: LegacyStore, provider: LegacyProvider, attempt: LegacyAttempt, callId: string,
+    success: boolean): Promise<{ status: string }>;
+}
+
 interface LegacyPackage {
   source(path: string): string;
-  baseline: typeof LegacyBaseline;
-  contributions: typeof LegacyContributions;
-  dispatch: typeof LegacyDispatch;
-  plan: typeof LegacyPlan;
-  epoch: typeof LegacyEpoch;
-  store: typeof LegacyStore;
-  recovery: typeof LegacyRecovery;
-  checkpoints: typeof LegacyCheckpoints;
+  baseline: { prepareBaseline(root: string): unknown };
+  contributions: LegacyContributions;
+  dispatch: { WorkspaceOwner: new (store: LegacyStore, root: string, lease: LegacyLease, member: string, parent: string) =>
+    { ensureProvider(): Promise<LegacyProvider> } };
+  plan: {
+    createPlanGroup(board: LegacyBoard, group: string, options: { memberNames: string[] }): LegacyGroup;
+    beginNativeAttempt(board: LegacyBoard, options: {
+      name: string; parentSid: string; parentMember: string; role: string; callId: string; spawnKey: string;
+    }): LegacyAttempt;
+    startAttempt(board: LegacyBoard, claim: LegacyAttempt, cwd: string, rootIdentity: string): LegacyAttempt;
+    bindAttempt(board: LegacyBoard, claim: LegacyAttempt, session: string): LegacyAttempt;
+    closeAttempt(board: LegacyBoard, claim: LegacyAttempt, outcome: 'missing-handoff'): unknown;
+  };
+  epoch: { epochRecoveryStatus(store: LegacyStore): {
+    coordinator?: { pid: number; identity?: string }; provider?: { pid?: number; identity?: string };
+    discardApproval?: string; branches: { groupId: string; tail?: LegacyTail | null }[];
+  } | null };
+  store: { openWorkspaceStore(root: string, mode: Mode): LegacyStore };
+  recovery: { reconcileWorkspace(store: LegacyStore, request: { kind: 'discard'; digest: string }): Promise<unknown> };
+  checkpoints: {
+    recoverGroup(store: LegacyStore, provider: LegacyProvider, group: string): Promise<{ cwd: string }>;
+    readLedger(board: LegacyBoard, db: Database, group: string): LegacyLedger | undefined;
+    fragmentHistory(ledger: LegacyLedger): LegacyFragment[];
+  };
 }
 
 async function loadLegacy(format: PriorFormat): Promise<LegacyPackage> {
@@ -73,7 +120,7 @@ async function loadLegacy(format: PriorFormat): Promise<LegacyPackage> {
   const input = launchers[format];
   assert(input, `Supply OMP_CONDUCTOR_FORMAT${format}_LAUNCHER pointing to the installed format-${format} package.`);
   const source = installedPriorPackage(input, format);
-  const control: typeof LegacyControl = await import(source('src/storage/control-db.ts'));
+  const control: { currentGoalFormat: number } = await import(source('src/storage/control-db.ts'));
   assert.equal(control.currentGoalFormat, format);
   return {
     source,
@@ -105,25 +152,26 @@ function sourceRow(root: string) {
 function oldWorkspace(root: string, format: PriorFormat = 7) {
   const source = sourceRow(root);
   assert.equal(source.format, format);
-  const { board } = JSON.parse(source.snapshot) as { board: Board };
+  const { board } = JSON.parse(source.snapshot) as { board: LegacyBoard };
   assert(board.workspace);
   assert.equal(!!board.workspace.inputHistory, format >= 9);
   return { source, board, workspace: board.workspace };
 }
 
-async function stopMount(store: WorkspaceStore, lease: WorkspaceLease, provider: Workspace) {
+async function stopMount(store: Pick<LegacyStore, 'clearProvider' | 'releaseCoordinator'>,
+  lease: LegacyLease, provider: Pick<LegacyProvider, 'status' | 'close'>) {
   const { instance } = await provider.status();
   await provider.close();
   store.clearProvider(lease, instance);
   store.releaseCoordinator(lease);
 }
 
-function claimOld(store: WorkspaceStore, sid: string) {
+function claimOld(store: LegacyStore, sid: string) {
   return store.claimCoordinator(sid, board => { board.workspace!.coordinatorMember = lead; });
 }
 
-async function withOldMount<T>(root: string, store: WorkspaceStore, legacy: LegacyPackage, sid: string,
-  run: (lease: WorkspaceLease, provider: Workspace, cwd: string) => Promise<T>) {
+async function withOldMount<T>(root: string, store: LegacyStore, legacy: LegacyPackage, sid: string,
+  run: (lease: LegacyLease, provider: LegacyProvider, cwd: string) => Promise<T>) {
   const lease = claimOld(store, sid);
   const owner = new legacy.dispatch.WorkspaceOwner(store, root, lease, lead, 'Main');
   const provider = await owner.ensureProvider();
@@ -133,7 +181,7 @@ async function withOldMount<T>(root: string, store: WorkspaceStore, legacy: Lega
   } finally { await stopMount(store, lease, provider); }
 }
 
-function setupGroup(store: WorkspaceStore, legacy: LegacyPackage, root: string) {
+function setupGroup(store: LegacyStore, legacy: LegacyPackage, root: string) {
   store.start('Preserve a stopped native group before migrating its input history.');
   const lease = claimOld(store, 'legacy-group-setup');
   store.setBaseline(legacy.baseline.prepareBaseline(root), lease);
@@ -141,9 +189,9 @@ function setupGroup(store: WorkspaceStore, legacy: LegacyPackage, root: string) 
   store.releaseCoordinator(lease);
 }
 
-async function refuseUpgrade(root: string, mode: Mode, reason: RegExp) {
+async function refuseUpgrade(root: string, reason: RegExp) {
   const before = oldWorkspace(root);
-  const store = openWorkspaceStore(root, mode);
+  const store = openWorkspaceStore(root);
   try {
     const rejected = await rejectedOperation(Promise.resolve().then(() => store.claimCoordinator('rejected-format-eight-owner')));
     expect(rejected.message).toMatch(reason);
@@ -156,10 +204,10 @@ async function refuseUpgrade(root: string, mode: Mode, reason: RegExp) {
   } finally { store.close(); }
 }
 
-async function upgradeAndOpen(root: string, mode: Mode, verify: (provider: Workspace, cwd: string, store: WorkspaceStore) => Promise<void>,
+async function upgradeAndOpen(root: string, verify: (provider: Workspace, cwd: string, store: WorkspaceStore) => Promise<void>,
   priorFormat: PriorFormat = 7) {
   const before = oldWorkspace(root, priorFormat);
-  const store = openWorkspaceStore(root, mode);
+  const store = openWorkspaceStore(root, before.workspace.goalId);
   try {
     const lease = store.claimCoordinator('verified-upgrade-owner', board => { board.workspace!.coordinatorMember = lead; });
     const after = sourceRow(root);
@@ -168,10 +216,14 @@ async function upgradeAndOpen(root: string, mode: Mode, verify: (provider: Works
     expect(lease).toEqual({ session: 'verified-upgrade-owner', goalId: before.workspace.goalId,
       runEpoch: before.workspace.runEpoch + (before.workspace.epochReady ? 0 : 1) });
     expect(store.view().workspace?.coordinator?.session).toBe(lease.session);
+    expect(store.view().workspace?.nativeScope).toBeUndefined();
     const owner = new WorkspaceOwner(store, root, lease, lead, 'Main');
     const provider = await owner.ensureProvider();
     try {
       const view = await recoverGroup(store, provider, branch);
+      const status = await provider.status();
+      expect(dirname(view.cwd)).toBe(status.mountRoot);
+      expect(dirname(status.mountRoot)).not.toBe(status.mountRoot);
       expect(readFileSync(join(view.cwd, tracked), 'utf8')).toBe(originalText);
       await verify(provider, view.cwd, store);
     } finally { await stopMount(store, lease, provider); }
@@ -199,10 +251,10 @@ live.each(modes)('%s format-7 mounted upgrade rejects a missing confirmed native
     const original = readFileSync(path);
     rmSync(path);
     try {
-      await refuseUpgrade(root, mode, /tail.*(missing|checkpoint|confirmed)|(?:missing|confirmed|checkpoint).*tail/i);
+      await refuseUpgrade(root, /tail.*(missing|checkpoint|confirmed)|(?:missing|confirmed|checkpoint).*tail/i);
       expect(existsSync(path)).toBe(false);
     } finally { writeFileSync(path, original); }
-    await upgradeAndOpen(root, mode, async provider => {
+    await upgradeAndOpen(root, async provider => {
       const point = await provider.capture(branch);
       expect(point.seq).toBe(tail.seq);
       expect(point.changes).toEqual([]);
@@ -277,15 +329,15 @@ live.each(modes)('%s format-7 mounted upgrade refuses a different valid tail aft
       expect(substitute.id).not.toBe(approvedTail.id);
       expect(substitute.generation).toBe(discard.generation);
       expect(substitute.fingerprint).not.toBe(approvedTail.fingerprint);
-      await refuseUpgrade(root, mode, /(?:approved|discard|approval).*tail|tail.*(?:approved|discard|approval)/i);
+      await refuseUpgrade(root, /(?:approved|discard|approval).*tail|tail.*(?:approved|discard|approval)/i);
       expect(readFileSync(path)).toEqual(replacement);
     } finally { writeFileSync(path, approved); }
-    await upgradeAndOpen(root, mode, async provider => {
+    await upgradeAndOpen(root, async provider => {
       expect((await provider.capture(branch)).changes).toEqual([]);
     });
   }), 45_000);
 
-async function createDraft(store: WorkspaceStore, legacy: LegacyPackage, lease: WorkspaceLease, provider: Workspace, cwd: string, path: string) {
+async function createDraft(store: LegacyStore, legacy: LegacyPackage, lease: LegacyLease, provider: LegacyProvider, cwd: string, path: string) {
   const { rootIdentity } = (await provider.status()).views[branch]!;
   const attempt = store.mutate(board => {
     const claim = legacy.plan.beginNativeAttempt(board, { name: writer, parentSid: lease.session, parentMember: lead,
@@ -331,15 +383,15 @@ for (const prior of [9, 10] as const) test.skipIf(!nativeAvailable || !launchers
       const object = before.point.changes.find(entry => entry.path === firstDraft)?.object;
       expect(listContentObjects(root).find(entry => entry.digest === object)?.kind).toBe('blob');
 
-      await upgradeAndOpen(root, mode, async (provider, cwd, store) => {
+      await upgradeAndOpen(root, async (provider, cwd, store) => {
         expect(readFileSync(join(cwd, firstDraft), 'utf8')).toBe(`${firstDraft}\n`);
         expect((await provider.inspect(branch, [firstDraft]))[0]?.fileId).toBe(fileId);
         store.read((board, db) => {
           const ledger = readLedger(board, db, branch)!;
           expect(ledger.group).toMatchObject({ head: before.group.head, syncedRev: before.group.syncedRev, workRev: before.group.workRev });
           expect(ledger.state.checkpoint?.operationRefs).toEqual(before.point?.operationRefs);
-          expect(fragmentHistory(ledger)).toEqual(before.drafts);
-          expect(board.executions).toEqual(before.executions);
+          assert.deepStrictEqual(fragmentHistory(ledger), before.drafts);
+          assert.deepStrictEqual(board.executions, before.executions);
         });
       }, prior);
       expect(readFileSync(join(root, '.omp', 'conductor', 'checkpoints', `${before.point.id}.receipt`), 'ascii')).toBe(before.point.id);
@@ -371,13 +423,13 @@ live.each(modes)('%s format-7 mounted upgrade refuses a missing or rolled-back n
     expect(BigInt(second)).toBeLessThan(reserved.readBigUInt64LE(6));
     rmSync(path);
     try {
-      await refuseUpgrade(root, mode, /identity.*(?:reservation|watermark)|(?:reservation|watermark).*identity/i);
+      await refuseUpgrade(root, /identity.*(?:reservation|watermark)|(?:reservation|watermark).*identity/i);
       expect(existsSync(path)).toBe(false);
       writeFileSync(path, earlier);
-      await refuseUpgrade(root, mode, /identity.*(?:reservation|watermark)|(?:reservation|watermark).*identity/i);
+      await refuseUpgrade(root, /identity.*(?:reservation|watermark)|(?:reservation|watermark).*identity/i);
       expect(readFileSync(path)).toEqual(earlier);
     } finally { writeFileSync(path, reserved); }
-    await upgradeAndOpen(root, mode, async (provider, cwd) => {
+    await upgradeAndOpen(root, async (provider, cwd) => {
       expect((await provider.inspect(branch, [firstDraft, secondDraft])).map(file => file?.fileId)).toEqual([first, second]);
       expect(readFileSync(join(cwd, firstDraft), 'utf8')).toBe(`${firstDraft}\n`);
       expect(readFileSync(join(cwd, secondDraft), 'utf8')).toBe(`${secondDraft}\n`);

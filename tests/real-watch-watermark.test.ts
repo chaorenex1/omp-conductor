@@ -6,15 +6,13 @@ import { prepareBaseline } from '../src/baseline/baseline.ts';
 import { git, identity } from '../src/baseline/baseline-git.ts';
 import { contributionObjects } from '../src/collaboration/contribution-replay.ts';
 import { DiscoveryFlag, startDiscovery, type DiscoveryReady } from '../src/host/discovery-wire.ts';
-import { sampleHandoffRealInputs, watchRealInputs } from '../src/host/real-watch.ts';
-import { bindAttempt, closeAttempt, createPlanGroup, startAttempt } from '../src/planning/plan.ts';
+import { watchRealInputs } from './real-watch-fixture.ts';
 import type { RealScanStats } from '../src/publication/real-files.ts';
 import { currentRealTree } from '../src/publication/external-input.ts';
 import { externalInputs, realInputs } from '../src/storage/input-history.ts';
 import { readRealDiscoveryCursor } from '../src/storage/real-discovery-cursor.ts';
-import { openWorkspaceStore, type WorkspaceIntent, type WorkspaceStore } from '../src/storage/workspace-store.ts';
+import { openWorkspaceStore, type WorkspaceStore } from '../src/storage/workspace-store.ts';
 import { revisionTree } from '../src/workspace/branch-state.ts';
-import { beginExecution } from './execution-fixture.ts';
 import { assertProjection, enumerate } from './path-index-fixture.ts';
 import { discoveryFeed, named, verifyScopedWatcher } from './real-watch-scope-fixture.ts';
 
@@ -29,7 +27,7 @@ function fixture(prepare?: (root: string) => void) {
     git(root, ['add', '.']).check();
     git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'fixture']).check();
     const baseline = prepareBaseline(root);
-    const store = openWorkspaceStore(root, 'local');
+    const store = openWorkspaceStore(root);
     store.start('Observe a real working tree');
     const lease = store.claimCoordinator('watch-fixture');
     return { root, baseline, store, lease, close() {
@@ -42,79 +40,7 @@ function fixture(prepare?: (root: string) => void) {
   }
 }
 
-function experts(f: ReturnType<typeof fixture>, names: string[]) {
-  const attempts = f.store.mutate(board => names.map(name => {
-    createPlanGroup(board, `Scan${name}`, { memberNames: [name] });
-    const reserved = beginExecution(board, { name, parentSid: f.lease.session });
-    const attempt = bindAttempt(board, startAttempt(board, reserved, f.root, f.baseline.rootIdentity), name);
-    const intent: WorkspaceIntent = { goalId: f.lease.goalId, runEpoch: f.lease.runEpoch,
-      kind: 'contribution', actorSid: name, attemptId: attempt.attemptId,
-      opKey: `sample-${name}`, expectedRevision: board.workspace!.goalRev, authRev: attempt.authRev,
-      mountGeneration: attempt.generation, rootIdentity: attempt.rootIdentity };
-    return { attempt, intent };
-  }), f.lease);
-  for (const { intent } of attempts) f.store.beginIntent(intent, { outcome: 'ready', summary: 'Observe inputs', evidence: ['fixture'] });
-  return attempts;
-}
-
-test('watch and expert samples share one cursor-bound union and recheck each attempt before publishing', async () => {
-  const f = fixture();
-  f.store.setBaseline(f.baseline, f.lease);
-  const [keep, revoke] = experts(f, ['PrimaryObserver', 'RetiringObserver']);
-  const first = 'before/file.txt', second = 'unrelated.txt', denied = 'denied.txt';
-  const feed = discoveryFeed();
-  let retire = false;
-  let counts: RealScanStats | undefined;
-  const watcher = watchRealInputs(f.store, f.lease, {
-    wake() {}, ready: () => false, discover: feed.discover,
-    progress(progress) {
-      if (progress.stage === 'confirmed') counts = progress.scanStats;
-      if (progress.stage === 'stage' && retire) {
-        retire = false;
-        f.store.mutate(board => closeAttempt(board, revoke!.attempt, 'interrupt'), f.lease);
-      }
-    },
-  });
-  try {
-    await watcher.flush();
-    const sequence = f.store.view().workspace!.realIndex!.sequence;
-    writeFileSync(join(f.root, first), 'reported by the journal\n');
-    writeFileSync(join(f.root, second), 'selected by the expert\n');
-    writeFileSync(join(f.root, denied), 'requested under a forged binding\n');
-    feed.events([named(first)], '110');
-    retire = true;
-
-    const admitted = watcher.sample({ expert: keep!, paths: [first, second] });
-    const retired = watcher.sample({ expert: revoke!, paths: [first] });
-    const invalid = watcher.sample({ expert: { ...keep!, intent: { ...keep!.intent, authRev: keep!.attempt.authRev + 1 } }, paths: [denied] });
-    const [sample] = await Promise.all([admitted, watcher.flush(), expect(retired).rejects.toThrow('attempt is stale'),
-      expect(invalid).rejects.toMatchObject({ code: 'STALE_WORKSPACE' })]);
-    expect(sample.scanStats.filesHashed).toBe(2);
-    expect(counts?.filesHashed).toBe(2);
-    expect(readRealDiscoveryCursor(f.store.view())?.cursor).toBe('110');
-    expect(f.store.view().workspace!.realIndex!.sequence).toBe(sequence + 1);
-    for (const { intent } of [keep!, revoke!]) {
-      expect(f.store.receipt(intent, intent.attemptId, intent.opKey)?.state).toBe('pending');
-    }
-
-    // An identical old byte image at a later cursor is a new physical input.
-    writeFileSync(join(f.root, first), 'initial bytes\n');
-    feed.events([named(first)], '120');
-    const [restored] = await Promise.all([watcher.sample({ expert: keep!, paths: [first] }), watcher.flush()]);
-    expect(restored.scanStats.filesHashed).toBe(1);
-    expect(readRealDiscoveryCursor(f.store.view())?.cursor).toBe('120');
-    f.store.read((board, db) => {
-      for (const steps of [realInputs(db, board), externalInputs(db, board)]) {
-        expect(steps.map(step => step.files.map(file => file.path).sort())).toEqual([[first, second], [first]]);
-      }
-      const tree = revisionTree(db, f.baseline, board.workspace!.head!);
-      expect(tree.has(denied)).toBeFalse();
-      expect(contributionObjects(f.root).read(tree.get(first)!).toString()).toBe('initial bytes\n');
-    });
-  } finally { await watcher.close(); f.close(); }
-});
-
-test('an ancestor requested by an expert does not hide an unpaired rename destination', async () => {
+test('a journal subtree candidate does not hide an unpaired rename destination', async () => {
   const from = 'before/nested/moved.txt', to = 'outside/moved.txt';
   const f = fixture(root => {
     mkdirSync(join(root, 'before/nested'));
@@ -123,7 +49,6 @@ test('an ancestor requested by an expert does not hide an unpaired rename destin
     writeFileSync(join(root, 'outside/anchor.txt'), 'existing destination directory\n');
   });
   f.store.setBaseline(f.baseline, f.lease);
-  const [expert] = experts(f, ['MoveObserver']);
   const feed = discoveryFeed();
   const watcher = watchRealInputs(f.store, f.lease, { wake() {}, ready: () => false, discover: feed.discover });
   try {
@@ -131,7 +56,7 @@ test('an ancestor requested by an expert does not hide an unpaired rename destin
     const sequence = f.store.view().workspace!.realIndex!.sequence;
     renameSync(join(f.root, from), join(f.root, to));
     feed.events([named(from, DiscoveryFlag.subtree)], '110');
-    await Promise.all([watcher.sample({ expert: expert!, paths: ['before'] }), watcher.flush()]);
+    await watcher.flush();
     expect(readRealDiscoveryCursor(f.store.view())?.cursor).toBe('110');
     expect(f.store.view().workspace!.realIndex!.sequence).toBe(sequence + 1);
     f.store.read((board, db) => {
@@ -143,66 +68,6 @@ test('an ancestor requested by an expert does not hide an unpaired rename destin
   } finally { await watcher.close(); f.close(); }
 });
 
-test('a newer event invalidates a shared staged image without rejecting an unrelated expert', async () => {
-  const f = fixture();
-  f.store.setBaseline(f.baseline, f.lease);
-  const [left, right] = experts(f, ['ChangedObserver', 'StableObserver']);
-  const feed = discoveryFeed();
-  const first = 'before/file.txt', second = 'unrelated.txt';
-  let rewrite: (() => void) | undefined;
-  const intercepted: WorkspaceStore = { ...f.store, mutate(change, owner, options) {
-    const beforeConfirm = rewrite;
-    rewrite = undefined;
-    beforeConfirm?.();
-    return f.store.mutate(change, owner, options);
-  } };
-  const watcher = watchRealInputs(intercepted, f.lease, { wake() {}, ready: () => false, discover: feed.discover });
-  try {
-    await watcher.flush();
-    writeFileSync(join(f.root, first), 'sampled but superseded\n');
-    writeFileSync(join(f.root, second), 'independent stable bytes\n');
-    feed.events([named(first), named(second)], '110');
-    rewrite = () => {
-      writeFileSync(join(f.root, first), 'actual latest input\n');
-      feed.events([named(first)], '120');
-    };
-    const obsolete = watcher.sample({ expert: left!, paths: [first] });
-    const stable = watcher.sample({ expert: right!, paths: [second] });
-    await Promise.all([expect(obsolete).rejects.toMatchObject({ code: 'REAL_INPUT_RACE' }), stable]);
-    expect(readRealDiscoveryCursor(f.store.view())?.cursor).toBe('100');
-    expect(f.store.read((board, db) => externalInputs(db, board).map(step => step.files.map(file => file.path))))
-      .toEqual([[second]]);
-
-    await watcher.flush();
-    expect(readRealDiscoveryCursor(f.store.view())?.cursor).toBe('120');
-    f.store.read((board, db) => {
-      expect(externalInputs(db, board).map(step => step.files.map(file => file.path))).toEqual([[second], [first]]);
-      const latest = currentRealTree(db, board, f.baseline).get(first)!;
-      expect(contributionObjects(f.root).read(latest).toString()).toBe('actual latest input\n');
-    });
-  } finally { await watcher.close(); f.close(); }
-});
-
-test('concurrent direct handoffs share the live subscription instead of independent reads', async () => {
-  const f = fixture();
-  f.store.setBaseline(f.baseline, f.lease);
-  const feed = discoveryFeed();
-  const [left, right] = experts(f, ['LeftObserver', 'RightObserver']);
-  try {
-    const first = 'before/file.txt', second = 'unrelated.txt';
-    writeFileSync(join(f.root, first), 'first direct input\n');
-    writeFileSync(join(f.root, second), 'second direct input\n');
-    const scans = await Promise.all([
-      sampleHandoffRealInputs(f.store, { expert: left!, paths: [first] }, feed.discover),
-      sampleHandoffRealInputs(f.store, { expert: right!, paths: [second] }, feed.discover),
-    ]);
-    expect(feed.requests).toHaveLength(1);
-    expect(scans.map(scan => scan.scanStats.filesHashed)).toEqual([2, 2]);
-    expect(f.store.read((board, db) => externalInputs(db, board).map(step => step.files.map(file => file.path).sort())))
-      .toEqual([[first, second]]);
-  } finally { f.close(); }
-});
-
 test('subscription retains startup events and queued parent changes during a worker sample', async () => {
   const f = fixture();
   const announced = new Set<string>();
@@ -212,9 +77,8 @@ test('subscription retains startup events and queued parent changes during a wor
   const watcher = watchRealInputs(f.store, f.lease, {
     ready: () => admit,
     wake() {},
-    notice(text) {
-      if (!text.startsWith('文件有变化：')) return;
-      for (const path of text.slice('文件有变化：'.length).split(', ')) announced.add(path);
+    changes(paths) {
+      for (const path of paths) announced.add(path);
       if (announced.has('after/file.txt') && announced.has('unrelated.txt')) updated.resolve();
     },
     progress(progress) {
@@ -235,7 +99,7 @@ test('subscription retains startup events and queued parent changes during a wor
     const objects = contributionObjects(f.root);
     expect(moved).toBeTrue();
     f.store.read((board, db) => {
-      for (const tree of [currentRealTree(db, board, f.baseline), revisionTree(db, f.baseline, board.workspace!.head!)]) {
+      for (const tree of [currentRealTree(db, board, f.baseline), revisionTree(db, f.baseline, board.workspace!.head!, board.workspace!.goalId)]) {
         expect(tree.has('before/file.txt')).toBeFalse();
         expect(objects.read(tree.get('after/file.txt')!).toString()).toBe('verified late bytes\n');
         expect(objects.read(tree.get('unrelated.txt')!).toString()).toBe('changed before baseline binding\n');
@@ -264,7 +128,6 @@ test('an unchanged native watcher restart hashes only when coverage is unproven 
     const first = watchRealInputs(f.store, f.lease, { wake() {} });
     try { await first.flush(); } finally { await first.close(); }
 
-    const notices: string[] = [];
     let counts: RealScanStats | undefined;
     let ready: DiscoveryReady | undefined;
     const second = watchRealInputs(f.store, f.lease, {
@@ -273,7 +136,6 @@ test('an unchanged native watcher restart hashes only when coverage is unproven 
         const native = startDiscovery(request, live);
         return { ...native, ready: native.ready.then(message => (ready = message)) };
       },
-      notice(text) { notices.push(text); },
       progress(progress) { if (progress.stage === 'confirmed') counts = progress.scanStats; },
     });
     try { await second.flush(); } finally { await second.close(); }
@@ -284,13 +146,12 @@ test('an unchanged native watcher restart hashes only when coverage is unproven 
         bytesReread: 0, objectsReused: 2, objectsWritten: 0, bytesVerifiedInCas: 0 }
       : { objectsWritten: 0, bytesVerifiedInCas: 0 });
     assertProjection(f.root, f.store, enumerate(f.root, { bytes: true }));
-    expect(notices).toEqual([]);
     expect(f.store.read((board, db) => realInputs(db, board))).toEqual([]);
     expect(f.store.view().workspace?.head).toBe(f.baseline.tree);
   } finally { f.close(); }
 });
 
-test('a verified empty replay advances only the cursor, without reading the worktree or announcing a change', async () => {
+test('a verified empty replay advances only the cursor without reading the worktree', async () => {
   const f = fixture();
   try {
     f.store.setBaseline(f.baseline, f.lease);
@@ -301,10 +162,10 @@ test('a verified empty replay advances only the cursor, without reading the work
     expect(readRealDiscoveryCursor(f.store.view())?.cursor).toBe('100');
 
     const feed = discoveryFeed(() => ({ cursor: '110' }));
-    const stages: string[] = [], notices: string[] = [];
+    const stages: string[] = [];
     let scan: RealScanStats | undefined;
     const second = watchRealInputs(f.store, f.lease, {
-      wake() {}, discover: feed.discover, notice: text => { notices.push(text); },
+      wake() {}, discover: feed.discover,
       progress(progress) { stages.push(progress.stage); scan = progress.scanStats ?? scan; },
     });
     try { await second.flush(); } finally { await second.close(); }
@@ -313,7 +174,6 @@ test('a verified empty replay advances only the cursor, without reading the work
     expect(f.store.view().workspace!.realIndex).toEqual(index);
     expect(stages).not.toContain('load');
     expect(scan).toMatchObject({ directoryEntries: 0, filesHashed: 0, bytesHashed: 0, objectsWritten: 0 });
-    expect(notices).toEqual([]);
     f.store.read((board, db) => {
       expect(realInputs(db, board)).toEqual([]);
       expect(externalInputs(db, board)).toEqual([]);

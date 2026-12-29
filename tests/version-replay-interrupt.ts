@@ -6,7 +6,7 @@ import { entry, interruptedAdditions } from './version-replay-fixture.ts';
 
 const [, , root, revision] = process.argv;
 if (!root || !revision) throw new Error('Expected a disposable replay fixture and target revision.');
-const store = openWorkspaceStore(root, 'local');
+const store = openWorkspaceStore(root);
 try {
   const baseline = store.baseline();
   const goalId = store.view().workspace!.goalId;

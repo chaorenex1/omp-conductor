@@ -1,7 +1,7 @@
 import guidance from '../../prompts/guidance.json';
 import type { AgentToolResult } from '@oh-my-pi/pi-agent-core';
 import type { WriteToolDetails } from '@oh-my-pi/pi-coding-agent/tools/details/write';
-import { feedbackProgressSnapshot, receiveFeedback, reportFeedback } from '../planning/control.ts';
+import { feedbackProgressSnapshot, reportFeedback } from '../planning/control.ts';
 import type { Board } from '../planning/model.ts';
 import type { WorkspaceLease, WorkspaceStore } from '../storage/workspace-store.ts';
 
@@ -11,10 +11,7 @@ declare module '../planning/model.ts' {
 
 export function submitUserFeedback(store: WorkspaceStore, sid: string, text: string,
   intent?: 'direction' | 'pause' | 'stop' | 'resume', supersedes?: number) {
-  return store.mutate(board => {
-    if (board.hostMainSid !== sid || !board.workspace?.coordinator) throw new Error('Only the current Main session can record user feedback.');
-    return receiveFeedback(board, { text, intent, supersedes });
-  });
+  return store.updateControl(sid, { text, intent, supersedes });
 }
 
 export function feedbackArguments(args: string) {
@@ -32,6 +29,9 @@ export function feedbackArguments(args: string) {
 
 export async function deliverFeedbackProgress(store: WorkspaceStore, lease: WorkspaceLease, board: Board, member: string,
   request: { feedbackIds: readonly number[]; text: string }, send: () => Promise<AgentToolResult>) {
+  if (board.workspace?.goalId !== lease.goalId || board.workspace.runEpoch !== lease.runEpoch ||
+      board.workspace.coordinator?.session !== lease.session) throw new Error('Feedback progress belongs to a different team or run.');
+  store.assertLease(lease);
   const sent = feedbackProgressSnapshot(board, request);
   const result = await send();
   if (deliveredWrite(result, member)) store.mutate(state => reportFeedback(state, request, sent), lease);

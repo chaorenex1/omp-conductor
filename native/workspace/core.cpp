@@ -124,6 +124,7 @@ struct Node {
     bool linked = true, deleteDisposition = false, objectDetached = false;
     uint64_t deleteOnCloseOwner = 0;
     size_t pendingInTree = 0;
+    std::atomic_size_t writers{0};
     uint64_t size = 0, revision = 0, subtreeRevision = 0;
     std::string object;
     uint64_t objectSize = 0, visible = 0;
@@ -449,7 +450,7 @@ struct Repo {
     }
 };
 
-struct Branch {
+struct Branch : std::enable_shared_from_this<Branch> {
     const std::shared_ptr<Repo> repo;
     const std::string group;
     const uint64_t generation;
@@ -467,7 +468,8 @@ struct Branch {
     std::mutex order;
     std::atomic_uint64_t seq{0};
     std::atomic_uint64_t nextWriter{1};
-    std::atomic_size_t writers{0}, pendingDeletes{0};
+    std::atomic_size_t writable{0}, pendingDeletes{0};
+    std::function<void(Branch&)> writersReleased;
     std::map<std::string, uint64_t, std::less<>> namespaceRevisions;
     Tail tail;
     std::optional<MappingAttestation> attestation;
@@ -509,7 +511,7 @@ struct Branch {
     bool currentAttestation() const {
         return restoreHeld() && attestation && !retired && !sealed && !journalUncertain.load() && !tail.dirty &&
             attestation->seq == seq.load() && attestation->seq == tail.seq && attestation->checkpointId == tail.id &&
-            !writers.load() && !pendingDeletes.load();
+            !writable.load();
     }
 
     void active() const {
@@ -567,6 +569,10 @@ struct Branch {
         changedAt(node, rev);
         return rev;
     }
+    void releaseWriteFence() noexcept {
+        if (writable.fetch_sub(1) == 1 && writersReleased) writersReleased(*this);
+    }
+
     void updateDeleteFence(Node& node, bool add) {
         auto current = &node;
         for (;;) {
@@ -576,8 +582,13 @@ struct Branch {
             if (!parent) break;
             current = parent.get();
         }
-        if (add) ++pendingDeletes;
-        else --pendingDeletes;
+        if (add) {
+            ++pendingDeletes;
+            ++writable;
+        } else {
+            --pendingDeletes;
+            releaseWriteFence();
+        }
     }
     void discardBlocks(Node& node) {
         node.removeBlocks(node.blocks.size());
@@ -691,7 +702,10 @@ struct OpenFile {
         : branch(std::move(branch)), node(std::move(node)), observed(this->node->revision),
           token(this->branch->nextWriter++), namespaceObserved(this->branch->seq.load()),
           preimageMemory(this->branch->repo->objects.buffers()), writer(writable) {
-        if (writable) ++this->branch->writers;
+        if (writable) {
+            ++this->branch->writable;
+            ++this->node->writers;
+        }
     }
     ~OpenFile() {
         release();
@@ -699,7 +713,11 @@ struct OpenFile {
         std::unique_lock guard(branch->tree);
         branch->pruneNode(std::move(node));
     }
-    void release() noexcept { if (writer.exchange(false)) --branch->writers; }
+    void release() noexcept {
+        if (!writer.exchange(false)) return;
+        --node->writers;
+        branch->releaseWriteFence();
+    }
 };
 
 struct Ref {
@@ -1032,14 +1050,16 @@ static Checkpoint fixed(Branch& branch, bool includeChanges, bool publishTail) {
         branch.repo->persist(id + ".checkpoint", data, false);
     }
     const bool deletePending = branch.pendingDeletes.load() != 0;
+    if (publishTail && (includeChanges || !deletePending) && branch.publishedReceipt != id) {
+        // A clean auto-flush must be reopenable with the same mapping checks as
+        // an explicit checkpoint. The immutable marker must precede its tail.
+        branch.repo->recordReceipt(id);
+        branch.publishedReceipt = id;
+    }
     if (publishTail && (id != branch.tail.id || branch.tail.dirty != deletePending)) {
         Tail next{branch.generation, seq, id, deletePending};
         branch.publishTail(next);
         branch.tail = std::move(next);
-    }
-    if (includeChanges && publishTail && branch.publishedReceipt != id) {
-        branch.repo->recordReceipt(id);
-        branch.publishedReceipt = id;
     }
     Checkpoint result{std::move(id), seq, {}, {}};
     if (includeChanges) {
@@ -1646,6 +1666,8 @@ void View::chmod(Handle& handle, uint32_t mode) {
     branch_->markPending();
     node->mode = mode;
     open.observed = branch_->update(*node, open.token, 0, 0, false, true);
+    // fchmod can use a read-only descriptor; its metadata mutation is already stable.
+    if (!branch_->writable.load() && branch_->writersReleased) branch_->writersReleased(*branch_);
 }
 
 static void validateDeletion(const OpenFile& open, Node& node) {
@@ -1785,16 +1807,53 @@ void View::flush() {
     if (!branch_->readonly && !branch_->sealed && branch_->tail.dirty) fixed(*branch_, false, true);
 }
 
-static Checkpoint stableCapture(Branch& branch, bool publishTail) {
+static std::shared_ptr<Node> firstWriteFence(const std::shared_ptr<Node>& node) {
+    if (node->writers.load() || node->deleting()) return node;
+    for (const auto& [_, child] : node->children) {
+        if (!child) continue;
+        if (auto blocked = firstWriteFence(child)) return blocked;
+    }
+    return {};
+}
+
+static std::shared_ptr<Node> intersectingWriteFence(const Branch& branch, std::string_view path) {
+    const auto parts = branch.repo->names.parse(path);
+    auto* node = &branch.root;
+    for (const auto& name : parts) {
+        const auto& current = **node;
+        if (current.writers.load() || current.deleting()) return *node;
+        const auto child = current.children.find(name.key);
+        if (child == current.children.end() || !child->second) return {};
+        node = &child->second;
+    }
+    return firstWriteFence(*node);
+}
+
+[[noreturn]] static void rejectWriteFence(const Branch& branch, const std::shared_ptr<Node>& blocked) {
+    if (!blocked) fail(Code::writersPending, "workspace has writable handles or pending deletions without a live path");
+    const auto path = livePath(branch, blocked);
+    fail(Code::writersPending, "workspace has writable handles or pending deletions at " + (path.empty() ? "." : path));
+}
+
+static void requireNoWriters(const Branch& branch) {
+    if (!branch.writable.load()) return;
+    const auto blocked = firstWriteFence(branch.root);
+    if (blocked || branch.writable.load()) rejectWriteFence(branch, blocked);
+}
+
+static Checkpoint stableCapture(Branch& branch, bool publishTail, const std::vector<std::string>* paths) {
     std::unique_lock guard(branch.tree);
     branch.writableTree();
-    if (branch.writers.load() || branch.pendingDeletes.load())
-        fail(Code::writersPending, "workspace has writable handles or pending deletions");
+    if (!paths) requireNoWriters(branch);
+    else if (branch.writable.load()) {
+        for (const auto& path : *paths)
+            if (auto blocked = intersectingWriteFence(branch, path)) rejectWriteFence(branch, blocked);
+    }
     return fixed(branch, true, publishTail);
 }
 
-Checkpoint View::checkpoint() { return stableCapture(*branch_, true); }
-Checkpoint View::capture() { return stableCapture(*branch_, false); }
+Checkpoint View::checkpoint(const std::vector<std::string>* paths) { return stableCapture(*branch_, true, paths); }
+Checkpoint View::capture(const std::vector<std::string>* paths) { return stableCapture(*branch_, false, paths); }
 
 std::optional<MappingAttestation> View::mappingAttestation() const {
     std::shared_lock tree(branch_->tree);
@@ -1833,7 +1892,7 @@ void View::finishRestore(std::string_view token, uint64_t generation, uint64_t s
     branch_->writableTree();
     if (seq != branch_->seq.load() || seq != branch_->tail.seq || checkpointId != branch_->tail.id ||
         (!abandon && (branch_->tail.dirty || !isHash(checkpointId))) ||
-        branch_->writers.load() || branch_->pendingDeletes.load())
+        branch_->writable.load())
         fail(Code::stale, "workspace restore does not match its durable, quiescent installation");
     branch_->restoreSettlement.emplace(detail::Branch::RestoreSettlement{std::string(checkpointId), seq, abandon});
     branch_->sealed = abandon;
@@ -1842,7 +1901,21 @@ void View::finishRestore(std::string_view token, uint64_t generation, uint64_t s
 
 uint64_t View::sequence() const noexcept { return branch_->seq.load(); }
 bool View::readOnly() const noexcept { return branch_->readonly; }
-size_t View::writableHandles() const noexcept { return branch_->writers.load() + branch_->pendingDeletes.load(); }
+size_t View::writableHandles() const noexcept { return branch_->writable.load(); }
+
+void View::onWritersReleased(std::function<void(View)> listener) {
+    branch_->writersReleased = [listener = std::move(listener)](Branch& branch) {
+        listener(View(branch.shared_from_this()));
+    };
+}
+
+void View::flushReleasedWriters() noexcept {
+    std::unique_lock guard(branch_->tree);
+    if (branch_->retired || branch_->sealed || branch_->readonly || branch_->journalUncertain.load() ||
+        branch_->writable.load() || !branch_->tail.dirty) return;
+    try { fixed(*branch_, false, true); }
+    catch (...) { branch_->journalUncertain = true; }
+}
 Usage View::usage() const {
     return {branch_->privateBlocks.load(), branch_->repo->objects.bytes(), writableHandles(),
         branch_->privateNodes.load(), branch_->repo->indexedNodesBuilt.load()};
@@ -1955,8 +2028,7 @@ std::pair<std::shared_ptr<View>, Checkpoint> Engine::switchView(std::string_view
             (!previous->restoreHeld() || previous->restoreToken != restoreToken))
             fail(Code::staleGeneration, "workspace restore intent changed before the switch");
         if (previous->seq.load() != expectedSeq) fail(Code::stale, "workspace sequence advanced before the switch");
-        if (previous->writers.load() || previous->pendingDeletes.load())
-            fail(Code::writersPending, "workspace has writable handles or pending deletions");
+        requireNoWriters(*previous);
     };
     bool certified = false;
     {
@@ -1970,6 +2042,7 @@ std::pair<std::shared_ptr<View>, Checkpoint> Engine::switchView(std::string_view
     std::optional<AllocationHash> allocated;
     if (certified) allocated.emplace();
     auto next = std::make_shared<Branch>(repo_, groupId, generation, previous->restoreId, restoreToken);
+    next->writersReleased = previous->writersReleased;
     next->seq = expectedSeq + 1;
     next->useIndex(installIndex(*repo_, changes, true, certified ? ObjectCheck::onRead : ObjectCheck::eager,
         allocated ? &*allocated : nullptr));

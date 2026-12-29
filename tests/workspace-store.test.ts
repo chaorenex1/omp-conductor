@@ -3,9 +3,9 @@ import { afterEach, expect, test } from 'bun:test';
 import type { ExtensionAPI } from '@oh-my-pi/pi-coding-agent';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
-import { digest, directoryIdentity, git as repoGit } from '../src/baseline/baseline-git.ts';
-import { analyzeProject, prepareBaseline, type Baseline } from '../src/baseline/baseline.ts';
+import { dirname, join, parse } from 'node:path';
+import { digest, directoryIdentity, git as repoGit, inspectRepository } from '../src/baseline/baseline-git.ts';
+import { prepareBaseline, type Baseline } from '../src/baseline/baseline.ts';
 import { checkRegistry } from '../src/collaboration/check-registry.ts';
 import { contributionObjects, describeDelta, overlayTree, treeHash, type FileDelta, type Fragment } from '../src/collaboration/contribution-replay.ts';
 import { archivedGoals, exportDelivery, legacyGoalHistory } from '../src/delivery/delivery-archive.ts';
@@ -21,18 +21,17 @@ import { ntfsProtection } from '../src/publication/worktree-capabilities.ts';
 import { processIdentity } from '../src/storage/process-identity.ts';
 import { currentGoalFormat, openControlDb } from '../src/storage/control-db.ts';
 import { externalInputs } from '../src/storage/input-history.ts';
-import { assertWorkspaceProtocol, openWorkspaceStore } from '../src/storage/workspace-store.ts';
+import { assertWorkspaceProtocol, listTeams, openNamedTeam, openWorkspaceStore, teamNameOf } from '../src/storage/workspace-store.ts';
 import type { WorkspaceActor, WorkspaceIntent, WorkspaceLease, WorkspaceReceipt, WorkspaceStore } from '../src/storage/workspace-store.ts';
-import { recoverApprovedStartup } from '../src/tools/project.ts';
 import { reconcileWorkspace, registerRecoveryCommands } from '../src/tools/recovery.ts';
 import { issueReport, recordFeedback } from '../src/supervision/reports.ts';
 import { saveLegacyRevision } from '../src/storage/version-legacy.ts';
 import { readVersionRefs } from '../src/storage/version-refs.ts';
 import { revisionTree } from '../src/workspace/branch-state.ts';
 import { ContributionError, fragmentHistory, ledgerTransaction, readLedger, recordCheckpoint, replaceDrafts, writeState } from '../src/workspace/checkpoints.ts';
-import { acquireBranchSlot } from '../src/workspace/operation-queue.ts';
 import { beginExecution } from './execution-fixture.ts';
 import { migrationBaseline, removeFixtureVersionRefs, retainLooseFixtureObjects } from './input-upgrade-fixture.ts';
+import { legacyInitializationPlan, writeLegacyInitialization } from './fixtures/legacy-baseline.ts';
 
 const roots: string[] = [];
 const handles = new Set<WorkspaceStore>();
@@ -51,8 +50,8 @@ function temporaryRoot() {
   return root;
 }
 
-function connect(root: string) {
-  const store = openWorkspaceStore(root, 'isolated');
+function connect(root: string, teamId?: string) {
+  const store = openWorkspaceStore(root, teamId);
   handles.add(store);
   return store;
 }
@@ -116,7 +115,7 @@ test('startup preflight creates no control state and rejects unknown and malform
 });
 
 function insertHistoricalGoal(db: Database, goal: string, closed: boolean,
-  workspace?: NonNullable<Board['workspace']> & { phase?: 'P1'; p2?: boolean }) {
+  workspace?: NonNullable<Board['workspace']> & { phase?: 'P1'; p2?: boolean; mode?: 'local' | 'isolated' }) {
   const snapshot = JSON.stringify({ board: { goal, closed, paused: false, decisions: [], tickets: [], workspace } });
   db.run('INSERT INTO goals (format,snapshot) VALUES (?,?)', [workspace ? 2 : 1, snapshot]);
   return snapshot;
@@ -162,7 +161,7 @@ test('settled historical goals remain listed after starting a new workspace', ()
   expect(store.view().workspace).toBeUndefined();
   store.start('Current');
   const lease = store.claimCoordinator('coordinator');
-  expect(connect(root).view()).toMatchObject({ goal: 'Current', workspace: { goalId: lease.goalId, mode: 'isolated' } });
+  expect(connect(root).view()).toMatchObject({ goal: 'Current', workspace: { goalId: lease.goalId } });
   expect(archivedGoals(root)).toEqual(archives);
 });
 
@@ -184,7 +183,7 @@ test('a completed goal permits a new exact goal only after clean lease release, 
     board.goalCompletions = [{ revision: 1, completedAt: 1 }];
   }, lease);
   expect(store.view().closed).toBe(false);
-  expect(() => store.start('Too early')).toThrow(/goal is still open/);
+  expect(connect(root, lease.goalId).view().workspace?.coordinator?.session).toBe(lease.session);
   store.releaseCoordinator(lease);
   expect(archivedGoals(root)).toEqual([{ id: 1, format: currentGoalFormat, goal: 'Workspace goal', commitId: null }]);
   const next = ' \n New goal with original spacing \n ';
@@ -223,7 +222,8 @@ test.each(['private draft', 'unapplied direction', 'outdated completion'] as con
     }, lease);
     store.releaseCoordinator(lease);
     expect(archivedGoals(root)).toEqual([]);
-    expect(() => store.start('Must not replace the current goal')).toThrow(/goal is still open/);
+    const independent = connect(root);
+    independent.start('Another team can start without replacing this goal');
     const next = store.claimCoordinator('successor');
     expect(next.goalId).toBe(lease.goalId);
     if (blocker === 'private draft') {
@@ -233,10 +233,10 @@ test.each(['private draft', 'unapplied direction', 'outdated completion'] as con
   },
 );
 
-test('only a successful coordinator claim changes the reported mode, without replacing the goal', async () => {
+test('failed coordinator claims leave the selected team unchanged and successful claims rotate only its epoch', async () => {
   const { root, store } = workspace();
   const first = store.claimCoordinator('first');
-  const local = openWorkspaceStore(root, 'local');
+  const local = openWorkspaceStore(root);
   handles.add(local);
   expect(local.view()).toEqual(store.view());
   expect(() => local.claimCoordinator('contender')).toThrow(/already has a coordinator/);
@@ -245,16 +245,278 @@ test('only a successful coordinator claim changes the reported mode, without rep
   const before = store.view();
   expect(() => local.claimCoordinator('failed', () => { throw new Error('binding failed'); })).toThrow('binding failed');
   expect(store.view()).toEqual(before);
-  expect(before.workspace!.mode).toBe('isolated');
+  expect(before.workspace).not.toHaveProperty('mode');
   const second = local.claimCoordinator('second');
   expect(second).toMatchObject({ goalId: first.goalId, runEpoch: first.runEpoch + 1 });
-  expect(store.view().workspace!.mode).toBe('local');
+  expect(store.view().workspace).not.toHaveProperty('mode');
   expect(() => store.releaseCoordinator(first)).toThrow(/epoch changed/);
   local.releaseCoordinator(second);
   const isolated = connect(root);
   const third = isolated.claimCoordinator('third');
   expect(third.goalId).toBe(first.goalId);
-  expect(local.view().workspace!.mode).toBe('isolated');
+  expect(local.view().workspace!.runEpoch).toBe(third.runEpoch);
+});
+
+test('team selectors never create or silently select another team', () => {
+  const root = temporaryRoot();
+  expect(() => connect(root, 'missing')).toThrow(/team not found/);
+  expect(existsSync(join(root, '.omp'))).toBe(false);
+  const first = connect(root);
+  first.start('Alpha', 'One project objective');
+  const id = first.view().workspace!.goalId;
+  const historical = connect(root);
+  const second = connect(root);
+  second.start('Beta', 'One project objective');
+  const next = second.view().workspace!.goalId;
+  expect(listTeams(root).map(board => [board.workspace!.goalId, board.goal, board.projectGoal])).toEqual([
+    [next, 'Beta', 'One project objective'], [id, 'Alpha', 'One project objective'],
+  ]);
+  expect(connect(root).view().workspace?.goalId).toBe(next);
+  expect(historical.view().workspace?.goalId).toBe(id);
+  expect(connect(root, id).view().goal).toBe('Alpha');
+  expect(() => connect(root, 'missing')).toThrow(/team not found/);
+});
+
+test('a requested coordinator name resumes its exact team and never uses a runtime suffix', () => {
+  const root = temporaryRoot();
+  const open = (name: string, task: string) => {
+    const store = openNamedTeam(root, name, task, 'Overall project goal');
+    handles.add(store);
+    return store;
+  };
+  const original = open('Investigate', 'Original exact assignment');
+  const lease = original.claimCoordinator('original', board => { board.workspace!.coordinatorMember = 'main.Investigate-2'; });
+  const differentCase = open('investigate', 'A separate team');
+  const same = open('Investigate', 'New native request text');
+  expect(same.view()).toMatchObject({ goal: 'Original exact assignment', projectGoal: 'Overall project goal',
+    workspace: { goalId: lease.goalId, teamName: 'Investigate' } });
+  expect(() => same.claimCoordinator('duplicate')).toThrow(/already has a coordinator/);
+  expect(listTeams(root).map(teamNameOf)).toEqual(['investigate', 'Investigate']);
+  expect(differentCase.view().workspace!.goalId).not.toBe(lease.goalId);
+  original.releaseCoordinator(lease);
+  const resumed = same.claimCoordinator('resumed');
+  expect(resumed).toMatchObject({ goalId: lease.goalId, runEpoch: lease.runEpoch + 1 });
+  same.mutate(board => { board.closed = true; }, resumed);
+  same.releaseCoordinator(resumed);
+  expect(open('Investigate', 'Work after the retired team').view().workspace!.goalId).not.toBe(lease.goalId);
+});
+
+test('named startup imports a provable legacy coordinator name and rejects ambiguous retained matches', () => {
+  const root = temporaryRoot();
+  const legacy = oldWorkspace(root);
+  legacy.workspace!.coordinatorNames = ['main.OriginalLead'];
+  insertHistoricalWorkspace(root, legacy);
+  const named = openNamedTeam(root, 'OriginalLead', 'Fresh description');
+  handles.add(named);
+  expect(named.view()).toMatchObject({ goal: legacy.goal,
+    workspace: { goalId: legacy.workspace!.goalId, teamName: 'OriginalLead' } });
+  expect(connect(root, legacy.workspace!.goalId).view().workspace?.teamName).toBe('OriginalLead');
+
+  const other = oldWorkspace(root);
+  other.workspace!.goalId = 'ambiguous-legacy-id';
+  other.workspace!.coordinatorNames = ['main.OriginalLead'];
+  insertHistoricalWorkspace(root, other);
+  expect(() => openNamedTeam(root, 'OriginalLead', 'Do not guess')).toThrow(/Ambiguous retained team name/);
+  expect(listTeams(root).map(board => board.workspace!.goalId)).toEqual(['ambiguous-legacy-id', legacy.workspace!.goalId]);
+});
+
+test('simultaneous named starts publish only one resumable team', async () => {
+  const root = temporaryRoot();
+  const runtime = `
+    import { openNamedTeam } from ${JSON.stringify(import.meta.resolve('../src/storage/workspace-store.ts'))};
+    await Bun.stdin.text();
+    const store = openNamedTeam(${JSON.stringify(root)}, 'ConcurrentLead', process.argv.at(-1));
+    console.log(store.view().workspace.goalId);
+    store.close();
+  `;
+  const children = ['first task', 'second task'].map(task =>
+    Bun.spawn([process.execPath, '-e', runtime, task], { stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' }));
+  try {
+    for (const child of children) child.stdin.end();
+    const outputs = await Promise.all(children.map(async child => ({
+      code: await child.exited, id: (await new Response(child.stdout).text()).trim(), error: await new Response(child.stderr).text(),
+    })));
+    expect(outputs.map(({ code, error }) => ({ code, error }))).toEqual([{ code: 0, error: '' }, { code: 0, error: '' }]);
+    expect(outputs[0]!.id).toBe(outputs[1]!.id);
+    expect(listTeams(root).map(board => [board.workspace!.goalId, board.workspace!.teamName])).toEqual([
+      [outputs[0]!.id, 'ConcurrentLead'],
+    ]);
+  } finally {
+    for (const child of children) if (child.exitCode === null) child.kill();
+    await Promise.all(children.map(child => child.exited));
+  }
+});
+
+test('identical supervision sequence numbers and feedback stay in their own teams', () => {
+  const { root, store: first } = workspace();
+  const second = connect(root);
+  second.start('Second team');
+  const teams = [first, second];
+  const reports = teams.map((team, i) => {
+    const lease = team.claimCoordinator('coordinator', board => {
+      board.hostMainSid = 'main';
+      board.workspace!.coordinatorMember = 'Coordinator';
+    });
+    return team.updateSupervision(lease, board => issueReport(board, 'manual', {
+      summary: `Team ${i} finding`, next: 'Continue', evidence: [],
+    }));
+  });
+  const [alpha, beta] = reports;
+  expect(alpha!.id).toBe(beta!.id);
+  expect(alpha!.epoch).toBe(beta!.epoch);
+  const reference = { teamId: first.view().workspace!.goalId, reportId: alpha!.id };
+  const feedback = { decision: 'adjust' as const, summary: 'Only Alpha should adjust', evidence: [] };
+  expect(() => second.updateSupervision('main', board => recordFeedback(board, reference, feedback))).toThrow(/different team/);
+  first.updateSupervision('main', board => recordFeedback(board, reference, feedback));
+  expect(first.view().supervision?.current?.feedback).toMatchObject([{ summary: 'Only Alpha should adjust' }]);
+  expect(second.view().supervision?.current).toMatchObject({ summary: 'Team 1 finding' });
+  expect(second.view().supervision?.current?.feedback).toBeUndefined();
+});
+
+test('legacy ready receipts and shared drafts remain readable without becoming new branch commits', () => {
+  const { root, store } = workspace();
+  const baseline = migrationBaseline(root);
+  const lease = store.claimCoordinator('former');
+  store.setBaseline(baseline, lease);
+  const draft = Buffer.from('legacy shared draft\n');
+  const object = contributionObjects(root).write(draft);
+  const fragment: Fragment = { id: 'legacy-draft', revision: 1, callId: 'previous-write', attemptId: 'old-attempt',
+    ticketId: 'old-ticket', member: 'FormerExpert', specRev: 1, seq: 1, prerequisites: [], status: 'eligible',
+    files: [{ path: 'draft.txt', before: null, after: { path: 'draft.txt', mode: 0o100644, size: draft.length, object } }] };
+  store.mutate((board, db) => {
+    const group = createPlanGroup(board, 'OriginalSharedGroup');
+    const ledger = ledgerTransaction(board, db, group.groupId);
+    replaceDrafts(ledger, [], [fragment], [], group.head);
+    writeState(ledger);
+  }, lease);
+  store.releaseCoordinator(lease);
+  using db = controlDb(root);
+  db.exec(`UPDATE goals SET snapshot=json_set(json_remove(snapshot,'$.board.workspace.nativeScope'),'$.board.workspace.mode','local')`);
+  const receipt = { goalId: lease.goalId, runEpoch: lease.runEpoch, actorSid: 'former-expert', attemptId: 'old-attempt',
+    opKey: 'old-ready', expectedRevision: store.view().workspace!.goalRev - 1, kind: 'contribution', payload: { outcome: 'ready' },
+    payloadDigest: 'a'.repeat(64), state: 'succeeded', result: { outcome: 'ready', disposition: 'published' } } satisfies WorkspaceReceipt;
+  const rawReceipt = JSON.stringify(receipt);
+  db.run('INSERT INTO workspace_receipts VALUES (?,?,?,?)', [receipt.goalId, receipt.attemptId, receipt.opKey, rawReceipt]);
+  const originalVersions = db.query('SELECT revision FROM workspace_versions').all();
+  const reopened = connect(root, lease.goalId);
+  expect(reopened.view().groups?.[0]).toMatchObject({ groupId: 'OriginalSharedGroup', legacyDraft: true });
+  const active = reopened.claimCoordinator('new');
+  expect(reopened.view().workspace).not.toHaveProperty('mode');
+  expect(reopened.receipt({ ...active, actorSid: active.session }, receipt.attemptId, receipt.opKey)).toEqual({ ...receipt, legacy: true });
+  expect(db.query('SELECT payload FROM workspace_receipts').get()).toEqual({ payload: rawReceipt });
+  expect(db.query('SELECT revision FROM workspace_versions').all()).toEqual(originalVersions);
+  expect(reopened.read((board, source) => fragmentHistory(readLedger(board, source, 'OriginalSharedGroup')!))).toEqual([fragment]);
+});
+
+test('only the selected team’s Main can stop and resume a released coordinator epoch', () => {
+  const { root, store } = workspace();
+  const lease = store.claimCoordinator('coordinator', board => { board.hostMainSid = 'main-alpha'; });
+  const stale = connect(root, lease.goalId);
+  store.releaseCoordinator(lease);
+  const other = connect(root);
+  other.start('Unrelated team');
+  const otherLease = other.claimCoordinator('another-coordinator', board => { board.hostMainSid = 'main-beta'; });
+
+  expect(() => store.updateControl('main-beta', { intent: 'stop', text: 'Not authorized' })).toThrow(/current Main session/);
+  expect(() => store.mutate(board => { board.paused = true; })).toThrow(/lease has been released/);
+  const stop = store.updateControl('main-alpha', { intent: 'stop', text: 'Stop this team' });
+  expect(stop.appliedRevision).toBeDefined();
+  expect(store.view()).toMatchObject({ paused: true, control: { mode: 'stopped' } });
+  expect(other.view().paused).toBe(false);
+  other.assertLease(otherLease);
+
+  store.updateControl('main-alpha', { intent: 'resume', text: 'Resume this team' });
+  expect(store.view()).toMatchObject({ paused: false, control: { mode: 'running' } });
+  const next = store.claimCoordinator('successor');
+  expect(next.runEpoch).toBe(lease.runEpoch + 1);
+  expect(() => stale.updateControl('main-alpha', { intent: 'stop', text: 'Stale request' })).toThrow(/run epoch changed/);
+});
+
+test('a fresh Main can resume only an explicitly selected stopped named team', () => {
+  const root = temporaryRoot();
+  const original = openNamedTeam(root, 'ResumableLead', 'Retain this team');
+  handles.add(original);
+  const lease = original.claimCoordinator('old-owner', board => { board.hostMainSid = 'original-main'; });
+  original.releaseCoordinator(lease);
+  const feedback = { intent: 'resume' as const, text: 'Continue after Main restarts' };
+  const selected = connect(root, lease.goalId);
+  expect(() => selected.updateControl('new-main', feedback)).toThrow(/current Main session/);
+  original.updateControl('original-main', { intent: 'stop', text: 'Pause work until a later session' });
+  expect(() => connect(root).updateControl('new-main', feedback)).toThrow(/current Main session/);
+  expect(() => selected.updateControl('new-main', { intent: 'pause', text: 'Do not take over via pause' })).toThrow(/current Main session/);
+  selected.updateControl('new-main', feedback);
+  expect(original.view()).toMatchObject({ hostMainSid: 'new-main', paused: false, workspace: { runEpoch: lease.runEpoch } });
+  expect(() => original.updateControl('original-main', { intent: 'stop', text: 'Old Main' })).toThrow(/current Main session/);
+});
+
+test('a preparation lease transfers once without changing its epoch or mounted directory', () => {
+  const { root, store } = workspace();
+  const prep = store.claimCoordinator('prepare', undefined, { preparation: true });
+  const mountRoot = join(dirname(root), 'omp-workspace-test');
+  mkdirSync(mountRoot);
+  const provider = { state: 'mounted' as const, instance: 'native-provider', pid: process.pid,
+    identity: processIdentity(process.pid), mountRoot, rootIdentity: 'native-provider:root' };
+  for (const badRoot of ['relative-mount', parse(root).root, join(root, 'missing-directory')]) {
+    expect(() => store.mutate(board => {
+      board.workspace!.provider = { ...provider, mountRoot: badRoot };
+    }, prep)).toThrow(/provider/);
+  }
+  store.mutate(board => { board.workspace!.provider = provider; }, prep);
+  const actual = store.bindCoordinator(prep, 'coordinator');
+  expect(actual).toEqual({ ...prep, session: 'coordinator' });
+  expect(store.view().workspace?.provider).toEqual(provider);
+  expect(() => store.assertLease(prep)).toThrow(/lease is not current/);
+  expect(() => store.bindCoordinator(actual, 'other')).toThrow(/not a pending preparation/);
+  store.assertLease(actual);
+});
+
+function launchFixture(board: Board, id: string) {
+  board.hostMainSid = 'launch-main';
+  const workspace = board.workspace!;
+  workspace.coordinatorLaunch = { id, runEpoch: workspace.runEpoch, parent: 'main', member: 'main.Explore',
+    callId: `call-${id}`, itemIndex: 0, phase: 'admitted' };
+}
+
+test('the coordinator terminal records cleaning until ownership drains and then safely settles stop', () => {
+  const { root, store } = workspace();
+  const lease = store.claimCoordinator('coordinator', board => launchFixture(board, 'stopped-launch'));
+  store.mutate(board => { board.workspace!.provider = { state: 'starting', instance: 'provider' }; }, lease);
+  store.updateControl('launch-main', { intent: 'stop', text: 'Stop after writers have drained' });
+  const revision = store.view().workspace!.goalRev;
+  store.settleCoordinatorLaunch('other-main', 'stopped-launch', lease.runEpoch, 'Wrong caller');
+  expect(store.view().workspace?.coordinatorLaunch?.phase).toBe('admitted');
+  store.settleCoordinatorLaunch('launch-main', 'stopped-launch', lease.runEpoch, 'Native coordinator exited');
+  expect(store.view()).toMatchObject({ control: { mode: 'stopping' }, workspace: { goalRev: revision,
+    coordinatorLaunch: { phase: 'cleaning', failure: 'Native coordinator exited' } } });
+  store.clearProvider(lease, 'provider');
+  store.releaseCoordinator(lease);
+  const stale = connect(root, lease.goalId);
+  store.settleCoordinatorLaunch('launch-main', 'stopped-launch', lease.runEpoch);
+  expect(store.view()).toMatchObject({ paused: true, control: { mode: 'stopped' }, workspace: {
+    coordinatorLaunch: { phase: 'settled', settledAt: expect.any(Number), failure: 'Native coordinator exited' },
+  } });
+  store.updateControl('launch-main', { intent: 'resume', text: 'Prepare a new run' });
+  const next = store.claimCoordinator('next', board => launchFixture(board, 'next-launch'));
+  const unchanged = store.view();
+  stale.settleCoordinatorLaunch('launch-main', 'stopped-launch', lease.runEpoch, 'Stale terminal');
+  store.settleCoordinatorLaunch('launch-main', 'stopped-launch', lease.runEpoch, 'Stale terminal');
+  expect(store.view()).toEqual(unchanged);
+  store.assertLease(next);
+});
+
+test('coordinator terminal settlement can close its launch record after the team is archived', () => {
+  const { root, store } = workspace();
+  const lease = store.claimCoordinator('coordinator', board => launchFixture(board, 'archived-launch'));
+  store.mutate(board => { board.closed = true; }, lease);
+  store.releaseCoordinator(lease);
+  const reopened = connect(root, lease.goalId);
+  reopened.settleCoordinatorLaunch('launch-main', 'archived-launch', lease.runEpoch);
+  const final = reopened.view();
+  expect(final).toMatchObject({ closed: true, workspace: {
+    coordinatorLaunch: { phase: 'settled', settledAt: expect.any(Number) },
+  } });
+  reopened.settleCoordinatorLaunch('launch-main', 'archived-launch', lease.runEpoch, 'Duplicate callback');
+  expect(reopened.view()).toEqual(final);
 });
 
 test('a shared goal rejects a replaced project root', () => {
@@ -329,7 +591,7 @@ test('dispatch rejects redirected Git metadata without blocking startup inspecti
   const redirected = join(dirname(root), 'redirected-git');
   cpSync(metadata, redirected, { recursive: true });
   writeFileSync(join(root, '.git'), 'gitdir: ../redirected-git\n');
-  const actual = analyzeProject(root);
+  const actual = inspectRepository(root);
   expect(actual.repository?.gitDir).not.toBe(base.repository.gitDir);
   expect(actual.targetRef).toBe(base.targetRef);
   expect(existsSync(metadata)).toBe(true);
@@ -368,12 +630,17 @@ test('an approved initial Git commit is recovered into the baseline and receipt 
   git('config', 'commit.gpgsign', 'false');
   git('config', 'core.hooksPath', join(dirname(root), 'empty-hooks'));
   writeFileSync(join(root, 'source.txt'), 'initial content\n');
-  const digest = analyzeProject(root).initialization!.digest;
+  const historical = legacyInitializationPlan(root);
+  const { digest } = historical;
   const lease = store.claimCoordinator('first');
   const intent = coordinatorIntent(store, lease, 'prepare');
   expect(store.beginIntent(intent, { digest }).receipt.state).toBe('pending');
   expect(() => store.beginIntent({ ...intent, opKey: 'second-init' }, { digest })).toThrow(/pending initialization/);
-  const base = prepareBaseline(root, digest);
+  git('add', 'source.txt');
+  git('commit', '-m', 'Historical initialization');
+  const journal = writeLegacyInitialization(historical, { sealed: true });
+  const prepared = prepareBaseline(root);
+  const base = { ...prepared, initialization: journal.receipt! };
   expect(base.initialization).toMatchObject({ plan: digest, head: base.head });
   expect(() => store.setBaseline(base, lease)).toThrow(/receipt must be published/);
   expect(() => store.baseline()).toThrow(/not fixed/);
@@ -437,8 +704,7 @@ function exitedCoordinator(root: string, state: { provider?: { pid: number; iden
   safePoint?: boolean; beforePrepare?: boolean; baseline?: Baseline }): WorkspaceLease {
   const child = Bun.spawnSync([process.execPath, '-e', `
     import { openWorkspaceStore } from ${JSON.stringify(import.meta.resolve('../src/storage/workspace-store.ts'))};
-    import { acquireBranchSlot } from ${JSON.stringify(import.meta.resolve('../src/workspace/operation-queue.ts'))};
-    const store = openWorkspaceStore(${JSON.stringify(root)}, 'isolated');
+    const store = openWorkspaceStore(${JSON.stringify(root)});
     const lease = store.claimCoordinator('first');
     const { provider, ticket, initialize, safePoint, beforePrepare, baseline } = ${JSON.stringify(state)};
     if (baseline) store.setBaseline(baseline, lease);
@@ -462,7 +728,14 @@ function exitedCoordinator(root: string, state: { provider?: { pid: number; iden
       store.beginIntent({ ...lease, actorSid: lease.session, attemptId: 'coordinator', opKey: 'initialize:' + initialize,
         kind: 'initialization', expectedRevision: store.view().workspace.goalRev }, { digest: initialize });
     }
-    if (safePoint && !await acquireBranchSlot(store, ticket.active.group, { lease })) throw new Error('Could not reserve the safe point.');
+    if (safePoint) store.mutate((_board, db) => {
+      db.exec('CREATE TABLE workspace_operation_queue (seq INTEGER PRIMARY KEY, goal_id TEXT NOT NULL, epoch INTEGER NOT NULL, ' +
+        'attempt_id TEXT NOT NULL, call_id TEXT NOT NULL, ticket_id TEXT NOT NULL, group_id TEXT NOT NULL, owner TEXT NOT NULL, ' +
+        'scope TEXT NOT NULL, state TEXT NOT NULL, claim_until INTEGER, bypassed INTEGER NOT NULL DEFAULT 0)');
+      db.run(\`INSERT INTO workspace_operation_queue(goal_id,epoch,attempt_id,call_id,ticket_id,group_id,owner,scope,state)
+        VALUES (?,?,'branch-safe-point','legacy-slot','',?,'comparator','null','held')\`,
+        [lease.goalId, lease.runEpoch, ticket.active.group]);
+    }, lease);
     if (beforePrepare) {
       const attempt = ticket.active;
       store.beginIntent({ goalId: lease.goalId, runEpoch: lease.runEpoch, actorSid: attempt.sid, attemptId: attempt.attemptId,
@@ -477,6 +750,37 @@ function exitedCoordinator(root: string, state: { provider?: { pid: number; iden
   expect({ exit: child.exitCode, stderr: child.stderr.toString() }).toEqual({ exit: 0, stderr: '' });
   return JSON.parse(child.stdout.toString()) as WorkspaceLease;
 }
+
+test('reconciliation of an older team leaves another live team and its same-key operations independent', async () => {
+  const { root, store: first } = workspace();
+  const prior = exitedCoordinator(root, { initialize: 'a'.repeat(64) });
+  const second = connect(root);
+  second.start('Independent team');
+  const live = second.claimCoordinator(prior.session, board => { board.hostMainSid = 'main'; });
+  const actor = { ...live, actorSid: live.session };
+  const key = `initialize:${'a'.repeat(64)}`;
+  const otherIntent = coordinatorIntent(second, live, key);
+  second.beginIntent(otherIntent, { digest: 'b'.repeat(64) });
+  const readBack = connect(root, prior.goalId);
+  await expect(reconcileEpoch(readBack, async oldLease => {
+    expect(oldLease).toEqual(prior);
+    expect(second.applyPlan(actor, 'concurrent-plan', {}, board => {
+      board.decisions.push('Still running while the other epoch is recovering');
+      return board.goal;
+    })).toBe('Independent team');
+    expect(() => second.assertLease(oldLease)).toThrow(/lease is not current/);
+    const pending = readBack.pendingInitialization({ ...oldLease, actorSid: oldLease.session })!;
+    expect(pending.payload).toEqual({ digest: 'a'.repeat(64) });
+    readBack.abortInitialization(pending, { reason: 'Verified not executed' });
+  })).resolves.toMatchObject({ state: 'rotated', runEpoch: prior.runEpoch + 1 });
+  expect(first.view().workspace?.runEpoch).toBe(prior.runEpoch + 1);
+  expect(second.view().workspace?.runEpoch).toBe(live.runEpoch);
+  expect(second.pendingInitialization(actor)).toMatchObject({ state: 'pending', payload: { digest: 'b'.repeat(64) } });
+  expect(second.view().decisions).toEqual(['Still running while the other epoch is recovering']);
+  expect(first.view().decisions).toEqual([]);
+  second.abortInitialization(otherIntent, { reason: 'Clean test shutdown' });
+  second.releaseCoordinator(live);
+});
 
 test('epoch reconciliation refuses a live provider after its coordinator has exited', async () => {
   const { root } = workspace();
@@ -494,7 +798,7 @@ test('pre-spawn admission preserves interrupted attempts until epoch reconciliat
   const priorState = store.view().workspace!;
   const { ticket } = ticketFixture({ ...priorState, session: 'first' }, 'produce', 'work');
   const prior = exitedCoordinator(root, { ticket });
-  const claimant = openWorkspaceStore(root, 'local');
+  const claimant = openWorkspaceStore(root);
   handles.add(claimant);
   const beforeAdmission = claimant.view();
   expect(() => claimant.assertCoordinatorAdmission(prior)).toThrow(/Reconcile the previous coordinator run/);
@@ -503,16 +807,16 @@ test('pre-spawn admission preserves interrupted attempts until epoch reconciliat
   await expect(reconcileEpoch(claimant, async () => null)).resolves.toMatchObject({ state: 'rotated', runEpoch: prior.runEpoch + 1 });
   expect(planExecution(claimant.view(), ticket.id).active).toBeUndefined();
   expect(planExecution(claimant.view(), ticket.id).history[0]).toMatchObject({ attemptId: ticket.active!.attemptId, state: 'interrupted' });
-  expect(claimant.view().workspace!.mode).toBe('isolated');
+  expect(claimant.view().workspace).not.toHaveProperty('mode');
   const successor = claimant.claimCoordinator('successor');
   expect(successor.runEpoch).toBe(prior.runEpoch + 1);
-  expect(claimant.view().workspace!.mode).toBe('local');
+  expect(claimant.view().workspace).not.toHaveProperty('mode');
 });
 
 function oldWorkspace(root: string, fields: Partial<Board> = {}): Board {
-  const legacy = { phase: 'P1', p2: true };
+  const legacy = { phase: 'P1', p2: true, mode: 'isolated' };
   return { goal: 'Existing goal', closed: false, paused: false, decisions: ['Original user direction'], tickets: [],
-    workspace: { ...legacy, protocol: 1, mode: 'isolated', goalId: 'format-2-goal',
+    workspace: { ...legacy, protocol: 1, goalId: 'format-2-goal',
       runEpoch: 2, goalRev: 7, root, rootIdentity: directoryIdentity(root) }, ...fields };
 }
 
@@ -711,7 +1015,7 @@ test.each([
     members: [{ dutyId: 'T1/work', ticketId: ticket.id, attemptId: attempt.attemptId, member: attempt.member,
       phase: attempt.phase, joinedSeq: 1, leftSeq: 2 }] }];
   insertHistoricalWorkspace(root, { ...original, tickets: [record as unknown as Ticket] });
-  const store = openWorkspaceStore(root, 'local');
+  const store = openWorkspaceStore(root);
   handles.add(store);
   using db = controlDb(root);
   const before = storedGoal(db);
@@ -724,7 +1028,8 @@ test.each([
   }
   store.claimCoordinator('replacement');
   const board = store.view();
-  expect(board.workspace).toMatchObject({ mode: 'local', goalId: ws.goalId, runEpoch: ws.runEpoch + 1 });
+  expect(board.workspace).toMatchObject({ goalId: ws.goalId, runEpoch: ws.runEpoch + 1 });
+  expect(board.workspace).not.toHaveProperty('mode');
   expect(board.tickets[0].name).toBe(name);
   expect(board.executions![0].name).toBe(name);
   expect(board.executions![0].active).toBeUndefined();
@@ -803,7 +1108,8 @@ test('format 2 is read as-is, certifies ownerless format 7, and claims on final 
   db.run('INSERT INTO workspace_receipts VALUES (?,?,?,?)', [ws.goalId, receipt.attemptId, receipt.opKey, receiptBytes]);
   const before = storedGoal(db);
   assertWorkspaceProtocol(root);
-  expect(store.view()).toEqual(original);
+  expect(store.view()).toMatchObject({ goal: original.goal, decisions: original.decisions, tickets: original.tickets });
+  expect(store.view().workspace).not.toHaveProperty('mode');
   store.assertCoordinatorAdmission();
   expect(storedGoal(db)).toEqual(before);
 
@@ -823,7 +1129,8 @@ test('format 2 is read as-is, certifies ownerless format 7, and claims on final 
   const stable = storedGoal(db);
   expect(stable.format).toBe(7);
   const staged = JSON.parse(stable.snapshot).board;
-  expect(staged.workspace).toMatchObject({ goalId: ws.goalId, mode: ws.mode, runEpoch: ws.runEpoch, goalRev: ws.goalRev });
+  expect(staged.workspace).toMatchObject({ goalId: ws.goalId, runEpoch: ws.runEpoch, goalRev: ws.goalRev });
+  expect(staged.workspace).not.toHaveProperty('mode');
   expect(staged.workspace.coordinator).toBeUndefined();
   expect(staged.workspace.inputHistory).toBeUndefined();
   expect(staged.hostMainSid).toBeUndefined();
@@ -1384,7 +1691,7 @@ test('supervision writes from separate sessions leave the production revision an
   const main = connect(root);
   const statement = { summary: 'Verified checkpoint', evidence: [], next: 'Review retained work' };
   const first = store.updateSupervision(lease, board => issueReport(board, 'manual', statement, 10));
-  const reference = { goalId: lease.goalId, reportId: first.id };
+  const reference = { teamId: lease.goalId, reportId: first.id };
   store.mutate(board => { receiveFeedback(board, { text: 'Preserve my staged work' }); }, lease);
   const before = store.view();
   const second = store.updateSupervision(lease, board => issueReport(board, 'milestone', statement, 11));
@@ -1453,7 +1760,7 @@ test.each([2, 5] as const)('format-%d pre-journal initialization without a start
   git('config', 'user.name', 'Workspace Fixture');
   git('config', 'user.email', 'fixture@example.invalid');
   writeFileSync(join(root, 'source.txt'), 'Approved starting content\n');
-  const approval = analyzeProject(root).initialization!.digest;
+  const approval = legacyInitializationPlan(root).digest;
   const old = exitedCoordinator(root, { initialize: approval });
   using db = controlDb(root);
   if (format === 2) useLegacyFormat(db, format);
@@ -1470,7 +1777,6 @@ test.each([2, 5] as const)('format-%d pre-journal initialization without a start
   const expected = new RegExp(`pre-journal intent.*\\/reconcile.*original format ${format}`);
   expect(() => store.claimCoordinator('not-yet')).toThrow(expected);
   await expect(reconcileWorkspace(store)).rejects.toThrow(expected);
-  await expect(recoverApprovedStartup(store, approval)).rejects.toThrow(expected);
   expect(storedGoal(db)).toEqual(before);
   expect(receipt.get(old.goalId, key)).toEqual(pending);
   expect(store.view().workspace).toMatchObject({ runEpoch: old.runEpoch, coordinator: { session: old.session } });
@@ -1565,9 +1871,7 @@ test.each(['during recovery', 'from an old recovery record'] as const)('format-2
   expect(next.runEpoch).toBe(old.runEpoch + 1);
   expect(storedGoal(db).format).toBe(currentGoalFormat);
   expect(slots()).toEqual([{ state: 'released' }]);
-  const release = await acquireBranchSlot(recovered, 'source', { lease: next });
-  expect(release).toBeDefined();
-  release!();
+  expect(recovered.view().workspace!.coordinator?.session).toBe(next.session);
 });
 
 function stoppedPreparation() {
@@ -1665,7 +1969,7 @@ test.each(['binding', 'restore manifest'] as const)('format-2 admission verifies
   store.mutate((board, db) => {
     const group = createPlanGroup(board, 'source');
     const tx = ledgerTransaction(board, db, group.groupId);
-    const point = stoppedCheckpoint(baseline, group.groupId, group.mountGeneration);
+    const point = stoppedCheckpoint(baseline, `${board.workspace!.nativeScope}:${group.groupId}`, group.mountGeneration);
     recordCheckpoint(tx, point, false, []);
     if (damaged === 'restore manifest') {
       delete tx.group.checkpointId;
@@ -1825,7 +2129,7 @@ test('competing SQLite connections keep separate owner plans and only one same-v
     self.onmessage = ({ data: { actor, attempt, id, input } }) => {
       let outcome;
       try {
-        const handle = openWorkspaceStore(${JSON.stringify(root)}, 'isolated');
+        const handle = openWorkspaceStore(${JSON.stringify(root)});
         try { outcome = { plan: handle.applyTodo(actor, id, input, board => todoOwner(board, { actorSid: actor.actorSid, attempt })) }; }
         finally { handle.close(); }
       } catch (error) { outcome = { error: error.message }; }
@@ -1967,6 +2271,28 @@ test('publication synchronization preserves the verified receipt and cannot be d
   expect(peer.view().workspace!.goalRev).toBe(revision);
 });
 
+test('a staged branch handoff preserves progress and finalizes an identical request once', () => {
+  const { root, store } = workspace();
+  const lease = store.claimCoordinator('coordinator');
+  const attempt = expertAttempt(store, lease);
+  const intent: WorkspaceIntent = { ...coordinatorIntent(store, lease, 'branch-handoff'), actorSid: attempt.sid!,
+    attemptId: attempt.attemptId!, authRev: attempt.authRev, mountGeneration: attempt.generation,
+    rootIdentity: attempt.rootIdentity, kind: 'handoff' };
+  const payload = { kind: 'files', outcome: 'submit', paths: ['source.txt'] };
+  expect(store.beginIntent(intent, payload).created).toBe(true);
+  const saved = store.updateHandoff(intent, payload, () => ({ result: { save: { commitId: 'commit-1' } } }));
+  expect(saved).toMatchObject({ state: 'pending', result: { save: { commitId: 'commit-1' } } });
+  const reopened = connect(root, lease.goalId);
+  expect(reopened.beginIntent(intent, payload)).toEqual({ created: false, receipt: saved });
+  expect(() => reopened.beginIntent(intent, { ...payload, paths: ['different.txt'] })).toThrow(/KEY_REUSED/);
+  const final = reopened.updateHandoff(intent, payload, board => {
+    closeAttempt(board, planExecution(board, attempt.id).active!, 'submit', 'Pushed source');
+    return { state: 'succeeded', result: { save: { commitId: 'commit-1' }, push: { head: 'merge-1' } } };
+  });
+  expect(final).toMatchObject({ state: 'succeeded', result: { save: { commitId: 'commit-1' }, push: { head: 'merge-1' } } });
+  expect(store.updateHandoff(intent, payload, () => { throw new Error('Would duplicate a committed push'); })).toEqual(final);
+});
+
 test('an active expert can report a blocker without creating a worktree publication', () => {
   const { store } = workspace();
   const lease = store.claimCoordinator('coordinator');
@@ -1976,7 +2302,7 @@ test('an active expert can report a blocker without creating a worktree publicat
     rootIdentity: attempt.rootIdentity, kind: 'handoff' };
   const report = { outcome: 'blocked', reason: 'Missing inspection evidence' };
   expect(() => store.beginIntent({ ...intent, kind: 'publication' }, report)).toThrow(/write access denied/);
-  expect(() => store.beginIntent(intent, report)).toThrow(/handoffs atomically/);
+  expect(store.receipt(intent, intent.attemptId, intent.opKey)).toBeNull();
   const publish = (board: Board) => {
     closeAttempt(board, planExecution(board, attempt.id).active!, 'blocked', report.reason);
     return report;
@@ -2130,7 +2456,7 @@ test('a foreign process can replay a receipt but cannot issue or settle an inten
   const original = store.beginIntent(intent, payload);
   const child = Bun.spawnSync([process.execPath, '-e', `
     import { openWorkspaceStore } from ${JSON.stringify(import.meta.resolve('../src/storage/workspace-store.ts'))};
-    const store = openWorkspaceStore(${JSON.stringify(root)}, 'isolated');
+    const store = openWorkspaceStore(${JSON.stringify(root)});
     const intent = ${JSON.stringify(intent)};
     const payload = ${JSON.stringify(payload)};
     const replay = store.beginIntent(intent, payload);

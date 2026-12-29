@@ -2,13 +2,13 @@ import { expect, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { AsyncJobSnapshot } from '@oh-my-pi/pi-coding-agent';
+import type { AsyncJobSnapshot, ExtensionAPI, ExtensionCommandContext, ExtensionRows } from '@oh-my-pi/pi-coding-agent';
 import { currentTheme } from '@oh-my-pi/pi-tui/theme/runtime';
 import { createTheme } from '@oh-my-pi/pi-tui/theme/theme';
 import { visibleWidth } from '@oh-my-pi/pi-tui/text/width';
 import { stripVTControlCharacters } from 'node:util';
-import { openWorkspaceStore } from '../src/storage/workspace-store.ts';
-import { sharedPanelSource } from '../src/ui/panel.ts';
+import { listTeams, openNamedTeam, openWorkspaceStore } from '../src/storage/workspace-store.ts';
+import { registerSharedPanel, sharedPanelSource } from '../src/ui/panel.ts';
 import { createSharedPanelData } from '../src/ui/panel-data.ts';
 import { createPanelRenderer } from '../src/ui/renderer.ts';
 
@@ -154,8 +154,8 @@ test('heartbeat updates observed job activity and elapsed time without re-readin
 
 test('a committed signal refreshes the open panel and session abort stops later callbacks', async () => {
   const root = mkdtempSync(join(tmpdir(), 'conductor-panel-signals-'));
-  const writer = openWorkspaceStore(root, 'local');
-  const reader = openWorkspaceStore(root, 'local');
+  const writer = openWorkspaceStore(root);
+  const reader = openWorkspaceStore(root);
   const lifetime = new AbortController();
   try {
     writer.start('Verify event-driven reads');
@@ -192,9 +192,67 @@ test('a committed signal refreshes the open panel and session abort stops later 
   }
 });
 
+test('Main opens a retained team by stable ID and returns to the project overview', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'conductor-panel-project-'));
+  const alpha = openNamedTeam(root, 'Build', 'Implement search', 'Make browsing faster');
+  const beta = openNamedTeam(root, 'Review', 'Verify the results', 'Make browsing faster');
+  const project = openWorkspaceStore(root);
+  try {
+    const { goalId: alphaId } = alpha.view().workspace!;
+    const { goalId: betaId, runEpoch } = beta.view().workspace!;
+    beta.mutate(board => {
+      board.closed = true;
+      board.workspace!.coordinatorLaunch = { id: 'temporary-lease-marker', runEpoch, parent: 'Main', member: 'Review-29',
+        callId: 'fixture', itemIndex: 0, phase: 'settled', failure: 'Mount could not open' };
+    });
+    const commands = new Map<string, Parameters<ExtensionAPI['registerCommand']>[1]>();
+    registerSharedPanel({ registerCommand: (name, command) => { commands.set(name, command); } },
+      (_ctx, id) => id === alphaId ? alpha : id === betaId ? beta : project, { teams: () => listTeams(root) });
+    const panels: ExtensionRows[] = [];
+    const ctx = { cwd: root, agent: { kind: 'main', depth: 0 }, hasUI: true, mode: 'tui',
+      sessionManager: { getSessionId: () => 'different-main' }, getAsyncJobSnapshot: () => null, ui: {
+        theme: plain(),
+        notify: (message: string) => { throw new Error(message); },
+        custom: (create: (host: unknown, theme: unknown, bindings: unknown, done: (result: unknown) => void) => ExtensionRows) => {
+          const { promise, resolve } = Promise.withResolvers<unknown>();
+          panels.push(create({ size: () => ({ columns: 104, rows: 26 }), requestRender() {} }, null, null, resolve));
+          return promise;
+        },
+      },
+    } as unknown as ExtensionCommandContext;
+    const handler = commands.get('team')!.handler;
+    const opened = handler('', ctx);
+    const overview = panels[0]!;
+    const screen = (view: ExtensionRows) => view.render(104).join('\n');
+    expect(screen(overview)).toContain('Make browsing faster');
+    expect(screen(overview)).toContain('Implement search');
+    expect(screen(overview)).toContain('Verify the results');
+    overview.handleInput!('/Review\r');
+    overview.handleInput!('\r');
+    await Promise.resolve();
+    const detail = panels[1]!;
+    expect(screen(detail)).toContain('Review · Verify the results');
+    expect(screen(detail)).toContain('Mount could not open');
+    expect(screen(detail)).not.toMatch(/temporary-lease-marker|Review-29|Implement search/);
+    detail.handleInput!('\x1b');
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(screen(panels[2]!)).toContain('团队总览');
+    panels[2]!.handleInput!('\x1b');
+    await opened;
+    const direct = handler(alphaId, ctx);
+    expect(screen(panels[3]!)).toContain('Build · Implement search');
+    panels[3]!.handleInput!('\x1b');
+    await direct;
+  } finally {
+    beta.close(); alpha.close(); project.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('an open narrow team panel shows preparation, cancellation, pending cleanup and settlement without an expert attempt', () => {
   const root = mkdtempSync(join(tmpdir(), 'conductor-panel-jobs-'));
-  const store = openWorkspaceStore(root, 'local');
+  const store = openWorkspaceStore(root);
   try {
     store.start('Verify an interrupted launch');
     const lease = store.claimCoordinator('owner');

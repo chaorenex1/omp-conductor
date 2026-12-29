@@ -39,11 +39,11 @@ struct HandleStats {
 class Mount {
 public:
 #ifdef _WIN32
-    explicit Mount(std::string instance, detail::MemoryCounter* buffers = nullptr);
+    Mount(std::string instance, const std::filesystem::path& parent, detail::MemoryCounter* buffers = nullptr);
 #else
     Mount(std::string instance, bool caseSensitiveNames, detail::MemoryCounter* buffers = nullptr);
-    void drainWriters(const View& view) const;
 #endif
+    void drainWriters(const View& view) const;
     ~Mount();
     Mount(const Mount&) = delete;
     Mount& operator=(const Mount&) = delete;
@@ -59,7 +59,6 @@ public:
 private:
 #ifdef _WIN32
     friend uint32_t probe();
-    Mount(std::string instance, bool probing, detail::MemoryCounter* buffers);
 #endif
     struct State;
     std::unique_ptr<State> state_;

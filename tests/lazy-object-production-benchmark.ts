@@ -14,7 +14,7 @@ import { captureProject } from '../src/baseline/baseline-capture.ts';
 import { directoryMode, fileMode } from '../src/baseline/baseline-files.ts';
 import { git } from '../src/baseline/baseline-git.ts';
 import { WorkspaceOwner } from '../src/host/dispatch.ts';
-import { createPlanGroup } from '../src/planning/plan.ts';
+import { reserveNativeBranch } from '../src/planning/plan.ts';
 import { checkpointContentObjects, readContentAsync } from '../src/storage/content-objects.ts';
 import { contentWriterTable } from '../src/storage/workspace-object-maintenance.ts';
 import { openWorkspaceStore, type WorkspaceLease, type WorkspaceStore } from '../src/storage/workspace-store.ts';
@@ -138,7 +138,7 @@ function verifyCatalog(root: string, entries: readonly Entry[], materialized: nu
 
 async function capture(store: WorkspaceStore, lease: WorkspaceLease) {
   const start = performance.now();
-  const result = await captureProject(store, lease, { kind: 'startup', captureExisting: true });
+  const result = await captureProject(store, lease);
   const captureMs = elapsed(start);
   assert.equal(result.state, 'prepared');
   return captureMs;
@@ -168,8 +168,15 @@ function drainObjects(root: string) {
   return { ...result, totalMs };
 }
 
-async function mount(store: WorkspaceStore, owner: WorkspaceOwner, groupCount: number): Promise<MountedReaders> {
-  const names = groups.slice(0, groupCount);
+function reserveReaders(store: WorkspaceStore, lease: WorkspaceLease, count: number) {
+  return store.mutate(board => {
+    const parentMember = board.workspace!.coordinatorMember = 'ObjectBenchmark';
+    return groups.slice(0, count).map(name => reserveNativeBranch(board, { name, role: 'developer', parentMember,
+      parentSid: lease.session, callId: 'mounted-readers', spawnKey: name }).group);
+  }, lease);
+}
+
+async function mount(store: WorkspaceStore, owner: WorkspaceOwner, names: readonly string[]): Promise<MountedReaders> {
   const start = performance.now();
   const provider = await owner.ensureProvider();
   const providerStartMs = elapsed(start);
@@ -177,7 +184,7 @@ async function mount(store: WorkspaceStore, owner: WorkspaceOwner, groupCount: n
   const roots = [];
   for (const name of names) roots.push(await recoverGroup(store, provider, name));
   const groupOpenMs = elapsed(groupStart);
-  assert.equal(new Set(roots.map(root => root.rootIdentity)).size, groupCount);
+  assert.equal(new Set(roots.map(root => root.rootIdentity)).size, names.length);
   const readers = roots.map(({ cwd }): Read => ({ path }) => readFile(join(cwd, path)));
   return { provider, providerStartMs, groupOpenMs, readers, roots: roots.map(({ cwd }) => cwd) };
 }
@@ -213,12 +220,14 @@ async function readDemand(readers: readonly Read[], selected: readonly Entry[]) 
 }
 
 async function verifyMountedImage(root: string, entries: readonly Entry[]) {
-  const store = openWorkspaceStore(root, 'local');
+  const store = openWorkspaceStore(root);
   let owner: WorkspaceOwner | undefined;
   try {
     const lease = store.claimCoordinator('lazy-object-image-oracle');
     owner = new WorkspaceOwner(store, root, lease, 'ObjectBenchmark', 'Main');
-    const { provider, readers, roots } = await mount(store, owner, 2);
+    const readersToRestore = store.view().groups!.filter(group => group.kind === 'branch').map(group => group.groupId);
+    assert.equal(readersToRestore.length, 2);
+    const { provider, readers, roots } = await mount(store, owner, readersToRestore);
     const names = entries.map(({ path }) => path.slice('data/'.length)).sort();
     for (const cwd of roots) {
       const top = readdirSync(cwd, { withFileTypes: true });
@@ -232,14 +241,14 @@ async function verifyMountedImage(root: string, entries: readonly Entry[]) {
       for (const bytes of pair) assert(entry.bytes.equals(bytes), entry.path);
     }
     const status = await provider.status();
-    for (const group of groups.slice(0, 2)) assert(status.views[group] && !status.views[group].ioFault, group);
+    for (const group of readersToRestore) assert(status.views[group] && !status.views[group].ioFault, group);
   } finally { try { await owner?.drain(context); } finally { store.close(); } }
 }
 
 async function sample(root: string, entries: readonly Entry[], layout: SourceLayout, percent: Demand, round: number, cloneMs: number) {
   const initialGit = gitState(root);
   const storeStart = performance.now();
-  const store = openWorkspaceStore(root, 'local');
+  const store = openWorkspaceStore(root);
   let owner: WorkspaceOwner | undefined;
   let closeMs: number;
   let measured;
@@ -273,9 +282,9 @@ async function sample(root: string, entries: readonly Entry[], layout: SourceLay
     const demandedBytes = selected.reduce((sum, entry) => sum + entry.bytes.length, 0);
     owner = new WorkspaceOwner(store, root, lease, 'ObjectBenchmark', 'Main');
     const groupSetupStart = performance.now();
-    store.mutate(board => { for (const name of groups.slice(0, 2)) createPlanGroup(board, name).state = 'active'; }, lease);
+    const readers = reserveReaders(store, lease, 2);
     const groupSetupMs = elapsed(groupSetupStart);
-    const mounted = await mount(store, owner, 2);
+    const mounted = await mount(store, owner, readers);
     const before = await stats(mounted.provider);
     const { readMs, firstPairMs, results } = await readDemand(mounted.readers, selected);
     const after = await stats(mounted.provider);
@@ -349,7 +358,7 @@ async function waitForWriters(root: string, expected: number) {
 }
 
 async function cancellationControl(root: string, entries: readonly Entry[]) {
-  const store = openWorkspaceStore(root, 'local');
+  const store = openWorkspaceStore(root);
   let result;
   let closeMs: number;
   try {
@@ -433,7 +442,7 @@ async function cancellationControl(root: string, entries: readonly Entry[]) {
 }
 
 async function cacheControl(root: string, entries: readonly Entry[]) {
-  const store = openWorkspaceStore(root, 'local');
+  const store = openWorkspaceStore(root);
   let owner: WorkspaceOwner | undefined;
   let result;
   let closeMs: number;
@@ -443,8 +452,8 @@ async function cacheControl(root: string, entries: readonly Entry[]) {
     const captureMs = await capture(store, lease);
     verifyCounts(snapshot(root), entries, 0);
     owner = new WorkspaceOwner(store, root, lease, 'ObjectBenchmark', 'Main');
-    store.mutate(board => { for (const name of groups) createPlanGroup(board, name).state = 'active'; }, lease);
-    const { provider, readers, providerStartMs, groupOpenMs } = await mount(store, owner, 3);
+    const groups = reserveReaders(store, lease, 3);
+    const { provider, readers, providerStartMs, groupOpenMs } = await mount(store, owner, groups);
     assert.equal(readers.length, 3);
     const [first, peer, fresh] = readers;
     const [target, ...pressure] = entries;
@@ -514,7 +523,7 @@ export async function runProductionLazyObjectBenchmark(rounds: number): Promise<
   mkdirSync(source);
   const entries = seed(source, count, sizes);
   emit({ type: 'environment', platform: process.platform, release: release(), architecture: process.arch, cpu: cpus()[0]?.model,
-    bun: Bun.version, git: git(source, ['--version']).text(), backend, protocol, mountMode: 'local', rounds, files: entries.length,
+    bun: Bun.version, git: git(source, ['--version']).text(), backend, protocol, mountMode: 'directory', rounds, files: entries.length,
     fileSizes: sizes, expandedBytes: entries.reduce((sum, entry) => sum + entry.bytes.length, 0),
     sourceBytes: entries.reduce((sum, entry) => sum + entry.compressed.length, 0),
     demand: 'Deterministic path prefix; two concurrent mounted groups per file; fresh loose clone and capture each time.',

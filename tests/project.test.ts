@@ -1,23 +1,26 @@
+import { Database } from 'bun:sqlite';
 import { expect, test } from 'bun:test';
-import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from '@oh-my-pi/pi-coding-agent';
 import * as zod from '@oh-my-pi/omptype/zod';
 import { git } from '../src/baseline/baseline-git.ts';
+import { WorkspaceOwner } from '../src/host/dispatch.ts';
 import { beginNativeAttempt, bindAttempt, closeAttempt, currentGoalContext, effectiveGoal, planExecution, requireActiveAttempt,
   startAttempt } from '../src/planning/plan.ts';
 import { publicPlans, todoOwner } from '../src/planning/team-todo.ts';
-import { initializationIntentKey } from '../src/storage/epoch-recovery.ts';
 import { readContent } from '../src/storage/content-objects.ts';
-import { openWorkspaceStore, type WorkspaceReceipt } from '../src/storage/workspace-store.ts';
+import { controlLocation } from '../src/storage/control-db.ts';
+import { openWorkspaceStore } from '../src/storage/workspace-store.ts';
 import { submitUserFeedback } from '../src/tools/feedback.ts';
-import { prepareStartupBaseline, recoverApprovedStartup, registerProjectTool, type ProjectAuthority } from '../src/tools/project.ts';
-import { reconcileWorkspace } from '../src/tools/recovery.ts';
+import { prepareStartupBaseline, registerProjectTool, type ProjectAuthority } from '../src/tools/project.ts';
+import { recordedBranchDraft } from '../src/workspace/branch-engine.ts';
+import { branchFixture } from './branch-fixture.ts';
 
 type Tool = ToolDefinition<zod.ZodLikeSchema<unknown>>;
 const original = '  Fix "pagination".\nDo not commit or change public names.  ';
+const projectGoal = '  Improve search and pagination.  ';
 
 function projectTool(authority: Parameters<typeof registerProjectTool>[1], role?: Parameters<typeof registerProjectTool>[2]) {
   let tool: Tool;
@@ -47,9 +50,9 @@ async function fixture(run: (owner: ProjectAuthority) => Promise<void>, initiali
       git(root, ['add', 'source.txt']).check();
       writeFileSync(file, 'startup\n');
     }
-    const store = openWorkspaceStore(root, 'local');
+    const store = openWorkspaceStore(root);
     try {
-      store.start(original);
+      store.start(original, projectGoal);
       const lease = store.claimCoordinator('coordinator');
       store.mutate(board => {
         board.hostMainSid = 'main';
@@ -138,27 +141,22 @@ test('startup confirmation refuses changed authority and a changed index after s
   expect(git(root, ['show', ':source.txt']).text()).toBe('new staged input');
 }, true), 15_000);
 
-test('unapproved startup reports a compact proposal and pages the exact reviewed inputs', () => fixture(async owner => {
-  const { root, store } = owner;
-  writeFileSync(join(root, '.git', 'info', 'exclude'), '/.omp/conductor/\n!/source*.txt\n');
-  const filenames = Array.from({ length: 11 }, (_, i) => `source-${i.toString().padStart(2, '0')}.txt`);
-  for (const file of filenames) writeFileSync(join(root, file), `${file}\n`);
-  await prepareStartupBaseline(owner);
-  const tool = projectTool(() => owner);
-  const overview = (await tool.call('proposal', { action: 'baseline' })).details;
-  expect(overview).toMatchObject({ state: 'initialization_required',
-    initialization: { includeCount: 12, blockerCount: 0, nextDetailOffset: 0 } });
-  expect(overview).not.toHaveProperty('initialization.include');
-  const approval = store.view().startupInitialization!.digest;
-  for (const [offset, paths] of [[0, filenames.slice(0, 8)], [8, [...filenames.slice(8), 'source.txt']]] as const) {
-    const result = (await tool.call(`proposal-${offset}`, { action: 'baseline', detailOffset: offset })).details;
-    expect(result).toMatchObject({ initialization: { digest: approval, include: paths.map(path => expect.objectContaining({ path })) } });
-    if (offset === 0) expect(result).toMatchObject({ initialization: { nextDetailOffset: 8 } });
-    else expect(result).not.toHaveProperty('initialization.nextDetailOffset');
-  }
+test('an unborn branch blocks admission without modifying Git, and the team can retry with a user-created baseline', () => fixture(async owner => {
+  const { root, store, lease } = owner;
+  await expect(prepareStartupBaseline(owner)).rejects.toThrow(/No Git baseline.*no starting commit/);
+  expect((await projectTool(() => owner).call('baseline', { action: 'baseline' })).details).toMatchObject({ state: 'baseline_unavailable' });
   expect(git(root, ['rev-parse', '--verify', 'HEAD']).code).not.toBe(0);
   expect(existsSync(join(root, '.git', 'index'))).toBeFalse();
   expect(existsSync(join(root, '.gitignore'))).toBeFalse();
+  expect(store.view().workspace?.baselineId).toBeUndefined();
+
+  store.releaseCoordinator(lease);
+  git(root, ['add', '--', 'source.txt']).check();
+  git(root, ['commit', '-qm', 'User baseline']).check();
+  const next = store.claimCoordinator('retry');
+  await prepareStartupBaseline({ root, store, lease: next });
+  expect(store.baseline().head).toBe(git(root, ['rev-parse', 'HEAD']).text());
+  expect(git(root, ['rev-list', '--count', 'HEAD']).text()).toBe('1');
 }, false), 15_000);
 
 test('project uses authenticated user sources and retains live restrictions and per-version completion', () => fixture(async owner => {
@@ -167,11 +165,12 @@ test('project uses authenticated user sources and retains live restrictions and 
   const tool = projectTool(() => owner);
   const index = readFileSync(join(root, '.git', 'index'));
   const head = git(root, ['rev-parse', 'HEAD']).text();
-  const create = { action: 'create', source: 'startup', text: original, constraints: ['Do not commit', 'Keep public names'], exclusions: ['vendor'] };
-  expect(tool.schema()).toMatchObject({ properties: { action: { enum: ['baseline', 'create', 'update', 'view', 'history', 'complete'] } } });
-  expect((await tool.call('startup-intent', { action: 'view' })).details).toMatchObject({ state: 'uncreated', original });
-  expect(await tool.call('spoof', { ...create, text: original.trim() })).toMatchObject({ isError: true });
-  expect((await tool.call('create', create)).details).toMatchObject({ source: { kind: 'startup', text: original }, goalPlan: { revision: 1 } });
+  const create = { action: 'create', source: 'startup', text: 'Fix pagination', constraints: ['Do not commit', 'Keep public names'], exclusions: ['vendor'] };
+  expect((await tool.call('startup-intent', { action: 'view' })).details).toMatchObject({
+    state: 'uncreated', teamTask: original, projectGoal,
+  });
+  expect((await tool.call('create', create)).details).toMatchObject({ source: { kind: 'startup', text: original },
+    teamTask: original, projectGoal, goalPlan: { text: create.text, revision: 1 } });
   const complete = { action: 'complete', revision: 1 };
   const firstComplete = (await tool.call('complete-one', complete)).details;
   expect(firstComplete).toMatchObject({ state: 'completed', completion: { revision: 1, completedAt: expect.any(Number) } });
@@ -199,10 +198,9 @@ test('project uses authenticated user sources and retains live restrictions and 
   expect(expert.schema()).toMatchObject({ properties: { action: { enum: ['view', 'history'] } } });
   await expect(expert.call('expert-write', { action: 'complete', revision: 2 })).rejects.toThrow();
   const current = (await expert.call('expert-view', { action: 'view' })).details;
-  expect(current).toMatchObject({ goal: 'Fix and test pagination', historicalOriginal: original, goalPlan: { revision: 2 } });
-  expect(current).not.toHaveProperty('original');
+  expect(current).toMatchObject({ goal: 'Fix and test pagination', teamTask: original, projectGoal, goalPlan: { revision: 2 } });
   expect(current).not.toMatchObject({ completion: { revision: 1 } });
-  expect((await expert.call('expert-history', { action: 'history' })).details).toMatchObject({ historicalOriginal: original, history: [
+  expect((await expert.call('expert-history', { action: 'history' })).details).toMatchObject({ teamTask: original, projectGoal, history: [
     { goalPlan: { revision: 1, constraints: ['Do not commit', 'Keep public names'] }, source: { text: original }, completion: { revision: 1 } },
     { goalPlan: { revision: 2 }, source: { text: feedbackText } },
   ] });
@@ -252,16 +250,16 @@ test('a sourced implementation goal replaces a zero-write proposal, not explicit
   store.mutate(board => closeAttempt(board, research, 'interrupt'), lease);
   store.releaseCoordinator(lease);
 
-  const isolated = openWorkspaceStore(root, 'isolated');
+  const resumed = openWorkspaceStore(root, lease.goalId);
   try {
-    const next = isolated.claimCoordinator('next-coordinator', board => { board.workspace!.coordinatorMember = 'Next'; });
-    const nextTool = projectTool(() => ({ root, store: isolated, lease: next }));
+    const next = resumed.claimCoordinator('next-coordinator', board => { board.workspace!.coordinatorMember = 'Next'; });
+    const nextTool = projectTool(() => ({ root, store: resumed, lease: next }));
     expect((await nextTool.call('history', { action: 'history' })).details).toMatchObject({ history: [
       { source: { kind: 'startup', text: original }, goalPlan: { revision: 1, constraints: [constraint] } },
       { source: { kind: 'feedback', feedbackId, text }, goalPlan: { revision: 2, constraints: [constraint] } },
     ] });
-    const current = isolated.view();
-    expect(current.workspace).toMatchObject({ mode: 'isolated', runEpoch: lease.runEpoch + 1 });
+    const current = resumed.view();
+    expect(current.workspace).toMatchObject({ goalId: lease.goalId, runEpoch: lease.runEpoch + 1 });
     expect(current.tickets).toEqual([]);
     expect(publicPlans(current)).toMatchObject([{ ...plan, historical: true }]);
     expect(planExecution(current, research.id).history).toMatchObject([{ attemptId: research.attemptId, state: 'interrupted',
@@ -272,17 +270,17 @@ test('a sourced implementation goal replaces a zero-write proposal, not explicit
     expect(context).toContain(`Goal revision source: user feedback #${feedbackId}.`);
     expect(context).toContain(`User constraint: ${constraint}`);
     expect(context).not.toContain(proposal);
-    const implementation = isolated.mutate(board => {
+    const implementation = resumed.mutate(board => {
       const attempt = beginNativeAttempt(board, { ...request, parentMember: 'Next', parentSid: next.session, callId: 'implement', spawnKey: 'implement' });
       return bindAttempt(board, startAttempt(board, attempt, 'implementation-view', 'implementation-root'), 'implementation-sid');
     }, next);
-    expect(isolated.read(board => requireActiveAttempt(board, implementation, implementation.sid!, true))).toMatchObject({
+    expect(resumed.read(board => requireActiveAttempt(board, implementation, implementation.sid!, true))).toMatchObject({
       goalRevision: 2, conditionRevisions: { api: 1 }, roleSource,
     });
-    isolated.mutate(board => closeAttempt(board, implementation, 'interrupt'), next);
-    isolated.releaseCoordinator(next);
+    resumed.mutate(board => closeAttempt(board, implementation, 'interrupt'), next);
+    resumed.releaseCoordinator(next);
   } finally {
-    isolated.close();
+    resumed.close();
   }
 }));
 
@@ -353,127 +351,51 @@ test('separate Main directions cannot bypass earlier requirements or strand a co
   expect(store.view()).toMatchObject({ closed: true, goalPlan: { revision: 3 } });
 }));
 
-test('an unborn repository is initialized only on startup with the exact launcher approval', () => fixture(async owner => {
-  const { root, store, lease } = owner;
-  await prepareStartupBaseline(owner);
-  const tool = projectTool(() => owner);
-  const result = await tool.call('proposal', { action: 'baseline' });
-  expect(result.details).toMatchObject({ state: 'initialization_required', initialization: { kind: 'unborn', blockers: [] } });
-  const approval = store.view().startupInitialization!.digest;
-  await expect(tool.call('tool-approval', { action: 'baseline', approval })).rejects.toThrow();
-  expect(git(root, ['rev-parse', '--verify', 'HEAD']).code).not.toBe(0);
-  expect(existsSync(join(root, '.git', 'index'))).toBeFalse();
-  store.releaseCoordinator(lease);
-  writeFileSync(join(root, 'source.txt'), 'changed before approval\n');
-  const restarted = { ...owner, lease: store.claimCoordinator('restarted-coordinator') };
-  await expect(prepareStartupBaseline({ ...restarted, approval })).rejects.toThrow(/stale/);
-  expect(git(root, ['rev-parse', '--verify', 'HEAD']).code).not.toBe(0);
-  const renewed = store.view().startupInitialization!.digest;
-  expect(renewed).not.toBe(approval);
-  store.releaseCoordinator(restarted.lease);
-  const approved = { ...owner, lease: store.claimCoordinator('approved-coordinator'), approval: renewed };
-  await prepareStartupBaseline(approved);
-  const captured = store.baseline();
-  expect(git(root, ['rev-list', '--parents', 'HEAD']).text()).toBe(captured.head);
-  expect(captured.initialization?.plan).toBe(renewed);
-}, false), 15_000);
-
-test('an explicitly approved retry gets a fresh receipt after reconciliation aborts a pre-journal initialization', () => fixture(async owner => {
-  const { root, store, lease } = owner;
-  await prepareStartupBaseline(owner);
-  const approval = store.view().startupInitialization!.digest;
-  store.releaseCoordinator(lease);
-  const project = new URL('../src/tools/project.ts', import.meta.url).href;
-  const storage = new URL('../src/storage/workspace-store.ts', import.meta.url).href;
-  const interrupted = spawnSync(process.execPath, ['-e', `
-    import { writeSync } from 'node:fs';
-    import { prepareStartupBaseline } from ${JSON.stringify(project)};
-    import { openWorkspaceStore } from ${JSON.stringify(storage)};
-    const root = process.cwd();
-    const store = openWorkspaceStore(root, 'local');
-    const lease = store.claimCoordinator('interrupted-before-journal');
-    const begin = store.beginIntent.bind(store);
-    store.beginIntent = (...args) => {
-      const started = begin(...args);
-      writeSync(1, JSON.stringify(started.receipt));
-      process.exit(0);
-    };
-    await prepareStartupBaseline({ root, store, lease, approval: ${JSON.stringify(approval)} });
-    throw new Error('The approved startup never issued its intent.');
-  `], { cwd: root, encoding: 'utf8', windowsHide: true });
-  if (interrupted.status !== 0) throw new Error(interrupted.stderr || String(interrupted.error));
-  const previous = JSON.parse(interrupted.stdout) as WorkspaceReceipt;
-  expect(previous).toMatchObject({ kind: 'initialization', state: 'pending', payload: { digest: approval } });
-  expect(existsSync(join(root, '.omp', 'conductor', 'initialization.json'))).toBeFalse();
-
-  const reopened = openWorkspaceStore(root, 'local');
+test('project saves the selected mainline change, then writes it only on explicit delivery', async () => {
+  const fixture = branchFixture();
+  const { root, store, lease, workspace, initial } = fixture;
   try {
-    await expect(reconcileWorkspace(reopened)).resolves.toMatchObject({ state: 'rotated', result: { state: 'aborted', initialization: approval } });
-    const retryLease = reopened.claimCoordinator('approved-retry');
-    const retry = { root, store: reopened, lease: retryLease };
-    await prepareStartupBaseline(retry);
-    await expect(prepareStartupBaseline({ ...retry, approval: '0'.repeat(64) })).rejects.toThrow(/stale/);
-    expect(git(root, ['rev-parse', '--verify', 'HEAD']).code).not.toBe(0);
-    await prepareStartupBaseline({ ...retry, approval });
+    store.mutate(board => { board.workspace!.coordinatorMember = 'Coordinator'; }, lease);
+    const owner = new WorkspaceOwner(store, root, lease, 'Coordinator', 'Main');
+    const tool = projectTool(() => ({ root, store, lease, workspace, runTool: owner.runTool.bind(owner) }));
+    const head = git(root, ['rev-parse', 'HEAD']).text();
+    const index = readFileSync(join(root, '.git', 'index'));
+    const saved = 'left=1; center=0; right=0\n';
+    fixture.edit('main', 'src/x.txt', saved);
+    fixture.edit('main', 'notes.txt', 'unselected workspace draft\n');
+    const request = { action: 'save', paths: ['src/x.txt'], opKey: 'save-main' };
+    const receipt = (await tool.call('save', request)).details;
+    expect(receipt).toMatchObject({ teamId: lease.goalId, opKey: 'save-main', state: 'saved', paths: ['src/x.txt'] });
+    expect((await tool.call('save-retry', request)).details).toEqual(receipt);
+    expect(store.read((board, db) => recordedBranchDraft(board, db, 'main'))?.paths).toEqual(['notes.txt']);
+    expect((await tool.call('create-goal', { action: 'create', text: 'Update src/x.txt', source: 'startup' })).details)
+      .toMatchObject({ state: 'accepted' });
+    await tool.call('complete-first', { action: 'complete', revision: 1 });
+    expect(store.view().teamDelivery).toBeUndefined();
+    expect(readFileSync(join(root, 'src', 'x.txt'), 'utf8')).toBe(initial);
 
-    const actor = { goalId: retryLease.goalId, runEpoch: retryLease.runEpoch, actorSid: retryLease.session };
-    const retryKey = initializationIntentKey(approval, retryLease.runEpoch);
-    expect(retryKey).not.toBe(previous.opKey);
-    expect(reopened.receipt(actor, 'coordinator', previous.opKey)).toMatchObject({ state: 'aborted', runEpoch: previous.runEpoch });
-    expect(reopened.receipt(actor, 'coordinator', retryKey)).toMatchObject({ state: 'succeeded', runEpoch: retryLease.runEpoch,
-      result: { plan: approval, head: git(root, ['rev-parse', 'HEAD']).text() } });
-    expect(git(root, ['rev-list', '--count', 'HEAD']).text()).toBe('1');
-  } finally { reopened.close(); }
-}, false), 15_000);
+    const delivery = { action: 'deliver', paths: ['src/x.txt'], opKey: 'writeback' };
+    const delivered = (await tool.call('deliver', delivery)).details;
+    expect(delivered).toMatchObject({ teamId: lease.goalId, state: 'delivered', written: ['src/x.txt'], remaining: [], conflicts: [] });
+    expect((await tool.call('deliver-retry', delivery)).details).toEqual(delivered);
+    expect(readFileSync(join(root, 'src', 'x.txt'), 'utf8')).toBe(saved);
+    expect(readFileSync(join(root, 'notes.txt'), 'utf8')).toBe(initial);
+    expect(readFileSync(join(root, '.git', 'index'))).toEqual(index);
+    expect(git(root, ['rev-parse', 'HEAD']).text()).toBe(head);
+  } finally { fixture.close(); }
+});
 
-test('exact launcher approval resumes a stopped startup journal without repeating the initial commit', () => fixture(async owner => {
-  const { root, store, lease } = owner;
-  git(root, ['config', 'core.hooksPath', '.git/hooks']).check();
-  const hook = join(root, '.git', 'hooks', 'pre-commit');
-  writeFileSync(hook, '#!/bin/sh\necho "fixture startup veto" >&2\nexit 1\n');
-  chmodSync(hook, 0o755);
-  await prepareStartupBaseline(owner);
-  const approval = store.view().startupInitialization!.digest;
-  store.releaseCoordinator(lease);
-  const project = new URL('../src/tools/project.ts', import.meta.url).href;
-  const storage = new URL('../src/storage/workspace-store.ts', import.meta.url).href;
-  const interrupted = spawnSync(process.execPath, ['-e', `
-    import { prepareStartupBaseline } from ${JSON.stringify(project)};
-    import { openWorkspaceStore } from ${JSON.stringify(storage)};
-    const root = process.cwd();
-    const store = openWorkspaceStore(root, 'local');
-    const lease = store.claimCoordinator('interrupted-startup');
-    try { await prepareStartupBaseline({ root, store, lease, approval: ${JSON.stringify(approval)} }); }
-    catch (error) { console.error(error.message); process.exitCode = 1; }
-    finally { store.close(); }
-  `], { cwd: root, encoding: 'utf8', windowsHide: true });
-  expect(interrupted.status).toBe(1);
-  expect(interrupted.stderr).toContain('fixture startup veto');
-  writeFileSync(hook, '#!/bin/sh\nexit 0\n');
-  const restarted = openWorkspaceStore(root, 'local');
-  try {
-    await recoverApprovedStartup(restarted);
-    await expect(recoverApprovedStartup(restarted, '0'.repeat(64))).rejects.toThrow(/pending intent/);
-    expect(git(root, ['rev-parse', '--verify', 'HEAD']).code).not.toBe(0);
-    await recoverApprovedStartup(restarted, approval);
-    const baseline = restarted.baseline();
-    expect(baseline.initialization?.plan).toBe(approval);
-    expect(git(root, ['rev-list', '--parents', 'HEAD']).text()).toBe(baseline.head);
-    expect(restarted.view().workspace?.coordinator).toBeUndefined();
-    await recoverApprovedStartup(restarted, approval);
-    expect(git(root, ['rev-list', '--parents', 'HEAD']).text()).toBe(baseline.head);
-  } finally { restarted.close(); }
-}, false), 15_000);
-
-test('a missing startup baseline cannot be reconstructed from later working input on reopen', () => fixture(async owner => {
+test('a historical team cannot reconstruct missing startup evidence from later input', () => fixture(async owner => {
   const { root, store, lease } = owner;
   store.releaseCoordinator(lease);
+  using archived = new Database(controlLocation(root).file);
+  archived.run(`UPDATE goals SET snapshot=json_remove(snapshot,'$.board.workspace.nativeScope')
+    WHERE json_extract(snapshot,'$.board.workspace.goalId')=?`, [lease.goalId]);
   const reopened = { ...owner, lease: store.claimCoordinator('later') };
   writeFileSync(join(root, 'source.txt'), 'later\n');
-  await prepareStartupBaseline(reopened);
+  await expect(prepareStartupBaseline(reopened)).rejects.toThrow(/No Git baseline was captured at startup/);
   const tool = projectTool(() => reopened);
-  expect((await tool.call('late-baseline', { action: 'baseline' })).details).toMatchObject({ state: 'baseline_unavailable' });
-  expect((await tool.call('late-view', { action: 'view' })).details).toMatchObject({ original,
+  expect((await tool.call('late-view', { action: 'view' })).details).toMatchObject({ teamTask: original, projectGoal,
     baselineIssue: { state: 'baseline_unavailable', message: expect.stringMatching(/startup/) } });
   expect(store.view().workspace?.baselineId).toBeUndefined();
 }));

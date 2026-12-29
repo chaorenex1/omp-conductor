@@ -6,6 +6,9 @@ import { ContributionError, fragmentHistory, recordCheckpoint, replaceDrafts, un
   type LedgerTransaction } from './checkpoints.ts';
 import type { WorkspaceCheckpoint } from './workspace.ts';
 
+export { saveBranch, pushBranch, stoppedBranchRecoverable, settleStoppedBranch,
+  type BranchSaveResult, type BranchPushResult, type BranchConflict, type BranchConflictInput, type BranchInstall } from './branch-engine.ts';
+
 export { assertVersionExists, confirmStagedRevision, discardStagedRevision, insertRevision, prepareRevision, revisionChanges,
   revisionChildren, revisionEntries, revisionEntry, revisionTree, stageRevision, versionChangesSince,
   type PreparedRevision, type RevisionReference } from '../storage/version-store.ts';

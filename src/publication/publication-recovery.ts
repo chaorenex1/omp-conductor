@@ -3,20 +3,19 @@ import actions from '../../prompts/actions.json';
 import type { Database } from 'bun:sqlite';
 import { isDeepStrictEqual } from 'node:util';
 import type { Baseline } from '../baseline/baseline.ts';
-import { digest } from '../baseline/baseline-git.ts';
+import { checkPath, digest, isControl } from '../baseline/baseline-git.ts';
 import { confirmStagedRevision, discardStagedRevision, revisionTree, type RevisionReference } from '../workspace/branch-state.ts';
 import { ContributionError, fragmentHistory, ledgerTransaction, replaceDrafts, unfinished, writeState,
   type DurableCheckpoint, type LedgerTransaction } from '../workspace/checkpoints.ts';
-import { recordConflicts } from '../collaboration/collaboration.ts';
 import { contributionObjects, describeDelta, overlayTree, portableDelta, proveReplay, relatedPaths, treeDeltas, treeHash,
   type FileDelta, type Fragment, type Tree, type TreeEntry } from '../collaboration/contribution-replay.ts';
 import { advanceReal, assertRealPreimages, publicationIdentities, recordRealPublication, recordRecoveredExternalInput, withPublicationRealIndex,
   type ExternalInput, type PreparedPublicationIndex } from './external-input.ts';
 import { realScanAuthority } from './real-scan-request.ts';
-import { mergeTrees, rebaseDrafts, type DraftRebase, type MergeConflict, type MergeResult } from '../collaboration/merge.ts';
+import { mergeTrees, rebaseDrafts, type DraftRebase, type MergeResult } from '../collaboration/merge.ts';
 import type { Board } from '../planning/model.ts';
 import { assertWorkNotCancelled, executions, PlanError, requireActiveAttempt, type SharedAssignment } from '../planning/plan.ts';
-import { currentGoalFormat, latestControlGoal } from '../storage/control-db.ts';
+import { controlGoal, currentGoalFormat } from '../storage/control-db.ts';
 import { appendExternalInput, externalInputForRecovery } from '../storage/input-history.ts';
 import { processStopped } from '../storage/process-identity.ts';
 import { confirmRealIndex } from '../storage/real-index.ts';
@@ -428,7 +427,7 @@ export async function reconcilePublication(store: WorkspaceStore, lease: Workspa
     const pending = board.publicationPending?.batchId;
     const id = pending ?? board.lastPublicationSettlement;
     return { board, pending, plan: id ? readPublicationPlan(db, lease.goalId, id) : undefined,
-      format: latestControlGoal(db).get()?.format };
+      format: controlGoal(db, lease.goalId)?.format };
   });
   if (!plan) return pending ? { state: 'recovery_required', batchId: pending, reason: 'The pending journal is missing.' } : { state: 'clear' };
   if (plan.intent.goalId !== lease.goalId || plan.id !== (pending ?? board.lastPublicationSettlement)) {
@@ -606,7 +605,7 @@ export async function reconcilePublication(store: WorkspaceStore, lease: Workspa
               const versions = prepared.source ? [prepared.next, prepared.team, prepared.source] : [prepared.next, prepared.team];
               return withStagedPublication(db, versions, ([next, team, source]) => {
                 const seal = (external?: RevisionReference) =>
-                  withPublicationRealIndex(baseline, plan.id, snapshot.indexAuthority, true, index => {
+                  withPublicationRealIndex(baseline, plan.intent.goalId, plan.id, snapshot.indexAuthority, true, index => {
                     disk.verify(true);
                     markerGuard?.assertHeld();
                     update((current, db, latest, receipt) => {
@@ -773,13 +772,27 @@ function sealPartial(board: Board, db: Database, baseline: Baseline, plan: Publi
   writeState(tx);
   saveRecoveredSource(board, db, plan.sourceGroup, { head: sourceRevision, workRev: tx.group.workRev, changes,
     operationRefs: point.operationRefs });
-  const conflictEvidence: MergeConflict[] = disputes.flatMap(({ fragment }) => fragment.files.map(file => ({ kind: 'overlap',
-    reason: 'A preserved recovery draft requires an authorized repair against the verified original worktree.',
-    path: file.path, paths: fragment.files.map(delta => delta.path), fileId: file.before?.fileId ?? file.after?.fileId,
-    base: file.before, ours: file.after, theirs: target.get(file.path) ?? null,
-    contributors: [{ ...fragment, side: 'ours', changeId: fragment.id, paths: [file.path], spans: file.spans }] })));
-  const conflicts = recordConflicts(board, db, { operation: 'publication', groupId: plan.sourceGroup, callId: plan.id,
-    baseRev: plan.expectedMain, targetRev: revision, workRev: tx.group.workRev, conflicts: conflictEvidence, external: true });
+  // Preserve the original receipt's comparison shape without publishing a
+  // new collaboration event or rebuilding the old live attribution index.
+  const binding = { operation: 'publication', kind: 'overlap', groupId: plan.sourceGroup, baseRev: plan.expectedMain,
+    targetRev: revision, workRev: tx.group.workRev };
+  const conflicts = disputes.flatMap(({ fragment }) => fragment.files.map(file => {
+    const theirs = target.get(file.path) ?? null;
+    const names = new Set(fragment.files.map(delta => delta.path));
+    for (const entry of [file.before, file.after, theirs]) if (entry) names.add(entry.path);
+    const paths = [...names].filter(path => {
+      if (isControl(path)) return false;
+      try { checkPath(path); return true; } catch { return false; }
+    }).sort();
+    if (paths.length !== names.size) return { ...binding, paths, contributors: [], reason: 'A change affecting a restricted path could not be merged.' };
+    const { ticketId, attemptId, member } = fragment;
+    const contributors = ticketId && attemptId && member ? [{ groupId: plan.sourceGroup, executionId: ticketId, attemptId,
+      member, revision: String(tx.group.workRev), origin: 'draft', changeId: fragment.id, fragmentRevision: fragment.revision,
+      seq: fragment.seq, side: 'ours', paths: [file.path] }] : [];
+    return { ...binding, paths, fileId: file.before?.fileId ?? file.after?.fileId, baseRef: file.before, oursRef: file.after,
+      theirsRef: theirs, contributors, external: true,
+      reason: 'A preserved recovery draft requires an authorized repair against the verified original worktree.' };
+  }));
   plan.state = 'aborted_partial';
   plan.verified = false;
   plan.recovery!.seal = { approval, revision, previousRev, files, fragments: landed, remaining, disputes };

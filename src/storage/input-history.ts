@@ -486,12 +486,13 @@ export type OrphanedScan = {
   legacy_spool: 0 | 1;
 };
 
-export function orphanedInputScans(db: Database, scan?: string): OrphanedScan[] {
+export function orphanedInputScans(db: Database, scan?: string, goalId?: string): OrphanedScan[] {
   if (!hasInputScans(db)) return [];
   return db.query<OrphanedScan, string[]>(`SELECT scan,owner_pid,owner_identity,state,history.goal_id,history.root_identity,
     substr(s.authority,1,1)='[' AS legacy_spool FROM workspace_input_scans s
-    LEFT JOIN workspace_input_history history ON history.batch=s.batch WHERE state<2${scan === undefined ? '' : ' AND scan=?'}`)
-    .all(...(scan === undefined ? [] : [scan]));
+    LEFT JOIN workspace_input_history history ON history.batch=s.batch WHERE state<2${scan === undefined ? '' : ' AND scan=?'}
+    ${goalId === undefined ? '' : ' AND history.goal_id=?'}`)
+    .all(...(scan === undefined ? [] : [scan]), ...(goalId === undefined ? [] : [goalId]));
 }
 
 function hasInputScans(db: Database): boolean {

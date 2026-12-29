@@ -69,7 +69,7 @@ export const ticket = (actor: string, name: string, groupId: string, fields: Jso
   action: 'create', spec: { groupId, name, title: `Fixture ${actor}`, brief: `Record the work of ${name}.`, ...fields },
 }, `ticket-${actor}`);
 export const board = (label: string, fields: Json = {}) =>
-  call(Object.keys(fields).some(key => !['id', 'groupId', 'executionId'].includes(key)) ? 'board_query' : 'board', fields, label);
+  call(Object.keys(fields).some(key => !['teamId', 'id', 'groupId', 'executionId'].includes(key)) ? 'board_query' : 'board', fields, label);
 
 export type NativeFixtureTask = { actor: string; name: string; task?: string; solutionSpace?: string };
 
@@ -143,7 +143,6 @@ export function workspaceProvider(fixture: Fixture, label = 'mounted-provider') 
   const board = savedBoard(fixture);
   const workspace = object(board.workspace);
   const provider = object(workspace.provider);
-  assert.equal(workspace.mode, fixture.evidence.mode);
   assert.equal(provider.state, 'mounted');
   const { pid } = provider;
   const instance = string(provider.instance), mountRoot = string(provider.mountRoot), rootIdentity = string(provider.rootIdentity);
@@ -158,7 +157,7 @@ export function workspaceProvider(fixture: Fixture, label = 'mounted-provider') 
     if (view.epoch !== epoch || view.generation !== group.mountGeneration) return [];
     return [[string(group.groupId), view] as const];
   }));
-  const result = { pid, instance, mountRoot, rootIdentity, epoch, mode: workspace.mode, views };
+  const result = { pid, instance, mountRoot, rootIdentity, epoch, views };
   fixture.evidence.note('provider-mount-observed', { label, provider: result });
   return result;
 }

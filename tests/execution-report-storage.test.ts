@@ -14,7 +14,7 @@ import { beginExecution } from './execution-fixture.ts';
 
 test('medium reports share a hot-board budget and leave plans independent of cold bodies', () => {
   const root = mkdtempSync(join(tmpdir(), 'conductor-execution-reports-'));
-  const store = openWorkspaceStore(root, 'local');
+  const store = openWorkspaceStore(root);
   try {
     store.start('Keep report originals without inflating the active board');
     const lease = store.claimCoordinator('coordinator');

@@ -12,9 +12,12 @@ import { DiskProtectionError, ntfsProtection } from './worktree-capabilities.ts'
 
 export { DiskProtectionError };
 
+export type ProtectedWorktree = Pick<Baseline, 'root' | 'rootIdentity' | 'repository' | 'worktreeCapabilities' | 'diskIdentities'> &
+  { entries?: readonly Baseline['entries'][number][] };
 export type DiskOptions = {
   identities?: Readonly<Record<string, string | null>>;
   continuation?: { items: readonly DiskItem[]; receipts: readonly DiskReceipt[] };
+  createBeforeDelete?: true;
 };
 export type DiskItem = Readonly<{
   index: number;
@@ -78,7 +81,7 @@ function validate(entry: Entry, path: string) {
     !Number.isSafeInteger(entry.size) || entry.size < 0 || entry.size > buffer.MAX_LENGTH)) throw new Error(`Invalid original worktree entry: ${path}`);
 }
 
-function inputPlans(baseline: Baseline, files: readonly FileDelta[]) {
+function inputPlans(baseline: ProtectedWorktree, files: readonly FileDelta[]) {
   const paths = new Map<string, Plan>();
   const { gitDir, commonDir, indexPath } = baseline.repository;
   const internal = worktreeBoundary(baseline.root, gitDir, commonDir, indexPath);
@@ -113,7 +116,7 @@ function inputPlans(baseline: Baseline, files: readonly FileDelta[]) {
   return paths;
 }
 
-function planFiles(baseline: Baseline, files: readonly FileDelta[]) {
+function planFiles(baseline: ProtectedWorktree, files: readonly FileDelta[], createBeforeDelete: boolean) {
   const paths = inputPlans(baseline, files);
   const removed = new Map<string, string>();
   const added = new Map<string, string>();
@@ -151,12 +154,13 @@ function planFiles(baseline: Baseline, files: readonly FileDelta[]) {
       }
     }
   }
-  // Retire move sources first; ancestor directory creates precede their children.
-  return [...paths.values()].sort((a, b) => Number(b.operation === 'delete') - Number(a.operation === 'delete') ||
-    (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  // Native moves need their retired source first. A materialized delivery
+  // instead installs the merged destination before retiring any source.
+  const rank = (plan: Plan) => plan.operation === 'delete' && (!createBeforeDelete || plan.movePeer) ? 0 : plan.operation === 'delete' ? 2 : 1;
+  return [...paths.values()].sort((a, b) => rank(a) - rank(b) || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 }
 
-function withWorktree<T>(baseline: Baseline, options: DiskOptions, createdDirectories: ReadonlySet<string>,
+function withWorktree<T>(baseline: ProtectedWorktree, options: DiskOptions, createdDirectories: ReadonlySet<string>,
   moveParents: ReadonlySet<string>, prepare: (binding: WorktreeBinding) => T): T {
   const capability = baseline.worktreeCapabilities;
   const volume = capability?.volume;
@@ -290,7 +294,7 @@ function withWorktree<T>(baseline: Baseline, options: DiskOptions, createdDirect
 const posix = process.platform === 'linux' || process.platform === 'darwin';
 
 /** Inspect only selected original paths without authorizing or performing any project file writes. */
-export async function inspectDisk(baseline: Baseline, files: readonly FileDelta[], options: DiskOptions = {}): Promise<DiskInspection> {
+export async function inspectDisk(baseline: ProtectedWorktree, files: readonly FileDelta[], options: DiskOptions = {}): Promise<DiskInspection> {
   let plans: Map<string, Plan>;
   try { plans = inputPlans(baseline, files); }
   catch (error) { throw new DiskProtectionError('UNSUPPORTED', errorMessage(error), { cause: error }); }
@@ -375,7 +379,7 @@ export type PublicationDiskInspection = {
 };
 
 /** Collect the entire journaled write set under the real-worktree mutex, without trusting current bytes as attribution. */
-export function inspectPublicationDisk(baseline: Baseline, files: readonly FileDelta[], items: readonly DiskItem[],
+export function inspectPublicationDisk(baseline: ProtectedWorktree, files: readonly FileDelta[], items: readonly DiskItem[],
   options: DiskOptions = {}): PublicationDiskInspection {
   const plans = inputPlans(baseline, files);
   if (posix) return observePosix(baseline, plans, items, options);
@@ -472,9 +476,9 @@ export function inspectPublicationDisk(baseline: Baseline, files: readonly FileD
 }
 
 /** Hold real-worktree serialization through the caller's control transaction. POSIX writers cooperate via flock. */
-export async function protectDisk(baseline: Baseline, files: readonly FileDelta[], options: DiskOptions = {}): Promise<DiskWindow> {
+export async function protectDisk(baseline: ProtectedWorktree, files: readonly FileDelta[], options: DiskOptions = {}): Promise<DiskWindow> {
   let plans: Plan[];
-  try { plans = planFiles(baseline, files); }
+  try { plans = planFiles(baseline, files, options.createBeforeDelete === true); }
   catch (error) { throw new DiskProtectionError('UNSUPPORTED', errorMessage(error), { cause: error }); }
   const continuation = options.continuation;
   const issued = continuation?.receipts.length ?? 0;
@@ -508,7 +512,7 @@ export async function protectDisk(baseline: Baseline, files: readonly FileDelta[
       // NTFS refuses installing a reparse point on a nonempty directory.
       const changed = new Set(plans.map(row => fold(row.path)));
       const witnesses = new Map<string, Entry>();
-      for (const entry of baseline.entries) {
+      for (const entry of baseline.entries ?? []) {
         const dir = parentOf(entry.path);
         if (moveParents.has(dir) && !witnesses.has(dir) && !changed.has(fold(entry.path)) && expectedIdentity(entry.path)) {
           witnesses.set(dir, entry);

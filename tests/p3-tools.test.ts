@@ -3,7 +3,7 @@ import { Database } from 'bun:sqlite';
 import { closeSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { command, errno, live, modes, refusal, withUnixWorkspace } from './p3-unix-fixture.ts';
+import { command, errno, live, refusal, withUnixWorkspace } from './p3-unix-fixture.ts';
 
 const variant = 'src/variant.ts';
 const extra = 'src/証拠.txt';
@@ -57,17 +57,17 @@ async function joinProbes<T>(probes: Promise<T>[]): Promise<T[]> {
   return values;
 }
 
-live.each(modes)('%s: native grep, subprocess TypeScript and Node, and Bun Worker read the intended live branch', async mode => {
+live('native grep, subprocess TypeScript and Node, and Bun Worker read the intended live branch', async () => {
   const node = Bun.which('node');
   if (!node) throw new Error('The P3 tool acceptance requires Node on PATH for the repo-pinned TypeScript CLI and its emitted JavaScript.');
   const compiler = fileURLToPath(import.meta.resolve('typescript/bin/tsc'));
   // Keep the platform-specific native addon outside skipped test collection.
   const { grep } = await import('@oh-my-pi/pi-natives');
   const rg = Bun.which('rg');
-  if (!rg) console.warn(`P3 ${mode}: external rg probe not run; rg is not on PATH.`);
-  if (typeof Worker === 'undefined') console.warn(`P3 ${mode}: Bun Worker probe not run; this runtime has no Worker.`);
+  if (!rg) console.warn('P3: external rg probe not run; rg is not on PATH.');
+  if (typeof Worker === 'undefined') console.warn('P3: Bun Worker probe not run; this runtime has no Worker.');
 
-  await withUnixWorkspace(mode, root => {
+  await withUnixWorkspace(root => {
     mkdirSync(join(root, 'src'));
     setVariant(root, 'p3-probe-base');
     writeFileSync(join(root, 'src/entry.ts'), 'import { label } from "./variant";\nconsole.log(label);\n');
@@ -124,14 +124,14 @@ live.each(modes)('%s: native grep, subprocess TypeScript and Node, and Bun Worke
   });
 }, 60_000);
 
-live.each(modes)('%s: missing dependency bytes cannot fall back to the live tree or give a false clean checkpoint', async mode => {
+live('missing dependency bytes cannot fall back to the live tree or give a false clean checkpoint', async () => {
   // Keep the platform-specific native addon outside skipped test collection.
   const { grep } = await import('@oh-my-pi/pi-natives');
   const dep = 'node_modules/fault-fixture';
   const available = `${dep}/available.txt`, broken = `${dep}/broken.txt`;
   const installed = 'native-fault-probe broken\n';
   const replacement = 'native-fault-probe replaced in the real worktree\n';
-  await withUnixWorkspace(mode, root => {
+  await withUnixWorkspace(root => {
     mkdirSync(join(root, dep), { recursive: true });
     writeFileSync(join(root, available), 'native-fault-probe available\n');
     writeFileSync(join(root, broken), installed);
@@ -186,7 +186,7 @@ live.each(modes)('%s: missing dependency bytes cannot fall back to the live tree
 
 live('an attested empty file with a missing sealed body fails its first readable open', async () => {
   const name = 'sealed-empty.txt';
-  await withUnixWorkspace('local', root => {
+  await withUnixWorkspace(root => {
     writeFileSync(join(root, name), '');
   }, async ({ baseline, workspace, crash }) => {
     const { object } = baseline.entries.find(entry => entry.path === name)!;

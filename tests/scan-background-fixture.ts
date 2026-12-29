@@ -8,8 +8,6 @@ import { git } from '../src/baseline/baseline-git.ts';
 import { currentGoalFormat, latestControlGoal, readControlBoard } from '../src/storage/control-db.ts';
 import { merklePageTable } from '../src/storage/merkle-pages.ts';
 
-export type Mode = 'local' | 'isolated';
-export const modes: Mode[] = ['local', 'isolated'];
 export const MiB = 1024 * 1024;
 export const generated = 'generated';
 export const largePath = `${generated}/zz-large.dat`;

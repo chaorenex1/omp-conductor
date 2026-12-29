@@ -219,6 +219,22 @@ export function recoverContentSpools(root: string, db: Database, operation?: str
   }
 }
 
+/** An epoch may retire only its own baseline captures and legacy real-input scans. */
+export function recoverTeamContentSpools(root: string, db: Database, goalId: string): void {
+  if (!spoolTablePresent(db)) return;
+  const captures = db.query<{ id: string }, [string]>(
+    `SELECT DISTINCT capture.id FROM workspace_baseline_captures capture
+      JOIN ${contentSpoolTable} spool ON spool.operation=capture.id WHERE capture.goal_id=? AND spool.quarantine IS NULL`).all(goalId);
+  for (const { id } of captures) {
+    if (!recoverContentSpools(root, db, id)) throw new ContributionError('RECOVERY_REQUIRED', 'A team baseline content writer has not stopped.');
+  }
+  for (const { scan } of orphanedInputScans(db, undefined, goalId)) {
+    if (!recoverContentSpools(root, db, scan)) {
+      throw new ContributionError('RECOVERY_REQUIRED', 'A team input content writer has not stopped.');
+    }
+  }
+}
+
 export function assertContentSpoolsSettled(db: Database): void {
   if (spoolTablePresent(db) && db.query(`SELECT 1 FROM ${contentSpoolTable} WHERE quarantine IS NULL LIMIT 1`).get()) {
     throw new ContributionError('RECOVERY_REQUIRED', 'A content writer spool has not settled. Reconcile after its owner stops.');
@@ -319,9 +335,10 @@ export function protectGitObjectSpool(root: string, operation: string) {
   return protectContentSpool(root, controlLocation(root).file, { pid: process.pid, identity: processIdentity(process.pid) }, operation, 'git');
 }
 
-export function assertObjectBootstrapSettled(db: Database): void {
+export function assertObjectBootstrapSettled(db: Database, goalId?: string): void {
   if (db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(objectBootstrapTable) &&
-      db.query(`SELECT 1 FROM ${objectBootstrapTable} WHERE operation IS NOT NULL`).get()) {
+      db.query(`SELECT 1 FROM ${objectBootstrapTable} WHERE operation IS NOT NULL AND (? IS NULL OR goal_id=?)`)
+        .get(goalId ?? null, goalId ?? null)) {
     throw new ContributionError('RECOVERY_REQUIRED', 'The first object catalogue has not settled. Resume the interrupted baseline capture after its writers stop.');
   }
 }

@@ -1,4 +1,5 @@
-// OMP_CONDUCTOR_LIVE=1 bun tests/branch-scaling-benchmark.ts [both|local|isolated] [1,10,100] [index-files=2048] [rounds=1] [installed-launcher] [supplied.tgz]
+// OMP_CONDUCTOR_LIVE=1 bun tests/branch-scaling-benchmark.ts [1,10,100] [index-files=2048] [rounds=1] [installed-launcher] [supplied.tgz]
+// OMP_CONDUCTOR_LIVE=1 bun tests/branch-scaling-benchmark.ts --smoke [rounds=1]
 import { strict as assert } from 'node:assert';
 import { closeSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statfsSync, statSync, writeSync } from 'node:fs';
 import { cpus, release, totalmem } from 'node:os';
@@ -6,6 +7,8 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import type * as Component from '../bin/workspace-component.mjs';
 import type * as Owner from '../src/host/dispatch.ts';
+import type * as Branch from '../src/workspace/branch-state.ts';
+import type * as Checkpoints from '../src/workspace/checkpoints.ts';
 import type * as Planning from '../src/planning/plan.ts';
 import type * as RealInput from '../src/publication/external-input.ts';
 import type * as Cache from '../src/storage/storage-read-cache.ts';
@@ -18,14 +21,14 @@ import type { Workspace, WorkspaceCheckpoint, WorkspaceStatus } from '../src/wor
 import { branchStorage, processObserver } from './branch-scaling-observations.ts';
 import { contentBytes, contentDigest } from './content-interoperability-fixture.ts';
 import { assertProjection, enumerate, pathIndexRepository } from './path-index-fixture.ts';
-import { confirmed, hashFile, MiB, modes, type Mode } from './scan-background-fixture.ts';
+import { hashFile, MiB } from './scan-background-fixture.ts';
 
 const workloads = ['empty-draft', 'same-byte', 'different-file', 'directory'] as const;
 const groupTopics = ['Amber', 'Birch', 'Cedar', 'Dune', 'Elm', 'Fern', 'Grove', 'Hazel', 'Indigo', 'Juniper'] as const;
 const groupRoles = ['Build', 'Docs', 'Events', 'Index', 'Lint', 'Proxy', 'Queue', 'Search', 'Tools', 'Views'] as const;
 type Workload = (typeof workloads)[number];
-type Case = { mode: Mode; groups: number; indexFiles: number; round: number; workload: Workload };
-type MountedView = Pick<WorkspaceStatus['views'][string], 'cwd' | 'rootIdentity'>;
+type Case = { groups: number; indexFiles: number; round: number; workload: Workload };
+type MountedView = Pick<WorkspaceStatus['views'][string], 'cwd' | 'rootIdentity' | 'generation'>;
 type Phase = { type: 'phase'; case: Case; phase: string; operations: number; elapsedMs: number; operationMs: number[] };
 const emit = (record: unknown) => console.log(JSON.stringify(record));
 const common = 'shared/common.bin';
@@ -105,12 +108,13 @@ async function run(sample: Case, launcher?: string, archive?: string) {
   const runtime = dirname(dirname(executable));
   assert.equal(executable, join(runtime, 'bin', 'omp-conductor.mjs'));
   const load = <T>(path: string): Promise<T> => import(pathToFileURL(join(runtime, path)).href);
-  const [component, host, planning, input, cache, control, content, refs, project, native] = await Promise.all([
+  const [component, host, planning, input, cache, control, content, refs, project, native, branch, checkpoints] = await Promise.all([
     load<typeof Component>('bin/workspace-component.mjs'), load<typeof Owner>('src/host/dispatch.ts'),
     load<typeof Planning>('src/planning/plan.ts'), load<typeof RealInput>('src/publication/external-input.ts'),
     load<typeof Cache>('src/storage/storage-read-cache.ts'), load<typeof Control>('src/storage/workspace-store.ts'),
     load<typeof Content>('src/storage/content-objects.ts'), load<typeof VersionRefs>('src/storage/version-refs.ts'),
     load<typeof Project>('src/tools/project.ts'), load<typeof Native>('src/workspace/workspace.ts'),
+    load<typeof Branch>('src/workspace/branch-state.ts'), load<typeof Checkpoints>('src/workspace/checkpoints.ts'),
   ]);
   await native.assertWorkspaceAvailable();
   using repo = fixture(sample.indexFiles);
@@ -125,7 +129,7 @@ async function run(sample: Case, launcher?: string, archive?: string) {
     }
   };
   const editsPerGroup = selected(0).length;
-  const ids = Array.from({ length: sample.groups },
+  const names = Array.from({ length: sample.groups },
     (_, i) => `${groupTopics[Math.floor(i / groupRoles.length)]!}${groupRoles[i % groupRoles.length]!}`);
   const manifest = JSON.parse(readFileSync(join(runtime, 'package.json'), 'utf8')) as { name: string; version: string; dependencies: Record<string, string> };
   const oracle = enumerate(root);
@@ -148,12 +152,17 @@ async function run(sample: Case, launcher?: string, archive?: string) {
     cache: 'new host process, fixture, and native provider per case; OS cache is not dropped; every branch performs its own first listing/read',
     memory: 'OS peaks are per process lifetime and include that process’s setup and correctness work',
     storage: 'objects/bodyBytes are logical data; database, WAL, SHM, and manifest bytes are actual file lengths; OS allocation when available',
-    scope: 'production group references and native mounted COW/checkpoints; excludes task scheduling and coordinator operation attribution' });
+    scope: 'production virtual branch forks, mounted COW, commits and recovery; logical branches, not active experts' });
 
   const phase = phaseSink(sample);
-  let store = control.openWorkspaceStore(root, sample.mode);
+  const coordinator = 'BranchScaling';
+  const claim = (store: Control.WorkspaceStore, session: string) => store.claimCoordinator(session, board => {
+    board.workspace!.coordinatorMember = coordinator;
+  });
+  let store = control.openNamedTeam(root, coordinator, 'Measure mounted private draft scaling');
   let lease: Control.WorkspaceLease;
   let workspace: Workspace | undefined;
+  let owner: Owner.WorkspaceOwner;
   const evidence = async (point: string, provider?: Workspace) => {
     assert(!provider || provider.stats, 'The mounted candidate does not expose native resource counters');
     const nativeStats = provider && await provider.stats!();
@@ -170,19 +179,17 @@ async function run(sample: Case, launcher?: string, archive?: string) {
     emit(result);
     return result;
   };
-  const shutdown = async (provider: Workspace, reopened = false) => {
-    const { instance } = await provider.status();
+  const shutdown = async (reopened = false) => {
     const close = phase(reopened ? 'reopened_provider_close' : 'provider_close');
-    await close.async(() => provider.close());
+    await close.async(() => owner.drain());
     close.emit();
-    store.clearProvider(lease, instance);
-    store.releaseCoordinator(lease);
+    assert.equal(store.view().workspace!.provider, undefined);
+    assert.equal(store.view().workspace!.coordinator, undefined);
     workspace = undefined;
   };
 
   try {
-    store.start('Measure mounted private draft scaling');
-    lease = store.claimCoordinator('branch-scaling-initial');
+    lease = claim(store, 'branch-scaling-initial');
     await project.prepareStartupBaseline({ root, store, lease });
     const scan = await input.reconcileRealInputs(store, { lease });
     assert.deepEqual(scan.issues, []);
@@ -191,7 +198,7 @@ async function run(sample: Case, launcher?: string, archive?: string) {
     const base = store.baseline();
     const originalRefs = store.read((board, db, format) => {
       const version = refs.readVersionRefs(db, board);
-      assert.equal(board.workspace!.mode, sample.mode);
+      assert.equal(board.workspace!.goalId, lease.goalId);
       assert.equal(version.shared.revision, base.tree);
       return { format, version };
     });
@@ -200,28 +207,33 @@ async function run(sample: Case, launcher?: string, archive?: string) {
       synchronous: db.query('PRAGMA synchronous').get() }));
     const initial = await evidence('shared_reference');
     const initialObjects = content.listContentObjects(root);
-    // One call and transaction per reference, as for real independent group creation.
-    const create = phase('create_references');
-    for (const id of ids) create.sync(() => store.mutate(board => { planning.createPlanGroup(board, id).state = 'active'; }, lease));
+    store.mutate(planning.ensureMainBranch, lease);
+    const create = phase('fork');
+    const ids = names.map(name => create.sync(() => store.mutate(board => planning.reserveNativeBranch(board, {
+      name, role: 'developer', parentSid: lease.session, parentMember: coordinator, callId: 'scaling', spawnKey: name,
+    }).group, lease)));
     create.emit();
     const referenced = await evidence('references_created');
     assert.deepEqual(referenced.storage.objects, initial.storage.objects, 'Creating references added file bodies');
     assert.deepEqual(content.listContentObjects(root), initialObjects, 'Creating references changed the catalog identities');
     assert.deepEqual(referenced.storage.control.index, initial.storage.control.index, 'Creating references copied file-index rows');
     assert.deepEqual(referenced.storage.native, initial.storage.native, 'Creating references created native snapshots');
-    assert.deepEqual(store.view().groups?.map(group => [group.groupId, group.head, group.syncedRev, group.workRev, group.view]),
+    assert.deepEqual(store.view().groups?.filter(group => group.kind === 'branch')
+      .map(group => [group.groupId, group.fork, group.head, group.workRev, group.view]),
       ids.map(id => [id, base.tree, base.tree, 0, undefined]));
 
     const bootstrap = phase('provider_bootstrap');
-    const owner = new host.WorkspaceOwner(store, root, lease, 'BranchScaling', 'Main');
+    owner = new host.WorkspaceOwner(store, root, lease, coordinator, 'Main');
     const first = workspace = await bootstrap.async(() => owner.ensureProvider());
     bootstrap.emit();
     const started = await evidence('provider_started', first);
     assert.equal(started.mountedGroups, 0);
     const firstMount = phase('first_mount');
     const views: MountedView[] = [];
-    // Open native roots separately from listing and reading so host restore verification does not prewarm them.
-    for (const id of ids) views.push(await firstMount.async(() => first.openView(id, 1)));
+    for (const id of ids) {
+      const view = await firstMount.async(() => checkpoints.recoverGroup(store, first, id));
+      views.push({ ...view, generation: planning.logicalGroup(store.view(), id).mountGeneration });
+    }
     firstMount.emit();
     assert.equal(new Set(views.map(view => view.rootIdentity)).size, sample.groups);
     await evidence('mounted_without_fs_access', first);
@@ -271,7 +283,8 @@ async function run(sample: Case, launcher?: string, archive?: string) {
       await evidence('after_private_writes', first);
     }
 
-    const durable = phase('checkpoint');
+    const durable = phase('virtual_commit');
+    const commits: Branch.BranchSaveResult[] = [];
     const points: WorkspaceCheckpoint[] = [];
     const expectedObjects = new Map<string, number>();
     const directoryNames = repo.directoryPaths.map(path => path.slice(directory.length + 1)).sort();
@@ -298,8 +311,46 @@ async function run(sample: Case, launcher?: string, archive?: string) {
         assert(readFileSync(join(cwd, peer)).equals(files.get(peer)!), `Other branch's changes leaked into ${ids[i]}`);
       }
     }
-    for (const id of ids) points.push(await durable.async(() => first.checkpoint(id)));
+    for (const [i, id] of ids.entries()) commits.push(await durable.async(() =>
+      branch.saveBranch(store, first, lease, id, names[i]!, undefined, 'initial-save')));
     durable.emit();
+    for (const id of ids) points.push(await first.capture(id));
+    assert.equal(new Set(commits.map(commit => commit.head)).size, editsPerGroup ? ids.length : 1);
+    function verifyCommits() {
+      store.read((board, db) => {
+        assert.equal(board.workspace!.head, base.tree);
+        assert.equal(board.executions?.length ?? 0, 0);
+        for (const [i, id] of ids.entries()) {
+          const record = planning.logicalGroup(board, id);
+          const commit = commits[i]!;
+          const edited = new Set(selected(i));
+          assert.equal(record.fork, base.tree);
+          assert.equal(record.head, commit.head);
+          assert.equal(commit.state, editsPerGroup ? 'saved' : 'no_change');
+          assert.deepEqual(commit.paths, [...edited].sort());
+          const tree = branch.revisionTree(db, base, commit.head, lease.goalId);
+          assert.equal(tree.size, oracle.paths.size);
+          if (editsPerGroup) {
+            const row = db.query<{ parent: string; source: string }, [string, string]>(
+              'SELECT parent,source FROM workspace_versions WHERE goal_id=? AND revision=?').get(lease.goalId, commit.head);
+            assert(row && row.parent === base.tree);
+            assert.deepEqual(JSON.parse(row.source), { kind: 'branch-commit', id: JSON.stringify([id, names[i]]) });
+          }
+          for (const [path, { entry }] of oracle.paths) {
+            const actual = tree.get(path);
+            assert(actual, `${id}: missing ${path}`);
+            let expected = entry;
+            if (edited.has(path)) {
+              const changed = Buffer.from(files.get(path)!);
+              changed[offset] = variant(i, changed[offset]!);
+              expected = { ...entry, object: contentDigest(changed) };
+            }
+            assert.deepEqual(comparable(actual), expected, `${id}: committed ${path}`);
+          }
+        }
+      }, lease);
+    }
+    verifyCommits();
     const saved = await evidence('checkpointed', first);
     assert.equal(saved.writableHandles, 0);
     assert.equal(new Set(points.map(point => point.id)).size, ids.length);
@@ -314,30 +365,42 @@ async function run(sample: Case, launcher?: string, archive?: string) {
     content.withContentReader(root, reader => {
       for (const [digest, size] of expectedObjects) reader.verify(digest, size);
     });
-    assert.deepEqual(saved.storage.control.index, initial.storage.control.index);
-    await shutdown(first);
+    const beforeIndex = initial.storage.control.index, afterIndex = saved.storage.control.index;
+    for (const table of Object.keys(beforeIndex).filter(table => !/^workspace_(?:version|merkle)/.test(table))) {
+      assert.equal(afterIndex[table], beforeIndex[table], `Virtual commits rewrote ${table}`);
+    }
+    const changedVersions = editsPerGroup ? ids.length : 0;
+    assert.equal(afterIndex.workspace_versions! - beforeIndex.workspace_versions!, changedVersions);
+    assert.equal(afterIndex.workspace_version_roots! - beforeIndex.workspace_version_roots!, changedVersions);
+    assert.equal(afterIndex.workspace_version_entries! - beforeIndex.workspace_version_entries!, ids.length * editsPerGroup);
+    for (const table of ['workspace_version_stages', 'workspace_version_snapshot_entries', 'workspace_version_snapshots', 'workspace_version_pins']) {
+      assert.equal(afterIndex[table], beforeIndex[table], `Unexpected branch storage growth: ${table}`);
+    }
+    await shutdown();
     const stopped = phase('stopped_checkpoint_proof');
     for (const [i, id] of ids.entries()) {
       const point = points[i]!;
-      const tail = stopped.sync(() => native.stoppedWorkspaceTail(root, base.tree, id));
+      const key = native.nativeWorkspaceGroup(id, lease.goalId);
+      const tail = stopped.sync(() => native.stoppedWorkspaceTail(root, base.tree, key));
       assert(tail && !tail.dirty);
-      assert.deepEqual({ id: tail.id, seq: tail.seq, generation: tail.generation }, { id: point.id, seq: point.seq, generation: 1 });
-      stopped.sync(() => native.assertStoppedWorkspaceCheckpoint(root, base.tree, id, tail));
+      assert.deepEqual({ id: tail.id, seq: tail.seq, generation: tail.generation },
+        { id: point.id, seq: point.seq, generation: views[i]!.generation });
+      stopped.sync(() => native.assertStoppedWorkspaceCheckpoint(root, base.tree, key, tail));
     }
     stopped.emit();
 
     store.close();
     const reopenStore = phase('reopen_control_store');
-    store = reopenStore.sync(() => control.openWorkspaceStore(root, sample.mode));
-    lease = reopenStore.sync(() => store.claimCoordinator('branch-scaling-successor'));
+    store = reopenStore.sync(() => control.openWorkspaceStore(root, lease.goalId));
+    lease = reopenStore.sync(() => claim(store, 'branch-scaling-successor'));
     reopenStore.emit();
     const bootstrapAgain = phase('reopen_provider');
-    const successor = new host.WorkspaceOwner(store, root, lease, 'BranchScaling', 'Main');
-    const second = workspace = await bootstrapAgain.async(() => successor.ensureProvider());
+    owner = new host.WorkspaceOwner(store, root, lease, coordinator, 'Main');
+    const second = workspace = await bootstrapAgain.async(() => owner.ensureProvider());
     bootstrapAgain.emit();
     const reopen = phase('reopen_mount');
-    const restoredViews: MountedView[] = [];
-    for (const [i, id] of ids.entries()) restoredViews.push(await reopen.async(() => second.openView(id, 2, points[i]!.id)));
+    const restoredViews: Array<Pick<MountedView, 'cwd' | 'rootIdentity'>> = [];
+    for (const id of ids) restoredViews.push(await reopen.async(() => checkpoints.recoverGroup(store, second, id)));
     reopen.emit();
     const reopened = await evidence('reopened_without_fs_access', second);
     assert(reopened.providerInstance && started.providerInstance && reopened.providerInstance !== started.providerInstance);
@@ -354,9 +417,8 @@ async function run(sample: Case, launcher?: string, archive?: string) {
     const verified = await evidence('reopened_verified', second);
     assert.equal(verified.writableHandles, 0);
     assert.deepEqual(verified.storage.objects, saved.storage.objects, 'Reopen wrote additional objects');
-    await shutdown(second, true);
-    const final = confirmed(root);
-    assert.equal(final.owner, undefined);
+    verifyCommits();
+    await shutdown(true);
     assert.equal(store.view().workspace!.provider, undefined);
     assert.deepEqual(store.read((board, db) => refs.readVersionRefs(db, board)), originalRefs.version);
     assertProjection(root, store, oracle);
@@ -370,7 +432,8 @@ async function run(sample: Case, launcher?: string, archive?: string) {
       realPaths: oracle.paths.size, privatePathsVerified: ids.length * editsPerGroup,
       newObjects: expectedObjects.size, newObjectBytes: [...expectedObjects.values()].reduce((sum, bytes) => sum + bytes, 0),
       checkpointReceipts: points.map(({ id, seq }, i) => ({ group: ids[i], id, seq })),
-      cleanup: { coordinator: final.owner === undefined, provider: store.view().workspace!.provider === undefined } });
+      commits: commits.map(commit => commit.head),
+      cleanup: { coordinator: store.view().workspace!.coordinator === undefined, provider: store.view().workspace!.provider === undefined } });
   } finally {
     try { await workspace?.close(); } finally { store.close(); }
   }
@@ -387,33 +450,32 @@ if (process.argv[2] === '--case') {
   const [, , , encoded, launcher, archive] = process.argv;
   await run(JSON.parse(encoded!) as Case, launcher, archive);
 } else {
-  const [, , selection = 'both', scales = '1,10,100', files = '2048', repetitions = '1', launcher, archive] = process.argv;
-  assert(selection === 'both' || selection === 'local' || selection === 'isolated', 'Choose both, local, or isolated');
+  const [, , scales = '1,10,100', files = '2048', repetitions = '1', launcher, archive] = process.argv;
+  const smoke = scales === '--smoke';
   assert(!archive || launcher, 'Pass the installed launcher when supplying an archive digest');
-  const selected: readonly Mode[] = selection === 'both' ? modes : [selection];
-  const counts = scales.split(',').map(raw => number(raw, 1, 100, 'group count'));
+  const counts = smoke ? [2] : scales.split(',').map(raw => number(raw, 1, 100, 'branch count'));
   assert.equal(new Set(counts).size, counts.length, 'Select distinct group counts');
-  const indexFiles = number(files, 1, 100_000, 'index-files');
-  const rounds = number(repetitions, 1, 15, 'rounds');
+  const indexFiles = smoke ? 8 : number(files, 1, 100_000, 'index-files');
+  const rounds = number(smoke ? process.argv[3] ?? '1' : repetitions, 1, 15, 'rounds');
   const summaries = new Map<string, Phase[]>();
-  for (let round = 1; round <= rounds; round++) for (const mode of round % 2 ? selected : [...selected].reverse()) {
-    for (const groups of counts) for (const workload of workloads) {
-      const sample = { mode, groups, indexFiles, workload, round } satisfies Case;
+  for (let round = 1; round <= rounds; round++) {
+    for (const groups of counts) for (const workload of smoke ? ['same-byte'] as const : workloads) {
+      const sample = { groups, indexFiles, workload, round } satisfies Case;
       const child = Bun.spawn([process.execPath, fileURLToPath(import.meta.url), '--case', JSON.stringify(sample),
         ...(launcher ? [launcher] : []), ...(archive ? [archive] : [])], { stdout: 'pipe', stderr: 'inherit', windowsHide: true });
       const [output, exitCode] = await Promise.all([new Response(child.stdout).text(), child.exited]);
-      process.stdout.write(output);
-      assert.equal(exitCode, 0, `${mode}/${groups}/${workload} round ${round} failed`);
-      let correct = false;
+      assert.equal(exitCode, 0, `${groups}/${workload} round ${round} failed`);
+      let correct = 0;
       for (const line of output.trim().split('\n')) {
         const row = JSON.parse(line) as Phase | { type: 'correctness' } | { type: 'fixture' | 'resources' };
-        if (row.type === 'correctness') correct = true;
+        if (row.type === 'correctness') correct++;
         if (row.type !== 'phase') continue;
-        const key = `${mode}/${groups}/${workload}/${row.phase}`;
+        const key = `${groups}/${workload}/${row.phase}`;
         const rows = summaries.get(key);
         if (rows) rows.push(row); else summaries.set(key, [row]);
       }
-      assert(correct, 'Native case produced no correctness receipt');
+      assert.equal(correct, 1, 'Native case produced no unique correctness receipt');
+      process.stdout.write(output);
     }
   }
   for (const [scenario, rows] of summaries) {

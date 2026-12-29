@@ -11,7 +11,7 @@ import { NativeJobAudit } from '../src/host/jobs.ts';
 import { preparationOwnerState, projectPreparations, type PreparationClock, type PreparationView } from '../src/host/preparations.ts';
 import type { NativeTask } from '../src/host/route.ts';
 import { receiveFeedback } from '../src/planning/control.ts';
-import { createPlanGroup, executions } from '../src/planning/plan.ts';
+import { executions } from '../src/planning/plan.ts';
 import { epochRecoveryStatus } from '../src/storage/epoch-recovery.ts';
 import { openWorkspaceStore, type WorkspaceLease, type WorkspaceStore } from '../src/storage/workspace-store.ts';
 import { workspaceBackend, type Workspace } from '../src/workspace/workspace.ts';
@@ -51,19 +51,19 @@ class ManualClock implements PreparationClock {
 
 const parent = 'DispatchLead';
 const task = (name: string, callId: string, itemIndex = 0): NativeTask => ({
-  name, callId, itemIndex, member: `${parent}.${name}`, role: 'task',
+  name, callId, itemIndex, member: `${parent}.${name}`, role: 'task', assignment: `Investigate ${name}`,
 });
 
 type Fixture = {
   root: string;
   store: WorkspaceStore;
   lease: WorkspaceLease;
-  group: string;
   manager: AsyncJobManager;
   audit: NativeJobAudit;
   clock: ManualClock;
   mount: PromiseWithResolvers<Workspace>;
   opened: PromiseWithResolvers<{ groupId: string; generation: number }>;
+  openedBoth: PromiseWithResolvers<void>;
   continueOpen: PromiseWithResolvers<void>;
   finish: PromiseWithResolvers<string>;
   operations: Promise<unknown>[];
@@ -102,19 +102,16 @@ function preparationFixture(): Fixture {
   writeFileSync(join(root, 'x.txt'), 'original\n');
   git('add', 'x.txt');
   git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@localhost', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'initial');
-  const store = openWorkspaceStore(root, 'local');
-  store.start('Observe the verified shared workspace without writing.');
-  const lease = store.claimCoordinator('preparation-coordinator');
+  const store = openWorkspaceStore(root);
+  store.start('Observe the verified branch preparation without writing.');
+  const lease = store.claimCoordinator('preparation-coordinator', board => { board.workspace!.coordinatorMember = parent; });
   store.setBaseline(prepareBaseline(root), lease);
-  const group = store.mutate(board => {
-    board.workspace!.coordinatorMember = parent;
-    return createPlanGroup(board, 'backend', { memberNames: ['First', 'Second'] }).groupId;
-  }, lease);
   const manager = new AsyncJobManager({});
   const audit = new NativeJobAudit(manager, parent);
   const clock = new ManualClock();
   const mount = Promise.withResolvers<Workspace>();
   const opened = Promise.withResolvers<{ groupId: string; generation: number }>();
+  const openedBoth = Promise.withResolvers<void>();
   const continueOpen = Promise.withResolvers<void>();
   const finish = Promise.withResolvers<string>();
   const operations: Promise<unknown>[] = [];
@@ -129,6 +126,7 @@ function preparationFixture(): Fixture {
       const call = { groupId, generation };
       openCalls.push(call);
       opened.resolve(call);
+      if (openCalls.length === 2) openedBoth.resolve();
       await continueOpen.promise;
       throw Error('fixture leaves the issued native open result unknown');
     },
@@ -142,7 +140,7 @@ function preparationFixture(): Fixture {
     async snapshot() { throw Error('An unconfirmed view must not be snapshotted'); },
     async close() {},
   };
-  const owner = new WorkspaceOwner(store, root, lease, parent, 'Main', undefined, 'block', audit, clock);
+  const owner = new WorkspaceOwner(store, root, lease, parent, 'Main', audit, clock);
   owner.ensureProvider = () => mount.promise;
   function observe(request: NativeTask, requestId: string, id: string, run = () => finish.promise, coordinator = owner) {
     const actual = manager.register('task', request.name, run,
@@ -161,9 +159,33 @@ function preparationFixture(): Fixture {
   function row(requestId: string) {
     return projectPreparations(store.view(), 'active').items.find(item => item.id === requestId)!;
   }
-  return { root, store, lease, group, manager, audit, clock, mount, opened, continueOpen, finish, operations, openCalls, releaseCalls,
+  return { root, store, lease, manager, audit, clock, mount, opened, openedBoth, continueOpen, finish, operations, openCalls, releaseCalls,
     provider, owner, observe, prepare, row };
 }
+
+test('failed native session disposal retains the coordinator lease and explains the blocked shutdown', async () => {
+  await withPreparation(async f => {
+    await expect(f.owner.drain(undefined, async () => { throw new Error('Native kernel cleanup failed'); }))
+      .rejects.toThrow(/native session resources did not release.*Native kernel cleanup failed/);
+    expect(f.store.view().workspace).toMatchObject({
+      coordinator: { session: f.lease.session },
+      cleanupProgress: { stage: 'blocked', blockers: expect.arrayContaining([expect.objectContaining({ resource: 'native-resources' })]) },
+    });
+  });
+});
+
+test('an accepted short name cannot start a concurrent preparation under a different allocated native member', async () => {
+  await withPreparation(async f => {
+    const original = task('Writer2', 'original-request');
+    const id = f.owner.requestExpert(original);
+    const duplicate = { ...task('Writer2', 'another-request'), member: `${parent}.Writer3` };
+    expect(() => f.owner.requestExpert(duplicate)).toThrow(/Writer2 already has a live preparation/);
+    f.owner.observeExpertJob(id, undefined);
+    const after = f.owner.requestExpert(duplicate);
+    expect(after).not.toBe(id);
+    f.owner.observeExpertJob(after, undefined);
+  });
+});
 
 test('native preparation uses monotone inactivity, resets only on real progress, and reports a bounded block without cancelling', async () => {
   await withPreparation(async f => {
@@ -226,7 +248,7 @@ test('native preparation uses monotone inactivity, resets only on real progress,
   });
 });
 
-test('two accepted native preparations share one open and cancelling each waiter leaves an issued open visible for cleanup', async () => {
+test('parallel private branch preparations cannot cancel or release one another’s native open', async () => {
   await withPreparation(async f => {
     const first = task('First', 'shared-native-call');
     const second = task('Second', first.callId, 1);
@@ -239,7 +261,9 @@ test('two accepted native preparations share one open and cancelling each waiter
     const firstPending = f.prepare(first, firstId, a.job.abortController.signal);
     const secondPending = f.prepare(second, secondId, b.job.abortController.signal);
     f.mount.resolve(f.provider);
-    expect(await f.opened.promise).toMatchObject({ groupId: f.group });
+    await f.openedBoth.promise;
+    expect(f.openCalls.map(({ groupId }) => groupId).sort()).toEqual([f.row(firstId).group!, f.row(secondId).group!].sort());
+    expect(f.row(firstId).group).not.toBe(f.row(secondId).group);
     expect(f.row(firstId)).toMatchObject({ phase: 'preparing', native: { id: a.job.id, generation: a.job.generation } });
     expect(f.row(secondId)).toMatchObject({ phase: 'preparing', native: { id: b.job.id, generation: b.job.generation } });
     expect(executions(f.store.view())).toEqual([]);
@@ -257,7 +281,7 @@ test('two accepted native preparations share one open and cancelling each waiter
     expect(secondRejected).toHaveProperty('error.message', `Native preparation ${secondId} was cancelled.`);
     expect(f.row(secondId)).toMatchObject({ phase: 'cleaning', outstanding: expect.arrayContaining(['group-restore']) });
     expect(projectPreparations(f.store.view(), 'active').counts).toEqual({ preparing: 0, admitted: 0, cancelPending: 2, cleaning: 0 });
-    f.finish.resolve('native job bodies exited while the shared native open remains unresolved');
+    f.finish.resolve('native job bodies exited while their separate native opens remain unresolved');
     await Promise.all([a.job.promise, b.job.promise]);
     const last = f.row(secondId);
     expect(last.native).toMatchObject({ status: 'cancelled', endTime: expect.any(Number) });
@@ -266,7 +290,7 @@ test('two accepted native preparations share one open and cancelling each waiter
     expect(terminal.cancelPending).toBe(0);
     expect(terminal.cleaning).toBeGreaterThan(0);
     expect(executions(f.store.view())).toEqual([]);
-    expect(f.openCalls).toHaveLength(1);
+    expect(f.openCalls).toHaveLength(2);
     f.continueOpen.resolve();
     await expect(f.owner.drain({ getAsyncJobSnapshot: () => null } as unknown as ExtensionContext))
       .rejects.toThrow(/checkpoint fence remains unresolved/i);
@@ -287,7 +311,7 @@ test('cross-connection stop wakes and cancels the original native preparation wi
     const delivered = Promise.withResolvers<number>();
     const ctx = { getAsyncJobSnapshot: () => null } as unknown as ExtensionContext;
     f.owner.observe(ctx, record => delivered.resolve(record.feedbackId));
-    const main = openWorkspaceStore(f.root, 'local');
+    const main = openWorkspaceStore(f.root, f.lease.goalId);
     try {
       const feedback = main.mutate(board => receiveFeedback(board, { intent: 'stop', text: 'Stop waiting for the shared view' }));
       expect(await delivered.promise).toBe(feedback.feedbackId);
@@ -314,8 +338,7 @@ test('an idle owner cannot keep scheduling after a different connection takes th
     const ctx = { getAsyncJobSnapshot: () => null } as unknown as ExtensionContext;
     f.owner.observe(ctx, record => { feedback.push(record.feedbackId); }, () => initial.resolve());
     await initial.promise;
-    await f.owner.subscribeRealInputs().flush();
-    const successor = openWorkspaceStore(f.root, 'local');
+    const successor = openWorkspaceStore(f.root, f.lease.goalId);
     const takenOver = Promise.withResolvers<void>();
     const unwatch = successor.watchSignals(signal => {
       if (signal.goalId === f.lease.goalId && signal.runEpoch > f.lease.runEpoch && signal.type === 'authority') takenOver.resolve();
@@ -394,11 +417,11 @@ test('reopening a stopped coordinator before reconcile reports accepted preparat
       import { NativeJobAudit } from ${JSON.stringify(import.meta.resolve('../src/host/jobs.ts'))};
       import { openWorkspaceStore } from ${JSON.stringify(import.meta.resolve('../src/storage/workspace-store.ts'))};
       const root = ${JSON.stringify(f.root)}, parent = ${JSON.stringify(parent)};
-      const store = openWorkspaceStore(root, 'local');
+      const store = openWorkspaceStore(root, ${JSON.stringify(f.lease.goalId)});
       const lease = store.claimCoordinator('crashed-coordinator', board => { board.workspace.coordinatorMember = parent; });
       const jobs = new AsyncJobManager({});
-      const owner = new WorkspaceOwner(store, root, lease, parent, 'Main', undefined, 'block', new NativeJobAudit(jobs, parent));
-      const request = { name: 'First', member: parent + '.First', role: 'task', callId: 'crash-before-admission', itemIndex: 0 };
+      const owner = new WorkspaceOwner(store, root, lease, parent, 'Main', new NativeJobAudit(jobs, parent));
+      const request = { name: 'First', member: parent + '.First', role: 'task', callId: 'crash-before-admission', itemIndex: 0, assignment: 'Investigate' };
       const preparation = owner.requestExpert(request);
       const id = jobs.register('task', 'First', () => Promise.withResolvers().promise, {
         id: 'crash-fixture-job', ownerId: parent, agentId: request.member, toolCallId: request.callId,
@@ -408,7 +431,7 @@ test('reopening a stopped coordinator before reconcile reports accepted preparat
       process.exit(91);
     `]);
     expect(command.exitCode, command.stderr.toString()).toBe(91);
-    const reopened = openWorkspaceStore(f.root, 'local');
+    const reopened = openWorkspaceStore(f.root, f.lease.goalId);
     try {
       const before = reopened.view();
       expect(epochRecoveryStatus(reopened)?.owner).toMatchObject({ state: 'stopped', retained: true });
@@ -462,7 +485,7 @@ test.each([false, true])('reusing the native job ID after epoch change=%s reject
       f.store.releaseCoordinator(f.lease);
       const nextLease = f.store.claimCoordinator('replacement-coordinator', board => { board.workspace!.coordinatorMember = parent; });
       expect(nextLease.runEpoch).toBeGreaterThan(f.lease.runEpoch);
-      coordinator = new WorkspaceOwner(f.store, f.root, nextLease, parent, 'Main', undefined, 'block', f.audit, f.clock);
+      coordinator = new WorkspaceOwner(f.store, f.root, nextLease, parent, 'Main', f.audit, f.clock);
       coordinator.ensureProvider = () => f.mount.promise;
     }
     const fresh = task('First', 'replacement-call');
@@ -473,7 +496,8 @@ test.each([false, true])('reusing the native job ID after epoch change=%s reject
     expect(f.row(freshId)).toMatchObject({ phase: 'preparing', native: { id: prior.job.id, generation: replacement.job.generation } });
     expect(coordinator.requestJobCancellation(prior.key)).toBe(false);
     const delayed = await f.prepare(old, oldId, prior.job.abortController.signal);
-    expect(delayed).toHaveProperty('error.message', 'The native task no longer belongs to its original request.');
+    expect(delayed).toHaveProperty('error.message', rollover ? expect.stringContaining('no longer owns its lease') :
+      'The native task no longer belongs to its original request.');
     expect(f.row(freshId)).toMatchObject({ phase: 'preparing', native: { status: 'running', generation: replacement.job.generation } });
     expect(f.row(freshId).cancelRequestedAt).toBeUndefined();
     expect(replacement.job.abortController.signal.aborted).toBe(false);

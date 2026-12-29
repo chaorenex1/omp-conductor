@@ -16,20 +16,28 @@ function snapshot(board: Board, { counts, blockers, items }: PreparationProjecti
   });
   const batch = board.sealedBatches?.at(-1);
   const pending = board.publicationPending;
+  const delivery = board.teamDelivery;
+  const deliveryPending = board.teamDeliveryPending;
+  const deliveryBlocked = delivery?.state === 'conflict' || delivery?.state === 'partial' || delivery?.state === 'recovery_required';
   const revision = board.goalPlan?.revision;
   const completed = board.goalCompletions?.some(item => item.revision === revision) ?? false;
   const unresolvedJobs = counts.preparing + counts.cancelPending + counts.cleaning > 0 || blockers.length > 0;
-  const attention = JSON.stringify([mode, pending?.batchId, pending?.state, blocked.map(({ execution, status }) => [execution.id, status])]);
-  const milestone = JSON.stringify([revision, completed, batch?.batchId, work.flatMap(execution => {
+  const attention = JSON.stringify([mode, pending?.batchId, pending?.state,
+    deliveryBlocked && [delivery.id, delivery.state, delivery.remaining, delivery.conflicts],
+    blocked.map(({ execution, status }) => [execution.id, status])]);
+  const delivered = delivery?.state === 'delivered' ? delivery.id : undefined;
+  const milestone = JSON.stringify([revision, completed, board.workspace?.head, delivered, batch?.batchId, work.flatMap(execution => {
     const last = execution.history.at(-1);
     return last?.state === 'sealed' && last.report?.outcome === 'submit' ? [last.attemptId] : [];
   })]);
   const nextJob = blockers[0] ?? (unresolvedJobs ? items.find(row => row.cancelPending || row.phase === 'cleaning') ??
     items.find(row => row.phase === 'requested' || row.phase === 'preparing') : undefined);
-  return { attention, milestone, work, blocked, batch, pending, revision, completed, mode, counts, blockers, unresolvedJobs, nextJob };
+  return { attention, milestone, work, blocked, batch, pending, delivery, deliveryPending, deliveryBlocked,
+    revision, completed, mode, counts, blockers, unresolvedJobs, nextJob };
 }
 
-function progress(board: Board, { work, blocked, batch, pending, revision, completed, mode, counts, blockers, unresolvedJobs, nextJob }: ReturnType<typeof snapshot>): Statement {
+function progress(board: Board, { work, blocked, batch, pending, delivery, deliveryPending, deliveryBlocked,
+  revision, completed, mode, counts, blockers, unresolvedJobs, nextJob }: ReturnType<typeof snapshot>): Statement {
   const active = work.flatMap(execution => execution.active ? [execution.name] : []);
   const evidence = blocked.slice(0, pending ? 2 : 3).map(({ execution, status }) => {
     if (status === 'stale') return `${execution.name}: goal inputs or authorization changed; the old attempt is stale.`;
@@ -38,6 +46,8 @@ function progress(board: Board, { work, blocked, batch, pending, revision, compl
     return `${execution.name}: ${last?.report?.detail ? 'Handoff report preview: ' : ''}${summary}`.slice(0, 300);
   });
   if (pending) evidence.push(`Unsettled worktree operation: ${pending.batchId} (${pending.state})`);
+  if (delivery) evidence.push(`Team delivery ${delivery.id}: ${delivery.state}; ${delivery.written} paths written, ${delivery.remaining} remaining.`);
+  if (deliveryPending) evidence.push(`Delivery ${deliveryPending.id} is pending: ${deliveryPending.state}.`);
   for (const row of blockers.slice(0, 3)) {
     if (row.blocker) evidence.push(`${row.name}: ${row.blocker.reason}`.slice(0, 300));
     else evidence.push(`${row.name}: ${row.phase}; verify outstanding native job or cleanup evidence.`);
@@ -50,7 +60,7 @@ function progress(board: Board, { work, blocked, batch, pending, revision, compl
     `Goal r${revision}: ${completed ? 'completion recorded' : 'in progress'}.`);
   evidence.push(`Workspace r${board.workspace!.goalRev}; control: ${mode}.`);
   const open = active.length ? `${active.length} open attempts: ${active.slice(0, 6).join(', ')}${active.length > 6 ? ', …' : ''}.` : 'No open expert attempts.';
-  const needsAttention = blocked.length || pending || unresolvedJobs;
+  const needsAttention = blocked.length || pending || deliveryBlocked || deliveryPending || unresolvedJobs;
   const jobs = unresolvedJobs || counts.admitted
     ? `Native jobs: ${counts.preparing} preparing, ${counts.admitted} admitted, ${counts.cancelPending} cancellation pending, ${counts.cleaning} cleaning. `
     : '';
@@ -58,7 +68,7 @@ function progress(board: Board, { work, blocked, batch, pending, revision, compl
     evidence, next: nextJob?.next
       ?? (unresolvedJobs ? 'Inspect the original job and recovery status; confirm admission, cancellation or resource release before relaunching.'
         : needsAttention || mode !== 'running' ? 'Inspect execution and worktree status against the current goal.'
-          : 'Check actual handoff results against the current goal.') };
+          : 'Check saved and merged branch results against the current goal.') };
 }
 
 function jobChanges({ counts, blockers }: PreparationProjection) {
@@ -109,7 +119,8 @@ export function coordinatorMonitor(store: WorkspaceStore, lease: WorkspaceLease,
       const fresh = snapshot(board, activity);
       const jobBlockerCleared = jobsChanged && previous.blockers.length > 0 && fresh.blockers.length === 0;
       const cancellationConfirmed = previous.counts.cancelPending > fresh.counts.cancelPending;
-      const reason = (previous.attention !== fresh.attention && (fresh.blocked.length || fresh.pending || previous.mode !== fresh.mode) ||
+      const reason = (previous.attention !== fresh.attention &&
+        (fresh.blocked.length || fresh.pending || fresh.deliveryBlocked || previous.mode !== fresh.mode) ||
         jobsChanged && fresh.blockers.length) ? 'blocker'
         : previous.milestone !== fresh.milestone || previous.unresolvedJobs && !fresh.unresolvedJobs ||
           jobBlockerCleared || cancellationConfirmed ? 'milestone'

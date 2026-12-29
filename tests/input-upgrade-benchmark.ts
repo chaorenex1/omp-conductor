@@ -34,7 +34,7 @@ if (oldControl.currentGoalFormat === 10) {
 assert.equal(oldControl.currentGoalFormat, 7);
 assert.equal(manifest.version, '0.5.1');
 // The control is the real store shipped in the previous package, not a hand-written SQL projection.
-const old: { openWorkspaceStore: typeof openWorkspaceStore } = await import(pathToFileURL(oldStoreModule).href);
+const old: { openWorkspaceStore(root: string, mode: 'local'): WorkspaceStore } = await import(pathToFileURL(oldStoreModule).href);
 using previousProject = temporaryInputProject();
 using candidateProject = temporaryInputProject();
 const prior = seedInputUpgrade(previousProject.root, paths);
@@ -53,17 +53,17 @@ function stat(samples: number[]) {
   return { samples, p50: sorted[Math.ceil(sorted.length * 0.50) - 1], p95: sorted[Math.ceil(sorted.length * 0.95) - 1], max: sorted.at(-1)! };
 }
 const versions = [
-  { format: 7, root: previousProject.root, open: old.openWorkspaceStore },
-  { format: currentGoalFormat, root: candidateProject.root, open: openWorkspaceStore },
+  { format: 7, root: previousProject.root, open: () => old.openWorkspaceStore(previousProject.root, 'local') },
+  { format: currentGoalFormat, root: candidateProject.root, open: () => openWorkspaceStore(candidateProject.root, fixture.board.workspace.goalId) },
 ] as const;
 const samples = versions.map(version => {
-  const setup = version.open(version.root, 'local');
+  const setup = version.open();
   const beforeClaim = performance.now();
   const lease = setup.claimCoordinator('benchmark-owner', board => { board.workspace!.coordinatorMember = 'BenchmarkOwner'; });
   const claimMs = performance.now() - beforeClaim;
   setup.close();
   const started = performance.now();
-  const store = version.open(version.root, 'local');
+  const store = version.open();
   try {
     const opened = performance.now();
     const board = store.view();
@@ -175,7 +175,7 @@ function profile(open: () => WorkspaceStore, callback: (store: WorkspaceStore) =
     parseMs, serializeMs, parsedBytes, serializedBytes };
 }
 
-const stores = samples.map(sample => sample.open(sample.root, 'local'));
+const stores = samples.map(sample => sample.open());
 try {
   for (const [i, store] of stores.entries()) tools(store, samples[i]!, 0);
   for (let round = 1; round <= rounds; ++round) for (const i of round % 2 ? [0, 1] : [1, 0]) {
@@ -187,7 +187,7 @@ try {
     sample.readAndResponse.push(result.readAndResponseMs);
     sample.controls.push(result.writeMs);
   }
-  const audit = samples.map(sample => profile(() => sample.open(sample.root, 'local'), store => tools(store, sample, rounds + 1)));
+  const audit = samples.map(sample => profile(sample.open, store => tools(store, sample, rounds + 1)));
   const result = samples.map((sample, i) => {
     const response = tools(stores[i]!, sample, rounds + 2);
     using db = new Database(controlFile(sample.root), { readonly: true, strict: true });
@@ -253,7 +253,7 @@ async function measureFormatTenCutover(launcher: string) {
     const ids = db.query<{ revision: string }, [string]>('SELECT revision FROM workspace_versions WHERE goal_id=? ORDER BY revision')
       .all(lease.goalId).map(row => row.revision);
     versionCount = ids.length;
-    const store = openWorkspaceStore(root, 'local');
+    const store = openWorkspaceStore(root, lease.goalId);
     try {
       const start = performance.now();
       const owner = store.claimCoordinator('merkle-cutover-benchmark');

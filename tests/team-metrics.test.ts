@@ -21,7 +21,7 @@ for (const gap of ['none', 'before disk endpoint', 'second launch', 'final count
       renameSync(control, heldControl);
       writeFileSync(control, 'not a control directory');
     }
-    const evidence = new LiveEvidence(root, 'metrics-contract', 'local');
+    const evidence = new LiveEvidence(root, 'metrics-contract');
     const cli = join(root, 'host.ts');
     const launcher = join(root, 'launch.mjs');
     const notCli = join(root, 'other.ts');

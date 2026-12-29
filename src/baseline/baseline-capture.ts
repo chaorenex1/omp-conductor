@@ -4,7 +4,7 @@ import type { RevisionReference } from '../storage/version-codec.ts';
 import type { WorkspaceIntent, WorkspaceLease, WorkspaceStore } from '../storage/workspace-store.ts';
 import { runBackground, type BackgroundProgress } from '../workspace/background.ts';
 import { identity, stat, type GitRepository } from './baseline-git.ts';
-import type { InitializationPlan, InitializationReceipt } from './baseline-init.ts';
+import type { InitializationPlan, InitializationReceipt } from './baseline-legacy.ts';
 import type { BaseEntry, Baseline, Exclusion } from './baseline.ts';
 
 export type CaptureAuthority = WorkspaceLease & {
@@ -22,14 +22,12 @@ export type CaptureAuthority = WorkspaceLease & {
   intent?: WorkspaceIntent;
 };
 
-export type CaptureOperation = { kind: 'startup'; captureExisting: boolean } |
-  { kind: 'initialize' | 'sealed'; approval: string };
-export type CaptureRequest = { authority: CaptureAuthority; operation: CaptureOperation };
+export type CaptureRequest = { authority: CaptureAuthority; legacyDigest?: string };
 export type CaptureOptions = { signal?: AbortSignal; onProgress?: (progress: BackgroundProgress) => void; watermark?: number };
-export type UnstagedCapture = { state: 'existing' | 'no-journal' | 'unsealed' };
+type UnstagedCapture = { state: 'no-journal' | 'unsealed' };
 export type CaptureResult = UnstagedCapture | { state: 'staged'; id: string };
-export type AcceptedCapture = UnstagedCapture | { state: 'prepared'; initialization?: InitializationReceipt } |
-  { state: 'proposal'; proposal: InitializationSummary };
+type PreparedCapture = { state: 'prepared'; initialization?: InitializationReceipt };
+export type AcceptedCapture = UnstagedCapture | PreparedCapture;
 
 export type InitializationSummary = Omit<InitializationPlan, 'include' | 'exclude'> & {
   includeCount: number;
@@ -75,8 +73,7 @@ export type StagedBaseline = Pick<Baseline, 'root' | 'rootIdentity' | 'targetRef
 };
 export type StagedReview = {
   kind: 'baseline'; baseline: StagedBaseline; summary: BaselineSummary; version?: RevisionReference; catalogIdentity?: string;
-} |
-  { kind: 'proposal'; summary: InitializationSummary } | { kind: 'version-stage'; tree: string };
+} | { kind: 'version-stage'; tree: string };
 
 export const baselinePayloadPrefix = 'capture:';
 
@@ -100,13 +97,26 @@ export function gitBaselineStamp(repository: GitRepository, targetRef: string) {
   }));
 }
 
-/** Only a request-bound reference crosses the worker boundary. */
-export async function captureProject(store: WorkspaceStore, lease: WorkspaceLease, operation: CaptureOperation,
-  options?: CaptureOptions, intent?: WorkspaceIntent): Promise<AcceptedCapture> {
+export async function captureProject(store: WorkspaceStore, lease: WorkspaceLease, options?: CaptureOptions): Promise<PreparedCapture> {
+  const result = await capture(store, lease, options);
+  if (result.state !== 'prepared') throw new Error('Existing Git inputs were not staged.');
+  return result;
+}
+
+/** Accept only a sealed legacy record for the stopped intent; never resume Git effects. */
+export function captureLegacyBaseline(store: WorkspaceStore, lease: WorkspaceLease, digest: string, intent: WorkspaceIntent,
+  options?: CaptureOptions): Promise<AcceptedCapture> {
+  return capture(store, lease, options, intent, digest);
+}
+
+// Only a request-bound reference crosses the worker boundary.
+async function capture(store: WorkspaceStore, lease: WorkspaceLease, options?: CaptureOptions,
+  intent?: WorkspaceIntent, legacyDigest?: string): Promise<AcceptedCapture> {
   options?.signal?.throwIfAborted();
   const authority = store.reserveBaselineCapture(lease, intent, options?.watermark);
   try {
-    const result = await runBackground<CaptureResult>(new URL('./baseline-worker.ts', import.meta.url), { authority, operation }, options ?? {});
+    const request: CaptureRequest = { authority, legacyDigest };
+    const result = await runBackground<CaptureResult>(new URL('./baseline-worker.ts', import.meta.url), request, options ?? {});
     options?.signal?.throwIfAborted();
     if (result.state === 'staged') {
       if (result.id !== authority.id) throw new Error('Baseline capture returned a different reservation.');

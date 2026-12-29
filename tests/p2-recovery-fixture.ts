@@ -37,24 +37,46 @@ export async function rejectedOperation(operation: Promise<unknown>) {
   throw new Error('Expected the operation to reject, but it completed.');
 }
 
-export async function recoveryCommand(store: WorkspaceStore, root: string, args = 'status') {
+export async function recoveryCommand(store: WorkspaceStore, root: string, args?: string) {
   type Handler = Parameters<ExtensionAPI['registerCommand']>[1]['handler'];
   let handler: Handler | undefined;
+  const goalId = store.view().workspace!.goalId;
   registerRecoveryCommands({ registerCommand(name, command) {
     if (name === 'reconcile') handler = command.handler;
-  } } as Pick<ExtensionAPI, 'registerCommand'> as ExtensionAPI, () => store);
+  } } as Pick<ExtensionAPI, 'registerCommand'> as ExtensionAPI, (_ctx, teamId) => {
+    if (teamId !== undefined && teamId !== goalId) throw new Error(`Unexpected recovery workspace: ${teamId}`);
+    return store;
+  });
   const notices: { text: string; kind: string }[] = [];
   const confirmations: { title: string; scope: string }[] = [];
-  await handler!(args, { cwd: root, hasUI: true, ui: {
+  await handler!(args ?? `status ${goalId}`, { cwd: root, hasUI: true, ui: {
     notify(text: string, kind: string) { notices.push({ text, kind }); },
     confirm(title: string, scope: string) { confirmations.push({ title, scope }); return false; },
   } } as unknown as Parameters<Handler>[1]);
   return { notices, confirmations };
 }
 
-export async function waitForReleasedWriters(workspace: Workspace, group: string) {
+export async function waitForReleasedWriters(workspace: Pick<Workspace, 'onWritersReleased'> & {
+  status(): Promise<{ views: Record<string, { writableHandles: number }> }>;
+}, group: string) {
+  if (workspace.onWritersReleased) {
+    const deadline = AbortSignal.timeout(5_000);
+    const released = Promise.withResolvers<void>();
+    const timeout = () => released.reject(new Error(`Fixture writers did not release ${group}.`));
+    const unsubscribe = workspace.onWritersReleased(event => { if (event.groupId === group) released.resolve(); });
+    try {
+      if (!(await workspace.status()).views[group]!.writableHandles) return;
+      deadline.addEventListener('abort', timeout, { once: true });
+      if (deadline.aborted) timeout();
+      await released.promise;
+    } finally {
+      deadline.removeEventListener('abort', timeout);
+      unsubscribe();
+    }
+    return;
+  }
   if (!posixP2) return;
-  // A synchronous close in the fixture can return before FUSE delivers RELEASE.
+  // Older installed providers do not expose a release event.
   const deadline = performance.now() + 5_000;
   while ((await workspace.status()).views[group]!.writableHandles) {
     if (performance.now() >= deadline) throw new Error(`Fixture writers did not release ${group}.`);

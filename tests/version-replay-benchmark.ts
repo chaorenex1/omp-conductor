@@ -29,7 +29,7 @@ import { assertTree, dir, entry, file, saveBodies, seedReplay, sha256, tempRepla
 
 type AuditSample = VersionRootEvidence & { version: number; revision: string; parent: string | null; source: string;
   deltaDigest: string; seal: string; byteProof: string };
-type ChildAudit = { pid: number; audit: AuditSample[]; headProof?: string };
+type ChildAudit = { pid: number; goalId: string; audit: AuditSample[]; headProof?: string };
 type ChainEvidence = VersionRootEvidence & { revision: string; parent: string; source: { kind: string; id: string }; digest: string };
 const widths = [0, 128, 1024, 8192, 32 * 1024];
 const emit = (row: unknown) => console.log(JSON.stringify(row));
@@ -180,7 +180,7 @@ function build(root: string, count: number, versions: number) {
     db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
     const checkpointed = storage(db, root, goalId);
     const history = inspectHistory(db, baseline, goalId, count, versions);
-    return { pid: process.pid, setup, baselineMs, before, after, checkpointed,
+    return { pid: process.pid, goalId, setup, baselineMs, before, after, checkpointed,
       controlGrowthBytes: checkpointed.mainBytes - before.mainBytes,
       pageGrowth: { pages: after.pages.pages - before.pages.pages, encodedBytes: after.pages.encodedBytes - before.pages.encodedBytes },
       sampledPeakWal, sampledPeakRssBytes: peakRss, processHighWaterRssKiB: process.resourceUsage().maxRSS,
@@ -189,9 +189,9 @@ function build(root: string, count: number, versions: number) {
   } finally { store.close(); }
 }
 
-function restart(root: string, count: number, versions: number) {
+function restart(root: string, count: number, versions: number, goalId: string) {
   const start = performance.now();
-  const store = openWorkspaceStore(root, 'local');
+  const store = openWorkspaceStore(root, goalId);
   try {
     const baseline = store.baseline();
     const openMs = performance.now() - start;
@@ -211,7 +211,7 @@ function restart(root: string, count: number, versions: number) {
     assert.deepEqual(point, entry(image.get(path)!));
     const headProof = assertTree(root, head, image, 'restarted head');
     using db = new Database(controlLocation(root).file, { readonly: true, strict: true });
-    return { pid: process.pid, openMs, firstPointMs, firstHeadEnumerationMs: enumerationMs, headProof,
+    return { pid: process.pid, goalId, openMs, firstPointMs, firstHeadEnumerationMs: enumerationMs, headProof,
       ...inspectHistory(db, baseline, refs.goalId, count, versions) };
   } finally { store.close(); }
 }
@@ -220,7 +220,7 @@ function versionAcceptance(count: number, meter: RangeMeter) {
   using repo = pathIndexRepository({});
   const { file: control, directory } = controlLocation(repo.root);
   const objects = join(directory, 'objects.db');
-  const store = openWorkspaceStore(repo.root, 'local');
+  const store = openWorkspaceStore(repo.root);
   const samples: RangeSample[] = [];
   const requests = rangeRequests(count);
   const receipts: { scan: string; authority: string; digest: string; real: RevisionReference; shared: RevisionReference }[] = [];
@@ -335,7 +335,7 @@ function versionAcceptance(count: number, meter: RangeMeter) {
       const drainMs = performance.now() - started;
       db.close();
       writer = undefined;
-      const reader = openWorkspaceStore(repo.root, 'local');
+      const reader = openWorkspaceStore(repo.root, goalId);
       try {
         return reader.read((board, db) => {
           const refs = readVersionRefs(db, board);
@@ -441,7 +441,7 @@ function integer(value: string, label: string, min: number, max: number) {
   return n;
 }
 
-const [, , a = '20000', b = '1024', c = '1', steps] = process.argv;
+const [, , a = '20000', b = '1024', c = '1', steps, teamId] = process.argv;
 if (a === '--acceptance') runRangeAcceptance('version-replay',
   'production sparse composition, paired version publication and durable input receipts; silent checks unchanged version refs, not event discovery',
   'fresh workspace and initial roots per round; history uses new control handles; OS cache not dropped',
@@ -450,14 +450,15 @@ if (a === '--acceptance') runRangeAcceptance('version-replay',
 else if (a === '--build' || a === '--restart') {
   const count = integer(c, 'files', 8, 100_000);
   const versions = integer(steps!, 'versions', 1, 1024);
-  emit(a === '--build' ? build(b, count, versions) : restart(b, count, versions));
+  assert(a === '--build' || teamId, 'A restart requires the original team identifier');
+  emit(a === '--build' ? build(b, count, versions) : restart(b, count, versions, teamId!));
 } else {
   const count = integer(a, 'files', 8, 100_000);
   const versions = integer(b, 'versions', 1, 1024);
   const rounds = integer(c, 'rounds', 1, 10);
   const driver = fileURLToPath(import.meta.url);
-  const child = (phase: '--build' | '--restart', root: string): ChildAudit => {
-    const result = Bun.spawnSync([process.execPath, driver, phase, root, String(count), String(versions)],
+  const child = (phase: '--build' | '--restart', root: string, teamId?: string): ChildAudit => {
+    const result = Bun.spawnSync([process.execPath, driver, phase, root, String(count), String(versions), ...(teamId ? [teamId] : [])],
       { stdout: 'pipe', stderr: 'pipe' });
     assert.equal(result.exitCode, 0, `${phase}: ${result.stderr.toString()}`);
     return JSON.parse(result.stdout.toString()) as ChildAudit;
@@ -470,7 +471,8 @@ else if (a === '--build' || a === '--restart') {
   for (let round = 1; round <= rounds; round++) {
     using fixture = tempReplay();
     const wrote = child('--build', fixture.root);
-    const reopened = child('--restart', fixture.root);
+    const reopened = child('--restart', fixture.root, wrote.goalId);
+    assert.equal(reopened.goalId, wrote.goalId);
     assert.equal(reopened.headProof, wrote.audit.at(-1)!.byteProof, 'Head bytes after process restart');
     assert.deepEqual(reopened.audit, wrote.audit, 'Byte, source and immutable revision evidence after process restart');
     emit({ type: 'root_history', round, wrote, reopened });

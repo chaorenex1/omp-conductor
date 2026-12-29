@@ -1,164 +1,149 @@
 import guidance from '../../prompts/guidance.json';
 import type { ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent';
-import type { AsyncJobManagerApi } from '@oh-my-pi/pi-coding-agent/async/job-manager';
-import { AgentLifecycleManager } from '@oh-my-pi/pi-coding-agent/registry/agent-lifecycle';
-import { isLocalAgentSession } from '@oh-my-pi/pi-coding-agent/session/agent-session-handle';
-import type { AgentRef } from '@oh-my-pi/pi-coding-agent/registry/agent-registry';
+import type { AsyncJob, AsyncJobManagerApi } from '@oh-my-pi/pi-coding-agent/async/job-manager';
+import type { SingleResult } from '@oh-my-pi/pi-coding-agent/task/task-details';
 import { directoryIdentity } from '../baseline/baseline-git.ts';
-import { markFeedbackDelivered, receiveFeedback } from '../planning/control.ts';
+import { markFeedbackDelivered } from '../planning/control.ts';
 import type { Board } from '../planning/model.ts';
-import { assertWorkNotCancelled, closeAttempt, currentGoalContext, requireActiveAttempt } from '../planning/plan.ts';
-import { registerPlanTools } from '../tools/plan-tools.ts';
-import { registerSupervision } from '../tools/supervise.ts';
+import { closeAttempt, currentGoalContext } from '../planning/plan.ts';
+import { prompt } from '../resources/prompts.ts';
+import { processIdentity } from '../storage/process-identity.ts';
+import { listTeams, openNamedTeam, openWorkspaceStore, type WorkspaceLease, type WorkspaceStore } from '../storage/workspace-store.ts';
 import { coordinatorMonitor } from '../supervision/monitor.ts';
 import { publicOmpTasks } from '../supervision/reports.ts';
-import { prompt } from '../resources/prompts.ts';
-import { registerSharedApproval } from './approval.ts';
-import { bindWorkspaceIrc, exactNativeJob, installToolGate, nativeEvalCall, takeNativeJobs, withNativeJobCancellation, type ToolGate } from './boundary.ts';
-import { bindPreparedExpert, WorkspaceOwner } from './dispatch.ts';
 import { registerHandoff, SharedExpert } from '../tools/expert.ts';
-import { deliverFeedbackProgress, deliveredWrite, feedbackArguments, submitUserFeedback } from '../tools/feedback.ts';
-import { NativeJobAudit } from './jobs.ts';
+import { feedbackArguments, submitUserFeedback } from '../tools/feedback.ts';
+import { registerPlanTools } from '../tools/plan-tools.ts';
+import { prepareStartupBaseline, registerProjectTool } from '../tools/project.ts';
+import { registerRecoveryCommands } from '../tools/recovery.ts';
+import { registerSupervision } from '../tools/supervise.ts';
 import { registerSharedPanel } from '../ui/panel.ts';
-import { jobCancellationTarget, messageTarget, type JobCancellationTarget } from './policy.ts';
-import { prepareStartupBaseline, recoverApprovedStartup, registerProjectTool } from '../tools/project.ts';
-import { mainStartup, registerRecoveryCommands } from '../tools/recovery.ts';
-import { assertHealthyView, connectProvider } from '../workspace/provider.ts';
-import type { BackgroundProgress } from '../workspace/background.ts';
-import { authorizeNativeTask, bindDelegatedPeer, completeRouteStartup, consumeRoute, discoverNativeRoles, failRouteStartup, findDelegatedPeer,
-  getExpertJobMode, initializationApproval, registerNativeDelegate, registerNativeParent, routeSessionAuthority,
-  type CoordinatorRoute, type ExpertRoute, type NativeTask } from './route.ts';
-import { currentExpertAttempt, delegatedNativeRef, exactNativeRef, nativePeerContext, workspacePeer } from './peer.ts';
-import { assertDelegatedOperation } from '../collaboration/contributions.ts';
-import { externalRealInputPathPage, realInputCount } from '../storage/input-history.ts';
-import { openWorkspaceStore, type WorkspaceStore } from '../storage/workspace-store.ts';
-import { formatExternalPaths } from './real-watch.ts';
-import { workspaceBackend, type Workspace } from '../workspace/workspace.ts';
+import { assertHealthyView, connectCoordinatorProvider, connectProvider, serveCoordinatorProvider, type ProviderRelay } from '../workspace/provider.ts';
+import { workspaceBackend, type Workspace, type WorkspaceStatus } from '../workspace/workspace.ts';
+import { registerSharedApproval } from './approval.ts';
+import { takeNativeJobs } from './boundary.ts';
+import { bindPreparedExpert, WorkspaceOwner } from './dispatch.ts';
+import { NativeJobAudit } from './jobs.ts';
+import { currentExpertAttempt, exactNativeRef } from './peer.ts';
+import { bindDelegatedPeer, completeRouteStartup, consumeRoute, discoverNativeRoles, failRouteStartup, nativeWorkspaceResourceDisposer,
+  registerNativeDelegate, registerNativeParent, routeSessionAuthority, type CoordinatorRoute, type ExpertRoute, type NativeTask } from './route.ts';
 
-type Session = { store: WorkspaceStore; sid: string; cwd: string; member: string; tools: ReadonlySet<string>;
-  actor: ExtensionContext['agent']; peerMessaging: boolean; nativeJobs?: AsyncJobManagerApi; jobWatermark?: number } & (
+interface CoordinatorLaunch {
+  id: string;
+  runEpoch: number;
+  parent: string;
+  member: string;
+  callId: string;
+  itemIndex: number;
+  controller?: { pid: number; identity: string };
+  phase: 'preparing' | 'ready' | 'admitted' | 'cleaning' | 'settled';
+  job?: Pick<AsyncJob, 'id' | 'generation'>;
+  cwd?: string;
+  failure?: string;
+  settledAt?: number;
+}
+
+declare module '../storage/workspace-store.ts' {
+  interface WorkspaceState { coordinatorLaunch?: CoordinatorLaunch }
+}
+
+type Session = { store: WorkspaceStore; sid: string; cwd: string; member: string; actor: ExtensionContext['agent'] } & (
   { kind: 'main'; jobs?: AsyncJobManagerApi } |
-  { kind: 'coordinator'; owner: WorkspaceOwner; jobs?: NativeJobAudit; rootIdentity: string } |
+  { kind: 'coordinator'; owner: WorkspaceOwner; jobs?: NativeJobAudit } |
   { kind: 'expert'; expert: SharedExpert } |
-  { kind: 'delegated'; expert: SharedExpert; outerCallId: string }
+  { kind: 'delegated'; workspace: Workspace }
 );
+interface Startup {
+  member: string;
+  name: string;
+  callId: string;
+  itemIndex: number;
+  job?: Pick<AsyncJob, 'id' | 'generation'>;
+  teamId?: string;
+  ready?: true;
+  done?: Promise<void>;
+}
 const common = ['board', 'board_query'];
 const mainTools = [...common, 'supervise'];
 const coordinatorTools = [...mainTools, 'project', 'group', 'ticket', 'team_todo'];
 const expertTools = [...common, 'project', 'team_todo', 'handoff'];
-const mainNative = ['task', 'wait', 'write', 'todo', 'yield'];
-const coordinatorNative = ['task', 'wait', 'write', 'bash', 'yield'];
+
+function mountedView(status: WorkspaceStatus, epoch: number, group: string,
+  expected: { cwd: string; rootIdentity: string; generation: number }) {
+  const view = status.views[group];
+  if (status.backend !== workspaceBackend || status.epoch !== epoch || !view || view.cwd !== expected.cwd ||
+      view.rootIdentity !== expected.rootIdentity || view.generation !== expected.generation) {
+    throw new Error('The native session did not enter the authorized mount generation.');
+  }
+  assertHealthyView(status, group);
+}
+
+function providerMatches(board: Board, status: WorkspaceStatus) {
+  const ws = board.workspace;
+  return ws?.runEpoch === status.epoch && ws.provider?.state === 'mounted' && ws.provider.instance === status.instance &&
+    ws.provider.pid === status.pid && ws.provider.rootIdentity === status.rootIdentity && ws.provider.mountRoot === status.mountRoot;
+}
 
 async function expertMount(store: WorkspaceStore, remote: Pick<Workspace, 'status'>, route: ExpertRoute) {
   const status = await remote.status();
-  const view = status.views[route.attempt.group];
-  if (status.backend !== workspaceBackend || status.epoch !== route.attempt.runEpoch || !view || view.cwd !== route.cwd ||
-      view.rootIdentity !== route.attempt.rootIdentity || view.generation !== route.attempt.generation) {
-    throw new Error('The native worker did not enter the authorized mount generation.');
-  }
-  assertHealthyView(status, route.attempt.group);
-  const ws = store.view().workspace;
-  if (ws?.coordinator?.session !== route.parentSid || ws.coordinatorMember !== route.parent ||
-      ws.provider?.state !== 'mounted' || ws.provider.instance !== status.instance) {
+  mountedView(status, route.attempt.runEpoch, route.attempt.group, {
+    cwd: route.cwd, rootIdentity: route.attempt.rootIdentity!, generation: route.attempt.generation!,
+  });
+  const board = store.view();
+  const ws = board.workspace;
+  if (!providerMatches(board, status) || ws?.coordinator?.session !== route.parentSid || ws.coordinatorMember !== route.parent) {
     throw new Error('Expert authorization no longer belongs to the active coordinator and provider.');
   }
   return status.instance;
 }
 
-function resumeAuthority(root: string, mode: 'local' | 'isolated', route: ExpertRoute, sid: string, diskIdentity: string) {
-  return async () => {
-    const store = openWorkspaceStore(root, mode);
-    const remote = connectProvider(route.provider, route.attempt.group);
-    try {
-      currentExpertAttempt(store.view(), route.attempt, sid, route.parent);
-      await expertMount(store, remote, route);
-      if (directoryIdentity(route.cwd) !== diskIdentity) throw new Error('The parked expert mount identity changed.');
-      currentExpertAttempt(store.view(), route.attempt, sid, route.parent);
-    } finally {
-      try { await remote.close(); } finally { store.close(); }
-    }
-  };
-}
-
 export default function registerSharedHost(pi: ExtensionAPI) {
   const root = process.env.OMP_CONDUCTOR_ROOT;
-  const mode = process.env.OMP_CONDUCTOR_MODE;
-  if (!root || (mode !== 'isolated' && mode !== 'local')) {
-    throw new Error(guidance.launcher);
-  }
+  if (!root) throw new Error(guidance.launcher);
+  const projectRoot = root;
   let session: Session | undefined;
-  let ending = false;
-  const sessionLifetime = new AbortController();
-  let disableGate: (() => void) | undefined;
-  let disableApproval: (() => void) | undefined;
-  let disableSpawning: (() => void) | undefined;
+  const lifetime = new AbortController();
+  let unregisterParent: (() => void) | undefined;
+  let unregisterApproval: (() => void) | undefined;
   let stopExpertNotices: (() => void) | undefined;
-  let removeDelegatedPeer: (() => Promise<unknown>) | undefined;
-  let mainInput: string | undefined;
-  let sawInputEvent = false;
-  let capturedInputEventText: string | undefined;
-  let coordinatorStarting = false;
-  let mainJobGeneration = 0;
-  let startupRoute: CoordinatorRoute | undefined;
-  const pendingDirections = new Map<string | undefined, string[]>();
-  let mainProjection: { goalId: string; epoch: number; store: WorkspaceStore } | undefined;
-
-  function mainWriteStore(item: Session, ws = item.store.view().workspace) {
-    if (item.kind !== 'main' || !ws) return item.store;
-    if (mainProjection?.goalId !== ws.goalId || mainProjection.epoch !== ws.runEpoch) {
-      const store = openWorkspaceStore(root!, mode as 'isolated' | 'local');
-      try {
-        const live = store.view().workspace;
-        if (live?.goalId !== ws.goalId || live.runEpoch !== ws.runEpoch) {
-          throw new Error('The workspace goal or run changed. Read the current board before retrying.');
-        }
-        mainProjection?.store.close();
-      } catch (error) {
-        store.close();
-        throw error;
-      }
-      mainProjection = { goalId: ws.goalId, epoch: ws.runEpoch, store };
-    }
-    return mainProjection.store;
-  }
+  let unregisterPeer: (() => Promise<void>) | undefined;
+  let detachCoordinator: (() => void) | undefined;
+  let projectGoal: string | undefined;
+  const teams = new Map<string, { store: WorkspaceStore; epoch: number }>();
+  const launches = new Map<string, Startup>();
 
   function current(ctx?: ExtensionContext) {
     const item = session;
     if (!item || (ctx && (ctx.sessionManager.getSessionId() !== item.sid || ctx.cwd !== item.cwd || ctx.agent.id !== item.member ||
-        ctx.agent.kind !== item.actor.kind || ctx.agent.depth !== item.actor.depth || ctx.agent.name !== item.actor.name ||
-        ctx.agent.parentId !== item.actor.parentId))) {
-      throw new Error('Shared workspace session is not authorized.');
+        ctx.agent.kind !== item.actor.kind || ctx.agent.depth !== item.actor.depth || ctx.agent.parentId !== item.actor.parentId))) {
+      throw new Error('Conductor session is not authorized.');
     }
     return item;
   }
 
-  function recoveryStore(ctx: ExtensionContext) {
+  function selected(ctx: ExtensionContext, teamId?: string) {
     const item = current(ctx);
-    if (item.kind !== 'main') throw new Error('Only Main can inspect workspace recovery.');
-    return item.store;
-  }
-
-  function requireMainBinding(item: Extract<Session, { kind: 'main' }>) {
-    const board = item.store.view();
-    if (!board.workspace || board.hostMainSid !== item.sid) throw new Error(mainStartup(board, coordinatorStarting).nextStep);
-    return board.workspace;
-  }
-
-  function revokeAdmission() {
-    const errors: unknown[] = [];
-    for (const revoke of [disableSpawning, disableGate, disableApproval, stopExpertNotices]) {
-      try { revoke?.(); } catch (error) { errors.push(error); }
+    if (item.kind !== 'main') {
+      if (teamId !== undefined && teamId !== item.store.view().workspace?.goalId) throw new Error('This session belongs to a different team.');
+      return item.store;
     }
-    disableSpawning = disableGate = disableApproval = stopExpertNotices = undefined;
-    return errors;
+    if (teamId === undefined) return item.store;
+    const known = teams.get(teamId);
+    if (known && known.epoch === known.store.view().workspace?.runEpoch) return known.store;
+    const store = openWorkspaceStore(projectRoot, teamId);
+    try {
+      teams.set(teamId, { store, epoch: store.view().workspace!.runEpoch });
+    } catch (error) {
+      store.close();
+      throw error;
+    }
+    known?.store.close();
+    return store;
   }
 
-  async function finishTeardown(errors: unknown[], steps: (() => unknown)[]) {
-    for (const step of steps) {
-      try { await step(); } catch (error) { errors.push(error); }
-    }
-    if (errors.length === 1) throw errors[0];
-    if (errors.length) throw new AggregateError(errors, 'Multiple workspace cleanup steps failed.');
+  function mainStore(ctx: ExtensionContext, teamId?: string) {
+    if (current(ctx).kind !== 'main') throw new Error('Only Main can manage team workspaces.');
+    return selected(ctx, teamId);
   }
 
   function authorize(ctx: ExtensionContext, access: 'read' | 'write', board: Board) {
@@ -172,671 +157,447 @@ export default function registerSharedHost(pi: ExtensionAPI) {
     return { actorSid: item.sid };
   }
 
-  const planAuthority = { store: (ctx: ExtensionContext) => current(ctx).store, recoveryStore, authorize,
-    mainStarting: () => coordinatorStarting,
-    reportIssueAvailable(ctx: ExtensionContext, board?: Board) {
-      const active = pi.getActiveTools();
-      if (active.includes('report_issue')) return true;
-      const item = current(ctx);
-      if (!item.tools.has('bash') || !active.includes('bash')) return false;
-      if (item.kind === 'coordinator' && (!board?.workspace?.baselineId || board.closed || board.paused ||
-          board.workspace.recovery || board.delivery?.state === 'pending')) return false;
-      const ref = exactNativeRef(item.member, item.sid, item.cwd, item.actor.parentId)?.session;
-      return !!(ref && isLocalAgentSession(ref) && ref.getToolCommandEntries().some(command => command.name === 'report_issue'));
+  const planAuthority = {
+    store: selected,
+    recoveryStore: mainStore,
+    teams(ctx: ExtensionContext) { mainStore(ctx); return listTeams(projectRoot); },
+    mainStarting(teamId?: string) {
+      for (const launch of launches.values()) if (!launch.ready && !launch.done && (teamId === undefined || launch.teamId === teamId)) return true;
+      return false;
     },
-    discoverRoles: () => {
-      const item = current();
-      if (item.kind !== 'coordinator' || !pi.getActiveTools().includes('task')) {
-        throw new Error('The native task tool is unavailable in this coordinator session.');
-      }
-      return discoverNativeRoles(item.sid);
-    },
+    authorize,
+    reportIssueAvailable: () => pi.getActiveTools().includes('report_issue'),
+    discoverRoles: () => discoverNativeRoles(current().sid),
     authorizeTodo(ctx: ExtensionContext, board: Board) {
-      const item = current(ctx);
-      if (item.kind === 'main') throw new Error('Main reads team plans through the board.');
+      if (current(ctx).kind === 'main') throw new Error('Main reads team plans through the board.');
       return authorize(ctx, 'read', board);
     },
     nativeTasks(ctx: ExtensionContext, board: Board) {
       const item = current(ctx);
       if (item.kind === 'coordinator') return item.jobs?.manager.getAllJobs({ ownerId: item.member });
       const ws = board.workspace;
-      if (item.kind !== 'main' || !item.jobs || board.hostMainSid !== item.sid || board.closed ||
-          !ws?.coordinator || !ws.coordinatorMember || ws.recovery) return;
-      const parent = item.jobs.getAllJobs({ ownerId: item.member }).findLast(job =>
-        job.type === 'task' && job.agentId === ws.coordinatorMember && job.status === 'running');
-      if (!parent) return;
-      // Child sessions share the native root manager. Exclude retained jobs
-      // from any earlier goal that used the same coordinator name.
-      return item.jobs.getAllJobs({ ownerId: ws.coordinatorMember }).filter(job => job.startTime >= parent.startTime);
+      const launch = ws?.coordinatorLaunch;
+      if (item.kind !== 'main' || !item.jobs || board.hostMainSid !== item.sid || !ws?.coordinator ||
+          !launch?.job || launch.runEpoch !== ws.runEpoch || launch.phase !== 'admitted' || launch.parent !== item.member) return;
+      const parent = item.jobs.getJob(launch.job.id);
+      if (parent?.generation !== launch.job.generation || parent.type !== 'task' || parent.ownerId !== item.member ||
+          parent.agentId !== launch.member || parent.status !== 'running') return;
+      return item.jobs.getAllJobs({ ownerId: launch.member }).filter(job => job.startTime >= parent.startTime);
     },
   };
 
-  function queueDirection(goalId: string | undefined, text: string) {
-    const waiting = pendingDirections.get(goalId);
-    if (waiting) waiting.push(text);
-    else pendingDirections.set(goalId, [text]);
-  }
-
-  function acknowledgeStartupDirections(item: Session, board: Board) {
-    const route = startupRoute;
-    const batch = route?.startupFeedback;
-    if (!route || !batch || board.workspace?.goalId !== route.goalId || board.workspace.runEpoch !== route.claimEpoch ||
-        board.hostMainSid !== item.sid) return;
-    if (!batch.texts.every((text, i) => {
-      const feedback = board.control?.feedback[batch.offset + i];
-      return feedback?.text === text && feedback.intent === 'direction';
-    })) return;
-    const pending = pendingDirections.get(route.goalId);
-    pending?.splice(0, batch.texts.length);
-    if (!pending?.length) pendingDirections.delete(route.goalId);
-    startupRoute = undefined;
-  }
-
-  function recordMainInput(item: Session, text: string) {
-    const board = item.store.view();
-    const ws = board.workspace;
-    if (!ws || board.closed) {
-      acknowledgeStartupDirections(item, board);
-      if (mainInput === undefined) mainInput = text;
-      else queueDirection(undefined, text);
-      return;
+  async function teardown(steps: (() => unknown)[], errors: unknown[] = []) {
+    for (const step of steps) {
+      try { await step(); } catch (error) { errors.push(error); }
     }
-    queueDirection(ws.goalId, text);
-    return flushMainDirections(item, board);
+    if (errors.length === 1) throw errors[0];
+    if (errors.length) throw new AggregateError(errors, errors.map(error => error instanceof Error ? error.message : String(error)).join('\n'));
   }
 
-  function flushMainDirections(item: Session, board: Board) {
-    acknowledgeStartupDirections(item, board);
-    const ws = board.workspace;
-    if (!ws?.coordinator || ws.recovery || board.closed || board.hostMainSid !== item.sid || startupRoute?.startupFeedback) return;
-    const pending = pendingDirections.get(ws.goalId);
-    if (!pending?.length) return;
-    const newest = mainWriteStore(item, ws).mutate(current => {
-      if (!current.workspace?.coordinator || current.workspace.recovery || current.closed || current.hostMainSid !== item.sid ||
-          current.workspace.goalId !== ws.goalId || current.workspace.runEpoch !== ws.runEpoch) {
-        throw new Error('Only the current Main session may record user direction.');
-      }
-      for (const text of pending) receiveFeedback(current, { text });
-      return current.control!.feedback.at(-1);
-    });
-    pendingDirections.delete(ws.goalId);
-    return newest;
+  function requestCoordinator(task: NativeTask) {
+    const id = crypto.randomUUID();
+    launches.set(id, { member: task.member, name: task.name, callId: task.callId, itemIndex: task.itemIndex });
+    return id;
   }
 
-  async function prepareCoordinator(task: NativeTask) {
-    const item = current();
-    if (item.kind !== 'main') throw new Error('Only Main may start the coordinator.');
-    const before = item.store.view();
-    if (!before.closed && before.hostMainSid === item.sid && before.workspace?.coordinatorMember &&
-        workspacePeer(before, item.cwd, before.workspace.coordinatorMember)) {
-      throw new Error(`The current coordinator is agent://${before.workspace.coordinatorMember}; use its native task and IRC handles.`);
+  async function prepareCoordinator(task: NativeTask, ctx: ExtensionContext) {
+    const main = current(ctx);
+    if (main.kind !== 'main') throw new Error('Only Main may start a coordinator.');
+    const id = task.requestId ?? requestCoordinator(task);
+    const launch = launches.get(id);
+    if (!launch || launch.member !== task.member || launch.name !== task.name || launch.callId !== task.callId ||
+        launch.itemIndex !== task.itemIndex) throw new Error('The native coordinator request is no longer registered.');
+    const signal = task.signal ? AbortSignal.any([task.signal, lifetime.signal]) : lifetime.signal;
+    let store: WorkspaceStore | undefined;
+    let owner: WorkspaceOwner | undefined;
+    let relay: ProviderRelay | undefined;
+    let detach: (() => void) | undefined;
+    let prepared = false;
+
+    function terminal(failure?: unknown) {
+      detach?.();
+      return launch!.done ??= (async () => {
+        try {
+          if (!owner || !store) return;
+          const { lease } = owner;
+          const ws = store.view().workspace;
+          if (ws?.runEpoch !== lease.runEpoch || ws.coordinatorLaunch?.id !== id) return;
+          await teardown([
+            async () => {
+              // After transfer, only the bound owner can stop its workers and release the lease.
+              if (ws.coordinator?.session === lease.session) {
+                try { await owner!.drain(); }
+                catch (error) { failure ??= error; throw error; }
+              }
+            },
+            () => store!.settleCoordinatorLaunch(main.sid, id, lease.runEpoch,
+              failure === undefined ? undefined : failure instanceof Error ? failure.message : String(failure)),
+          ]);
+        } finally {
+          relay?.close();
+          if (owner) owner.closeStore();
+          else store?.close();
+          launches.delete(id);
+        }
+      })();
     }
-    if (coordinatorStarting) throw new Error('A coordinator is already starting for this session.');
-    coordinatorStarting = true;
+
     try {
-      const job = item.jobs?.getAllJobs({ ownerId: item.member }).find(candidate => candidate.type === 'task' &&
-        candidate.agentId === task.member && candidate.toolCallId === task.callId);
-      if (job) mainJobGeneration = Math.max(mainJobGeneration, job.generation);
-      const approval = initializationApproval();
-      if (!before.workspace || before.closed) {
-        if (!mainInput) throw new Error('The coordinator requires an original user request in Main.');
-        item.store.start(mainInput);
-        mainInput = undefined;
-        const followUps = pendingDirections.get(undefined);
-        if (followUps) {
-          pendingDirections.delete(undefined);
-          pendingDirections.set(item.store.view().workspace!.goalId, followUps);
+      signal.throwIfAborted();
+      store = openNamedTeam(projectRoot, task.name, task.assignment, projectGoal);
+      const before = store.view();
+      launch.teamId = before.workspace!.goalId;
+      const controller = { pid: process.pid, identity: processIdentity(process.pid) };
+      const lease = store.claimCoordinator(crypto.randomUUID(), board => {
+        const ws = board.workspace!;
+        ws.coordinatorMember = task.member;
+        board.hostMainSid = main.sid;
+        ws.coordinatorLaunch = { id, runEpoch: ws.runEpoch, parent: main.member, member: task.member,
+          callId: task.callId, itemIndex: task.itemIndex, controller, job: launch.job, phase: 'preparing' };
+        if (board.supervision) delete board.supervision.final;
+      }, { preparation: true });
+      const team = store;
+      owner = new WorkspaceOwner(team, projectRoot, lease, task.member, main.member);
+      const stopped = new AbortController();
+      const preparationSignal = AbortSignal.any([signal, stopped.signal]);
+      const check = () => {
+        preparationSignal.throwIfAborted();
+        team.assertLease(lease);
+        const board = team.view();
+        if (board.closed || board.control?.mode === 'stopping' || board.control?.mode === 'stopped') {
+          throw new Error('The team was stopped before coordinator admission.');
         }
-      } else if (approval) {
-        task.signal?.throwIfAborted();
-        await recoverApprovedStartup(mainWriteStore(item, before.workspace), approval, { signal: task.signal });
-        task.signal?.throwIfAborted();
-      }
-      if (session !== item) throw new Error('Main ended before coordinator admission.');
-      const ready = item.store;
-      ready.assertCoordinatorAdmission();
-      const board = ready.view();
-      const ws = board.workspace!;
-      const waiting = pendingDirections.get(ws.goalId);
-      const route: CoordinatorRoute = { kind: 'coordinator', member: task.member, parent: item.member, parentSid: item.sid,
-        parentCwd: item.cwd, role: task.role, cwd: item.cwd, approval, goalId: ws.goalId, expectedEpoch: ws.runEpoch,
-        claimEpoch: ws.runEpoch + (ws.epochReady ? 0 : 1),
-        startupFeedback: waiting?.length ? { offset: board.control?.feedback.length ?? 0, texts: waiting.slice() } : undefined,
-        jobMode: getExpertJobMode(), callId: task.callId, itemIndex: task.itemIndex };
-      startupRoute = route.startupFeedback ? route : undefined;
-      function observe() {
-        if (session !== item || !pendingDirections.has(route.goalId)) return;
-        try { flushMainDirections(item, item.store.view()); } catch { /* Keep captured directions until a current lease can admit them. */ }
-      }
-      return { route, observe, terminal() {
-        observe();
-        startupRoute = undefined;
-        coordinatorStarting = false;
-      }, revalidate() {
-        if (session !== item) throw new Error('Main ended before coordinator admission.');
-        const store = item.store;
-        const latest = store.view().workspace;
-        if (latest?.goalId !== route.goalId || latest.runEpoch !== route.expectedEpoch) {
-          throw new Error('The workspace goal or run changed before coordinator admission.');
+      };
+      detach = team.watchSignals(event => {
+        if (event.goalId !== lease.goalId || event.runEpoch !== lease.runEpoch || prepared) return;
+        try { check(); } catch (error) { stopped.abort(error); }
+      });
+      await prepareStartupBaseline(owner, { signal: preparationSignal });
+      check();
+      const view = await owner.prepareCoordinator(preparationSignal);
+      check();
+      const status = await owner.provider!.status();
+      check();
+      mountedView(status, lease.runEpoch, 'main', view);
+      if (!providerMatches(team.view(), status)) throw new Error('The prepared mainline provider no longer matches its registration.');
+      const diskIdentity = directoryIdentity(view.cwd);
+      relay = serveCoordinatorProvider(owner.provider!, () => {
+        const board = team.view();
+        const ws = board.workspace;
+        if (ws?.goalId !== lease.goalId || ws.coordinatorLaunch?.id !== id || !ws.coordinator || !providerMatches(board, status)) {
+          throw new Error('The coordinator provider capability no longer belongs to this team run.');
         }
-        store.assertCoordinatorAdmission();
+      });
+      team.mutate(board => {
+        const row = board.workspace!.coordinatorLaunch!;
+        row.cwd = view.cwd;
+        row.phase = 'ready';
+      }, lease);
+      const route: CoordinatorRoute = { kind: 'coordinator', member: task.member, parent: main.member, parentSid: main.sid,
+        parentCwd: main.cwd, role: task.role, callId: task.callId, itemIndex: task.itemIndex,
+        goalId: lease.goalId, lease, provider: relay.capability, diskIdentity, ...view };
+      prepared = true;
+      launch.ready = true;
+      return { route, revalidate: check, terminal(result: SingleResult | undefined, invoked: boolean, cleanupError?: unknown) {
+        const failure = cleanupError ?? (!invoked ? 'The native coordinator never entered its directory.' :
+          result && result.exitCode !== 0 ? result.stderr || `Native coordinator exited with code ${result.exitCode}.` : undefined);
+        void terminal(failure).catch(error => ctx.ui.notify(`Team ${lease.goalId} cleanup: ${String(error)}`, 'warning'));
       } };
     } catch (error) {
-      coordinatorStarting = false;
+      await teardown([() => terminal(error)], [error]);
       throw error;
     }
   }
 
-  function cancelNativeJob(item: Session, target: JobCancellationTarget,
-    execute: Parameters<ToolGate>[2], args: Parameters<ToolGate>[3], enclosingCall?: string) {
-    const manager = item.nativeJobs;
-    const owner = exactNativeRef(item.member, item.sid, item.cwd, item.actor.parentId);
-    const initial = manager && owner?.session && exactNativeJob(manager, target.id, item.member, owner.generation);
-    if (!manager || !owner?.session || !initial || item.jobWatermark === undefined || initial.generation <= item.jobWatermark) {
-      throw new Error('No exact current native job is owned by this session. Refresh the current native job list.');
-    }
-    const { generation } = initial;
-    const initialRun = item.store.view().workspace;
-    const check = () => {
-      args[2]?.throwIfAborted();
-      if (current() !== item || !pi.getActiveTools().includes('write')) throw new Error('Native job control is no longer authorized.');
-      const board = item.store.view();
-      const ws = board.workspace;
-      if (ws?.goalId !== initialRun?.goalId || ws?.runEpoch !== initialRun?.runEpoch) {
-        throw new Error('The workspace run changed before native cancellation.');
-      }
-      const job = exactNativeJob(manager, target.id, item.member, owner.generation);
-      if (!job || job.generation !== generation) throw new Error('The original native job is no longer current.');
-      if (item.kind === 'coordinator') {
-        item.store.assertLease(item.owner.lease);
-        if (board.preparations?.some(row => row.native?.id === job.id &&
-            (row.goalId !== ws?.goalId || row.runEpoch !== ws?.runEpoch))) {
-          throw new Error('This bare address was already used in a different workspace run.');
-        }
-      } else if (item.kind === 'expert' || item.kind === 'delegated') {
-        item.expert.assertCancellationAuthority(board, item.sid, item.kind === 'delegated' ? item.outerCallId : enclosingCall);
-      } else if (job.type !== 'task' || (ws?.coordinatorMember
-          ? board.hostMainSid !== item.sid || job.agentId !== ws.coordinatorMember
-          : generation < mainJobGeneration || manager.getAllJobs({ ownerId: item.member })
-            .some(other => other.type === 'task' && other.generation > generation))) {
-        throw new Error('Main may only cancel its current coordinator job.');
-      }
-      return job;
-    };
-    check();
-    return withNativeJobCancellation({ ...target, cwd: item.cwd, manager, callId: args[0], ownerGeneration: owner.generation, authorize() {
-      const job = check();
-      if (item.kind === 'coordinator' && job.type === 'task' && job.status === 'running' &&
-          !item.owner.requestJobCancellation(job)) {
-        const terminal = check();
-        if (terminal.status !== 'running') return terminal;
-        throw new Error('This native task does not match a current workspace dispatch.');
-      }
-      return job;
-    } }, () => execute(...args));
+  function watchExpert(item: Extract<Session, { kind: 'expert' }>) {
+    const { attempt } = item.expert;
+    const goalId = item.store.view().workspace!.goalId;
+    let revision = attempt.revokedByGoalRevision ?? 0;
+    return item.store.watchSignals(signal => {
+      if (session !== item || signal.type !== 'authority' || signal.goalId !== goalId || signal.runEpoch !== attempt.runEpoch) return;
+      const active = item.store.view().executions?.find(execution => execution.id === attempt.id)?.active;
+      const next = active?.revokedByGoalRevision;
+      if (active?.attemptId !== attempt.attemptId || next === undefined || next <= revision) return;
+      revision = next;
+      pi.sendMessage({ customType: 'conductor-goal-revision', display: false,
+        content: prompt('events/expert-goal-revision-notice', { revision: String(next) }) }, { triggerTurn: true, deliverAs: 'aside' });
+    });
   }
-
-  const gate: ToolGate = async (name, cwd, execute, args, editMode, enclosingCall, opaque) => {
-    const item = current();
-    if (cwd !== item.cwd) throw new Error('The live OMP session directory is not its authorized root.');
-    const expertNative = item.kind === 'expert' || item.kind === 'delegated';
-    if (!(expertNative ? pi.getActiveTools().includes(name) : item.tools.has(name))) {
-      throw new Error(`The native host did not enable ${name} for this workspace session.`);
-    }
-    if (enclosingCall !== undefined && !expertNative) {
-      throw new Error('Nested native tool execution is not authorized in Main or the coordinator.');
-    }
-    if (item.kind === 'coordinator') item.store.assertLease(item.owner.lease);
-    if (name === 'bash' && item.kind === 'coordinator') {
-      if (!pi.getActiveTools().includes(name) || directoryIdentity(cwd) !== item.rootIdentity) {
-        throw new Error('The native shell is unavailable at the authorized real project root.');
-      }
-      const board = item.store.view();
-      if (!board.workspace?.baselineId) {
-        throw new Error('The project has no verified startup Git baseline. First-time initialization needs explicit approval.');
-      }
-      if (board.paused || board.closed || board.workspace.recovery || board.delivery?.state === 'pending') {
-        throw new Error('The native shell cannot start while this project is paused, stopped or recovering.');
-      }
-    }
-    if (opaque && (!expertNative || item.kind === 'expert' && expertTools.includes(name))) {
-      throw new Error(`A native tool replaced the authorized Conductor or built-in tool ${name}.`);
-    }
-    if (name === 'task') authorizeNativeTask(item.sid, args[0], enclosingCall);
-    if (name === 'write') {
-      const input = args[1] as Record<string, unknown>;
-      const cancellation = !opaque && jobCancellationTarget(input);
-      if (cancellation) return cancelNativeJob(item, cancellation, execute, args, enclosingCall);
-      const target = messageTarget(input.path);
-      if (target) {
-        if (item.kind !== 'main' && !item.peerMessaging) throw new Error('The native host disabled peer messaging for this session.');
-        const board = item.store.view();
-        let allowed: AgentRef | undefined;
-        if (item.kind === 'main') {
-          if (target === board.workspace?.coordinatorMember && board.hostMainSid === item.sid) {
-            allowed = workspacePeer(board, item.cwd, target);
-          }
-        } else if (item.kind === 'coordinator') {
-          allowed = target === item.owner.parent && board.hostMainSid
-            ? exactNativeRef(target, board.hostMainSid, item.cwd) : workspacePeer(board, item.cwd, target);
-        } else {
-          const parent = board.workspace?.coordinatorMember;
-          if (!parent) throw new Error('The expert no longer has an active coordinator.');
-          const expert = item.expert.attempt;
-          const expertSid = expert.sid!;
-          currentExpertAttempt(board, expert, expertSid, parent);
-          if (item.kind === 'expert') {
-            allowed = workspacePeer(board, root!, target);
-          } else if (target === expert.member) {
-            allowed = exactNativeRef(target, expertSid, cwd, parent);
-          }
-          if (!allowed) {
-            const peer = await findDelegatedPeer(item.sid, target);
-            const ref = delegatedNativeRef(peer, expertSid, cwd, item.kind === 'delegated' ? item.outerCallId : undefined);
-            if (peer && ref) {
-              assertDelegatedOperation(item.store, expert, peer.outerCallId);
-              allowed = ref;
-            }
-          }
-        }
-        const recipient = allowed;
-        if (!recipient) throw new Error('Address an exact current OMP teammate.');
-        const send = () => bindWorkspaceIrc(item.member, recipient, () => execute(...args));
-        if (item.kind === 'delegated') return item.expert.executeDelegated(item.outerCallId, name, cwd, send, args, editMode, opaque);
-        if (item.kind === 'expert') return enclosingCall === undefined ? item.expert.execute(name, cwd, send, args, editMode, opaque)
-          : item.expert.executeDelegated(enclosingCall, name, cwd, send, args, editMode, opaque);
-        const text = typeof input.content === 'string' ? input.content : '';
-        const incoming = item.kind === 'main' ? /^Feedback #([1-9]\d*):\s*([\s\S]+)$/.exec(text) : null;
-        const outgoing = item.kind === 'coordinator' && target === item.owner.parent && String(input.path).endsWith('?progress')
-          ? /^Feedback progress (#\d+(?:,\s*#\d+)*):\s*([\s\S]+)$/.exec(text) : null;
-        if (outgoing && item.kind === 'coordinator') {
-          const report = { feedbackIds: outgoing[1]!.split(',').map(id => Number(id.trim().slice(1))), text: outgoing[2]! };
-          return deliverFeedbackProgress(item.store, item.owner.lease, board, target, report, send);
-        }
-        const result = await send();
-        if (incoming && deliveredWrite(result, target) &&
-            board.control?.feedback.some(row => row.feedbackId === Number(incoming[1]) && row.text.trim() === incoming[2]?.trim())) {
-          const main = mainWriteStore(item, board.workspace);
-          const seen = main.view().workspace;
-          if (seen?.goalId === board.workspace?.goalId && seen?.runEpoch === board.workspace?.runEpoch) main.mutate(state => {
-            if (state.hostMainSid === item.sid) markFeedbackDelivered(state, Number(incoming[1]));
-          });
-        }
-        return result;
-      }
-      if (!expertNative) throw new Error('Production file writes require a mounted view.');
-    }
-    if (item.kind === 'delegated') return item.expert.executeDelegated(item.outerCallId, name, cwd, execute, args, editMode, opaque);
-    if (item.kind === 'expert') return enclosingCall === undefined ? item.expert.execute(name, cwd, execute, args, editMode, opaque)
-      : item.expert.executeDelegated(enclosingCall, name, cwd, execute, args, editMode, opaque);
-    return execute(...args);
-  };
 
   pi.on('session_start', async (_event, ctx) => {
     const sid = ctx.sessionManager.getSessionId();
+    const { cwd } = ctx;
     const member = ctx.agent.id;
-    const cwd = ctx.cwd;
-    const enabled = pi.getActiveTools();
+    const { resumeSid, routed, approval } = routeSessionAuthority();
+    if (ctx.agent.kind === 'sub' && !routed) return;
     let admitted: Session | undefined;
+    let workspace: Workspace | undefined;
+    let disconnectCoordinator: (() => void) | undefined;
     let owner: WorkspaceOwner | undefined;
     let store: WorkspaceStore | undefined;
-    let remote: ReturnType<typeof connectProvider> | undefined;
-    const source = takeNativeJobs(sid);
-    let jobs: NativeJobAudit | undefined;
+    let audit: NativeJobAudit | undefined;
+    let boundExpert: ExpertRoute | undefined;
     let verifyResume: (() => Promise<void>) | undefined;
-    let expertInputStart: { goalId: string; ordinal: number } | undefined;
-    const { resumeSid, peerMessaging } = routeSessionAuthority();
     try {
-      if (session || ending) throw new Error('This extension cannot admit another OMP session.');
+      if (session) throw new Error('This extension cannot admit another OMP session.');
+      lifetime.signal.throwIfAborted();
       const route = ctx.agent.kind === 'sub' ? consumeRoute(ctx) : undefined;
-      if (!route && (ctx.agent.kind !== 'main' || ctx.agent.depth !== 0 || cwd !== root)) throw new Error('The main session is not at the verified project root.');
-      store = openWorkspaceStore(root, mode);
-      const project = !route ? mainTools : route.kind === 'coordinator' ? coordinatorTools : route.kind === 'expert' ? expertTools : [];
-      const registered = pi.getAllTools();
-      const collision = registered.find(tool => (route?.kind === 'delegated' ? expertTools : project).includes(tool.name));
-      if (collision) throw new Error(`Native OMP tool ${collision.name} conflicts with a Conductor project tool.`);
-      const constrained = !route ? mainNative : route.kind === 'coordinator' ? coordinatorNative : undefined;
-      const native = constrained
-        ? registered.filter(tool => tool.sourceInfo.source === 'builtin' && constrained.includes(tool.name) && enabled.includes(tool.name))
-          .map(tool => tool.name)
-        : enabled;
-      const tools = new Set([...native, ...project]);
-      const hasNativeWrite = native.includes('write') && registered.some(tool => tool.name === 'write' && tool.sourceInfo.source === 'builtin');
-      const binding = { store, sid, cwd, member, tools, actor: ctx.agent, peerMessaging: peerMessaging && hasNativeWrite,
-        nativeJobs: source, jobWatermark: source?.latestGeneration };
-      if (!route) admitted = { kind: 'main', ...binding, jobs: source };
-      else if (route.kind === 'coordinator') {
-        const board = store.view();
-        const ws = board.workspace;
-        if (!ws || board.closed || ws.goalId !== route.goalId || ws.runEpoch !== route.expectedEpoch || ws.coordinator) {
-          throw new Error('The goal or owner changed after the coordinator launch was authorized.');
-        }
-        const lease = store.claimCoordinator(sid, state => {
-          if (state.workspace!.goalId !== route.goalId || state.workspace!.runEpoch !== route.claimEpoch) {
-            throw new Error('The workspace goal or epoch changed during coordinator startup.');
-          }
-          if (route.startupFeedback && (state.control?.feedback.length ?? 0) !== route.startupFeedback.offset) {
-            throw new Error('Main feedback changed before the coordinator claimed this run.');
-          }
-          state.workspace!.coordinatorMember = member;
-          const names = state.workspace!.coordinatorNames ??= [];
-          if (!names.includes(member)) names.push(member);
-          state.hostMainSid = route.parentSid;
-          for (const text of route.startupFeedback?.texts ?? []) receiveFeedback(state, { text });
-          if (state.supervision) delete state.supervision.final;
-        });
-        if (source) jobs = new NativeJobAudit(source, member);
-        const coordinator = owner = new WorkspaceOwner(store, root, lease, member, route.parent, route.approval, route.jobMode, jobs);
-        const { watermark } = coordinator.subscribeRealInputs();
-        let lastProgressAt = -Infinity;
-        let lastStage: string | undefined;
-        const progress = (value: BackgroundProgress) => {
-          const now = performance.now();
-          if (value.stage === lastStage && now - lastProgressAt < 250) return;
-          lastStage = value.stage;
-          lastProgressAt = now;
-          coordinator.realProgress({ ...value, watermark, updatedAt: Date.now() });
-          ctx.ui.setStatus('conductor', `Conductor · ${value.stage} · ${value.files} files · ${value.bytes} bytes`);
-        };
-        await prepareStartupBaseline(coordinator, { signal: sessionLifetime.signal, onProgress: progress, watermark });
-        admitted = { kind: 'coordinator', ...binding, owner, jobs, rootIdentity: directoryIdentity(cwd) };
-      } else if (route.kind === 'delegated') {
-        const { expert, expertSid, outerCallId } = route.delegation;
-        remote = connectProvider(expert.provider, expert.attempt.group);
-        await expertMount(store, remote, expert);
-        const attempt = currentExpertAttempt(store.view(), expert.attempt, expertSid, expert.parent);
-        assertDelegatedOperation(store, attempt, outerCallId);
-        admitted = { kind: 'delegated', ...binding, outerCallId,
-          expert: new SharedExpert(store, remote, attempt, ctx, directoryIdentity(cwd)) };
-      } else {
-        remote = connectProvider(route.provider, route.attempt.group);
-        const instance = await expertMount(store, remote, route);
-        const diskIdentity = directoryIdentity(cwd);
-        if (source) jobs = new NativeJobAudit(source, member);
-        const trackInputs = (board: Board) => {
-          expertInputStart = { goalId: board.workspace!.goalId, ordinal: realInputCount(board) };
-        };
-        const attempt = resumeSid
-          ? store.read(board => {
-              const current = currentExpertAttempt(board, route.attempt, sid, route.parent);
-              trackInputs(board);
-              return current;
-            })
-          : store.mutate(board => {
-              if (board.workspace?.coordinator?.session !== route.parentSid || board.workspace.coordinatorMember !== route.parent ||
-                  board.workspace.provider?.state !== 'mounted' || board.workspace.provider.instance !== instance) {
-                throw new Error('Expert authorization no longer belongs to the active coordinator and provider.');
-              }
-              const bound = bindPreparedExpert(board, route, sid);
-              trackInputs(board);
-              return route.attempt = bound;
-            });
-        verifyResume = resumeAuthority(root, mode, route, sid, diskIdentity);
-        admitted = { kind: 'expert', ...binding,
-          expert: new SharedExpert(store, remote, attempt, ctx, diskIdentity, jobs, remote.departed) };
+      if (!route && (ctx.agent.kind !== 'main' || ctx.agent.depth !== 0 || cwd !== projectRoot)) {
+        throw new Error('The main session is not at the project root.');
       }
-      if (ending) throw new Error('The OMP session ended before workspace admission.');
-      if (admitted.kind !== 'delegated') {
-        const registerTodo = registerPlanTools(pi, planAuthority, admitted.kind);
-        if (admitted.kind === 'expert') {
-          registerHandoff(pi, () => {
-            const item = current();
-            if (item.kind !== 'expert') throw new Error('Handoff is available only to an admitted expert.');
-            return item.expert;
-          });
-        } else {
-          registerSupervision(pi, (context, action) => {
-            const item = current(context);
-            if (item.kind === 'main') {
-              const ws = requireMainBinding(item);
-              return { store: action === 'inspect' ? item.store : mainWriteStore(item, ws), sid: item.sid };
-            }
-            if (item.kind !== 'coordinator') throw new Error('Supervision is private to Main and the coordinator.');
-            return { store: item.store, sid: item.sid, lease: item.owner.lease };
-          }, planAuthority.nativeTasks);
+      const teamId = route?.kind === 'coordinator' ? route.goalId : route?.kind === 'expert' ? route.teamId : route?.delegation.expert.teamId;
+      store = openWorkspaceStore(projectRoot, teamId);
+      const binding = { store, sid, cwd, member, actor: ctx.agent };
+      const jobs = takeNativeJobs(sid);
+      if (!route) admitted = { kind: 'main', ...binding, jobs };
+      else if (route.kind === 'coordinator') {
+        const pending = (board: Board) => {
+          const ws = board.workspace;
+          const row = ws?.coordinatorLaunch;
+          if (ws?.goalId !== route.goalId || ws.runEpoch !== route.lease.runEpoch || ws.coordinatorMember !== member ||
+              board.hostMainSid !== route.parentSid || row?.phase !== 'ready' || row.parent !== route.parent || row.cwd !== cwd ||
+              row.callId !== route.callId || row.itemIndex !== route.itemIndex || board.closed || board.control?.mode === 'stopping' ||
+              board.control?.mode === 'stopped') throw new Error('The original coordinator launch no longer owns admission.');
+        };
+        const team = store;
+        team.assertLease(route.lease);
+        pending(team.view());
+        const remote = connectCoordinatorProvider(route.provider);
+        disconnectCoordinator = remote.disconnect;
+        const status = await remote.status();
+        lifetime.signal.throwIfAborted();
+        mountedView(status, route.lease.runEpoch, 'main', route);
+        if (!providerMatches(team.view(), status) || directoryIdentity(cwd) !== route.diskIdentity) {
+          throw new Error('The coordinator mount changed before admission.');
         }
-        if (admitted.kind !== 'main') {
+        pending(team.view());
+        const lease = team.bindCoordinator(route.lease, sid);
+        audit = jobs && new NativeJobAudit(jobs, member);
+        owner = new WorkspaceOwner(team, projectRoot, lease, member, route.parent, audit);
+        owner.attachProvider(remote);
+        detachCoordinator = remote.disconnect;
+        admitted = { kind: 'coordinator', ...binding, owner, jobs: audit };
+      } else if (route.kind === 'delegated') {
+        const { expert, expertSid } = route.delegation;
+        const remote = connectProvider(expert.provider, expert.attempt.group);
+        workspace = remote;
+        await expertMount(store, remote, expert);
+        currentExpertAttempt(store.view(), expert.attempt, expertSid, expert.parent);
+        admitted = { kind: 'delegated', ...binding, workspace };
+      } else {
+        const team = store;
+        const remote = connectProvider(route.provider, route.attempt.group);
+        workspace = remote;
+        const instance = await expertMount(team, remote, route);
+        const diskIdentity = directoryIdentity(cwd);
+        lifetime.signal.throwIfAborted();
+        const attempt = resumeSid ? currentExpertAttempt(team.view(), route.attempt, sid, route.parent) : team.mutate(board => {
+          if (board.workspace?.coordinator?.session !== route.parentSid || board.workspace.coordinatorMember !== route.parent ||
+              board.workspace.provider?.instance !== instance) throw new Error('The expert provider changed before admission.');
+          return route.attempt = bindPreparedExpert(board, route, sid);
+        });
+        if (!resumeSid) boundExpert = route;
+        verifyResume = async () => {
+          const resumed = openWorkspaceStore(projectRoot, route.teamId);
+          const provider = connectProvider(route.provider, attempt.group);
+          try {
+            await expertMount(resumed, provider, route);
+            if (directoryIdentity(cwd) !== diskIdentity) throw new Error('The parked expert mount identity changed.');
+            currentExpertAttempt(resumed.view(), attempt, sid, route.parent);
+          } finally { try { await provider.close(); } finally { resumed.close(); } }
+        };
+        admitted = { kind: 'expert', ...binding, expert: new SharedExpert(team, remote, attempt, ctx, diskIdentity, remote.departed) };
+      }
+      lifetime.signal.throwIfAborted();
+      session = admitted;
+      unregisterApproval = registerSharedApproval(ctx, route, approval);
+      if (admitted.kind !== 'delegated') {
+        const native = pi.getActiveTools();
+        const role = admitted.kind;
+        const project = role === 'main' ? mainTools : role === 'coordinator' ? coordinatorTools : expertTools;
+        const registerTodo = registerPlanTools(pi, planAuthority, role);
+        if (role === 'expert') registerHandoff(pi, () => {
+          const item = current();
+          if (item.kind !== 'expert') throw new Error('Handoff requires an admitted expert.');
+          return item.expert;
+        });
+        else registerSupervision(pi, (context, _action, teamId?: string) => {
+          const item = current(context);
+          if (item.kind === 'main') {
+            if (!teamId) throw new Error('Select a team by teamId.');
+            return { store: mainStore(context, teamId), sid: item.sid };
+          }
+          if (item.kind !== 'coordinator') throw new Error('Supervision is private to Main and the coordinator.');
+          return { store: selected(context, teamId), sid: item.sid, lease: item.owner.lease };
+        }, planAuthority.nativeTasks);
+        if (role !== 'main') {
           registerTodo();
           registerProjectTool(pi, () => {
             const item = current();
             if (item.kind === 'expert') return { store: item.store, attempt: item.expert.attempt, sid: item.sid };
             if (item.kind !== 'coordinator') throw new Error('This session cannot access the project.');
-            item.store.assertLease(item.owner.lease);
-            return item.owner;
-          }, admitted.kind);
+            const { owner } = item;
+            owner.store.assertLease(owner.lease);
+            return { root: projectRoot, store: owner.store, lease: owner.lease, workspace: owner.provider!, runTool: owner.runTool.bind(owner) };
+          }, role);
         }
-        await pi.setActiveTools([...tools]);
-        const active = new Set(pi.getActiveTools());
-        const missing = [...tools].filter(name => !active.has(name));
-        if (missing.length) throw new Error(`OMP did not activate the authorized tools: ${missing.join(', ')}.`);
+        await pi.setActiveTools([...new Set([...native, ...project])]);
       }
-      if (ending) throw new Error('The OMP session ended before workspace admission.');
-      ctx.ui.setStatus('conductor', `Conductor · Shared ${workspaceBackend} · ${admitted.kind}`);
-      disableApproval = registerSharedApproval(ctx, route);
-      const runtime = admitted;
-      disableGate = installToolGate(sid, ctx.agent,
-        runtime.kind === 'coordinator' ? (...args) => runtime.owner.runTool(() => gate(...args)) : gate,
-        runtime.kind === 'delegated' ? undefined : liveCwd => {
-          if (liveCwd !== runtime.cwd || session !== runtime) throw new Error('The current model request is outside its admitted workspace session.');
-          const board = runtime.store.view();
-          if (runtime.kind === 'main') return board.hostMainSid === runtime.sid && board.workspace && !board.closed ? currentGoalContext(board) : undefined;
-          const source = runtime.kind === 'expert' ? runtime.expert.attempt.roleSource : undefined;
-          const actor = runtime.kind === 'expert' ? `\nCurrent team expert: ${runtime.member}.` : '';
-          const native = source ? `\nExpert role source: ${JSON.stringify(source)}.` : '';
-          const peer = nativePeerContext(runtime.peerMessaging, pi.getActiveTools().includes('write') &&
-            pi.getAllTools().some(tool => tool.name === 'write' && tool.sourceInfo.source === 'builtin'));
-          return `${currentGoalContext(board)}${actor}${native}\n${peer}`;
-        });
-      if (route?.kind === 'expert') disableSpawning = registerNativeDelegate(ctx, route, sid);
-      if (route?.kind === 'delegated') {
-        const { expert, expertSid, outerCallId } = route.delegation;
-        disableSpawning = registerNativeDelegate(ctx, expert, expertSid, route.delegation);
-        const ref = exactNativeRef(member, sid, cwd, route.parent);
-        if (!ref?.session) throw new Error('The delegated session has no live native agent reference.');
-        removeDelegatedPeer = await bindDelegatedPeer({ sid, member, cwd, parent: route.parent, generation: ref.generation, expertSid, outerCallId });
-        if (ending) throw new Error('The OMP session ended before workspace admission.');
-      }
-      session = admitted;
+      lifetime.signal.throwIfAborted();
       if (admitted.kind === 'main') {
-        disableSpawning = registerNativeParent(ctx, prepareCoordinator, (text, source) => {
-          if (source === 'direct' && sawInputEvent) return;
-          // RPC may first deliver an inline skill through the normal input
-          // hook, then admit the native skill custom prompt for that draft.
-          if (source === 'skill' && text === capturedInputEventText) {
-            capturedInputEventText = undefined;
-            return;
-          }
-          recordMainInput(current(ctx), text);
-        });
-        const manager = admitted.jobs;
-        registerSharedPanel(pi, context => current(context).store, {
+        unregisterParent = registerNativeParent(ctx, task => prepareCoordinator(task, ctx), captureProjectGoal,
+          requestCoordinator, (id, job) => {
+            const launch = launches.get(id);
+            if (launch && job?.type === 'task' && job.ownerId === member && job.agentId === launch.member) {
+              launch.job = { id: job.id, generation: job.generation };
+            }
+          });
+        registerSharedPanel(pi, mainStore, {
+          teams: planAuthority.teams,
           tasks(context, board) {
             const jobs = planAuthority.nativeTasks(context, board);
             return jobs && publicOmpTasks(board, jobs);
           },
-          watchJobs: manager && (refresh => manager.onJobsChanged(refresh)),
-          lifetime: sessionLifetime.signal,
-          reportIssueAvailable: () => pi.getActiveTools().includes('report_issue'),
+          watchJobs: jobs && (refresh => jobs.onJobsChanged(refresh)),
+          lifetime: lifetime.signal,
+          reportIssueAvailable: planAuthority.reportIssueAvailable,
           mainStarting: planAuthority.mainStarting,
         });
-        registerRecoveryCommands(pi, context => {
-          const main = current(context);
-          if (main.kind !== 'main') throw new Error('Only Main can reconcile or export the workspace.');
-          return mainWriteStore(main);
-        }, recoveryStore);
-        pi.registerCommand('feedback', { description: prompt('commands/feedback'),
-          async handler(args, ctx) {
-            const main = current(ctx);
-            if (main.kind !== 'main') throw new Error('Only Main can receive user feedback.');
-            const request = feedbackArguments(args);
-            const receipt = submitUserFeedback(mainWriteStore(main, requireMainBinding(main)), main.sid, request.text, request.intent, request.supersedes);
-            ctx.ui.notify(`Feedback #${receipt.feedbackId} recorded.`, 'info');
-          } });
-      }
-      if (admitted.kind === 'coordinator') {
+        registerRecoveryCommands(pi, mainStore);
+        pi.registerCommand('feedback', { description: prompt('commands/feedback'), async handler(args, context) {
+          recordFeedback(args, context);
+        } });
+      } else if (admitted.kind === 'coordinator') {
         const coordinator = admitted;
-        disableSpawning = registerNativeParent(ctx, task => coordinator.owner.prepareExpert(task), undefined,
-          task => coordinator.owner.requestExpert(task), (requestId, job) => coordinator.owner.observeExpertJob(requestId, job));
+        const { owner } = coordinator;
+        unregisterParent = registerNativeParent(ctx, task => owner.prepareExpert(task), undefined,
+          task => owner.requestExpert(task), (id, job) => owner.observeExpertJob(id, job));
         const notice = (text: string, customType = 'conductor-notice') => {
-          if (session !== coordinator) return;
-          try {
-            coordinator.store.assertLease(coordinator.owner.lease);
-            const board = coordinator.store.view();
-            if (board.closed || board.workspace?.coordinator?.session !== sid || board.workspace.coordinatorMember !== member) return;
-            pi.sendMessage({ customType, display: false, content: text }, { triggerTurn: true, deliverAs: 'aside' });
-          } catch { /* Delivery is advisory and cannot hold the workspace. */ }
+          if (session !== coordinator) return false;
+          owner.store.assertLease(owner.lease);
+          pi.sendMessage({ customType, display: false, content: text }, { triggerTurn: true, deliverAs: 'aside' });
+          return true;
         };
         const seconds = Number(process.env.OMP_CONDUCTOR_REPORT_SECONDS);
-        const monitor = coordinatorMonitor(store, coordinator.owner.lease,
-          id => notice(prompt('events/supervision-notice', { id: String(id) }), 'conductor-supervision'),
+        const monitor = coordinatorMonitor(owner.store, owner.lease,
+          id => { notice(prompt('events/supervision-notice', { id: String(id) }), 'conductor-supervision'); },
           Date.now(), Number.isSafeInteger(seconds) && seconds > 0 ? seconds * 1000 : undefined,
-          () => jobs?.manager.getAllJobs({ ownerId: member }));
-        coordinator.owner.observe(ctx, feedback =>
-          notice(prompt('events/feedback-notice', { id: String(feedback.feedbackId), intent: feedback.intent }), 'conductor-feedback'), monitor, notice);
-      }
-      if (route) {
-        if (route.kind === 'expert' && admitted.kind === 'expert' && expertInputStart) {
-          const watch = admitted;
-          const claim = watch.expert.attempt;
-          const { goalId, ordinal } = expertInputStart;
-          const cursor = { ordinal, position: Number.MAX_SAFE_INTEGER };
-          let lastRevision = claim.revokedByGoalRevision ?? 0;
-          let queued: ReturnType<typeof setImmediate> | undefined;
-          let closed = false;
-          const wake = () => {
-            if (queued || closed || watch !== session) return;
-            queued = setImmediate(() => {
-              queued = undefined;
-              if (closed || watch !== session) return;
-              try {
-                const fresh = watch.store.read((state, db) => {
-                  const ws = state.workspace!;
-                  if (ws.goalId !== goalId || state.closed || ws.recovery) return;
-                  const active = requireActiveAttempt(state, claim, watch.sid);
-                  const rev = active.revokedByGoalRevision;
-                  if (rev !== undefined) return { rev };
-                  currentExpertAttempt(state, active, watch.sid, route.parent);
-                  assertWorkNotCancelled(state, active);
-                  const through = realInputCount(state);
-                  if (through <= cursor.ordinal && cursor.position === Number.MAX_SAFE_INTEGER) return;
-                  return { changes: externalRealInputPathPage(db, state, cursor, through, 128), through };
-                });
-                if (fresh?.rev !== undefined && fresh.rev > lastRevision) {
-                  lastRevision = fresh.rev;
-                  pi.sendMessage({ customType: 'conductor-goal-revision', display: false,
-                    content: prompt('events/expert-goal-revision-notice', { revision: String(fresh.rev) }) },
-                  { triggerTurn: true, deliverAs: 'aside' });
-                }
-                if (fresh?.changes) {
-                  const { changes, through } = fresh;
-                  const tail = changes.at(-1);
-                  const more = changes.length === 128 && tail;
-                  cursor.ordinal = more ? tail.ordinal : through;
-                  cursor.position = more ? tail.position : Number.MAX_SAFE_INTEGER;
-                  if (tail) pi.sendMessage({ customType: 'conductor-external-input', display: false,
-                    content: formatExternalPaths(changes.map(change => change.path)) }, { triggerTurn: true, deliverAs: 'aside' });
-                  if (more) wake();
-                }
-              } catch { /* An advisory notice cannot hold the workspace or outlive the attempt. */ }
-            });
-          };
-          const detach = watch.store.watchSignals(signal => {
-            if (signal.goalId === goalId && signal.runEpoch === claim.runEpoch &&
-                (signal.type === 'authority' || signal.type === 'sync-target')) wake();
-          });
-          stopExpertNotices = () => {
-            closed = true;
-            clearImmediate(queued);
-            detach();
-          };
-          wake();
-        }
-        if (route.kind === 'expert') {
-          const board = store.view();
-          if (board.preparations?.find(row => row.id === route.preparationId)?.cancelRequestedAt !== undefined) {
-            throw new Error('The original expert job received a cancellation request before session startup completed.');
+          () => coordinator.jobs?.manager.getAllJobs({ ownerId: member }));
+        owner.store.mutate(board => {
+          const row = board.workspace!.coordinatorLaunch!;
+          if (row.phase !== 'ready' || board.closed || board.control?.mode === 'stopping' || board.control?.mode === 'stopped') {
+            throw new Error('The original coordinator was stopped before admission completed.');
           }
-          if (resumeSid) currentExpertAttempt(board, route.attempt, sid, route.parent);
+          row.phase = 'admitted';
+        }, owner.lease);
+        owner.observe(ctx, feedback => {
+          if (notice(prompt('events/user-feedback', { id: String(feedback.feedbackId), text: feedback.text }), 'conductor-feedback')) {
+            owner.store.mutate(board => markFeedbackDelivered(board, feedback.feedbackId), owner.lease);
+          }
+        }, monitor, text => { notice(text); });
+      } else if (route?.kind === 'expert' && admitted.kind === 'expert') {
+        unregisterParent = registerNativeDelegate(ctx, route, sid);
+        stopExpertNotices = watchExpert(admitted);
+        const board = store.view();
+        if (route.preparationId !== undefined && board.preparations?.some(row =>
+          row.id === route.preparationId && row.cancelRequestedAt !== undefined)) {
+          throw new Error('The original expert job received a cancellation request before session admission completed.');
         }
-        completeRouteStartup(ctx, verifyResume, admitted.peerMessaging);
+        currentExpertAttempt(board, route.attempt, sid, route.parent);
+      } else if (route?.kind === 'delegated') {
+        const { expert, expertSid, outerCallId } = route.delegation;
+        unregisterParent = registerNativeDelegate(ctx, expert, expertSid, route.delegation);
+        const ref = exactNativeRef(member, sid, cwd, route.parent);
+        if (!ref?.session) throw new Error('The delegated session has no live native agent reference.');
+        unregisterPeer = await bindDelegatedPeer({ sid, member, cwd, parent: route.parent, generation: ref.generation, expertSid, outerCallId });
       }
+      ctx.ui.setStatus('conductor', admitted.kind === 'main' ? 'Conductor · Main' : `Conductor · ${workspaceBackend} · ${admitted.kind}`);
+      if (route) completeRouteStartup(ctx, verifyResume);
     } catch (error) {
       if (ctx.agent.kind === 'sub') failRouteStartup(ctx, error);
       if (session && session !== admitted) throw error;
       session = undefined;
-      const errors = [error, ...revokeAdmission()];
-      await finishTeardown(errors, [
+      await teardown([
+        () => unregisterParent?.(),
+        () => unregisterApproval?.(),
+        () => stopExpertNotices?.(),
+        () => unregisterPeer?.(),
+        () => boundExpert && store?.mutate(board => closeAttempt(board, boundExpert!.attempt, 'interrupt', 'Native session admission failed.')),
         () => owner?.drain(ctx),
-        () => removeDelegatedPeer?.(),
-        () => {
-          if (admitted?.kind === 'expert' && !resumeSid) {
-            const { expert } = admitted;
-            expert.store.mutate(board => {
-              closeAttempt(board, expert.attempt, 'interrupt', 'The authenticated session did not complete startup; no native tools were admitted.');
-            });
-          }
-        },
-        () => { if (!owner) jobs?.close(); },
-        () => remote?.close(),
+        () => { if (!owner) audit?.close(); },
+        () => disconnectCoordinator?.(),
+        () => workspace?.close(),
         () => owner ? owner.closeStore() : store?.close(),
-        () => pi.setActiveTools([]),
-      ]);
+      ], [error]);
     }
   });
 
+  function captureProjectGoal(text: string) {
+    if (projectGoal === undefined && text.trim() && !text.trimStart().startsWith('/')) projectGoal = text;
+  }
+
+  function recordFeedback(args: string, ctx: ExtensionContext) {
+    const main = current(ctx);
+    if (main.kind !== 'main') throw new Error('Only Main can receive user feedback.');
+    const selector = /^\s*(\S+)\s+/.exec(args);
+    if (!selector) throw new Error('Usage: /feedback <teamId> [direction|pause|stop|resume] [--supersedes=N] text');
+    const teamId = selector[1]!;
+    const request = feedbackArguments(args.slice(selector[0].length));
+    const receipt = submitUserFeedback(mainStore(ctx, teamId), main.sid, request.text, request.intent, request.supersedes);
+    ctx.ui.notify(`Team ${teamId} · feedback #${receipt.feedbackId} recorded.`, 'info');
+  }
+
   pi.on('input', (event, ctx) => {
-    const item = session;
-    if (item?.kind !== 'main' || event.source === 'extension' || !event.text.trim()) return;
+    if (session?.kind !== 'main' || event.source === 'extension' || !event.text.trim()) return;
     current(ctx);
-    sawInputEvent = true;
-    capturedInputEventText = undefined;
-    if (event.text.trimStart().startsWith('/')) {
-      const command = /^\/feedback(?:\s+|$)/.exec(event.text);
-      if (!command) return;
-      const request = feedbackArguments(event.text.slice(command[0].length));
-      const receipt = submitUserFeedback(mainWriteStore(item, requireMainBinding(item)), item.sid, request.text, request.intent, request.supersedes);
-      ctx.ui.notify(`Feedback #${receipt.feedbackId} recorded.`, 'info');
+    const feedback = /^\s*\/feedback(?:\s+|$)/.exec(event.text);
+    if (feedback) {
+      recordFeedback(event.text.slice(feedback[0].length), ctx);
       return { handled: true };
     }
-    const receipt = recordMainInput(item, event.text);
-    capturedInputEventText = event.text;
-    if (receipt) return { text: prompt('events/user-feedback', { id: String(receipt.feedbackId), text: event.text }), images: event.images };
+    captureProjectGoal(event.text);
   });
-  pi.on('before_subagent_spawn', (event, ctx) => {
-    if (!session) return { block: true, reason: 'Workspace delegation requires an admitted actor.' };
+  pi.on('before_agent_start', (event, ctx) => {
+    if (!session || session.kind === 'main' || session.kind === 'delegated') return;
     const item = current(ctx);
-    if (event.invocationKind === 'task' ||
-        (item.kind === 'expert' || item.kind === 'delegated') && nativeEvalCall(item.sid, item.member)) return;
-    return { block: true, reason: 'Workspace delegation requires native task or an authenticated expert eval call.' };
-  });
-  pi.on('tool_call', (_event, ctx) => {
-    if (!session || session.sid !== ctx.sessionManager.getSessionId() || session.cwd !== ctx.cwd) {
-      return { block: true, reason: 'Workspace admission has not completed for this session and root.' };
-    }
+    return { systemPrompt: [...event.systemPrompt, currentGoalContext(item.store.view())] };
   });
   pi.on('turn_end', async () => {
     if (session?.kind === 'coordinator') await session.owner.reconcile();
-    if (session?.kind === 'expert') await session.expert.reconcile();
   });
   pi.on('session_shutdown', async (_event, ctx) => {
-    if (ending) return;
-    ending = true;
-    sessionLifetime.abort();
+    if (lifetime.signal.aborted) return;
+    lifetime.abort();
     const item = session;
+    const disposeNativeResources = item?.kind === 'coordinator' ? nativeWorkspaceResourceDisposer(ctx) : undefined;
     session = undefined;
-    const errors = revokeAdmission();
-    const projection = mainProjection;
-    mainProjection = undefined;
-    await finishTeardown(errors, [
+    await teardown([
+      () => unregisterParent?.(),
+      () => unregisterApproval?.(),
+      () => stopExpertNotices?.(),
+      () => unregisterPeer?.(),
       () => {
-        if (item?.kind === 'coordinator') return item.owner.drain(ctx);
-        if (item?.kind === 'expert') return item.expert.shutdown(AgentLifecycleManager.global().isParking(item.member));
-        if (item?.kind === 'delegated') return removeDelegatedPeer?.();
+        if (item?.kind === 'coordinator') return item.owner.drain(ctx, disposeNativeResources);
+        if (item?.kind === 'expert') return item.expert.shutdown();
+        if (item?.kind === 'main' && item.jobs) for (const launch of launches.values()) {
+          if (!launch.job) continue;
+          const job = item.jobs.getJob(launch.job.id);
+          if (job?.type === 'task' && job.status === 'running' && job.generation === launch.job.generation &&
+              job.ownerId === item.member && job.agentId === launch.member) {
+            const filter = { ownerId: item.member, conductorGeneration: job.generation };
+            item.jobs.cancel(job.id, filter);
+          }
+        }
+      },
+      () => detachCoordinator?.(),
+      () => {
+        if (item?.kind === 'expert') return item.expert.workspace.close();
+        if (item?.kind === 'delegated') return item.workspace.close();
       },
       () => {
-        if (item?.kind === 'expert' || item?.kind === 'delegated') return item.expert.workspace.close();
+        for (const { store } of teams.values()) store.close();
+        teams.clear();
       },
-      () => projection?.store.close(),
       () => item?.kind === 'coordinator' ? item.owner.closeStore() : item?.store.close(),
     ]);
   });

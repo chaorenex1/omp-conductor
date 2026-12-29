@@ -1,7 +1,7 @@
 import guidance from '../../prompts/guidance.json';
 import type { ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent';
 import type { Database } from 'bun:sqlite';
-import { captureProject } from '../baseline/baseline-capture.ts';
+import { captureLegacyBaseline } from '../baseline/baseline-capture.ts';
 import { preparationOwnerState, projectPreparations } from '../host/preparations.ts';
 import type { Board } from '../planning/model.ts';
 import type { SharedAssignment } from '../planning/plan.ts';
@@ -12,9 +12,11 @@ import { epochRecoveryStatus, initializationReceiptDigest, publicRecoveryStatus,
 import { prompt } from '../resources/prompts.ts';
 import { clean } from '../ui/text.ts';
 import { reconcilePublication, type PublicationRecoveryResult } from '../publication/publication-recovery.ts';
-import { currentGoalFormat, latestControlGoal } from '../storage/control-db.ts';
-import { collectWorkspaceObjects } from '../storage/workspace-collection.ts';
-import type { WorkspaceStore } from '../storage/workspace-store.ts';
+import { controlGoal, currentGoalFormat } from '../storage/control-db.ts';
+import { collectWorkspaceObjects, reclaimWorkspaceCheckpoints, workspaceControlSpace } from '../storage/workspace-collection.ts';
+import { previewWorkspaceCleanup, removeWorkspaces, type CleanupSelection } from '../storage/workspace-management.ts';
+import { listTeams, teamNameOf, type WorkspaceStore } from '../storage/workspace-store.ts';
+import { reconcileTeamDelivery } from '../publication/team-delivery.ts';
 
 type Decision = { kind: 'abort' | 'discard'; digest: string };
 
@@ -23,22 +25,25 @@ const recoveryQuery = { action: 'recovery' } as const;
 
 export function mainStartup(board?: Board, starting = false, diagnostics = false) {
   const ws = board?.workspace;
-  const retained = !!(ws?.coordinator || ws?.provider || ws?.recovery || board?.publicationPending || board?.delivery?.state === 'pending');
+  const retained = !!(ws?.coordinator || ws?.provider || ws?.recovery || board?.publicationPending || board?.teamDeliveryPending || board?.delivery?.state === 'pending');
+  const teamName = board && teamNameOf(board);
   return {
     state: 'main_unbound',
     stage: starting ? 'awaiting_coordinator_binding'
       : !ws || board?.closed && !retained ? 'awaiting_goal_launch' : 'awaiting_authorized_resume',
     runEpoch: ws?.runEpoch,
-    recoveryQuery,
+    recoveryQuery: ws && { ...recoveryQuery, teamId: ws.goalId },
+    teamName,
     ...(diagnostics && ws && {
       evidence: { path: localEvidencePath, runEpoch: ws.runEpoch },
       lastProgressAt: null,
       blocker: retained ? { category: 'OWNER_RETAINED', reason: 'An owner or recovery protection remains recorded; liveness is not established by this view.' } : null,
     }),
-    nextStep: starting ? 'Wait for this Main’s original native coordinator task to claim the goal; do not launch a second task.'
-      : retained ? 'Use board_query({action:"recovery"}) to check retained ownership. Continue in the original Main if it is still active; do not take over.'
-      : !ws || board?.closed ? 'With an original user request, launch exactly one coordinator through native task.'
-      : 'Use board_query({action:"recovery"}) first. If the existing goal is safe to resume and the user wants to continue it, launch one native coordinator task to resume it.',
+    nextStep: starting ? 'Wait for the original native coordinator task to claim this team; do not launch it again.'
+      : retained ? 'Inspect recovery for this team before trying to resume it. Do not take over an active team.'
+      : !ws || board?.closed ? 'Use a meaningful short coordinator name in native task to start a team.'
+      : teamName ? `If recovery status is clear and the user wants to resume, use coordinator name ${quoteScope(teamName)} in native task.`
+      : 'This historical team has no verified coordinator short name. Inspect its original recovery evidence before attempting to resume.',
   };
 }
 
@@ -48,10 +53,10 @@ export function diagnosticReportState(available: boolean) {
     : 'report_issue is unavailable in this session. No report was sent.' };
 }
 
-export function localDiagnostics(board: Board, db: Database, available: boolean, groupId?: string, attempt?: SharedAssignment) {
+export function localDiagnostics(board: Board, db: Database, available: boolean, groupId?: string, attempt?: SharedAssignment, recordedOnly = false) {
   const ws = board.workspace!;
   const evidence = { path: localEvidencePath, goalId: ws.goalId, runEpoch: ws.runEpoch };
-  const owner = preparationOwnerState(board);
+  const owner = recordedOnly ? 'unknown' : preparationOwnerState(board);
   const scope = attempt ? 'attempt' : groupId ? 'group' : 'goal';
   const inspect = 'Recheck board_query({action:"diagnostics"}) when the recorded state changes.';
   const askMain = 'Ask Main to check board_query({action:"recovery"}); do not clear the protection or retry blindly.';
@@ -110,6 +115,7 @@ export function localDiagnostics(board: Board, db: Database, available: boolean,
       (board.closed ? 'archived' : !ws.baselineId && realScan ? realScan.stage : owner === 'none' ? 'coordinator_unassigned' : 'owner_recorded')),
     lastProgressAt: cleanup?.updatedAt ?? groupWork?.lastProgressAt ?? prep?.progressAt ?? realScan?.updatedAt ?? null,
     owner, blocker, nextStep, evidence, reportIssue: diagnosticReportState(available), groups,
+    ...(recordedOnly && { liveJobEvidence: 'unverified' as const }),
     jobs: jobs.items.map(job => ({ id: job.id, groupId: job.group, stage: job.stage, phase: job.phase,
       native: job.native && { id: job.native.id, generation: job.native.generation, status: job.native.status },
       lastProgressAt: job.progressAt, waitMs: job.waitMs, blocker: job.blocker, nextStep: job.next })),
@@ -122,7 +128,7 @@ export function localDiagnostics(board: Board, db: Database, available: boolean,
 export async function reconcileWorkspace(store: WorkspaceStore, decision?: Decision) {
   const board = store.view();
   if (!board.workspace) throw new Error('No workspace to reconcile.');
-  return reconcileEpoch(store, async lease => {
+  const resolved = await reconcileEpoch(store, async lease => {
     const current = store.view();
     if (current.closed) return { state: 'archived' };
     if (decision?.kind === 'abort' && !current.publicationPending) throw new Error('No unresolved publication to terminate.');
@@ -131,23 +137,42 @@ export async function reconcileWorkspace(store: WorkspaceStore, decision?: Decis
       const digest = initializationReceiptDigest(intent);
       if (!digest) throw new Error('Missing exact initialization approval.');
       // Inspect and capture only sealed on-disk proof; do not start Git initialization.
-      const baseline = await captureProject(store, lease, { kind: 'sealed', approval: digest }, undefined, intent);
+      const baseline = await captureLegacyBaseline(store, lease, digest, intent);
       if (baseline.state === 'no-journal') {
         store.abortInitialization(intent, { reason: 'Stopped before Git initialization issued any effect.' });
         return { state: 'aborted', initialization: digest };
       }
       if (baseline.state === 'unsealed') {
-        const format = store.read((_board, db) => latestControlGoal(db).get()!.format);
-        const action = format < currentGoalFormat ? `Use /reconcile under its original format ${format}.` :
-          `Restart with --approve-init=${digest} only if the original plan is still authorized.`;
-        throw new ContributionError('RECOVERY_REQUIRED', `Git initialization ${digest} has an unsettled on-disk journal. ${action}`);
+        const format = store.read((_board, db) => controlGoal(db, lease.goalId)!.format);
+        throw new ContributionError('RECOVERY_REQUIRED', `Git initialization ${digest} has an unsettled on-disk journal. Inspect its original format ${format} and approval; this command will not issue Git effects.`);
       }
       if (baseline.state !== 'prepared') throw new Error('Sealed Git initialization did not produce a baseline.');
       return { state: 'prepared', initialization: baseline.initialization };
     }
+    if (current.teamDeliveryPending && current.teamDeliveryPending.state !== 'resume') {
+      return await reconcileTeamDelivery(store, lease) ??
+        { state: 'recovery_required', reason: 'The original team delivery journal could not be verified.' };
+    }
     if (current.workspace!.baselineId) return reconcilePublication(store, lease, decision?.kind === 'abort' ? decision.digest : undefined);
     return { state: 'clear' };
   }, decision?.kind === 'discard' ? decision.digest : undefined);
+  const original = board.workspace.coordinatorLaunch;
+  if (!decision && !board.workspace.coordinator && original?.runEpoch === board.workspace.runEpoch &&
+      original.phase !== 'settled' && resolved && typeof resolved === 'object' && 'state' in resolved && resolved.state === 'not_needed') {
+    const current = store.view(), ws = current.workspace;
+    const status = epochRecoveryStatus(store);
+    // A retired coordinator lease already proves provider/attempt cleanup. Settle only
+    // the exact launch bookkeeping of a positively stopped original controller.
+    if (ws?.goalId === board.workspace.goalId && ws.runEpoch === original.runEpoch &&
+        !ws.coordinator && !ws.provider && !ws.recovery && status?.orphanedLaunch?.id === original.id &&
+        status.orphanedLaunch.state === 'stopped' && !status.blockers.length && !status.restorationBlockers.length &&
+        current.hostMainSid && current.hostMainSid === board.hostMainSid) {
+      store.settleCoordinatorLaunch(current.hostMainSid, original.id, original.runEpoch, 'Original controller stopped after releasing the team.');
+      const launch = store.view().workspace?.coordinatorLaunch;
+      if (launch?.id === original.id && launch.phase === 'settled') return { state: 'launch_settled', epoch: epochRecoveryStatus(store) };
+    }
+  }
+  return resolved;
 }
 
 function quoteScope(value: string) {
@@ -157,15 +182,18 @@ function quoteScope(value: string) {
     char => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`);
 }
 
-function recoverySummary(status: EpochRecoveryStatus | undefined, showDiscardProposal = false) {
+function recoverySummary(status: EpochRecoveryStatus | undefined, board: Board, showDiscardProposal = false) {
   const report = publicRecoveryStatus(status);
-  if (report.state === 'no_goal') return `尚无已记录的目标。${report.nextStep}`;
-  const { branches, cleanup, delivery, initialization, publication, realScan } = report;
+  if (report.goalId === undefined) return `尚无已记录的目标。${report.nextStep}`;
+  const { branches, cleanup, delivery, initialization, publication, teamDelivery, orphanedLaunch, realScan } = report;
+  const teamName = teamNameOf(board);
   return [
+    `${teamName ? `Team ${quoteScope(teamName)}` : 'Historical team without a verified short name'} · workspace ${quoteScope(report.goalId)}`,
     `格式 ${report.format} · 第 ${report.runEpoch} 轮 · ${report.state} · ${branches.length} 组 · ${report.activeAttempts} 个活动尝试`,
     `所有者：协调者 ${report.owner.state} · Provider ${report.providerOwner.state}${report.providerOwner.retained ? ` (${report.providerOwner.retained})` : ''} · 恢复 ${report.recoveryOwner.state} · 采样 ${new Date(report.sampledAt).toISOString()}`,
+    orphanedLaunch && `Unsettled native coordinator launch: original controller ${orphanedLaunch.state}.`,
     report.state === 'ready_to_resume' &&
-      `没有需要接管的协调者。请告诉主会话“继续上次未完成的目标”。${report.format < currentGoalFormat ? '新协调者接手时会升级旧数据。' : ''}`,
+      `${teamName ? `Resume with coordinator name ${quoteScope(teamName)} in native task.` : 'Inspect the original team evidence; no coordinator short name is verified.'}${report.format < currentGoalFormat ? ' The next coordinator will upgrade the old data.' : ''}`,
     report.state === 'closed' && '目标已关闭，无需恢复。',
     ...[...report.blockers, ...report.restorationBlockers].map(reason => `阻塞：${clean(reason)}`),
     ...branches.flatMap(({ groupId, generation, viewEpoch, phase, confirmed, checkpointId, pending, lastRestore, native,
@@ -199,52 +227,152 @@ function recoverySummary(status: EpochRecoveryStatus | undefined, showDiscardPro
     realScan && `工作树扫描：${clean(realScan.stage)} · 已采样路径 ${realScan.files} / ${realScan.bytes} 字节 · 批次 ${realScan.batches} · 错误 ${realScan.errors} · 监听水位 ${realScan.watermark} · ${new Date(realScan.updatedAt).toISOString()}`,
     initialization && `初始化：${initialization.state}`,
     publication && `工作树批次：${publication.state}`,
+    teamDelivery && `Team delivery ${clean(teamDelivery.id)}: ${teamDelivery.state}${teamDelivery.state === 'resume' ? ' (retry the original delivery key explicitly)' : ''}`,
     delivery && (delivery.state === 'not_committed' ? 'Git：未提交' : `历史 Git 交付：${delivery.state}${delivery.stage ? ` · ${clean(delivery.stage)}` : ''}`),
-    `下一步：${report.nextStep}`,
-    showDiscardProposal && status?.discardApproval && `仅在核对上述标记分组并决定放弃未确认尾部后：/reconcile discard ${status.discardApproval}`,
+    report.state !== 'ready_to_resume' && `下一步：${report.nextStep}`,
+    report.state === 'ready_to_reconcile' && `To settle this workspace: /reconcile ${report.goalId}`,
+    showDiscardProposal && status?.discardApproval && `仅在核对上述标记分组并决定放弃未确认尾部后：/reconcile discard ${status.discardApproval} ${report.goalId}`,
   ].filter(Boolean).join('\n');
 }
 
-function recoveryOutcome(value: unknown) {
+function recoveryOutcome(value: unknown, board: Board) {
   const { state, runEpoch, result, epoch } = value as {
     state: string; runEpoch?: number; epoch?: EpochRecoveryStatus;
-    result?: { state?: string; reason?: string; batchId?: string; approval?: string; commit?: string };
+    result?: { state?: string; reason?: string; batchId?: string; approval?: string; commit?: string; opKey?: string; remaining?: string[] };
   };
   return [
     state !== 'not_needed' && `恢复：${state}${runEpoch ? ` · 第 ${runEpoch} 轮` : ''}`,
     result && [result.state, result.batchId, result.commit, result.reason && clean(result.reason)].filter(Boolean).join(' · '),
-    result?.approval && `终止批次前需核对范围：/reconcile abort ${result.approval}`,
-    epoch && recoverySummary(epoch),
+    result?.opKey && `Original delivery key: ${quoteScope(result.opKey)}; retry explicitly only after recovery permits it.`,
+    result?.remaining?.length && `Remaining delivery paths: ${result.remaining.map(quoteScope).join(', ')}`,
+    result?.approval && `终止批次前需核对范围：/reconcile abort ${result.approval} ${board.workspace!.goalId}`,
+    epoch && recoverySummary(epoch, board),
   ].filter(Boolean).join('\n');
 }
 
-export function registerRecoveryCommands(pi: ExtensionAPI, main: (ctx: ExtensionContext) => WorkspaceStore, recoveryStore = main) {
-  let proposal: PublicationRecoveryResult | undefined;
+function workspaceSelection(input: string): CleanupSelection {
+  if (input === 'clean --closed') return { closed: true };
+  const time = /^clean --before (\S+)$/.exec(input)?.[1];
+  const date = time && /^(\d{4})-(\d\d)-(\d\d)(?:T\d\d:\d\d(?::\d\d(?:\.\d{1,3})?)?(?:Z|[+-]\d\d:\d\d))?$/.exec(time);
+  if (date) {
+    const year = Number(date[1]), month = Number(date[2]), day = Number(date[3]);
+    const before = Date.parse(time!);
+    if (year > 99 && month >= 1 && month <= 12 && day >= 1 && day <= new Date(Date.UTC(year, month, 0)).getUTCDate() &&
+        Number.isFinite(before)) return { before };
+  }
+  const id = /^clean ([^\s-]\S*)$/.exec(input)?.[1];
+  if (id) return { id };
+  throw new Error('Usage: /workspace [list|clean <workspace-id>|clean --closed|clean --before <ISO timestamp>|reclaim]');
+}
+
+function workspaceCollectionResult(cwd: string, before = workspaceControlSpace(cwd)) {
+  const checkpoints = reclaimWorkspaceCheckpoints(cwd);
+  const lines = checkpoints.pending.map(item => `${quoteScope(item.id)}: checkpoint reclamation pending — ${clean(item.reason)}`);
+  let released = checkpoints.released, deferred = checkpoints.pending.length > 0;
+  if (checkpoints.released) lines.push(`Native checkpoint storage released: ${checkpoints.released} bytes.`);
+  if (before.hasCatalogue) try {
+    const preview = collectWorkspaceObjects(cwd);
+    const result = collectWorkspaceObjects(cwd, preview.approval);
+    released += result.releasedFileBytes.total;
+    lines.push(`Collected ${result.collected} objects (${result.bytes} logical bytes), ${result.merklePages.candidates} Merkle pages (${result.merklePages.bytes} logical bytes), ` +
+      `and ${result.inputDeltaSets.candidates} input delta sets (${result.inputDeltaSets.bytes} logical bytes).`,
+      `Object SQLite space reusable: ${result.reusableBytes} bytes; measured catalogue/WAL/loose file reduction: ${result.releasedFileBytes.total} bytes.`);
+    if (Math.max(result.collected, result.merklePages.candidates, result.inputDeltaSets.candidates) >= 128) {
+      deferred = true;
+      lines.push('More unreferenced data may remain; repeat /workspace reclaim or /collect-team.');
+    }
+  } catch (error) {
+    deferred = true;
+    lines.push(`Shared object reclamation pending: ${clean(error instanceof Error ? error.message : String(error))} Use /workspace reclaim after settling the protection.`);
+  }
+  const after = workspaceControlSpace(cwd);
+  const controlReleased = before.databaseBytes + before.walBytes - after.databaseBytes - after.walBytes;
+  lines.push(`Control SQLite space reusable: ${after.reusableBytes} bytes; measured control database and WAL reduction: ${controlReleased} bytes.`,
+    `Measured total storage size reduction: ${released + controlReleased} bytes (negative means growth).`);
+  return { lines, deferred };
+}
+
+export function registerRecoveryCommands(pi: ExtensionAPI, main: (ctx: ExtensionContext, teamId?: string) => WorkspaceStore, recoveryStore = main) {
+  const proposals = new Map<string, PublicationRecoveryResult>();
+  pi.registerCommand('workspace', {
+    description: 'List team workspaces, preview or confirm cleanup, and reclaim unreferenced storage',
+    async handler(args, ctx) {
+      try {
+        main(ctx);
+        const command = args.trim();
+        if (command === 'reclaim') {
+          const notice = 'Retry approved native checkpoint cleanup and sweep unreferenced project storage. This does not remove any team workspace.';
+          ctx.ui.notify(notice, 'info');
+          if (!ctx.hasUI || await ctx.ui.confirm('Reclaim unreferenced workspace storage?', notice) !== true) return;
+          ctx.ui.notify(workspaceCollectionResult(ctx.cwd).lines.join('\n'), 'info');
+          return;
+        }
+        const listing = !command || command === 'list';
+        const preview = previewWorkspaceCleanup(ctx.cwd, listing ? undefined : workspaceSelection(command));
+        const views = preview.workspaces.map(item => [
+          `${quoteScope(item.id)} · ${item.name ? `team ${quoteScope(item.name)}` : 'historical team without a verified short name'} · ${item.state} · ${
+            item.updatedAt === undefined ? 'last activity unknown' : new Date(item.updatedAt).toISOString()} · ${clean(item.goal)}`,
+          `  Referenced disk data: ${item.privateBytes} private + ${item.sharedBytes} shared logical bytes; ${item.checkpointBytes} native checkpoint bytes included.`,
+          ...item.losses.map(loss => `  Undelivered: ${clean(loss)}`),
+          ...item.blockers.map(reason => `  Skipped: ${clean(reason)}`),
+          !listing && `  Recovery removed: ${item.branches.length ? item.branches.map(branch =>
+            `${quoteScope(branch.id)} @ ${quoteScope(branch.revision)}${branch.checkpoint ? ` checkpoint ${quoteScope(branch.checkpoint)}` : ''}`).join(', ')
+            : 'no saved mainline or branches'}. Archived reports and delivery receipts are kept; real project and Git are unchanged.`,
+        ].filter(Boolean).join('\n'));
+        if (preview.pendingCheckpoints.length) views.push(`Checkpoint reclamation pending for ${preview.pendingCheckpoints.map(quoteScope).join(', ')}; use /workspace reclaim.`);
+        if (!preview.workspaces.length) { ctx.ui.notify(['No matching team workspace.', ...views].join('\n'), 'info'); return; }
+        const scope = [...views, !listing && `Estimated releasable storage: ${preview.estimatedBytes} logical bytes across this selection; shared objects are counted once.`,
+          !listing && 'Object reclamation is separate and only runs when safe; reusable SQLite pages are not freed file bytes.'].filter(Boolean).join('\n');
+        ctx.ui.notify(scope, 'info');
+        if (listing || !ctx.hasUI || !preview.approvals.size || await ctx.ui.confirm('Clean selected workspaces?', scope) !== true) return;
+        const confirmed = new Set(preview.approvals.keys()), discard = new Set<string>();
+        for (const item of preview.workspaces) if (confirmed.has(item.id) && item.losses.length &&
+          await ctx.ui.confirm('Discard undelivered workspace data?', `${quoteScope(item.id)}${item.name ? ` · ${quoteScope(item.name)}` : ''}
+${item.losses.map(quoteScope).join('\n')}`) === true) discard.add(item.id);
+        main(ctx);
+        const before = workspaceControlSpace(ctx.cwd);
+        const result = removeWorkspaces(preview, confirmed, discard);
+        const lines = result.map(item => `${quoteScope(item.id)}: ${item.state}${item.reason ? ` — ${clean(item.reason)}` : ''}${
+          item.logicalBytes === undefined ? '' : `; ${item.logicalBytes} logical state bytes removed`}.`);
+        if (result.some(item => item.state === 'removed')) {
+          const collection = workspaceCollectionResult(ctx.cwd, before);
+          lines.push(...collection.lines);
+          if (collection.deferred) for (const item of result) if (item.state === 'removed') {
+            lines.push(`${quoteScope(item.id)}: up to ${item.pendingBytes ?? 0} private logical bytes may still await physical reclamation.`);
+          }
+        }
+        ctx.ui.notify(lines.join('\n'), 'info');
+      } catch (error) { ctx.ui.notify(`Workspace management: ${String(error)}`, 'warning'); }
+    },
+  });
   pi.registerCommand('collect-team', {
     description: prompt('commands/collect-team'),
     async handler(args, ctx) {
       try {
         if (args.trim()) throw new Error(guidance.collectUsage);
-        const store = main(ctx);
-        const preview = collectWorkspaceObjects(store);
+        main(ctx);
+        const preview = collectWorkspaceObjects(ctx.cwd);
         const { blob, loose, retained } = preview.byKind;
         const scope = `BLOB ${blob.candidates} 个 / ${blob.bytes} 字节，散文件 ${loose.candidates} 个 / ${loose.bytes} 字节，` +
           `保留来源 ${retained.candidates} 个 / ${retained.bytes} 字节`;
-        const pages = `Merkle 页 ${preview.merklePages.candidates} 个 / ${preview.merklePages.bytes} 字节`;
+        const pages = `Merkle 页 ${preview.merklePages.candidates} 个 / ${preview.merklePages.bytes} 字节；` +
+          `input deltas ${preview.inputDeltaSets.candidates} / ${preview.inputDeltaSets.bytes} bytes`;
         const cutovers = preview.abandonedMerkleCutovers ? `；已归档目标的未完成迁移 ${preview.abandonedMerkleCutovers} 个` : '';
         const resume = preview.recovering ? '上次回收未结清；只处理原记录中的对象、页和未完成迁移，不删除替换件。\n' : '';
-        if ((!preview.candidates && !preview.merklePages.candidates && !preview.abandonedMerkleCutovers && !preview.recovering) || !ctx.hasUI) {
+        if ((!preview.candidates && !preview.merklePages.candidates && !preview.inputDeltaSets.candidates &&
+            !preview.abandonedMerkleCutovers && !preview.recovering) || !ctx.hasUI) {
           ctx.ui.notify(`${resume}可清理对象：${preview.candidates} 个（逻辑大小：${scope}）；${pages}${cutovers}`, 'info');
           return;
         }
         if (await ctx.ui.confirm(guidance.collectObjects,
             `${resume}${prompt('commands/collect-confirmation', { count: String(preview.candidates), bytes: String(preview.bytes) })}\n逻辑大小：${scope}；${pages}${cutovers}`) !== true) return;
-        if (main(ctx) !== store) throw new Error('The workspace changed while awaiting confirmation.');
-        const result = collectWorkspaceObjects(store, preview.approval);
+        main(ctx);
+        const result = collectWorkspaceObjects(ctx.cwd, preview.approval);
         const released = result.releasedFileBytes;
         ctx.ui.notify(`已清理 ${result.collected} 个对象：BLOB ${result.byKind.blob.candidates} 个，散文件 ${result.byKind.loose.candidates} 个，` +
           `保留来源 ${result.byKind.retained.candidates} 个。` +
           `对象逻辑数据 ${result.bytes} 字节。另已清理 Merkle 页 ${result.merklePages.candidates} 个（${result.merklePages.bytes} 字节）。` +
+          `Input delta sets collected: ${result.inputDeltaSets.candidates} (${result.inputDeltaSets.bytes} logical bytes). ` +
           (result.abandonedMerkleCutovers ? `已清理 ${result.abandonedMerkleCutovers} 个已归档目标的未完成迁移，保留原始历史和备份。` : '') +
           `对象库 SQLite 可复用 ${result.reusablePages} 页（${result.reusableBytes} 字节）。` +
           `实测文件大小净减少 ${released.total} 字节（数据库 ${released.database}，WAL ${released.wal}，散文件 ${released.loose}；负数表示增长）。`, 'info');
@@ -256,39 +384,58 @@ export function registerRecoveryCommands(pi: ExtensionAPI, main: (ctx: Extension
     async handler(args, ctx) {
       let store: WorkspaceStore | undefined;
       try {
-        const command = args.trim();
-        const choice = /^(abort|discard) ([a-f0-9]{64})$/.exec(command);
-        if (command && command !== 'status' && !choice) throw new Error(guidance.reconcileUsage);
-        if (command === 'status') {
-          ctx.ui.notify(`Workspace recovery status\n${recoverySummary(epochRecoveryStatus(recoveryStore(ctx)), true)}`, 'info');
+        main(ctx);
+        const [action = '', arg, selector, ...extra] = args.trim().split(/\s+/);
+        const statusOnly = action === 'status';
+        const kind = action === 'abort' || action === 'discard' ? action : undefined;
+        if (extra.length || (kind ? !/^[a-f0-9]{64}$/.test(arg ?? '') : statusOnly ? selector !== undefined : arg !== undefined)) {
+          throw new Error('Usage: /reconcile [status [<workspace-id>]|<workspace-id>|abort <digest> [<workspace-id>]|discard <digest> [<workspace-id>]]');
+        }
+        const explicit = kind ? selector : statusOnly ? arg : action || undefined;
+        const teams = listTeams(ctx.cwd);
+        const selected = explicit ? teams.filter(board => board.workspace!.goalId === explicit) : teams;
+        if (explicit && !selected.length) throw new Error(`No workspace ${quoteScope(explicit)} in this project. Use /workspace to list workspaces.`);
+        if (statusOnly) {
+          const lines = selected.map(board => {
+            const id = board.workspace!.goalId;
+            try { return recoverySummary(epochRecoveryStatus(recoveryStore(ctx, id)), board, true); }
+            catch (error) { return `${quoteScope(id)}: could not inspect recovery evidence — ${clean(String(error))}`; }
+          });
+          ctx.ui.notify(`Workspace recovery status\n${lines.join('\n\n') || 'No recorded workspace.'}`, 'info');
           return;
         }
-        store = main(ctx);
+        if (selected.length !== 1) throw new Error(selected.length
+          ? 'Select a workspace ID for /reconcile. Use /workspace or /reconcile status to list them.' : 'No workspace to reconcile.');
+        const selectedId = selected[0]!.workspace!.goalId;
+        store = main(ctx, selectedId);
         const board = store.view();
-        if (!board.workspace) throw new Error('No workspace to reconcile.');
-        const kind = choice?.[1];
-        const digest = choice?.[2];
+        if (board.workspace?.goalId !== selectedId) throw new Error('The selected workspace changed.');
+        const epoch = board.workspace.runEpoch;
         let decision: Decision | undefined;
-        if ((kind === 'abort' || kind === 'discard') && digest) {
+        if (kind && arg) {
           const title = kind === 'abort' ? guidance.terminateBatch : guidance.discardTail;
           const status = kind === 'discard' ? epochRecoveryStatus(store) : undefined;
-          if (kind === 'abort' ? proposal?.approval !== digest || proposal.batchId !== board.publicationPending?.batchId :
-              status?.discardApproval !== digest) throw new Error(guidance.inspectScope);
-          const scope = kind === 'abort' ? JSON.stringify(proposal, null, 2) : recoverySummary(status);
-          if (!ctx.hasUI || await ctx.ui.confirm(title, `${digest}\n${scope}`) !== true) return;
-          decision = { kind, digest };
+          const proposal = proposals.get(selectedId);
+          if (kind === 'abort' ? proposal?.approval !== arg || proposal.batchId !== board.publicationPending?.batchId :
+              status?.discardApproval !== arg) throw new Error(guidance.inspectScope);
+          const scope = kind === 'abort' ? JSON.stringify(proposal, null, 2) : recoverySummary(status, board);
+          if (!ctx.hasUI || await ctx.ui.confirm(title, `${arg}\n${scope}`) !== true) return;
+          decision = { kind, digest: arg };
         }
-        if (main(ctx) !== store) throw new Error('The workspace changed while awaiting confirmation.');
+        if (main(ctx, selectedId) !== store || store.view().workspace?.runEpoch !== epoch) {
+          throw new Error('The workspace changed while awaiting confirmation.');
+        }
         const result = await reconcileWorkspace(store, decision);
         const resolved = (result as { result?: PublicationRecoveryResult }).result;
-        proposal = resolved?.state === 'approval_required' ? resolved : undefined;
-        ctx.ui.notify(recoveryOutcome(result), 'info');
+        if (resolved?.state === 'approval_required') proposals.set(selectedId, resolved);
+        else proposals.delete(selectedId);
+        ctx.ui.notify(recoveryOutcome(result, board), 'info');
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
         let scope = '';
         if (store && error instanceof ContributionError && (error.code === 'UNCONFIRMED_TAIL' || error.code === 'RECOVERY_REQUIRED')) {
           try {
-            scope = `\n${recoverySummary(epochRecoveryStatus(store), true)}`;
+            scope = `\n${recoverySummary(epochRecoveryStatus(store), store.view(), true)}`;
           } catch (statusError) {
             scope = `\nCould not read recovery status: ${statusError instanceof Error ? statusError.message : String(statusError)}`;
           }

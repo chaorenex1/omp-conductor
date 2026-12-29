@@ -24,7 +24,7 @@ import type * as PriorVersions from '../src/storage/version-store.ts';
 
 export const largeInputCount = 20_789;
 export interface InputUpgradeFixture {
-  board: LegacyInputBoard & { workspace: NonNullable<LegacyInputBoard['workspace']> };
+  board: LegacyInputBoard & { workspace: NonNullable<LegacyInputBoard['workspace']> & { mode: 'isolated' | 'local' } };
   baseline: Baseline;
   files: FileDelta[];
   identities: Record<string, string | null>;
@@ -214,9 +214,9 @@ export function migrationBaseline(root: string) {
 }
 
 // Synthetic but valid format-7 rows. Package acceptance separately seeds its own real history through the old launcher.
-export function seedInputUpgrade(root: string, fileCount = 2): InputUpgradeFixture {
+export function seedInputUpgrade(root: string, fileCount = 2, mode: InputUpgradeFixture['board']['workspace']['mode'] = 'isolated'): InputUpgradeFixture {
   const baseline = migrationBaseline(root);
-  openWorkspaceStore(root, 'isolated').close(); // create shared control tables, not a current-format goal
+  openWorkspaceStore(root).close(); // create shared control tables, not a current-format goal
   const objects = contributionObjects(root);
   const originalBytes = Buffer.from('first shared input\n');
   const object = objects.write(originalBytes);
@@ -261,10 +261,10 @@ export function seedInputUpgrade(root: string, fileCount = 2): InputUpgradeFixtu
   const board = {
     goal: 'Retain the ordered input chains', decisions: [], closed: false, paused: false,
     tickets: [{ id: 'record', name: 'Test', title: 'Verify sources', brief: 'Check old and new input', depends: [] }],
-    workspace: { protocol: 1, mode: 'isolated', goalId: 'legacy-input-goal', root, rootIdentity: baseline.rootIdentity,
+    workspace: { protocol: 1, mode, goalId: 'legacy-input-goal', root, rootIdentity: baseline.rootIdentity,
       runEpoch: 4, goalRev: 8, head: 'shared-last', realRev: 'real-last', realIdentities: identities,
       baselineId: baseline.tree, repository: baseline.repository, targetRef: baseline.targetRef }, realInputs, externalInputs,
-  } satisfies LegacyInputBoard;
+  } satisfies InputUpgradeFixture['board'];
   const partial = externalInputs[1]!;
   const planId = partial.recovery!.batchId;
   const planned = changed(otherPath, observed.before!, 'unapplied attempted team effect\n');

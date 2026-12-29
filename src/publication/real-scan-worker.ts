@@ -4,7 +4,7 @@ import type { Baseline } from '../baseline/baseline.ts';
 import { pathKey, type FileDelta, type Tree } from '../collaboration/contribution-replay.ts';
 import type { Board } from '../planning/model.ts';
 import { discardStreamObjectTemp } from '../storage/content-object-files.ts';
-import { currentGoalFormat, latestControlGoal, readControlBoard } from '../storage/control-db.ts';
+import { controlGoal, currentGoalFormat, readControlBoard } from '../storage/control-db.ts';
 import { discardInputScan, hasExternalCutover, orphanedInputScans, prepareScannedInputs, realIdentities, registerInputScan,
   type OrphanedScan } from '../storage/input-history.ts';
 import { discardOrphanedRealIndexes, discardRealIndex, realIndexChildren, realIndexCoverage, realIndexDirectories,
@@ -177,7 +177,7 @@ serveBackground<InputScanRequest, InputScanReply | undefined>(async (request, { 
   if (!request.deferEmptyDiscovery) progress({ ...status });
   const { board, refs, binding, pending, resolved } = db.transaction(() => {
     signal.throwIfAborted();
-    const row = latestControlGoal(db).get();
+    const row = controlGoal(db, goalId);
     const decoding = timing && performance.now();
     const board = row?.format === currentGoalFormat ? readControlBoard(row) : undefined;
     elapsed('decode', decoding);
@@ -325,7 +325,7 @@ serveBackground<InputScanRequest, InputScanReply | undefined>(async (request, { 
       const mountRoot = ws.provider?.state === 'mounted' ? ws.provider.mountRoot : undefined;
       const authorization = realScanAuthorization(board), reservation = realScanReservation(board);
       const checkOwnership = (control: Database) => {
-        const row = latestControlGoal(control).get();
+        const row = controlGoal(control, goalId);
         const current = row?.format === currentGoalFormat ? readControlBoard(row) : undefined;
         if (!current?.workspace?.coordinator || realScanAuthorization(current) !== authorization) {
           throw new ContributionError('STALE_WORKSPACE', 'The native real input scan no longer owns this workspace.');

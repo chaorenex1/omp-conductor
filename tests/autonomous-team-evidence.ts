@@ -59,8 +59,8 @@ export class LiveEvidence extends Evidence {
   #lastGroupSample?: string;
   #daemon?: TeamDaemonObservation;
 
-  constructor(root: string, scenario: string, mode: Evidence['mode'], launcher?: string, options?: { traceTeam: boolean }) {
-    super(root, scenario, mode, launcher);
+  constructor(root: string, scenario: string, launcher?: string, options?: { traceTeam: boolean }) {
+    super(root, scenario, launcher);
     if (options?.traceTeam) this.#team = { board: [], files: [], git: [] };
   }
 
@@ -106,8 +106,8 @@ export class LiveEvidence extends Evidence {
   observeDurableGroups(board: Json) {
     if (!this.#team || !board.workspace) return;
     const { goalId, runEpoch, head, provider } = object(board.workspace);
-    const groups = rows(board.groups ?? []).map(({ groupId, head, syncedRev, mountGeneration, checkpointId, view, state }) =>
-      ({ groupId, head, syncedRev, mountGeneration, checkpointId, view, state }));
+    const groups = rows(board.groups ?? []).map(({ groupId, kind, head, fork, mountGeneration, checkpointId, view, state }) =>
+      ({ groupId, kind, head, fork, mountGeneration, checkpointId, view, state }));
     const sample = { workspace: { goalId, runEpoch, head, provider }, groups };
     const position = JSON.stringify(sample);
     if (this.#lastGroupSample === position) return;
@@ -206,11 +206,6 @@ export function stoppedBoard(f: Fixture, label: string, format = currentGoalForm
     versionRoots = { shared: { revision: head, ...versionRoot(db, goalId, head) },
       real: { revision: real, ...versionRoot(db, goalId, real) } };
   }
-  const syncStatus = f.evidence.traceTeam && typeof goalId === 'string' && db.query(
-    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='workspace_sync_status'",
-  ).get() ? db.query<{ payload: string }, [string]>(
-    'SELECT payload FROM workspace_sync_status WHERE goal_id=? ORDER BY group_id',
-  ).all(goalId).map(({ payload }) => json(payload)) : undefined;
   f.evidence.snapshot('board', { label, format: row.format, databaseGoal: row.id, goal, goalPlan, versionRoots,
     ...(goal === board.goal ? {} : { historicalOriginal: board.goal }),
     workspace: { goalId: workspace.goalId, runEpoch: workspace.runEpoch, goalRev: workspace.goalRev, mode: workspace.mode },
@@ -219,10 +214,9 @@ export function stoppedBoard(f: Fixture, label: string, format = currentGoalForm
     plans, tickets, executions, receipts, feedback,
     ...(f.evidence.traceTeam && {
       workspaceControl: { coordinator: workspace.coordinator, provider: workspace.provider, recovery: workspace.recovery,
-        cleanup: workspace.cleanupProgress, publicationPending: board.publicationPending, delivery: board.delivery },
-      groups: board.groups, preparations: board.preparations, syncStatus,
+        cleanup: workspace.cleanupProgress, deliveryPending: board.teamDeliveryPending, delivery: board.teamDelivery },
+      groups: board.groups, preparations: board.preparations,
     }) });
-  assert.equal(workspace.mode, f.evidence.mode);
   return { board, plans, tickets, workspace, receipts, feedback, executions };
 }
 

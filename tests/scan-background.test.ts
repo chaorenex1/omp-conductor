@@ -4,10 +4,10 @@ import { createHash } from 'node:crypto';
 import { addAbortListener } from 'node:events';
 import { existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { git } from '../src/baseline/baseline-git.ts';
-import { analyzeProject, captureWorkerBaseline } from '../src/baseline/baseline.ts';
+import { git, inspectRepository } from '../src/baseline/baseline-git.ts';
+import { captureWorkerBaseline } from '../src/baseline/baseline.ts';
 import { nativeCaptureBatchSize, withNativeCollector } from '../src/baseline/native-collector.ts';
-import { watchRealInputs } from '../src/host/real-watch.ts';
+import { watchRealInputs } from './real-watch-fixture.ts';
 import { currentRealTree, reconcileRealInputs, settleRealInputs } from '../src/publication/external-input.ts';
 import { captureRealImages, knownRealImages } from '../src/publication/real-files.ts';
 import { initializeContentObjects, readContent, writeContent } from '../src/storage/content-objects.ts';
@@ -20,11 +20,11 @@ import { submitUserFeedback } from '../src/tools/feedback.ts';
 import { prepareStartupBaseline } from '../src/tools/project.ts';
 import { revisionTree } from '../src/workspace/branch-state.ts';
 import { rejectedOperation } from './p2-recovery-fixture.ts';
-import { assertImages, confirmed, confirmedInput, databasePath, generated, gitState, hashFile, largePath, MiB, modes,
-  scanFixture, writeImage, type Files, type Mode } from './scan-background-fixture.ts';
+import { assertImages, confirmed, confirmedInput, databasePath, generated, gitState, hashFile, largePath, MiB,
+  scanFixture, writeImage, type Files } from './scan-background-fixture.ts';
 
-const start = (root: string, mode: Mode) => {
-  const store = openWorkspaceStore(root, mode);
+const start = (root: string) => {
+  const store = openWorkspaceStore(root);
   store.start('Verify background worktree sampling');
   return store;
 };
@@ -33,7 +33,7 @@ function verifyTrees(store: WorkspaceStore, expected: Files) {
   const baseline = store.baseline();
   store.read((board, db) => {
     assertImages(currentRealTree(db, board, baseline), expected);
-    assertImages(revisionTree(db, baseline, board.workspace!.head!), expected);
+    assertImages(revisionTree(db, baseline, board.workspace!.head!, board.workspace!.goalId), expected);
   });
 }
 
@@ -49,7 +49,7 @@ test('startup independently persists HEAD, index and disk evidence, including ig
   git(root, ['add', '--', path]).check();
   writeFileSync(join(root, path), payloads[2]!);
   const before = gitState(root);
-  const store = start(root, 'local');
+  const store = start(root);
   try {
     const lease = store.claimCoordinator('git-evidence');
     await prepareStartupBaseline({ store, root, lease });
@@ -73,13 +73,13 @@ test.each(process.platform === 'linux' ? ['direct write', 'shared mmap'] : ['dir
   const { root } = fixture, target = join(root, largePath);
   const mapped = change === 'shared mmap' ? Bun.mmap(target, { shared: true }) : undefined;
   if (mapped) mapped[0] = mapped[0]!; // Dirty the page before the native observation window opens.
-  const store = start(root, 'local');
+  const store = start(root);
   try {
     const lease = store.claimCoordinator('late-baseline');
     const before = confirmedInput(root), authority = store.reserveBaselineCapture(lease);
     let changed: Files | undefined;
     try {
-      const error = await rejectedOperation(captureWorkerBaseline(root, { kind: 'existing', state: analyzeProject(root) },
+      const error = await rejectedOperation(captureWorkerBaseline(inspectRepository(root),
         { assertAuthority: () => store.assertBaselineCapture(authority) }, authority.id, async (captured, fence) => {
           const sampled = captured.entries.find(entry => entry.path === largePath)!;
           const prior = fixture.initial.get(largePath)!;
@@ -114,7 +114,7 @@ test('a competing first catalog retains its identity while replaying private BLO
   using fixture = scanFixture(1, 2 * MiB + 13);
   const { root } = fixture;
   const control = join(root, '.omp', 'conductor'), active = join(control, 'objects.db');
-  const store = start(root, 'local');
+  const store = start(root);
   try {
     const lease = store.claimCoordinator('catalog-race');
     const authority = store.reserveBaselineCapture(lease);
@@ -157,7 +157,7 @@ test('a competing first catalog retains its identity while replaying private BLO
 test('failed Git spool reservation leaves a foreign directory intact and does not block a same-scope retry', () => {
   using fixture = scanFixture(1, 12);
   const { root } = fixture;
-  const store = start(root, 'local');
+  const store = start(root);
   try {
     const lease = store.claimCoordinator('failed-spool');
     const operation = crypto.randomUUID(), objects = join(root, '.omp', 'conductor', 'objects');
@@ -180,7 +180,7 @@ test('failed Git spool reservation leaves a foreign directory intact and does no
 test('native cleanup preserves an unowned or replaced stream and allows a different capture to proceed', async () => {
   using fixture = scanFixture(1, 5 * MiB + 13);
   const { root } = fixture;
-  const store = start(root, 'local');
+  const store = start(root);
   try {
     const lease = store.claimCoordinator('replaced-spool');
     initializeContentObjects(root);
@@ -224,7 +224,7 @@ test('recovery adopts the same first catalog installed before its control receip
   using fixture = scanFixture(4, MiB + 11);
   const { root } = fixture;
   const state = databasePath(root), control = join(root, '.omp', 'conductor'), active = join(control, 'objects.db');
-  const store = start(root, 'local');
+  const store = start(root);
   store.close();
   const before = confirmedInput(root);
   {
@@ -237,7 +237,7 @@ test('recovery adopts the same first catalog installed before its control receip
   const child = Bun.spawn([process.execPath, '-e', `
     import { openWorkspaceStore } from ${JSON.stringify(storeModule)};
     import { prepareStartupBaseline } from ${JSON.stringify(projectModule)};
-    const root = process.cwd(), store = openWorkspaceStore(root, 'local');
+    const root = process.cwd(), store = openWorkspaceStore(root);
     try {
       const lease = store.claimCoordinator('lost-catalog-receipt');
       await prepareStartupBaseline({ store, root, lease });
@@ -262,17 +262,16 @@ test('recovery adopts the same first catalog installed before its control receip
     expect(existsSync(join(control, `.objects-bootstrap-${pending.operation}`, 'install.manifest'))).toBeTrue();
     db.exec('DROP TRIGGER stop_after_catalog_install');
   }
-  const successor = openWorkspaceStore(root, 'local');
+  const successor = openWorkspaceStore(root);
   try {
     expect(await reconcileEpoch(successor, async () => null)).toMatchObject({ state: 'rotated' });
     expect(confirmedInput(root)).toEqual(before);
     const lease = successor.claimCoordinator('catalog-successor');
     await prepareStartupBaseline({ store: successor, root, lease });
-    expect(successor.view().startupBaselineUnavailable).toBe('not-captured');
-    expect(confirmedInput(root)).toEqual(before);
-    expect(confirmed(root)).toMatchObject({ baselines: 0, stagingBaselines: 0 });
-    expect(successor.read((_board, db) => db.query('SELECT operation,installed_catalog FROM workspace_object_bootstrap').get()))
-      .toMatchObject({ operation: null, installed_catalog: expect.any(String) });
+    verifyTrees(successor, fixture.initial);
+    expect(confirmed(root)).toMatchObject({ baselines: 1, stagingBaselines: 0 });
+    expect(successor.read((_board, db) => db.query('SELECT operation FROM workspace_object_bootstrap WHERE operation IS NOT NULL').get()))
+      .toBeNull();
     expect(lstatSync(active, { bigint: true }).ino).toBe(installed.ino);
     expect(readdirSync(control).some(name => name.startsWith('.objects-bootstrap-'))).toBeFalse();
     const expected = fixture.initial.get(largePath)!;
@@ -292,10 +291,10 @@ test('recovery adopts the same first catalog installed before its control receip
   } finally { successor.close(); }
 }, 15_000);
 
-test.each(modes)('%s startup never confirms a cancelled or superseded baseline', async mode => {
+test('startup never confirms a cancelled or superseded baseline', async () => {
   using fixture = scanFixture(32, 5 * MiB + 13);
   const { root } = fixture;
-  const store = start(root, mode);
+  const store = start(root);
   try {
     const lease = store.claimCoordinator('first', board => { board.hostMainSid = 'Main'; });
     const before = confirmedInput(root);
@@ -343,10 +342,10 @@ test.each(modes)('%s startup never confirms a cancelled or superseded baseline',
   } finally { store.close(); }
 }, 15_000);
 
-test.each(modes)('%s real reconciliation abandons staged chunks on cancellation and on late lease rotation', async mode => {
+test('real reconciliation abandons staged chunks on cancellation and on late lease rotation', async () => {
   using fixture = scanFixture(264, 5 * MiB + 13);
   const { root } = fixture;
-  const store = start(root, mode);
+  const store = start(root);
   let successor: WorkspaceStore | undefined;
   try {
     const lease = store.claimCoordinator('first');
@@ -376,7 +375,7 @@ test.each(modes)('%s real reconciliation abandons staged chunks on cancellation 
       seeStaging();
       store.releaseCoordinator(lease);
       // Each store connection binds the run epoch at open, so use the released run as the successor's source.
-      successor = openWorkspaceStore(root, mode);
+      successor = openWorkspaceStore(root);
       next = successor.claimCoordinator('successor');
     } }));
     if (!successor || !next) throw new Error('The staged scan did not reach a successful lease rotation.', { cause: stale });
@@ -401,7 +400,7 @@ test('a hard-link write between native batches invalidates both the recorded ali
   linkSync(join(root, first), join(root, second));
   const fillers = Array.from({ length: nativeCaptureBatchSize - 2 }, (_, i) => `filler-${i}`);
   for (const path of fillers) writeFileSync(join(root, path), 'unchanged');
-  const store = start(root, 'local');
+  const store = start(root);
   try {
     const lease = store.claimCoordinator('alias-fence');
     await prepareStartupBaseline({ store, root, lease });
@@ -426,7 +425,7 @@ test('a hard-link write between native batches invalidates both the recorded ali
     expect(confirmedInput(root)).toEqual(before);
     await reconcileRealInputs(store, { lease, paths: [first, second] });
     store.read((board, db) => {
-      for (const tree of [currentRealTree(db, board, baseline), revisionTree(db, baseline, board.workspace!.head!)]) {
+      for (const tree of [currentRealTree(db, board, baseline), revisionTree(db, baseline, board.workspace!.head!, board.workspace!.goalId)]) {
         for (const path of [first, second]) expect(readContent(root, tree.get(path)!.object!).toString()).toBe(newest);
       }
     });
@@ -437,7 +436,7 @@ test('a hard-link write between native batches invalidates both the recorded ali
 test('durable native scan bytes cannot advance the real and shared refs across a post-scan event fence', async () => {
   using fixture = scanFixture(1, 2 * MiB + 17);
   const { root } = fixture;
-  const store = start(root, 'local');
+  const store = start(root);
   try {
     const lease = store.claimCoordinator('native-fence');
     await prepareStartupBaseline({ store, root, lease });
@@ -471,7 +470,7 @@ test('durable native scan bytes cannot advance the real and shared refs across a
 test('a stopped scan leaves no partial revision and legacy temp recovery checks ownership and links', async () => {
   using fixture = scanFixture(264, 5 * MiB + 13);
   const { root } = fixture;
-  const store = start(root, 'local');
+  const store = start(root);
   try {
     const lease = store.claimCoordinator('first');
     await prepareStartupBaseline({ store, root, lease });
@@ -523,7 +522,7 @@ test('a stopped scan leaves no partial revision and legacy temp recovery checks 
   writeFileSync(unrelated, 'unrelated file');
   const peer = join(root, '.omp', 'conductor', 'legacy-peer');
   linkSync(legacy, peer);
-  const successor = openWorkspaceStore(root, 'local');
+  const successor = openWorkspaceStore(root);
   try {
     const previous = confirmed(root);
     expect(await reconcileEpoch(successor, async () => null)).toMatchObject({ state: 'rotated' });
@@ -549,7 +548,7 @@ test('a stopped scan leaves no partial revision and legacy temp recovery checks 
 test('watcher does not discard nested working inputs added during its in-flight initial scan', async () => {
   using fixture = scanFixture(64, 5 * MiB + 13);
   const { root } = fixture;
-  const store = start(root, 'local');
+  const store = start(root);
   try {
     const lease = store.claimCoordinator('watcher');
     await prepareStartupBaseline({ store, root, lease });

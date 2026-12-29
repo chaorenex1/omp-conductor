@@ -9,8 +9,6 @@ import { WorkspaceOwner } from '../src/host/dispatch.ts';
 import { assertWorkspaceAvailable, mountWorkspace, type Workspace, type WorkspaceStatus } from '../src/workspace/workspace.ts';
 import { openWorkspaceStore, type WorkspaceStore } from '../src/storage/workspace-store.ts';
 
-type Mode = 'local' | 'isolated';
-export const modes: Mode[] = ['local', 'isolated'];
 export const live = test.skipIf(process.env.OMP_CONDUCTOR_LIVE !== '1' ||
   (process.platform !== 'linux' && process.platform !== 'darwin') ||
   (process.arch !== 'x64' && process.arch !== 'arm64'));
@@ -74,11 +72,12 @@ type Fixture = {
   folder: string;
   baseline: Baseline;
   workspace: Workspace;
+  teamId: string;
   mount(epoch: number): Promise<Workspace>;
   crash(workspace: Workspace, status: WorkspaceStatus): Promise<void>;
 };
 
-export async function withUnixWorkspace(mode: Mode, seed: (root: string) => void, run: (fixture: Fixture) => Promise<void>) {
+export async function withUnixWorkspace(seed: (root: string) => void, run: (fixture: Fixture) => Promise<void>) {
   await assertWorkspaceAvailable();
   const folder = realpathSync(mkdtempSync(join(tmpdir(), 'omp-p3-unix-')));
   const root = join(folder, 'project');
@@ -94,16 +93,19 @@ export async function withUnixWorkspace(mode: Mode, seed: (root: string) => void
     git(root, ['-c', 'user.name=Workspace Test', '-c', 'user.email=workspace@example.test',
       '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'fixture']).check();
     const baseline = prepareBaseline(root);
-    store = openWorkspaceStore(root, mode);
+    store = openWorkspaceStore(root);
     store.start('Verify a real POSIX workspace');
     const lease = store.claimCoordinator('fixture-coordinator');
     store.setBaseline(baseline, lease);
     const owner = new WorkspaceOwner(store, root, lease, 'Coordinator', 'fixture-coordinator');
     const workspace = await owner.ensureProvider();
     providers.add(workspace);
-    await run({ folder, baseline, workspace,
+    const teamId = store.view().workspace!.nativeScope!;
+    await run({ folder, baseline, workspace, teamId,
       async mount(epoch) {
-        const provider = await mountWorkspace(baseline, epoch);
+        const provider = await mountWorkspace(baseline, epoch, {
+          instance: crypto.randomUUID(), teamId, onSpawn: ({ pid }) => expect(pid).toBeGreaterThan(0),
+        });
         providers.add(provider);
         return provider;
       },

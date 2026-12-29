@@ -26,14 +26,12 @@ import { branch, earlierTailPath, initialize, originalText, publishedRevision, p
 const nativeAvailable = process.env.OMP_CONDUCTOR_LIVE === '1' &&
   (posixP2 || (process.platform === 'win32' && process.arch === 'x64'));
 const live = test.skipIf(!nativeAvailable);
-type Mode = 'local' | 'isolated';
-const modes: Mode[] = ['local', 'isolated'];
 
-async function fixture(mode: Mode, run: (root: string, store: WorkspaceStore) => Promise<void>) {
+async function fixture(run: (root: string, store: WorkspaceStore) => Promise<void>) {
   const root = mkdtempSync(join(tmpdir(), 'omp-p2-epoch-mount-'));
   try {
     initialize(root);
-    const store = openWorkspaceStore(root, mode);
+    const store = openWorkspaceStore(root);
     try {
       store.start('Recover the confirmed branch');
       await run(root, store);
@@ -41,8 +39,8 @@ async function fixture(mode: Mode, run: (root: string, store: WorkspaceStore) =>
   } finally { rmSync(root, { recursive: true, force: true }); }
 }
 
-async function departed(root: string, mode: Mode, scenario: Interruption) {
-  const child = Bun.spawn([process.execPath, join(import.meta.dir, 'p2-restore-fixture.ts'), root, mode, scenario], {
+async function departed(root: string, scenario: Interruption) {
+  const child = Bun.spawn([process.execPath, join(import.meta.dir, 'p2-restore-fixture.ts'), root, scenario], {
     signal: AbortSignal.timeout(8000), stdout: 'pipe', stderr: 'pipe', windowsHide: true,
   });
   const [code, stdout, stderr] = await Promise.all([
@@ -52,11 +50,10 @@ async function departed(root: string, mode: Mode, scenario: Interruption) {
   return stdout;
 }
 
-function stoppedFixture(mode: Mode, scenario: Interruption,
-  run: (root: string, recovery: WorkspaceStore, output: string) => Promise<void>) {
-  return fixture(mode, async root => {
-    const output = await departed(root, mode, scenario);
-    const recovery = openWorkspaceStore(root, mode);
+function stoppedFixture(scenario: Interruption, run: (root: string, recovery: WorkspaceStore, output: string) => Promise<void>) {
+  return fixture(async root => {
+    const output = await departed(root, scenario);
+    const recovery = openWorkspaceStore(root);
     try { await run(root, recovery, output); } finally { recovery.close(); }
   });
 }
@@ -69,8 +66,8 @@ function context() {
   return { getAsyncJobSnapshot: () => null } as unknown as ExtensionContext;
 }
 
-live.each(modes)('stopped %s mount invalidates an exact discard approval when the native tail is replaced', mode =>
-  stoppedFixture(mode, 'draft', async (root, recovery) => {
+live('stopped directory mount invalidates an exact discard approval when the native tail is replaced', () =>
+  stoppedFixture('draft', async (root, recovery) => {
     const before = epochRecoveryStatus(recovery)!;
     const view = before.branches[0]!.view!;
     expect(before.provider).toMatchObject({ state: 'mounted', identity: expect.any(String), rootIdentity: expect.any(String) });
@@ -121,8 +118,8 @@ live.each(modes)('stopped %s mount invalidates an exact discard approval when th
     } finally { await provider.close(); }
   }), 12_000);
 
-live.each(modes)('%s restore preserves protection only once opening was issued, even if the reply is lost', mode =>
-  fixture(mode, async (root, store) => {
+live('restore preserves protection only once opening was issued, even if the reply is lost', () =>
+  fixture(async (root, store) => {
     const owner = startOwner(store, root, 'live');
     seedPublishedInput(store, owner.lease);
     const provider = await owner.ensureProvider();
@@ -169,8 +166,8 @@ live.each(modes)('%s restore preserves protection only once opening was issued, 
     }
   }), 12_000);
 
-live.each(modes)('%s normal install attests the mapping without consuming published object bytes', mode =>
-  fixture(mode, async (root, store) => {
+live('normal install attests the mapping without consuming published object bytes', () =>
+  fixture(async (root, store) => {
     const owner = startOwner(store, root, 'mapping-without-eager-read');
     seedPublishedInput(store, owner.lease);
     const provider = await owner.ensureProvider();
@@ -222,7 +219,7 @@ live.each(modes)('%s normal install attests the mapping without consuming publis
   }), 12_000);
 
 live('seeded restore preserves inherited IDs, proves replacement origins and creates directory ancestors', () =>
-  fixture('local', async (root, store) => {
+  fixture(async (root, store) => {
     const replacement = 'replace.txt';
     const ancestor = 'new-directory';
     const member = `${ancestor}/member.txt`;
@@ -283,7 +280,7 @@ live('seeded restore preserves inherited IDs, proves replacement origins and cre
   }), 12_000);
 
 live.each(['wrong object path', 'missing tombstone', 'wrong directory'] as const)('restore refuses an actual native mapping with a %s', scenario =>
-  fixture('local', async (root, store) => {
+  fixture(async (root, store) => {
     const owner = startOwner(store, root, 'wrong-installed-mapping');
     const baseline = store.baseline();
     const published = Buffer.from(publishedText);
@@ -323,7 +320,7 @@ live.each(['wrong object path', 'missing tombstone', 'wrong directory'] as const
   }), 12_000);
 
 live.each(['inherited baseline', 'fresh generated'] as const)('restore rejects an imported identity reserved to be %s', scenario =>
-  fixture('local', async (root, store) => {
+  fixture(async (root, store) => {
     const other = 'other.txt';
     const created = 'created.txt';
     writeFileSync(join(root, other), originalText);
@@ -361,7 +358,7 @@ live.each(['inherited baseline', 'fresh generated'] as const)('restore rejects a
   }), 12_000);
 
 live('reopening refuses a confirmed manifest carrying the wrong nonzero baseline origin', () =>
-  fixture('local', async (root, store) => {
+  fixture(async (root, store) => {
     const other = 'other.txt';
     writeFileSync(join(root, other), originalText);
     const owner = startOwner(store, root, 'wrong-stored-origin');
@@ -398,7 +395,7 @@ live('reopening refuses a confirmed manifest carrying the wrong nonzero baseline
   }), 12_000);
 
 live('restoring two swapped identities to their implicit baseline advances their parent revision', () =>
-  fixture('local', async (root, store) => {
+  fixture(async (root, store) => {
     const directory = 'pair';
     const left = `${directory}/left.txt`, right = `${directory}/right.txt`;
     mkdirSync(join(root, directory));
@@ -456,7 +453,7 @@ live('restoring two swapped identities to their implicit baseline advances their
   }), 12_000);
 
 live('a sealed restore stage cannot be edited, deleted, or replaced before confirmation', () =>
-  fixture('local', async (root, store) => {
+  fixture(async (root, store) => {
     const owner = startOwner(store, root, 'sealed-restore-stage');
     seedPublishedInput(store, owner.lease);
     const provider = await owner.ensureProvider();
@@ -493,7 +490,7 @@ live('a sealed restore stage cannot be edited, deleted, or replaced before confi
   }), 12_000);
 
 live.each(['before promotion', 'during native release'] as const)('a manifest tampered %s cannot expose readiness', timing =>
-  fixture('local', async (root, store) => {
+  fixture(async (root, store) => {
     const owner = startOwner(store, root, 'changed-promoted-manifest');
     seedPublishedInput(store, owner.lease);
     const provider = await owner.ensureProvider();
@@ -537,7 +534,7 @@ live.each(['before promotion', 'during native release'] as const)('a manifest ta
   }), 12_000);
 
 live('a healthy native proof cannot authorize a restore against a damaged durable version entry', () =>
-  fixture('local', async (root, store) => {
+  fixture(async (root, store) => {
     const owner = startOwner(store, root, 'damaged-ledger-after-install');
     seedPublishedInput(store, owner.lease);
     const provider = await owner.ensureProvider();
@@ -562,8 +559,8 @@ live('a healthy native proof cannot authorize a restore against a damaged durabl
     } finally { await provider.close(); }
   }), 12_000);
 
-live.each(modes)('%s restore without open attestation still checks mounted bytes independently', mode =>
-  fixture(mode, async (root, store) => {
+live('restore without open attestation still checks mounted bytes independently', () =>
+  fixture(async (root, store) => {
     const owner = startOwner(store, root, 'mounted-byte-proof');
     seedPublishedInput(store, owner.lease);
     await recoverGroup(store, await owner.ensureProvider(), branch);
@@ -601,7 +598,7 @@ live.each(modes)('%s restore without open attestation still checks mounted bytes
   }), 12_000);
 
 live('restore without install attestation does not reissue or accept a seed with unproved origin', () =>
-  fixture('local', async (root, store) => {
+  fixture(async (root, store) => {
     const owner = startOwner(store, root, 'missing-seed-identity-proof');
     seedPublishedInput(store, owner.lease);
     const provider = await owner.ensureProvider();
@@ -624,7 +621,7 @@ live('restore without install attestation does not reissue or accept a seed with
   }), 12_000);
 
 live('reopen without attestation refuses a resurrected checkpoint tombstone', () =>
-  fixture('local', async (root, store) => {
+  fixture(async (root, store) => {
     const owner = startOwner(store, root, 'mounted-tombstone-proof');
     seedPublishedInput(store, owner.lease, null);
     await recoverGroup(store, await owner.ensureProvider(), branch);
@@ -657,8 +654,8 @@ live('reopen without attestation refuses a resurrected checkpoint tombstone', ()
     } finally { await provider.close(); }
   }), 12_000);
 
-live.each(modes)('%s cancellation after native installation leaves the exact effect protected', mode =>
-  fixture(mode, async (root, store) => {
+live('cancellation after native installation leaves the exact effect protected', () =>
+  fixture(async (root, store) => {
     const owner = startOwner(store, root, 'cancel-mount-verification');
     seedPublishedInput(store, owner.lease);
     const provider = await owner.ensureProvider();
@@ -680,7 +677,7 @@ live.each(modes)('%s cancellation after native installation leaves the exact eff
   }), 12_000);
 
 live('cancellation during fallback content streaming retains the issued reopen fence', () =>
-  fixture('local', async (root, store) => {
+  fixture(async (root, store) => {
     const owner = startOwner(store, root, 'cancel-fallback-byte-verification');
     const large = Buffer.alloc(4 * 1024 * 1024 + 64 * 1024, 0x61);
     seedPublishedInput(store, owner.lease, large);
@@ -716,7 +713,7 @@ live('cancellation during fallback content streaming retains the issued reopen f
   }), 12_000);
 
 live.each(['advanced', 'durable manifest'] as const)('restore does not confirm an attestation superseded by %s', scenario =>
-  fixture('local', async (root, store) => {
+  fixture(async (root, store) => {
     const owner = startOwner(store, root, 'mapping-final-race');
     seedPublishedInput(store, owner.lease);
     const provider = await owner.ensureProvider();
@@ -766,7 +763,7 @@ live.each(['advanced', 'durable manifest'] as const)('restore does not confirm a
   }), 12_000);
 
 live('the native reservation excludes a new writer after final status and through SQLite commit', () =>
-  fixture('local', async (root, store) => {
+  fixture(async (root, store) => {
     const owner = startOwner(store, root, 'native-confirmation-race');
     seedPublishedInput(store, owner.lease);
     const provider = await owner.ensureProvider();
@@ -845,7 +842,7 @@ live('the native reservation excludes a new writer after final status and throug
   }), 12_000);
 
 live('a proof from the previous mounted generation cannot confirm a current reopen', () =>
-  fixture('local', async (root, store) => {
+  fixture(async (root, store) => {
     const owner = startOwner(store, root, 'old-mapping-proof');
     const previous = await owner.ensureProvider();
     const originalOpen = previous.openView.bind(previous);
@@ -876,7 +873,7 @@ live('a proof from the previous mounted generation cannot confirm a current reop
   }), 12_000);
 
 live.each(['installed', 'installed-loose'] as const)('%s stopped restore refuses corrupted bytes without retiring the original lease or tail', scenario =>
-  stoppedFixture('local', scenario, async (root, recovery, output) => {
+  stoppedFixture(scenario, async (root, recovery, output) => {
     const { native, bytes } = JSON.parse(output);
     const expected = Buffer.from(bytes, 'utf8');
     const oid = digest(expected);
@@ -983,7 +980,7 @@ test.skipIf(!nativeAvailable || !formatTenLauncher)('stopped format-10 restore r
     const [code, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
     if (code !== 0) throw new Error(`Format-10 restore fixture exited ${code}: ${stderr}`);
     const expected = JSON.parse(stdout);
-    const recovery = openWorkspaceStore(root, 'local');
+    const recovery = openWorkspaceStore(root);
     try {
       expect(recovery.read((_board, db) => latestControlGoal(db).get()?.format)).toBe(firstVersionGraphFormat);
       expect(await reconcileWorkspace(recovery)).toMatchObject({ state: 'rotated' });
@@ -994,9 +991,8 @@ test.skipIf(!nativeAvailable || !formatTenLauncher)('stopped format-10 restore r
   } finally { rmSync(root, { recursive: true, force: true }); }
 }, 25_000);
 
-for (const mode of modes) {
-  live(`${mode} recovery settles the exact interrupted native installation and reopens its checkpoint once`, () =>
-    stoppedFixture(mode, 'installed', async (root, recovery, output) => {
+live('recovery settles the exact interrupted directory installation and reopens its checkpoint once', () =>
+  stoppedFixture('installed', async (root, recovery, output) => {
       const { native, bytes } = JSON.parse(output);
       const before = recovery.view();
       const baseline = recovery.baseline();
@@ -1044,8 +1040,8 @@ for (const mode of modes) {
       }
     }), 12_000);
 
-  live(`${mode} recovery retains the original lease when native installation no longer matches the reserved work revision`, () =>
-    stoppedFixture(mode, 'superseded', async (root, recovery, output) => {
+live('recovery retains the original lease when native installation no longer matches the reserved work revision', () =>
+  stoppedFixture('superseded', async (root, recovery, output) => {
       const { native, bytes } = JSON.parse(output);
       const before = recovery.view();
       expect(bytes).toBe(publishedText);
@@ -1088,7 +1084,7 @@ for (const mode of modes) {
       expect(rotated.epochDiscards?.[branch]).toMatchObject({
         epoch: before.workspace?.runEpoch, tail: report.branches[0]?.tail?.fingerprint,
       });
-      const resumed = openWorkspaceStore(root, mode === 'local' ? 'isolated' : 'local');
+      const resumed = openWorkspaceStore(root, rotated.goalId);
       try {
         expect(await reconcileWorkspace(resumed)).toMatchObject({ state: 'not_needed' });
         expect(resumed.view().workspace).toEqual(rotated);
@@ -1102,11 +1098,10 @@ for (const mode of modes) {
           expect(state(resumed)?.fence?.token).toBe(token);
         } finally { writeFileSync(nativePath, installed); }
       } finally { resumed.close(); }
-    }), 12_000);
-}
+  }), 12_000);
 
 live('a lost install reply never authorizes a repeat switch or stopped confirmation', () =>
-  stoppedFixture('local', 'installed-unknown', async (root, recovery, output) => {
+  stoppedFixture('installed-unknown', async (root, recovery, output) => {
     const { native, bytes } = JSON.parse(output);
     const before = recovery.view();
     expect(bytes).toBe(publishedText);
@@ -1124,7 +1119,7 @@ live('a lost install reply never authorizes a repeat switch or stopped confirmat
   }), 12_000);
 
 live('a contradictory native root error cannot authorize stopped replay of the installed checkpoint', () =>
-  stoppedFixture('local', 'root-mismatch', async (root, recovery, output) => {
+  stoppedFixture('root-mismatch', async (root, recovery, output) => {
     const { native, bytes } = JSON.parse(output);
     const before = recovery.view();
     expect(bytes).toBe(publishedText);
@@ -1146,7 +1141,7 @@ live('a contradictory native root error cannot authorize stopped replay of the i
   }), 12_000);
 
 live('reconcile retains protection for a missing restore source even when the native tail never moved', () =>
-  stoppedFixture('local', 'missing-source', async (root, recovery, output) => {
+  stoppedFixture('missing-source', async (root, recovery, output) => {
     const { checkpointId } = JSON.parse(output);
     const before = recovery.view();
     expect(before.groups?.[0]?.checkpointId).toBe(checkpointId);
@@ -1167,7 +1162,7 @@ live('reconcile retains protection for a missing restore source even when the na
   }), 12_000);
 
 live('discard status and confirmation identify known paths and unknown scope without exposing fence tokens', () =>
-  stoppedFixture('local', 'scoped-discard', async (root, recovery, output) => {
+  stoppedFixture('scoped-discard', async (root, recovery, output) => {
     const { token } = JSON.parse(output);
     const report = epochRecoveryStatus(recovery)!;
     expect(report.discardApproval).toMatch(/^[a-f0-9]{64}$/);
@@ -1201,8 +1196,8 @@ live('discard status and confirmation identify known paths and unknown scope wit
     expect(state(recovery)?.fence?.token).toBe(token);
   }), 12_000);
 
-live.each(modes)('%s cleanup retains the mounted lease for an open writer, then releases it after verified teardown', mode =>
-  fixture(mode, async (root, store) => {
+live('cleanup retains the mounted lease for an open writer, then releases it after verified teardown', () =>
+  fixture(async (root, store) => {
     const owner = startOwner(store, root, 'live');
     const provider = await owner.ensureProvider();
     const mounted = await recoverGroup(store, provider, branch);
@@ -1242,7 +1237,7 @@ live.each(modes)('%s cleanup retains the mounted lease for an open writer, then 
   }), 12_000);
 
 live('cleanup still closes and retires its provider after an independent observer teardown error', () =>
-  fixture('local', async (root, store) => {
+  fixture(async (root, store) => {
     const owner = startOwner(store, root, 'live');
     const provider = await owner.ensureProvider();
     const registration = store.view().workspace!.provider!;
@@ -1278,7 +1273,7 @@ live('cleanup still closes and retires its provider after an independent observe
   }), 12_000);
 
 live('a provider close that completes after cleanup times out needs an explicit retry to release the lease', () =>
-  fixture('local', async (root, store) => {
+  fixture(async (root, store) => {
     const owner = startOwner(store, root, 'live');
     const provider = await owner.ensureProvider();
     const registration = store.view().workspace!.provider!;
@@ -1318,7 +1313,7 @@ live('a provider close that completes after cleanup times out needs an explicit 
   }), 12_000);
 
 live('cleanup retains the lease if a close reply does not prove the native provider exited', () =>
-  fixture('local', async (root, store) => {
+  fixture(async (root, store) => {
     const owner = startOwner(store, root, 'live');
     const provider = await owner.ensureProvider();
     const registration = store.view().workspace!.provider!;

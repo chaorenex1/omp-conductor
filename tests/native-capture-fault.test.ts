@@ -22,7 +22,7 @@ async function exercise(largeBytes: number,
   const { root } = fixture;
   initializeContentObjects(root);
   const retainedId = writeContent(root, retained);
-  const store = openWorkspaceStore(root, 'local');
+  const store = openWorkspaceStore(root);
   try {
     store.start('Capture user inputs without publishing failed native objects');
     const lease = store.claimCoordinator('capture-fault');
@@ -93,7 +93,7 @@ async function storageFailure() {
 // In the disposable runtime, keep production provider validation and exec the real provider
 // with its original argv/env. The marker applies a one-MiB per-file limit to this process only.
 function limitedLauncher(actual: string, toggle: string) {
-  const capability = `content-objects+collect-v${collectionProtocol}+discovery-fence-v${discoveryFenceProtocol}+mapping-attestation-v2+retained-sources-v1`;
+  const capability = `content-objects+collect-v${collectionProtocol}+discovery-fence-v${discoveryFenceProtocol}+mapping-attestation-v2+retained-sources-v1+directory-mount-v1+writer-release-v1`;
   return `
 .section .rodata
 provider: .asciz ${JSON.stringify(actual)}

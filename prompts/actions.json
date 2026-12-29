@@ -1,5 +1,5 @@
 {
-  "reconcile": "Use /reconcile after the old executor has stopped.",
+  "reconcile": "Use /reconcile <workspace-id> after the old executor has stopped.",
   "inspectBlocker": "Review the blocker before retrying.",
-  "verifyRecovery": "Verify the recovered worktree and any retained drafts before making a new handoff."
+  "verifyRecovery": "Inspect the recovered worktree and retained drafts before continuing work."
 }

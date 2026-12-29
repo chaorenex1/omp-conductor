@@ -1,6 +1,6 @@
-omp-conductor [--checks-file=<absolute-path>] [--approve-init=<digest>] [OMP options]
-Optional inputs: a trusted JSON map of check names to argument arrays, or the exact digest of a reviewed first-commit proposal.
-Shared workspace · {{target}} · {{backend}}. Requires Bun ≥1.4.4, Git and {{driver}}.
-Both execution modes use shared branch views. Keep the same OMP profile isolation setting when resuming.
-Successful file handoffs update the real worktree. The coordinator separately handles local Git through native OMP tools.
-/team shows progress, file evidence and reported Git outcomes; /reconcile checks interrupted workspace operations; /export-team exports eligible archived Git trees.
+omp-conductor [--cwd <project-directory>] [--checks-file=<absolute-path>] [OMP options]
+Requires Bun ≥1.4.4, a Git project with an existing commit, and {{driver}}.
+Directory mounts · {{target}} · {{backend}}. Main stays in the real project; teams work on separate virtual mainlines and expert branches.
+An expert handoff never writes the real project. A coordinator explicitly delivers saved mainline changes to the real worktree and handles any authorized Git commit separately.
+/team shows project and team progress; /workspace lists and cleans retained workspaces; /reconcile status inspects interrupted work.
+/export-team exports eligible archived Git trees. --checks-file supplies trusted check definitions, not requests to run them.

@@ -1,18 +1,19 @@
 import { expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, truncateSync, writeFileSync, existsSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { hashStable } from '../src/baseline/baseline-files.ts';
 import { blobLimit, discardStreamObjectTemp, initializeContentObjects, readContent, withContentWriter } from '../src/storage/content-objects.ts';
-import { stat } from '../src/baseline/baseline-git.ts';
-import type { Baseline, ProjectAnalysis } from '../src/baseline/baseline.ts';
+import { headEntries, indexEntries, selectGitPaths, stat } from '../src/baseline/baseline-git.ts';
+import type { Baseline } from '../src/baseline/baseline.ts';
+import { legacyInitializationPlan, writeLegacyInitialization } from './fixtures/legacy-baseline.ts';
 
 const moduleUrl = new URL('../src/baseline/baseline.ts', import.meta.url).href;
 
 function fixture(run: (f: ReturnType<typeof isolated>) => void) {
-  const scratch = mkdtempSync(join(tmpdir(), 'conductor-baseline-'));
+  const scratch = realpathSync(mkdtempSync(join(tmpdir(), 'conductor-baseline-')));
   try { run(isolated(scratch)); }
   finally { rmSync(scratch, { recursive: true, force: true }); }
 }
@@ -34,12 +35,12 @@ function isolated(scratch: string) {
     mkdirSync(dirname(name), { recursive: true });
     writeFileSync(name, content);
   }
-  function tool<T>(cwd: string, code: string) {
-    const out = spawnSync(process.execPath, ['-e', `import { analyzeProject, captureExistingBaseline, captureSealedInitialization, prepareBaseline } from ${JSON.stringify(moduleUrl)};` +
-      `try { console.log(JSON.stringify(${code})); } catch (error) { console.error(error.message); process.exitCode = 1; }`],
+  function capture(cwd = root): Baseline {
+    const out = spawnSync(process.execPath, ['-e', `import { prepareBaseline } from ${JSON.stringify(moduleUrl)};` +
+      'try { console.log(JSON.stringify(prepareBaseline(process.cwd()))); } catch (error) { console.error(error.message); process.exitCode = 1; }'],
     { cwd, env, encoding: 'utf8', windowsHide: true });
     if (out.status !== 0) throw new Error(out.stderr.trim() || String(out.error));
-    return JSON.parse(out.stdout) as T;
+    return JSON.parse(out.stdout) as Baseline;
   }
   function configure() {
     git(root, 'config', '--global', 'user.name', 'Baseline Fixture');
@@ -47,76 +48,53 @@ function isolated(scratch: string) {
     git(root, 'config', '--global', 'init.defaultBranch', 'feature/start');
     git(root, 'config', '--global', 'core.autocrlf', 'false');
   }
-  return { root, scratch, env, git, put, configure,
-    analyze: (path = root) => tool<ProjectAnalysis>(path, 'analyzeProject(process.cwd())'),
-    captureExisting: (path = root) => tool<Baseline>(path, 'captureExistingBaseline(analyzeProject(process.cwd()))'),
-    captureSealed: (approval: string) => tool<Baseline>(root, `captureSealedInitialization(process.cwd(), ${JSON.stringify(approval)})`),
-    capture: (approval?: string, path = root) => tool<Baseline>(path, `prepareBaseline(process.cwd(), ${JSON.stringify(approval)})`),
+  return { root, scratch, git, put, configure, capture,
     object: (oid: string) => readContent(root, oid).toString(),
   };
 }
 
-test('approved initialization selects by Git ignore alone and keeps ignored files visible', () => fixture(f => {
+test('reports unmanaged and unborn worktrees without writing Git, ignore rules or control state', () => fixture(f => {
   const { root, git, put } = f;
-  f.configure();
-  const original = '# original rule\r\n*.log\r\n!important.log\r\n*.bin\r\n!build/keep.bin\r\n!node_modules/future.bin\r\n.env\r\n';
+  const original = '# user rules\r\n*.log\r\n';
   put('.gitignore', original);
-  put('important.log', 'required\n');
-  put('scratch.log', 'skip\n');
-  put('.env', 'LOCAL_SETTING=not-for-commit\n');
-  put('.env.example', 'LOCAL_SETTING=\n');
-  put('src/文.ts', 'export const n = 1;\n');
-  put('bun.lock', 'lock\n');
-  put('node_modules/vendor/build.js', 'generated\n');
-  put('build/keep.bin', 'explicit exception\n');
-  put('build/output.js', 'not part of the exception\n');
-  mkdirSync(join(root, 'empty'));
-  const before = f.analyze();
-  expect(before.kind).toBe('unmanaged');
-  expect(before.targetRef).toBe('refs/heads/feature/start');
-  expect(before.initialization?.blockers).toEqual([]);
+  put('main.txt', 'source\n');
+
+  expect(() => f.capture()).toThrow(/No Git baseline: .*existing Git worktree/);
   expect(existsSync(join(root, '.git'))).toBeFalse();
   expect(existsSync(join(root, '.omp'))).toBeFalse();
-  expect(() => f.capture()).toThrow(/requires approval/);
-  expect(() => f.capture('wrong')).toThrow(/stale/);
-  expect(existsSync(join(root, '.git'))).toBeFalse();
-  const base = f.capture(before.initialization!.digest);
-  expect(git(root, 'rev-list', '--parents', 'HEAD')).toBe(base.head);
-  expect(git(root, '-c', 'core.quotePath=false', 'ls-tree', '-r', '--name-only', 'HEAD').split('\n')).toEqual([
-    '.env.example', '.gitignore', 'build/keep.bin', 'build/output.js', 'bun.lock', 'important.log', 'node_modules/vendor/build.js', 'src/文.ts',
-  ]);
-  expect(readFileSync(join(root, '.gitignore'), 'utf8')).toBe(`${original}/.omp/conductor/\r\n`);
-  expect(base.entries.some(entry => entry.path === 'scratch.log')).toBeTrue();
-  put('node_modules/future.bin', 'user exception created after initialization\n');
-  expect(f.capture().entries.some(entry => entry.path === 'node_modules/future.bin')).toBeTrue();
-  expect(base.entries.find(entry => entry.path === 'empty')?.object).toBeNull();
-  expect(base.entries.some(entry => entry.path === '.env')).toBeTrue();
-  expect(base.entries.some(entry => entry.path.startsWith('.omp/conductor'))).toBeFalse();
-  expect(git(root, 'diff', '--cached', '--name-only')).toBe('');
-  expect(base.initialization?.head).toBe(base.head);
-  expect(f.capture().head).toBe(base.head);
-}), 15_000);
+  expect(readFileSync(join(root, '.gitignore'), 'utf8')).toBe(original);
 
-test('initialization blocks retained staging, absent identity, and stale content', () => fixture(f => {
-  f.put('src.js', 'safe\n');
-  const missingIdentity = f.analyze().initialization!;
-  expect(missingIdentity.blockers.join()).toContain('identity');
-  expect(() => f.capture(missingIdentity.digest)).toThrow(/identity/);
-  expect(existsSync(join(f.root, '.git'))).toBeFalse();
+  git(root, 'init', '--initial-branch=unborn');
+  git(root, 'add', 'main.txt');
+  const indexPath = join(root, '.git', 'index');
+  const index = readFileSync(indexPath);
+  expect(() => f.capture()).toThrow(/No Git baseline: refs\/heads\/unborn has no starting commit/);
+  expect(() => git(root, 'rev-parse', '--verify', 'HEAD')).toThrow();
+  expect(readFileSync(indexPath)).toEqual(index);
+  expect(readFileSync(join(root, '.gitignore'), 'utf8')).toBe(original);
+  expect(existsSync(join(root, '.omp'))).toBeFalse();
+}));
+
+test('captures ignored files but keeps control data and effective ignores out of Git selection', () => fixture(f => {
   f.configure();
-  f.put('some-config.txt', '-----BEGIN PRIVATE KEY-----\nfixture only\n-----END PRIVATE KEY-----\n');
-  const approved = f.analyze().initialization!;
-  expect(approved.include.some(entry => entry.path === 'some-config.txt')).toBeTrue();
-  f.put('src.js', 'different\n');
-  expect(() => f.capture(approved.digest)).toThrow(/stale/);
-  expect(existsSync(join(f.root, '.git'))).toBeFalse();
-  f.git(f.root, 'init', '--initial-branch=unborn');
-  f.git(f.root, 'add', 'src.js');
-  const idx = readFileSync(join(f.root, '.git', 'index'));
-  const staged = f.analyze().initialization!;
-  expect(staged.blockers.join()).toContain('already has staged');
-  expect(() => f.capture(staged.digest)).toThrow(/already has staged/);
-  expect(readFileSync(join(f.root, '.git', 'index'))).toEqual(idx);
+  const { root, git, put } = f;
+  git(root, 'init');
+  put('.gitignore', '*.log\n!important.log\n.env\n');
+  put('main.txt', 'source\n');
+  git(root, 'add', '.gitignore', 'main.txt');
+  git(root, 'commit', '-m', 'base');
+  put('scratch.log', 'ignored data\n');
+  put('important.log', 'unignored input\n');
+  put('.env', 'LOCAL_SETTING=fixture\n');
+  put('.omp/conductor/mounts/fake/work.txt', 'virtual data\n');
+  mkdirSync(join(root, 'empty'));
+
+  const base = f.capture();
+  expect(base.entries.map(file => file.path)).toEqual(['.env', '.gitignore', 'empty', 'important.log', 'main.txt', 'scratch.log']);
+  expect(f.object(base.entries.find(file => file.path === 'scratch.log')!.object!)).toBe('ignored data\n');
+  const tracked = headEntries(base.repository, base.head).concat(indexEntries(root, ''));
+  expect([...selectGitPaths(root, '', ['main.txt', 'scratch.log', 'important.log', '.env', '.omp/conductor/mounts/fake/work.txt'], tracked)])
+    .toEqual(['main.txt', 'important.log']);
 }));
 
 test('captures independently durable HEAD, index, and disk bytes without changing user staging', () => fixture(f => {
@@ -132,17 +110,17 @@ test('captures independently durable HEAD, index, and disk bytes without changin
   put('same.txt', 'staged\n');
   git(root, 'add', 'same.txt');
   git(root, 'rm', 'deleted.txt');
-  put('same.txt', 'original\n');
+  put('same.txt', 'actual bytes\n');
   put('nested/work.js', 'private work\n');
   put('scratch.txt', 'untracked\n');
   const bytes = readFileSync(join(root, '.git', 'index'));
-  const base = f.captureExisting();
+  const base = f.capture();
   expect(base.head).toBe(head);
   expect(base.targetRef).toBe('refs/heads/work/topic');
   expect(base.initialization).toBeUndefined();
   expect(f.object(base.headTree.entries.find(file => file.path === 'same.txt')!.object!)).toBe('original\n');
   expect(f.object(base.index.entries.find(file => file.path === 'same.txt')!.object!)).toBe('staged\n');
-  expect(f.object(base.entries.find(file => file.path === 'same.txt')!.object!)).toBe('original\n');
+  expect(f.object(base.entries.find(file => file.path === 'same.txt')!.object!)).toBe('actual bytes\n');
   expect(base.workingTree.origins).toContainEqual({ path: 'same.txt', staged: 'modified', unstaged: 'modified' });
   expect(base.workingTree.origins).toContainEqual({ path: 'deleted.txt', staged: 'deleted', unstaged: 'unchanged' });
   expect(base.workingTree.origins).toContainEqual({ path: 'scratch.txt', staged: 'unchanged', unstaged: 'added' });
@@ -154,72 +132,48 @@ test('recognizes linked worktrees and scoped paths without creating nested histo
   f.configure();
   const { git, put, root } = f;
   git(root, 'init');
-  put('component/module.ts', 'export {};\n');
+  put('component[core]/module.ts', 'export {};\n');
   put('outside.txt', 'outside\n');
-  git(root, 'add', 'component/module.ts', 'outside.txt');
+  git(root, '--literal-pathspecs', 'add', 'component[core]/module.ts', 'outside.txt');
   git(root, 'commit', '-m', 'base');
   const linked = join(f.scratch, 'linked');
   git(root, 'worktree', 'add', '-b', 'linked', linked);
-  const component = join(linked, 'component');
-  expect(f.analyze(component).repository?.worktree.toLowerCase()).toBe(linked.toLowerCase());
-  const base = f.capture(undefined, component);
+  const component = join(linked, 'component[core]');
+  const base = f.capture(component);
+  expect(base.repository.worktree.toLowerCase()).toBe(linked.toLowerCase());
   expect(base.repository.gitDir).not.toBe(base.repository.commonDir);
   expect(base.targetRef).toBe('refs/heads/linked');
   expect(base.entries.map(file => file.path)).toEqual(['module.ts']);
+  expect(base.headTree.entries.map(file => file.path)).toEqual(['module.ts']);
+  expect(base.index.entries.map(file => file.path)).toEqual(['module.ts']);
   expect(existsSync(join(component, '.git'))).toBeFalse();
   git(linked, 'checkout', '--detach');
-  expect(() => f.capture(undefined, component)).toThrow(/detached/);
+  expect(() => f.capture(component)).toThrow(/detached/);
   git(root, 'checkout', '--orphan', 'unborn-with-history');
-  expect(() => f.analyze()).toThrow(/existing history/);
+  expect(() => f.capture()).toThrow(/No Git baseline: .*no starting commit/);
 }));
 
-test('reuses an unborn Git directory and repairs a missing receipt without repeating the root commit', () => fixture(f => {
+test('a new baseline neither resumes nor adopts an old initialization journal', () => fixture(f => {
   f.configure();
   const { git, put, root } = f;
-  git(root, 'init', '--initial-branch=preserved');
-  put('.git/custom-marker', 'original Git metadata');
+  git(root, 'init');
   put('main.txt', 'source\n');
-  const plan = f.analyze();
-  expect(plan.kind).toBe('unborn');
-  const approval = plan.initialization!.digest;
-  const first = f.capture(approval);
-  expect(f.captureSealed(approval).initialization).toEqual(first.initialization);
-  const path = join(root, '.omp', 'conductor', 'initialization.json');
-  const interrupted = JSON.parse(readFileSync(path, 'utf8'));
-  delete interrupted.receipt;
-  writeFileSync(path, JSON.stringify(interrupted));
-  expect(f.analyze().recovering).toBeTrue();
-  expect(() => f.captureExisting()).toThrow(/settled history/);
-  expect(() => f.captureSealed(approval)).toThrow(/matching sealed/);
-  expect(git(root, 'rev-list', '--parents', 'HEAD')).toBe(first.head);
-  const next = f.capture(approval);
-  expect(next.initialization).toEqual(first.initialization);
-  expect(git(root, 'rev-list', '--parents', 'HEAD')).toBe(first.head);
-  expect(readFileSync(join(root, '.git', 'custom-marker'), 'utf8')).toBe('original Git metadata');
-  renameSync(join(root, '.git'), join(f.scratch, 'original-git'));
-  git(root, 'init', '--initial-branch=preserved');
-  expect(() => f.captureExisting()).toThrow(/different repository/);
-  expect(() => f.capture(plan.initialization!.digest)).toThrow(/different repository/);
-}), 15_000);
+  git(root, 'add', 'main.txt');
+  git(root, 'commit', '-m', 'already initialized');
+  const head = git(root, 'rev-parse', 'HEAD');
+  const journal = writeLegacyInitialization(legacyInitializationPlan(root));
+  const journalPath = join(root, '.omp', 'conductor', 'initialization.json');
+  const indexPath = join(root, '.git', 'index');
+  const index = readFileSync(indexPath);
 
-test('honors a pre-commit veto, then resumes the approved unborn initialization without adding rules twice', () => fixture(f => {
-  f.configure();
-  const { git, put, root } = f;
-  git(root, 'init', '--initial-branch=preserved');
-  put('main.txt', 'source\n');
-  put('.git/hooks/pre-commit', '#!/bin/sh\nif [ ! -f .git/allow-fixture ]; then echo "fixture hook veto" >&2; exit 1; fi\n');
-  chmodSync(join(root, '.git', 'hooks', 'pre-commit'), 0o755);
-  const approval = f.analyze().initialization!.digest;
-  expect(() => f.capture(approval)).toThrow(/fixture hook veto/);
-  expect(() => git(root, 'rev-parse', '--verify', 'HEAD')).toThrow();
-  expect(existsSync(join(root, '.git', 'index'))).toBeFalse();
-  expect(f.analyze().recovering).toBeTrue();
-  const ignore = readFileSync(join(root, '.gitignore'), 'utf8');
-  put('.git/allow-fixture', '');
-  const base = f.capture(approval);
-  expect(git(root, 'rev-list', '--parents', 'HEAD')).toBe(base.head);
-  expect(readFileSync(join(root, '.gitignore'), 'utf8')).toBe(ignore);
-}), 15_000);
+  const baseline = f.capture();
+  expect(baseline.head).toBe(head);
+  expect(baseline.initialization).toBeUndefined();
+  expect(JSON.parse(readFileSync(journalPath, 'utf8'))).toEqual(journal);
+  expect(readFileSync(indexPath)).toEqual(index);
+  expect(git(root, 'rev-parse', 'HEAD')).toBe(head);
+  expect(existsSync(join(root, '.gitignore'))).toBeFalse();
+}));
 
 test('does not report unavailable sparse files as user deletions', () => fixture(f => {
   f.configure();
@@ -233,54 +187,6 @@ test('does not report unavailable sparse files as user deletions', () => fixture
   expect(existsSync(join(root, 'omitted', 'main.txt'))).toBeFalse();
   expect(() => f.capture()).toThrow(/Sparse checkout input is not available: omitted\/main\.txt/);
 }));
-
-test('does not edit a multiply linked .gitignore or its external peer', () => fixture(f => {
-  f.configure();
-  f.put('source.txt', 'source\n');
-  const external = join(f.scratch, 'outside-ignore');
-  const original = '# external data\n';
-  writeFileSync(external, original);
-  const local = join(f.root, '.gitignore');
-  linkSync(external, local);
-  const plan = f.analyze().initialization!;
-  expect(plan.blockers.join(' ')).toMatch(/multiply linked \.gitignore/);
-  expect(() => f.capture(plan.digest)).toThrow(/multiply linked \.gitignore/);
-  expect(readFileSync(external, 'utf8')).toBe(original);
-  expect(readFileSync(local, 'utf8')).toBe(original);
-  expect(existsSync(join(f.root, '.git'))).toBeFalse();
-}));
-
-test('retains a user index written immediately before the initialization lock', () => fixture(f => {
-  f.configure();
-  f.git(f.root, 'init');
-  f.put('source.txt', 'source\n');
-  f.put('.env', 'LOCAL_ONLY=fixture\n');
-  const approval = f.analyze().initialization!.digest;
-  const harness = join(f.scratch, 'index-race.test.ts');
-  writeFileSync(harness, `
-    import { expect, mock, test } from 'bun:test';
-    import * as fs from 'node:fs';
-    import { basename } from 'node:path';
-    const original = { ...fs };
-    mock.module('node:fs', () => ({ ...original, linkSync(from: string, to: string) {
-      if (basename(from) === 'initial-index' && basename(to) === 'index.lock') {
-        const staged = Bun.spawnSync(['git', 'add', '-f', '--', '.env']);
-        expect(staged.exitCode).toBe(0);
-      }
-      return original.linkSync(from, to);
-    } }));
-    // Install the lock-boundary interposition before loading the implementation.
-    const { prepareBaseline } = await import(${JSON.stringify(moduleUrl)});
-    test('lock recheck keeps the user index', () => {
-      expect(() => prepareBaseline(process.cwd(), ${JSON.stringify(approval)})).toThrow(/index changed before the lock was acquired/);
-    }, 12000);
-  `);
-  const result = spawnSync(process.execPath, ['test', harness], { cwd: f.root, env: f.env, encoding: 'utf8', windowsHide: true });
-  if (result.status !== 0) throw new Error(result.stderr || String(result.error));
-  expect(f.git(f.root, 'ls-files')).toBe('.env');
-  expect(() => f.git(f.root, 'rev-parse', '--verify', 'HEAD')).toThrow();
-  expect(existsSync(join(f.root, '.git', 'index.lock'))).toBeFalse();
-}), 15_000);
 
 test('captures credential-like names, historical bytes, and files beyond the former size threshold', () => fixture(f => {
   f.configure();
@@ -325,7 +231,7 @@ test('large working and Git blobs preserve distinct bytes and cancelled large ha
   const objects = join(f.root, '.omp', 'conductor', 'objects');
   expect(existsSync(join(objects, expected))).toBeFalse();
 
-  const baseline = f.captureExisting();
+  const baseline = f.capture();
   const head = baseline.headTree.entries.find(entry => entry.path === 'large.bin')!;
   const working = baseline.entries.find(entry => entry.path === 'large.bin')!;
   expect(working).toMatchObject({ object: expected, size: current.length });
@@ -354,25 +260,26 @@ test('stopped streaming object cleanup preserves another owner and permits retry
   expect(readFileSync(unrelated, 'utf8')).toBe('other scan');
 }));
 
-test('approved Git initialization verifies CRLF normalization across streaming chunk boundaries', () => fixture(f => {
+test('preserves disk line endings independently from normalized Git blobs', () => fixture(f => {
   f.configure();
   f.git(f.root, 'init');
   f.git(f.root, 'config', 'core.autocrlf', 'true');
   const prefix = 'a'.repeat(256 * 1024 - 1);
   const raw = `${prefix}\r\nsecond\r\nlast`;
   f.put('line.txt', raw);
-  const proposal = f.analyze().initialization!;
-  const baseline = f.capture(proposal.digest);
+  f.git(f.root, 'add', 'line.txt');
+  f.git(f.root, 'commit', '-m', 'normalized fixture');
+  const baseline = f.capture();
   const head = baseline.headTree.entries.find(item => item.path === 'line.txt')!;
   const working = baseline.entries.find(item => item.path === 'line.txt')!;
   expect(f.object(head.object!)).toBe(`${prefix}\nsecond\nlast`);
   expect(f.object(working.object!)).toBe(raw);
 }), 15_000);
 
-test('does not treat a damaged Git directory as approval to create history', () => fixture(f => {
+test('reports damaged Git metadata without replacing it', () => fixture(f => {
   f.configure();
   f.put('.git/HEAD', 'not a Git ref\n');
   f.put('main.txt', 'source\n');
-  expect(() => f.analyze()).toThrow(/damaged Git repository|not a git repository/);
+  expect(() => f.capture()).toThrow(/damaged Git repository|not a git repository/);
   expect(readFileSync(join(f.root, '.git', 'HEAD'), 'utf8')).toBe('not a Git ref\n');
 }));

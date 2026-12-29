@@ -2,11 +2,11 @@ import type { Database } from 'bun:sqlite';
 import type { BigIntStats } from 'node:fs';
 import { join } from 'node:path';
 import { directoryMode, executableMode, fileMode, readStable } from '../baseline/baseline-files.ts';
-import { checkPath, decode, digest, isControl, stat } from '../baseline/baseline-git.ts';
+import { checkPath, decode, digest, identity, isControl, stat } from '../baseline/baseline-git.ts';
 import type { Baseline } from '../baseline/baseline.ts';
 import type { Board } from '../planning/model.ts';
 import { ContributionError, readLedger, readNativeCheckpoint, type DurableCheckpoint } from '../workspace/checkpoints.ts';
-import { stoppedWorkspaceTail, type WorkspaceTail } from '../workspace/workspace.ts';
+import { nativeWorkspaceGroup, stoppedWorkspaceTail, type WorkspaceTail } from '../workspace/workspace.ts';
 
 const sha256 = /^[a-f0-9]{64}$/;
 // OMPC02/OMPI01 use the provider's 48-bit file ID space. Baseline IDs are below the dynamic range.
@@ -20,7 +20,7 @@ interface NativeInputUpgrade {
   db: Database;
   baseline: Baseline | undefined;
   directory: string;
-  copyLog(name: string): Buffer | undefined;
+  copyLog(name: string, trackOriginal?: boolean): Buffer | undefined;
   trackArtifact(path: string, info: BigIntStats | undefined, checkpointId?: string): void;
   markObject(path: string, object: string, size: number): void;
 }
@@ -33,15 +33,15 @@ export function prepareNativeInputUpgrade({ board, db, baseline, directory, copy
   const checkpointDir = join(directory, 'checkpoints');
   const folder = stat(checkpointDir);
   if (folder && !folder.isDirectory()) problem('Unsafe checkpoint directory.');
-  trackArtifact(checkpointDir, folder);
-  const reservation = copyLog('identities.next');
-  let reservedThrough = firstDynamic;
-  if (reservation) {
+  function reservationWatermark(reservation: Buffer | undefined) {
+    if (!reservation) return firstDynamic;
     if (reservation.length !== 78 || reservation.toString('ascii', 0, 6) !== 'OMPI01' ||
         digest(reservation.subarray(0, 14)) !== reservation.toString('ascii', 14)) problem('Damaged native identity reservation.');
-    reservedThrough = reservation.readBigUInt64LE(6);
-    if (reservedThrough < firstDynamic || reservedThrough > identityLimit) problem('Invalid native identity reservation watermark.');
+    const through = reservation.readBigUInt64LE(6);
+    if (through < firstDynamic || through > identityLimit) problem('Invalid native identity reservation watermark.');
+    return through;
   }
+  const reservedThrough = reservationWatermark(copyLog('identities.next', false));
 
   const tails = new Map<string, string | null>();
   const manifests = new Map<string, { group: string; seq: number; generation: bigint; receipted: boolean }>();
@@ -122,7 +122,8 @@ export function prepareNativeInputUpgrade({ board, db, baseline, directory, copy
       const restored = state?.restoreCheckpointId ? readNativeCheckpoint(db, { goalId: ws.goalId, groupId: id }, state.restoreCheckpointId) : undefined;
       if (state?.restoreCheckpointId && restored?.id !== state.restoreCheckpointId) problem(`Missing native restore checkpoint for ${id}.`);
       const source = state?.checkpoint ?? restored;
-      const tail = stoppedWorkspaceTail(baseline.root, baseline.tree, id);
+      const nativeGroup = nativeWorkspaceGroup(id, ws.nativeScope);
+      const tail = stoppedWorkspaceTail(baseline.root, baseline.tree, nativeGroup);
       const fingerprint = tail?.fingerprint ?? null;
       if (!board.closed && group.state !== 'discarded') {
         const approved = ws.epochDiscards?.[id];
@@ -140,20 +141,20 @@ export function prepareNativeInputUpgrade({ board, db, baseline, directory, copy
           problem(`The native tail is unconfirmed and has no approved discard for ${id}.`);
         }
       }
-      if (state?.checkpoint) verifyManifest(id, state.checkpoint, true);
-      if (restored) verifyManifest(id, restored, true);
+      if (state?.checkpoint) verifyManifest(nativeGroup, state.checkpoint, true);
+      if (restored) verifyManifest(nativeGroup, restored, true);
       const pending = state?.restoreIntent?.verified;
       const verified = pending && ('stage' in pending ? pending.stage : pending.checkpoint);
       if (verified) {
         if (!state?.restoreProgress) problem(`Missing native restore progress for ${id}.`);
-        verifyManifest(id, { id: verified.id, seq: verified.seq, generation: state.restoreProgress.generation }, false);
+        verifyManifest(nativeGroup, { id: verified.id, seq: verified.seq, generation: state.restoreProgress.generation }, false);
       }
       // An explicitly discarded tail may have a native manifest without a publication receipt.
-      if (tail?.id) verifyManifest(id, tail, false);
-      const copy = copyLog(`${digest(`${baseline.tree}\0${id}`)}.tail`);
+      if (tail?.id) verifyManifest(nativeGroup, tail, false);
+      const copy = copyLog(`${digest(`${baseline.tree}\0${nativeGroup}`)}.tail`);
       if (fingerprint === null ? !!copy : !copy || copy.toString('ascii', copy.length - 64) !== fingerprint ||
           digest(copy.subarray(0, -64)) !== fingerprint) problem(`The stopped native tail changed for ${id}.`);
-      tails.set(id, fingerprint);
+      tails.set(nativeGroup, fingerprint);
     }
     if (db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='workspace_proof_checkpoints'").get()) {
       for (const row of db.query<{ group_id: string; checkpoint_id: string; payload: string }, [string]>(
@@ -161,7 +162,7 @@ export function prepareNativeInputUpgrade({ board, db, baseline, directory, copy
       ).iterate(ws.goalId)) {
         const point: DurableCheckpoint = JSON.parse(row.payload);
         if (point.id !== row.checkpoint_id) problem(`Mismatched retained native checkpoint ${row.checkpoint_id} for ${row.group_id}.`);
-        verifyManifest(row.group_id, point, true);
+        verifyManifest(nativeWorkspaceGroup(row.group_id, ws.nativeScope), point, true);
       }
     }
   }
@@ -169,6 +170,16 @@ export function prepareNativeInputUpgrade({ board, db, baseline, directory, copy
 
   // Artifact identity pins are rechecked by the caller; reread the tiny mutable pointer journals here.
   return () => {
+    const current = stat(checkpointDir);
+    if (current && !current.isDirectory() || folder && (!current || identity(current) !== identity(folder))) {
+      problem('The native checkpoint directory changed identity during upgrade.');
+    }
+    const allocation = join(checkpointDir, 'identities.next');
+    const marker = stat(allocation);
+    if (marker && (!marker.isFile() || marker.size !== 78n)) problem('Damaged native identity reservation.');
+    if (reservationWatermark(marker && readStable(allocation, marker)) < reservedThrough) {
+      problem('The native identity reservation moved backwards during upgrade.');
+    }
     if (baseline) for (const [group, fingerprint] of tails) {
       if ((stoppedWorkspaceTail(baseline.root, baseline.tree, group)?.fingerprint ?? null) !== fingerprint) {
         problem(`The stopped native tail changed for ${group}.`);

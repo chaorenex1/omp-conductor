@@ -14,10 +14,12 @@ static void check(bool value, const char* reason) {
 }
 
 template<class F>
-static void rejects(Code code, F call) {
+static void rejects(Code code, F call, std::string_view scope = {}) {
     try { call(); }
     catch (const Error& e) {
         if (e.code != code) throw;
+        if (!scope.empty()) check(std::string_view(e.what()).find(scope) != std::string_view::npos,
+                                  "workspace refusal did not report the affected path");
         return;
     }
     throw std::runtime_error("expected workspace operation to fail");
@@ -85,6 +87,50 @@ static const Entry& changed(const Checkpoint& checkpoint, std::string_view path)
 static uint64_t revisionOf(const Checkpoint& checkpoint, std::string_view path) {
     for (const auto& entry : checkpoint.revisions) if (entry.path == path) return entry.revision;
     throw std::runtime_error("checkpoint did not contain revision evidence for " + std::string(path));
+}
+
+static void selectedCheckpointAndWriterRelease(Fixture& fixture) {
+    Checkpoint frozen;
+    std::string current;
+    {
+        auto engine = fixture.engine();
+        auto view = engine.openView("scoped-writers", 1);
+        unsigned releases = 0;
+        view->onWritersReleased([&](View) { ++releases; });
+        auto background = view->open("src/x.txt", true);
+        put(*view, background, 0, "A");
+        {
+            auto foreground = view->open("src/alpha.txt", true);
+            put(*view, foreground, 0, "B");
+        }
+        check(releases == 0, "releasing one writer woke a still-writable branch");
+        const std::vector<std::string> selected{"src/alpha.txt"}, directory{"src"}, empty;
+        rejects(Code::writersPending, [&] { view->checkpoint(); }, "at src/x.txt");
+        rejects(Code::writersPending, [&] { view->checkpoint(&directory); }, "at src/x.txt");
+        frozen = view->checkpoint(&selected);
+        check(changed(frozen, "src/alpha.txt").object == detail::hashOf("Blpha"),
+              "the selected checkpoint missed the settled file");
+        check(view->capture(&empty).id == frozen.id, "an empty stability scope did not capture the working tree");
+        view->rename(background, "src/x.txt", "moved.txt", false);
+        const std::vector<std::string> moved{"moved.txt"};
+        rejects(Code::writersPending, [&] { view->capture(&moved); });
+        put(*view, background, 1, "Z");
+        background.releaseWriter();
+        background.releaseWriter();
+        check(releases == 1, "the final writer did not wake its branch exactly once");
+        view->flushReleasedWriters();
+        current = view->capture().id;
+        const auto snapshot = engine.openSnapshot("scoped-pinned", frozen.changes);
+        check(read(*snapshot, "src/x.txt") == "Abcdefgh" && read(*view, "moved.txt") == "AZcdefgh",
+              "late background bytes changed a frozen checkpoint or were lost");
+    }
+    auto engine = fixture.engine();
+    const std::string reservation = "scoped-recovery";
+    const auto recovered = engine.openView("scoped-writers", 2, current, false, reservation);
+    const auto proof = recovered->mappingAttestation();
+    check(proof && proof->checkpointId == current &&
+          read(*recovered, "moved.txt") == "AZcdefgh" && read(*recovered, "src/alpha.txt") == "Blpha",
+          "certified reopen did not restore the quiescent writer checkpoint");
 }
 
 static void indexedReads(Fixture& f, Engine& engine) {
@@ -994,6 +1040,8 @@ int wmain(int argc, wchar_t** argv) {
         indexedReads(fixture, *engine);
         lowCacheBudget(fixture);
         std::cout << "PASS indexed reads, case rules, cache bounds and missing-object errors\n";
+        selectedCheckpointAndWriterRelease(fixture);
+        std::cout << "PASS selected checkpoints and final writer release recovery\n";
         const auto edits = sharedChanges(*engine);
         std::cout << "PASS shared branch, stale byte-range merge, sparse COW and truncate\n";
         const auto moves = namespaceChanges(*engine);

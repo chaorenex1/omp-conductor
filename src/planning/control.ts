@@ -92,13 +92,17 @@ export function markFeedbackDelivered(board: Board, feedbackId: number) {
   feedbackById(openControl(board).feedback, feedbackId).delivered = true;
 }
 
+export function canConfirmControlStopped(board: Board) {
+  const delivery = board.teamDeliveryPending;
+  return !board.closed && board.control?.mode === 'stopping' && !board.publicationPending && (!delivery || delivery.state === 'resume') &&
+    !executions(board).some(execution => execution.active);
+}
+
 /** The host calls only after confirming native children, jobs and mounted writers have drained. */
 export function confirmControlStopped(board: Board) {
   const control = openControl(board);
   if (control.mode === 'stopped') return;
-  if (control.mode !== 'stopping' || executions(board).some(execution => execution.active) || board.publicationPending) {
-    throw new PlanError('The team still owns a live or unresolved attempt or publication.');
-  }
+  if (!canConfirmControlStopped(board)) throw new PlanError('The team still owns a live or unresolved attempt, publication, or delivery.');
   control.mode = 'stopped';
   const revision = ++control.revision;
   for (const row of control.feedback) if (row.intent === 'stop' && row.appliedRevision === undefined) row.appliedRevision = revision;
