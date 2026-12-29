@@ -19,6 +19,49 @@
 namespace discovery {
 namespace {
 
+#ifdef __MINGW32__
+// These versioned USN wire layouts are missing from the MinGW SDK.
+using USN_JOURNAL_DATA_V0 = USN_JOURNAL_DATA;
+using USN_RECORD_V2 = USN_RECORD;
+
+struct USN_JOURNAL_DATA_V2 {
+    DWORDLONG UsnJournalID;
+    USN FirstUsn, NextUsn, LowestValidUsn, MaxUsn;
+    DWORDLONG MaximumSize, AllocationDelta;
+    WORD MinSupportedMajorVersion, MaxSupportedMajorVersion;
+    DWORD Flags;
+    DWORDLONG RangeTrackChunkSize;
+    LONGLONG RangeTrackFileSizeThreshold;
+};
+
+struct READ_USN_JOURNAL_DATA_V1 {
+    USN StartUsn;
+    DWORD ReasonMask, ReturnOnlyOnClose;
+    DWORDLONG Timeout, BytesToWaitFor, UsnJournalID;
+    WORD MinMajorVersion, MaxMajorVersion;
+};
+
+struct USN_RECORD_COMMON_HEADER {
+    DWORD RecordLength;
+    WORD MajorVersion, MinorVersion;
+};
+
+struct USN_RECORD_V3 {
+    DWORD RecordLength;
+    WORD MajorVersion, MinorVersion;
+    FILE_ID_128 FileReferenceNumber, ParentFileReferenceNumber;
+    USN Usn;
+    LARGE_INTEGER TimeStamp;
+    DWORD Reason, SourceInfo, SecurityId, FileAttributes;
+    WORD FileNameLength, FileNameOffset;
+    WCHAR FileName[1];
+};
+
+static_assert(sizeof(USN_JOURNAL_DATA_V0) == 56 && sizeof(USN_JOURNAL_DATA_V2) == 80);
+static_assert(sizeof(READ_USN_JOURNAL_DATA_V1) == 48 && sizeof(USN_RECORD_COMMON_HEADER) == 8);
+static_assert(offsetof(USN_RECORD_V2, FileName) == 60 && offsetof(USN_RECORD_V3, FileName) == 76);
+#endif
+
 using FileId = uint64_t;
 constexpr DWORD shareAll = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 constexpr DWORD directoryFlags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;

@@ -1,5 +1,5 @@
 // Opt-in T005-R evidence; no build, lifecycle script, or publish is performed here.
-// First run bun run build:workspace and set OMP_CONDUCTOR_LIVE=1, then:
+// First run npm run build and set OMP_CONDUCTOR_LIVE=1, then:
 // bun tests/p3-package-live.ts [evidence-root] [all|checks|scenario] [existing.tgz]
 // npm_config_offline=true uses a pre-populated npm cache; otherwise npm may resolve declared dependencies.
 // This driver deliberately installs only into a disposable consumer, never into the active checkout/profile.
@@ -57,9 +57,10 @@ function install(staging: string, evidence: string): Install {
   writeFileSync(blankGlobal, '');
   const npmArgs = ['--ignore-scripts', '--no-audit', '--no-fund', '--update-notifier=false',
     '--userconfig', blankUser, '--globalconfig', blankGlobal];
-  const archive = process.argv[4] && realpathSync.native(process.argv[4]);
-  if (archive) assert(lstatSync(archive).isFile(), 'Expected a regular npm tarball');
-  const [packed] = JSON.parse(execFileSync(node, [npm, 'pack', ...npmArgs, '--json', archive || repo], {
+  const version = JSON.parse(readFileSync(join(repo, 'package.json'), 'utf8')).version;
+  const archive = realpathSync.native(process.argv[4] ?? join(repo, 'dist', `chaorenex1-omp-conductor-${version}.tgz`));
+  assert(lstatSync(archive).isFile(), 'Expected a regular npm tarball');
+  const [packed] = JSON.parse(execFileSync(node, [npm, 'pack', ...npmArgs, '--json', archive], {
     cwd: staging, env: npmEnv, encoding: 'utf8', timeout: 30_000,
   })) as PackReport[];
   assert(packed && packed.name === packageName && basename(packed.filename) === packed.filename, 'Unexpected npm pack output');
@@ -67,7 +68,7 @@ function install(staging: string, evidence: string): Install {
   const tarball = join(staging, packed.filename);
   const bytes = readFileSync(tarball);
   assert.equal(packed.integrity, `sha512-${createHash('sha512').update(bytes).digest('base64')}`);
-  if (archive) assert(bytes.equals(readFileSync(archive)), 'npm did not preserve the exact supplied tarball');
+  assert(bytes.equals(readFileSync(archive)), 'npm did not preserve the exact supplied tarball');
   copyFileSync(tarball, join(evidence, packed.filename));
   const members = new Set(packed.files.map(file => file.path));
   for (const file of [launcherPath, 'bin/bootstrap.ts', 'bin/shared-hooks.ts', 'src/host/extension.ts', 'src/resources/prompts.ts',
@@ -76,8 +77,9 @@ function install(staging: string, evidence: string): Install {
     ...['assignments', 'communication', 'conflicts', 'coordination', 'delivery', 'handoff', 'planning', 'principles', 'supervision', 'workspace']
       .map(name => `prompts/collaboration/${name}.md`),
     'prompts/actions.json', 'prompts/guidance.json',
-    'prompts/tools/handoff.md', 'prompts/tools/project.md', `${dist}/manifest.json`, `${dist}/${filename}`]) {
-    assert(members.has(file), `Missing ${file} in the npm tarball; run bun run build:workspace first`);
+    'prompts/tools/handoff.md', 'prompts/tools/project.md', `${dist}/manifest.json`, `${dist}/${filename}`,
+    'runtime/win32-x64/omp-conductor.exe', 'runtime/linux-x64/omp-conductor', 'assets/pelican.ico']) {
+    assert(members.has(file), `Missing ${file} in the npm tarball; run npm run build first`);
   }
   for (const file of ['src/index.ts', 'src/prompt-assets.mjs', 'prompts/main/legacy.md', 'prompts/expert/pinned-check.md',
     'prompts/expert/inspection.md', 'prompts/expert/production.md', 'prompts/tools/task.md', 'prompts/tools/task-label.md']) {
@@ -104,6 +106,13 @@ function install(staging: string, evidence: string): Install {
   const installed = JSON.parse(readFileSync(join(pkg, 'package.json'), 'utf8'));
   assert.equal(installed.name, packageName);
   assert.equal(installed.version, packed.version);
+  const runtime = join(pkg, 'runtime', target, windows ? 'omp-conductor.exe' : 'omp-conductor');
+  for (const [program, args] of [[node, [launcher]], [runtime, []]] as const) {
+    const output = execFileSync(program, [...args, '--version'], {
+      cwd: consumer, env: { ...npmEnv, PATH: '' }, encoding: 'utf8', timeout: 10_000,
+    });
+    assert.equal(output.trim(), `OMP Conductor ${packed.version}`);
+  }
   assert.equal(installed.bin['omp-conductor'], launcherPath);
   assert(existsSync(join(modules, '.bin', windows ? 'omp-conductor.cmd' : 'omp-conductor')), 'npm did not expose the installed bin');
   for (const file of members) {

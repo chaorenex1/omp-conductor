@@ -1,5 +1,5 @@
 omp-conductor [--cwd <project-directory>] [--checks-file=<absolute-path>] [OMP options]
-Requires Bun ≥1.4.4, a Git project with an existing commit, and {{driver}}.
+Requires a Git project with an existing commit and {{driver}}. Source checkouts also require Bun ≥1.4.4.
 Directory mounts · {{target}} · {{backend}}. Main stays in the real project; teams work on separate virtual mainlines and expert branches.
 An expert handoff never writes the real project. A coordinator explicitly delivers saved mainline changes to the real worktree and handles any authorized Git commit separately.
 /team shows project and team progress; /workspace lists and cleans retained workspaces; /reconcile status inspects interrupted work.

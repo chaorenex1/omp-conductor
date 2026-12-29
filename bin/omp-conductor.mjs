@@ -1,65 +1,26 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
-import { accessSync, readFileSync, realpathSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { backend, driver, enabled, target } from './workspace-component.mjs';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { source, target } from './workspace-component.mjs';
 
-const asset = path => fileURLToPath(new URL(`../${path}`, import.meta.url));
-const args = process.argv.slice(2);
-const options = args.slice(0, args.includes('--') ? args.indexOf('--') : args.length);
-const help = options.includes('--help') || options.includes('-h');
-if (help) {
-  const usage = readFileSync(asset('prompts/commands/launch.md'), 'utf8');
-  console.log(usage.trim().replace('{{target}}', target).replace('{{backend}}', backend ?? 'unsupported').replace('{{driver}}', driver));
+const bin = fileURLToPath(new URL('.', import.meta.url));
+const executable = process.platform === 'win32' ? 'omp-conductor.exe' : 'omp-conductor';
+const app = join(bin, '..', 'runtime', target, executable);
+let child;
+if (source) {
+  const { prepare } = await import('./launch.mjs');
+  const cli = fileURLToPath(import.meta.resolve('@oh-my-pi/pi-coding-agent/cli.js'));
+  const args = await prepare(bin, cli);
+  // Never load bunfig.toml or preloads from the user's checkout.
+  child = spawn('bun', ['--no-env-file', '--no-install', '--preload', join(bin, 'bootstrap.ts'),
+    '--preload', join(bin, 'shared-hooks.ts'), cli, ...args], { cwd: bin, stdio: 'inherit' });
+} else {
+  child = spawn(app, process.argv.slice(2), { stdio: 'inherit' });
 }
-if (options.some(arg => /^--(?:native|(?:no-)?layerfs|approve-init)(?:=|$)/.test(arg))) {
-  console.error('Conductor uses directory mounts and requires an existing Git commit; legacy mode and initialization options are not supported.');
-  process.exit(2);
-}
-if (!enabled && !help) {
-  console.error(`Shared-workspace publication is unavailable on ${target}.`);
-  process.exit(2);
-}
-const extension = asset('src/host/extension.ts');
-const instructions = asset('prompts/main.md');
-accessSync(extension);
-accessSync(instructions);
-const flags = ['--trusted-extension', extension, '--append-system-prompt', instructions];
-if (options.some(a => /^--(?:system-prompt(?:-template)?|append-system-prompt|extension|trusted-extension|config|hook|no-extensions)(=|$)|^-e/.test(a))) {
-  console.error('Conductor manages its extension and prompt. To replace them, launch omp directly.');
-  process.exit(2);
-}
-if (options.some(a => /^--(?:acp|fork|restore|import-session|agent-name)(=|$)/.test(a))) {
-  console.error('Conductor does not support alternative session entry points.');
-  process.exit(2);
-}
-if (options.includes('-p') || options.includes('--print')) flags.push('--wait-async');
-const cwdIndex = options.findIndex(arg => arg === '--cwd' || arg.startsWith('--cwd='));
-const cwdArg = cwdIndex < 0 ? '.' : options[cwdIndex] === '--cwd' ? options[cwdIndex + 1] : options[cwdIndex].slice(6);
-if (!cwdArg || options.filter(arg => arg === '--cwd' || arg.startsWith('--cwd=')).length > 1) {
-  console.error('请提供唯一的 --cwd 项目目录。');
-  process.exit(2);
-}
-const root = realpathSync.native(resolve(cwdArg));
-process.env.OMP_CONDUCTOR_ROOT = root;
-if (cwdIndex >= 0) args.splice(cwdIndex, options[cwdIndex] === '--cwd' ? 2 : 1);
-flags.push('--cwd', root);
-
-// Start Bun outside the user's checkout so its bunfig.toml can't inject preloads.
-// OMP selects the active profile before the preload supplies global-only settings.
-delete process.env.PI_CONFIG_FILES;
-const runtime = ['--no-env-file', '--no-install', '--preload', asset('bin/bootstrap.ts'),
-  '--preload', asset('bin/shared-hooks.ts')];
-const cliUrl = import.meta.resolve('@oh-my-pi/pi-coding-agent/cli.js');
-if (JSON.parse(readFileSync(new URL('../package.json', cliUrl), 'utf8')).version !== '19.8.14') {
-  console.error('Shared workspaces require the pinned OMP 19.8.14 host.');
-  process.exit(2);
-}
-const cli = fileURLToPath(cliUrl);
-const child = spawn('bun', [...runtime, cli, ...flags, ...args], { cwd: asset('bin'), stdio: 'inherit', shell: false });
 child.on('error', error => {
-  console.error(error.code === 'ENOENT' ? '需要 Bun ≥1.4.4，请确认 bun 在 PATH 中。' : error.message);
+  console.error(error.code !== 'ENOENT' ? error.message : source ? '需要 Bun ≥1.4.4，请确认 bun 在 PATH 中。'
+    : `缺少 ${target} 的 OMP Conductor 程序，请重新安装对应平台的发行包。`);
   process.exitCode = 1;
 });
 child.on('exit', (code, signal) => {

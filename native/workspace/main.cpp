@@ -2,6 +2,10 @@
 #include "winfsp.hpp"
 #include <windows.h>
 #include <bcrypt.h>
+#ifndef BCRYPT_SHA256_ALG_HANDLE
+// Older MinGW headers omit this CNG pseudo-handle.
+#define BCRYPT_SHA256_ALG_HANDLE reinterpret_cast<BCRYPT_ALG_HANDLE>(0x41)
+#endif
 #else
 #include "mount.hpp"
 #include "posix-control.hpp"

@@ -8,7 +8,7 @@
 
 [从 npm 安装](https://www.npmjs.com/package/@chaorenex1/omp-conductor)时，Windows x64 和 Linux x64 使用随包分发的工作区程序，不用自行编译，也不用单独全局安装 `omp`。系统仍需提供对应的文件系统驱动。本文描述仓库当前的用法；已发布的旧包可能不同。
 
-两个平台都需要 [Node.js](https://nodejs.org/zh-cn/download)（推荐 22 或 24 LTS，含 npm）、[Bun](https://bun.sh/docs/installation) ≥ 1.4.4 和 Git。以下示例假定已安装 x64 版 Node.js；如果已有符合要求的 Bun，可以跳过安装 Bun 的命令。
+两个平台都需要 [Node.js](https://nodejs.org/zh-cn/download)（推荐 22 或 24 LTS，含 npm）和 Git。新版发行包内置 Bun 运行时，安装后用 `omp-conductor --version` 查看应用版本。旧版和源码运行仍需 [Bun](https://bun.sh/docs/installation) ≥ 1.4.4。
 
 ### Windows x64（PowerShell）
 
@@ -16,10 +16,8 @@
 2. 重新打开 PowerShell，以运行项目的普通用户执行：
 
 ```powershell
-npm.cmd install -g bun
 npm.cmd install -g @chaorenex1/omp-conductor@latest
 node --version
-bun --version
 git --version
 omp-conductor.cmd --help
 ```
@@ -39,10 +37,8 @@ omp-conductor.cmd --cwd 'C:\work\my-project'
 ```bash
 sudo apt update
 sudo apt install -y git fuse3 libfuse3-3 openssl libsqlite3-0
-npm install -g bun
 npm install -g @chaorenex1/omp-conductor@latest
 node --version
-bun --version
 git --version
 fusermount3 --version
 test -c /dev/fuse && test -r /dev/fuse && test -w /dev/fuse && echo 'FUSE device accessible'
@@ -75,6 +71,12 @@ provider="$(npm root -g)/@chaorenex1/omp-conductor/native/workspace/dist/linux-x
 ```
 
 Linux 预编译程序需要 `libfuse3.so.3`（FUSE 3.10 或更高的 3.x 版本）、`libcrypto.so.3` 和 `libsqlite3.so.0`。缺少共享库时可用 `ldd "$provider"` 查看缺项。只有 `libfuse3.so.4` 时，请安装发行版提供的 `.so.3` 兼容包，不要把不同版本的库强行软链接。Linux 源码构建也需要 `libsqlite3-dev`；Windows 和 macOS 使用系统 SQLite。
+
+## 用 Docker 构建 npm 发行包
+
+在仓库根目录运行 `npm run build`（或 `docker buildx bake release`）。需要运行 Linux 容器的 Docker 和 Buildx。构建会为 Windows x64 和 Linux x64 编译应用和工作区程序，生成一个 `dist/*.tgz`。默认使用 `package.json` 的版本；可通过环境变量 `RELEASE_VERSION` 指定试用版号，例如 `0.6.0-beta.5`，不修改源码版本。
+
+用 `npm install -g <生成的 .tgz 路径>` 安装。不要直接从源码目录发布。Windows 应用图标来自 `assets/pelican.ico`，原图为 `assets/pelican.svg`。两个平台仍需安装对应的文件系统驱动；在目标机器上用上面的 `--probe` 检查挂载。开发时仍可用 `bun run build:workspace` 只构建本机工作区程序。
 
 ## 第一次使用
 

@@ -1,0 +1,20 @@
+FROM dockcross/windows-static-x64:20261117-2eda373@sha256:4000526c2fee5fbc4415c30f66b297382d884866648b5ce540d6d749e9e01e6d AS build
+
+# WinFsp 2.2 SDK headers only; the provider loads installed WinFsp Core at runtime.
+# MinGW already exposes _ReadWriteBarrier as a compiler-barrier macro.
+RUN curl -fsSL --retry 3 -o /tmp/winfsp.tar.gz \
+      https://codeload.github.com/winfsp/winfsp/tar.gz/ada6de157df4fa99f5a866b6ac7af66918d6d838 \
+    && echo 'fb645378f895f0709855257cd4e046ef71c20f3a1f759157e25e0b3b983460c2  /tmp/winfsp.tar.gz' | sha256sum -c - \
+    && mkdir /opt/winfsp \
+    && tar -xzf /tmp/winfsp.tar.gz -C /opt/winfsp --strip-components=1 --wildcards '*/inc/winfsp/*' \
+    && sed -i '/^[[:space:]]*void _ReadWriteBarrier(void);$/d' /opt/winfsp/inc/winfsp/fsctl.h \
+    && rm /tmp/winfsp.tar.gz
+
+WORKDIR /workspace-src
+COPY native/workspace/*.hpp native/workspace/main.cpp native/workspace/core.cpp native/workspace/winfsp.cpp ./
+RUN "$CXX" -std=c++17 -O2 -DNOMINMAX -D_WIN32_WINNT=0x0A00 -isystem /opt/winfsp/inc \
+      main.cpp winfsp.cpp core.cpp -static -Wl,--no-insert-timestamp -ladvapi32 -lbcrypt \
+      -o /omp-workspace.exe
+
+FROM scratch AS artifact
+COPY --from=build /omp-workspace.exe /omp-workspace.exe
