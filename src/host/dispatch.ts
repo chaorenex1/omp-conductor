@@ -72,6 +72,8 @@ function matchesMount(board: Board, groupId: string, view: PreparedView) {
 }
 
 function preparationForRoute(board: Board, route: ExpertRoute) {
+  // A streamed run can be admitted before OMP creates its job. The original
+  // preparation ID binds that run; only its owner can attach the job later.
   const expected = route.preparationJob;
   const attempt = route.attempt;
   const row = board.preparations?.find(item => item.id === route.preparationId);
@@ -80,8 +82,8 @@ function preparationForRoute(board: Board, route: ExpertRoute) {
       ws.coordinator?.session !== row.parentSid || ws.coordinatorMember !== row.ownerId || row.parentSid !== route.parentSid ||
       row.ownerId !== route.parent || row.callId !== route.callId || row.itemIndex !== route.itemIndex || row.member !== route.member ||
       row.role !== route.role || row.group !== attempt.group || row.plannedExecutionId !== attempt.id || row.plannedAttemptId !== attempt.attemptId ||
-      row.native?.id !== expected?.id || row.native?.ownerId !== expected?.ownerId ||
-      row.native?.generation !== expected?.generation) {
+      ((!route.speculative || expected) && (row.native?.id !== expected?.id || row.native?.ownerId !== expected?.ownerId ||
+        row.native?.generation !== expected?.generation))) {
     throw new Error('The authenticated child has no current matching preparation.');
   }
   return row;
@@ -639,7 +641,9 @@ export class WorkspaceOwner {
 
   observeExpertJob(requestId: string, job: AsyncJob | undefined) {
     const pending = this.dispatches.get(requestId);
-    if (!pending || !pending.row.outstanding.includes('registration')) return;
+    if (!pending || pending.row.native) return;
+    const registering = pending.row.outstanding.includes('registration');
+    if (!registering && (!pending.started || !job)) return;
     if (!job) {
       this.dispatches.startCleaning(pending, 'registration', 'OMP rejected the original task job registration.');
       return;
@@ -658,13 +662,24 @@ export class WorkspaceOwner {
       } catch (error) { this.preparationFault(error); }
       finally { this.wakeChild(pending.row.member); }
     };
-    pending.detach = this.jobs.watchTask(job, observe);
-    this.dispatches.advance(pending, row => {
-      if (row.cancelRequestedAt === undefined) { row.phase = 'preparing'; row.stage = 'queued'; }
+    const detach = pending.detach;
+    const unwatch = this.jobs.watchTask(job, observe);
+    pending.detach = () => { unwatch(); detach?.(); };
+    const attach = (row: WaitingPreparation['row']) => {
+      if (registering && row.cancelRequestedAt === undefined) { row.phase = 'preparing'; row.stage = 'queued'; }
       row.native = { id, ownerId, generation, status, endTime };
-      dropHold(row, 'registration');
+      if (registering) dropHold(row, 'registration');
       addHold(row, 'native-job');
-    });
+    };
+    if (registering) this.dispatches.advance(pending, attach);
+    else {
+      this.dispatches.update(pending, attach);
+      const { executionId, attemptId } = pending.row;
+      if (executionId && attemptId) this.store.mutate(board => {
+        const active = planExecution(board, executionId).active;
+        if (active?.attemptId === attemptId) active.nativeJob = { id, generation };
+      }, this.lease);
+    }
     if (pending.row.cancelRequestedAt !== undefined && this.requestJobCancellation(job)) this.cancelNative(job);
     this.trackPreparation(this.jobs.taskSettlement(job).then(result => {
       if (result) observe(result);
@@ -736,6 +751,7 @@ export class WorkspaceOwner {
     this.trackPreparation(preparation.promise);
     try {
       this.dispatches.setHold(pending, 'waiter', true);
+      task.onPrepared?.(pending.id);
       if (signal?.aborted) cancel();
       else if (signal) {
         signal.addEventListener('abort', cancel, { once: true });
@@ -776,8 +792,9 @@ export class WorkspaceOwner {
       attempt.cwd = view.cwd;
       attempt.rootIdentity = view.rootIdentity;
       const route: ExpertRoute = { kind: 'expert', teamId: this.lease.goalId, member, parent: this.member, parentSid: this.lease.session,
-        parentCwd: main.cwd, role, cwd: view.cwd, attempt, goalContext: currentGoalContext(board), provider: '', callId, itemIndex,
-        preparationId: pending.id, preparationJob: pending.row.native, preparationStarted: pending.requested };
+        projectRoot: this.root, parentCwd: main.cwd, role, cwd: view.cwd, attempt, goalContext: currentGoalContext(board), provider: '', callId, itemIndex,
+        preparationId: pending.id, preparationJob: pending.row.native, preparationStarted: pending.requested,
+        speculative: !!task.onPrepared };
       const readRoute = () => {
         this.store.assertLease(this.lease);
         const current = this.store.view();

@@ -12,9 +12,7 @@ export function registerBroadcast(pi: ExtensionAPI, role: 'main' | 'coordinator'
   const parameters = z.object({ scope: z.enum(scopes), message: z.string().trim().min(1) }).strict();
   pi.registerTool<typeof parameters>({
     name: 'team_broadcast', label: 'Team broadcast', loadMode: 'essential', approval: 'write', strict: false, parameters,
-    description: prompt('tools/team-broadcast', { scopes: role === 'main'
-      ? 'Use `all` for the coordinator and experts or `coordinators` for the project coordinator.'
-      : 'Use `experts` for the experts across your logical teams.' }),
+    description: prompt('tools/team-broadcast', { scopes }),
     ...toolDisplay('team_broadcast'),
     async execute(_call, args, signal, _update, ctx) {
       const { scope, message } = parameters.parse(args);

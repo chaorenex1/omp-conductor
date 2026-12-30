@@ -1,0 +1,1 @@
+For file operations, omit `paths` for all eligible changes, supply relative paths for a subset or `paths:[]` for none. Reuse the same `opKey` and payload to replay or continue the same request. Use a new key for changed content or selection.

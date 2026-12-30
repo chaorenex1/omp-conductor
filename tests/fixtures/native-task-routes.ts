@@ -6,7 +6,7 @@ import { namespaceSessionId } from '@oh-my-pi/pi-coding-agent/eval/js/index';
 import { disposeAllVmContexts, hasLiveVmContext } from '@oh-my-pi/pi-coding-agent/eval/js/context-manager';
 import { defaultEvalSessionId } from '@oh-my-pi/pi-coding-agent/eval/session-id';
 import { shutdownAll as shutdownLsp } from '@oh-my-pi/pi-coding-agent/lsp/client';
-import { globalSession } from '../../bin/session.ts';
+import { Settings } from '@oh-my-pi/pi-coding-agent/config/settings';
 import { completeRouteStartup, consumeRoute, nativeWorkspaceResourceDisposer, registerNativeParent,
   type NativeRouteContext, type NativeTask, type Route } from '../../src/host/route.ts';
 
@@ -31,15 +31,17 @@ mkdirSync(skill, { recursive: true });
 writeFileSync(join(skill, 'SKILL.md'), '---\nname: routing-check\ndescription: Route integration check\n---\nRead the fixture reference.\n');
 writeFileSync(join(skill, 'ref.md'), 'NATIVE_SKILL_REFERENCE\n');
 const builtIn = mountByTask.get('BuiltIn')!;
-mkdirSync(join(builtIn, 'ast'));
-for (const name of ['one.ts', 'two.ts']) writeFileSync(join(builtIn, 'ast', name), 'console.log("before");\n');
+writeFileSync(join(builtIn, 'read-only.txt'), 'BuiltIn');
+const editor = mountByTask.get('Temporary')!;
+mkdirSync(join(editor, 'ast'));
+for (const name of ['one.ts', 'two.ts']) writeFileSync(join(editor, 'ast', name), 'console.log("before");\n');
 const lsp = process.env.TEST_NATIVE_LSP === 'gopls';
 const goFiles = { 'definition.go': 'package fixture\n\nconst routeBefore = 7\n',
   'reference.go': 'package fixture\n\nconst routeUse = routeBefore + 1\n' };
 if (lsp) {
-  writeFileSync(join(builtIn, 'go.mod'), 'module example.test/routefixture\n\ngo 1.23.0\n');
+  writeFileSync(join(editor, 'go.mod'), 'module example.test/routefixture\n\ngo 1.23.0\n');
   for (const [file, text] of Object.entries(goFiles)) {
-    writeFileSync(join(builtIn, file), text);
+    writeFileSync(join(editor, file), text);
     writeFileSync(join(real, file), text);
   }
 }
@@ -60,13 +62,16 @@ calls.get('North')!.push({ name: 'eval', args: { language: 'js',
   code: 'await tool.write({path: "coordinator-eval.txt", content: "North"})' } });
 calls.get('Temporary')!.push({ name: 'read', args: { path: 'skill://routing-check/ref.md' } },
   { name: 'eval', args: { language: 'js', code: 'await tool.write({path: "nested.txt", content: "nested native eval"})' } });
-calls.get('BuiltIn')!.push(
+calls.set('BuiltIn', [{ name: 'read', args: { path: 'read-only.txt' } }]);
+calls.get('Temporary')!.push(
   { name: 'ast_edit', args: { paths: ['ast/*.ts'], ops: [{ pat: 'console.log("before")', out: 'console.log("after")' }] } },
   { name: 'resolve', args: { reason: 'Apply the native preview to both matched files.' } });
-if (lsp) calls.get('BuiltIn')!.push({ name: 'lsp', args: { action: 'rename', file: 'definition.go', line: 3,
+if (lsp) calls.get('Temporary')!.push({ name: 'lsp', args: { action: 'rename', file: 'definition.go', line: 3,
   symbol: 'routeBefore', new_name: 'routeAfter', apply: true } });
 calls.get('Named')!.push({ name: 'bash', args: { command: 'bun run service.ts', name: 'route-probe-service', pty: false,
   ready: { log: 'ROUTE_READY', timeout: 2 } } });
+const earlyChild = Promise.withResolvers<void>();
+let streamed = false;
 const turns = new Map<string, number>();
 const initialPrompts = new Map<string, string>();
 const responses = new Map<string, string[]>();
@@ -81,6 +86,7 @@ const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: async request 
     const call = actor ? calls.get(actor)?.[step] : undefined;
     if (actor) {
       assert.notEqual(actor, 'Denied', 'A native before_subagent_spawn denial must stop the launch');
+      if (actor === 'South') earlyChild.resolve();
       if (step === 0) {
         initialPrompts.set(actor, JSON.stringify(chat.messages.filter(m => m.role === 'system' || m.role === 'developer')));
       }
@@ -93,6 +99,23 @@ const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: async request 
       object: 'chat.completion.chunk', created: 1, choices: [{ index: 0, delta, finish_reason }] })}\n\n`;
     const delta = call ? { tool_calls: [{ index: 0, id, type: 'function',
       function: { name: call.name, arguments: JSON.stringify(call.args) } }] } : { content: 'fixture finished' };
+    if (actor === 'North' && call?.name === 'task') {
+      const args = JSON.stringify(call.args);
+      const end = args.indexOf('},{') + 1;
+      assert(end > 0);
+      return new Response(new ReadableStream({
+        async start(controller) {
+          const encoder = new TextEncoder();
+          controller.enqueue(encoder.encode(chunk({ role: 'assistant' }) + chunk({ tool_calls: [{ index: 0, id, type: 'function',
+            function: { name: 'task', arguments: args.slice(0, end) } }] })));
+          await earlyChild.promise;
+          streamed = true;
+          controller.enqueue(encoder.encode(chunk({ tool_calls: [{ index: 0, function: { arguments: args.slice(end) } }] }) +
+            chunk({}, 'tool_calls') + 'data: [DONE]\n\n'));
+          controller.close();
+        },
+      }), { headers: { 'content-type': 'text/event-stream' } });
+    }
     return new Response(chunk({ role: 'assistant' }) + chunk(delta) + chunk({}, call ? 'tool_calls' : 'stop') + 'data: [DONE]\n\n',
       { headers: { 'content-type': 'text/event-stream' } });
   } catch (error) { failure = error; return Response.json({ error: { message: String(error) } }, { status: 400 }); }
@@ -110,13 +133,14 @@ writeFileSync(join(profile, 'models.yml'), JSON.stringify({ providers: { route: 
 function bind(ctx: NativeRouteContext) {
   return registerNativeParent(ctx, task => {
     accepted.push(task);
-    const cwd = mountByTask.get(task.name);
+    const label = task.assignment.replace('RouteFixture:', '');
+    const cwd = mountByTask.get(label);
     assert(cwd, `Unscheduled native item: ${task.name}`);
     const base = { member: task.member, parent: ctx.agent.id,
       parentSid: ctx.sessionManager.getSessionId(), parentCwd: ctx.cwd, role: task.role, cwd, callId: task.callId, itemIndex: task.itemIndex };
     const route: Route = ctx.agent.depth === 0 ? { ...base, kind: 'coordinator', goalId: task.name,
       lease: { goalId: task.name, runEpoch: 1, session: base.parentSid }, provider: 'fixture', rootIdentity: 'real', diskIdentity: cwd, generation: 1 }
-      : { ...base, kind: 'expert', teamId: 'North', provider: 'fixture', attempt: {
+      : { ...base, kind: 'expert', projectRoot: real, teamId: 'North', provider: 'fixture', attempt: {
         id: task.name, member: task.member, group: task.name, attemptId: task.name, authRev: 1, runEpoch: 1,
         parentSid: base.parentSid, state: 'starting', role: task.role, session: ctx.agent.id, phase: 'work', version: 1,
       } };
@@ -124,7 +148,7 @@ function bind(ctx: NativeRouteContext) {
       if (cleanupError || !invoked || result?.exitCode !== 0) {
         entered.reject(new Error(`Native run ${task.name} failed: ${String(cleanupError ?? result?.error ?? result?.exitCode)}`));
       }
-      completed.add(task.name);
+      completed.add(label);
       if (completed.size === mountByTask.size) entered.resolve();
     } };
   });
@@ -159,7 +183,7 @@ const observe: ExtensionFactory = pi => {
   });
 };
 
-const { settings, close } = await globalSession(real);
+const settings = await Settings.init({ cwd: real });
 const sessionManager = SessionManager.inMemory(real);
 const { session } = await createAgentSession({ cwd: real, agentDir: profile, settings,
   sessionManager, enableMCP: false, disableExtensionDiscovery: true, extensions: [observe] });
@@ -175,14 +199,11 @@ try {
   const mainKey = namespaceSessionId(defaultEvalSessionId({ cwd: real, getSessionFile: () => sessionManager.getSessionFile() ?? null }));
   const warmed = await mainEval.execute('main-eval', { language: 'js', code: 'print("retain Main kernel")' });
   assert(!warmed.isError && hasLiveVmContext(mainKey));
-  const anonymous = await task.execute('missing-team-name', { context: 'Separate team directories', tasks: [
-    { task: 'Anonymous team', solutionSpace: 'Fixture' },
-  ] });
-  assert(anonymous.isError, JSON.stringify(anonymous.content));
   const refused = await task.execute('parallel-teams', { context: 'Separate team directories', tasks: [taskItem('North'), taskItem('South')] });
   assert(refused.isError && JSON.stringify(refused.content).includes('only one coordinator'));
   assert.equal(accepted.length, 0);
-  const launched = await task.execute('one-coordinator', { context: 'Supervise both teams', tasks: [taskItem('North')] });
+  const { task: assignment, solutionSpace } = taskItem('North');
+  const launched = await task.execute('one-coordinator', { context: 'Supervise both teams', tasks: [{ task: assignment, solutionSpace }] });
   assert(!launched.isError, JSON.stringify(launched.content));
   const deadline = Promise.withResolvers<void>();
   const timeout = setTimeout(() => deadline.reject(new Error(JSON.stringify({ accepted: accepted.map(item => item.name),
@@ -191,6 +212,7 @@ try {
   try { await Promise.race([entered.promise, deadline.promise]); }
   finally { clearTimeout(timeout); }
   if (failure) throw failure;
+  assert(streamed && accepted.filter(item => item.name === 'South').length === 1, 'Streamed child must be adopted once');
   for (const name of mountByTask.keys()) {
     const instructions = initialPrompts.get(name)!;
     const coordinator = name === 'North';
@@ -210,24 +232,31 @@ try {
   assert(hasLiveVmContext(mainKey), 'The coordinator disposer must leave Main’s native eval kernel alone.');
   console.log('Native coordinator released its retained eval while Main kept its own.');
   assert.equal(readFileSync(join(real, 'native-cwd.txt'), 'utf8'), 'Main');
-  for (const [name, dir] of mountByTask) assert.equal(readFileSync(join(dir, 'native-cwd.txt'), 'utf8'), name);
+  for (const [name, dir] of mountByTask) {
+    if (name !== 'BuiltIn') assert.equal(readFileSync(join(dir, 'native-cwd.txt'), 'utf8'), name);
+  }
   assert(responses.get('Temporary')?.some(reply => reply.includes('NATIVE_SKILL_REFERENCE')));
   assert.equal(readFileSync(join(mountByTask.get('Temporary')!, 'nested.txt'), 'utf8'), 'nested native eval');
-  for (const name of ['one.ts', 'two.ts']) assert.equal(readFileSync(join(builtIn, 'ast', name), 'utf8'), 'console.log("after");\n');
+  for (const name of ['one.ts', 'two.ts']) assert.equal(readFileSync(join(editor, 'ast', name), 'utf8'), 'console.log("after");\n');
   if (lsp) {
-    assert(responses.get('BuiltIn')?.some(reply => reply.includes('Applied rename')), JSON.stringify(responses.get('BuiltIn')));
+    assert(responses.get('Temporary')?.some(reply => reply.includes('Applied rename')), JSON.stringify(responses.get('Temporary')));
     for (const [file, text] of Object.entries(goFiles)) {
-      assert.deepEqual(readFileSync(join(builtIn, file)), Buffer.from(text.replaceAll('routeBefore', 'routeAfter')));
+      assert.deepEqual(readFileSync(join(editor, file)), Buffer.from(text.replaceAll('routeBefore', 'routeAfter')));
       assert.deepEqual(readFileSync(join(real, file)), Buffer.from(text));
     }
     console.log('Native gopls applied the branch rename to both Go files without changing Main.');
   }
   assert.equal(readFileSync(join(named, 'native-service.txt'), 'utf8'), 'Named');
-  assert.equal(accepted.find(item => item.name === 'North')?.member, 'North');
-  assert.equal(accepted.find(item => item.name === 'Temporary')?.member, 'North.Temporary');
+  const coordinator = accepted.find(item => item.assignment === 'RouteFixture:North')!;
+  assert.match(coordinator.name, /^[A-Za-z][A-Za-z0-9]{0,31}$/);
+  assert.equal(coordinator.member, coordinator.name);
+  assert.equal(accepted.find(item => item.name === 'Temporary')?.member, `${coordinator.member}.Temporary`);
   assert.equal(accepted.find(item => item.name === 'Named')?.assignment, 'RouteFixture:Named');
   assert(!accepted.some(item => item.name === 'Denied'));
-  for (const name of ['Temporary', 'BuiltIn', 'Named']) {
+  const scout = views.get('BuiltIn')!.tools;
+  assert(scout.includes('read') && !scout.includes('write') && !scout.includes('eval') && !scout.includes('bash'));
+  assert(responses.get('BuiltIn')?.some(reply => reply.includes('BuiltIn')));
+  for (const name of ['Temporary', 'Named']) {
     const tools = views.get(name)!.tools;
     assert(tools.includes('read') && tools.includes('write') && tools.includes('eval'));
     assert.deepEqual([...tools].sort(), [...views.get('Temporary')!.tools].sort());
@@ -240,7 +269,6 @@ try {
 } finally {
   server.stop(true);
   release();
-  close();
   await disposeAllVmContexts();
   await session.dispose();
   if (lsp) await shutdownLsp();

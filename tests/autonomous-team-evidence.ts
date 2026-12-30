@@ -146,6 +146,10 @@ export function assertInstructions(f: InstalledFixture, role: 'Main' | 'Coordina
     assert.equal(sent.split(section).length - 1, Number(expected), `${role}: wrong count of role instructions ${section.slice(0, 60)}`);
   }
   const count = (section: string) => sent.split(section).length - 1;
+  if (role !== 'Main') {
+    assert.equal(count(f.promptAsset('collaboration/dispatch.md')), Number(role === 'Coordinator'),
+      `${role}: only Main and the coordinator should receive dispatch guidance`);
+  }
   if (role === 'Main') {
     for (const section of main.slice(1)) assert.equal(count(section), 1, `Main includes ${section.slice(0, 60)}`);
     assert.equal(count(planning), 0);
@@ -153,9 +157,12 @@ export function assertInstructions(f: InstalledFixture, role: 'Main' | 'Coordina
     assert.equal(count(planning), 0);
     assert(count(nativeBan) > 0, 'Unmodified native subagent prohibition absent');
   } else {
-    assert.equal(count(nativeBan), 0, `${role}: native personal-TODO constraint still prohibits project targets`);
+    assert(sent.includes(nativeBan) && sent.indexOf(planning) > sent.lastIndexOf(nativeBan),
+      `${role}: team planning must clarify the native completion guidance without replacing it`);
     assert.equal(count(planning), 1, `${role}: project planning instructions are duplicated or absent`);
-    for (const section of ['communication', 'handoff']) assert.equal(count(f.promptAsset(`collaboration/${section}.md`)), 1);
+    for (const section of ['principles', 'communication', 'workspace']) {
+      assert.equal(count(f.promptAsset(`collaboration/${section}.md`)), 1);
+    }
   }
   return sent;
 }

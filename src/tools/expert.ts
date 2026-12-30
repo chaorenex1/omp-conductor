@@ -113,7 +113,7 @@ export function registerHandoff(pi: ExtensionAPI, expert: () => SharedExpert) {
   ]);
   pi.registerTool({
     name: 'handoff', label: prompt('tools/handoff-label'), loadMode: 'essential', approval: 'write', strict: false, parameters,
-    description: prompt('tools/handoff'),
+    description: prompt('tools/handoff', { fileSelection: prompt('tools/file-selection') }),
     ...toolDisplay('handoff'),
     execute(call, input, signal, _update, ctx) {
       const { opKey = call, evidence = [], ...request } = parameters.parse(input);

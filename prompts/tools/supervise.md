@@ -1,5 +1,9 @@
-Coordinator: `report` records an update and notifies the owning Main. Supply `summary`, `evidence` (1–6 references or observations) and `next`. When reporting native Git delivery, include `git:{state:"committed"|"no_change"|"not_committed"|"blocked"}` and the full `commit` ID only for `committed`. This is your report; the tool does not verify or execute Git.
+{% if role == "main" %}
+Use `inspect` with the exact `teamName` and `reportId` to compare a report with current job evidence and goal sources. Other teams' records may be visible without ownership or live verification.
 
-`jobActivity` in a report is historical; `inspect` returns current job facts separately. `goalSource` describes the effective goal revision, while `reportGoalSource` describes the revision the report observed. Use team board detail or `board_query({action:"diagnostics",teamName})` for more current evidence. This tool does not submit an issue.
+Use `feedback` on your own active run with the same pair, `summary`, `evidence` and `decision`: `confirm` means read, `adjust` gives advice. No prior inspection is required.
+{% else %}
+Use `report` to notify the owning Main. Give a concise `summary`, 1–6 observations or references in `evidence` and the next owner or decision in `next`. For a final report include `git.state`: `committed` with the full `commit` ID, `no_change` for no net change, `not_committed` for intentionally uncommitted work or `blocked` for an unsafe or uncertain result. This tool never runs or verifies Git.
+{% endif %}
 
-Main: use `inspect` with the exact `teamName` and `reportId` from the team board. You can inspect another team's persisted reports; `owned:false` and `liveJobEvidence:"unverified"` do not confer authority or prove current job state. Only the owning Main can use `feedback` on an active run, with the same pair plus `decision` (`confirm` means read, `adjust` means advice), `summary` and `evidence`. Feedback does not require a prior inspection. Reports and advice require no reply and do not issue user instructions or approve changes.
+Job activity captured in a report is historical. Check the board for current activity and goal revisions. Reports and advice require no acknowledgment and do not authorize changes or record user instructions.

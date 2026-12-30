@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSy
 import { dirname, join } from 'node:path';
 import { Database } from 'bun:sqlite';
 import { isolateDaemonForSmokeTest } from '@oh-my-pi/pi-coding-agent/daemon/client';
-import { Driver, Evidence, Fixture, mainPromptSections, terminal } from './p0-driver.ts';
+import { Driver, Evidence, Fixture, mainPromptSections, rpc, terminal } from './p0-driver.ts';
 import { sha256 } from './team-acceptance-install.ts';
 const controlFile = (f: Fixture) => join(f.cwd, '.omp', 'conductor', 'state.db');
 const privateControl = (f: Fixture) => join(f.dir, '.omp', 'conductor');
@@ -62,16 +62,23 @@ export function refused(root: string, name: string, launcher: string, reason: Re
     setup?.(f);
     const before = fixtureSnapshots(f);
     const beforeGit = f.gitState('before-refusal');
-    const proc = Bun.spawn([...f.args(), '--mode', 'rpc'], { cwd: f.cwd, env: f.env,
-      stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', signal: AbortSignal.timeout(30_000) });
-    const [exit, stdout, stderr] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
-    f.evidence.note('startup-result', { exit, signal: proc.signalCode, stdout, stderr });
+    f.env.OMP_DAEMON_DIR = join(f.dir, 'daemon');
+    let answer = '';
+    const driver = new Driver(f, ({ actor, index, text, previous }) => {
+      assert.equal(actor, 'Main', 'The unavailable workspace must not admit a coordinator');
+      answer += `${text}\n${previous?.text ?? ''}\n`;
+      if (!index) return { name: 'task', args: { context: 'Test workspace availability.',
+        tasks: [{ task: 'Inspect the repository.', solutionSpace: 'Read only.' }] } };
+      if (index === 1) return { name: 'wait', args: {} };
+      if (index === 2) return { name: 'read', args: { path: 'user.txt' }, label: 'after-refusal' };
+    });
+    try {
+      await rpc(driver, prompt);
+      assert.match(answer, reason, 'The team request did not report the expected refusal');
+      assert.match(driver.need('after-refusal').text, /user-unstaged|initial/);
+    } finally { driver.stop(); }
     preserveSnapshots(f, 'after-refusal', before);
     assert.deepEqual(f.gitState('after-refusal'), beforeGit);
-    assert.equal(proc.signalCode, null, 'The launcher must refuse without a signal or timeout');
-    assert(exit > 0, 'The installed launcher accepted invalid inputs');
-    assert.doesNotMatch(stdout, /"type"\s*:\s*"(?:ready|tool_execution_start)"/, 'The host admitted a session before refusing');
-    assert.match(stderr + '\n' + stdout, reason, 'The launcher did not report the expected refusal');
   });
 }
 

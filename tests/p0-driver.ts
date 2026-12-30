@@ -96,11 +96,7 @@ export class Evidence {
 }
 
 export function mainPromptSections(asset: (path: string) => string) {
-  return [
-    ...asset('main.md').split(/\{\{[\w-]+\}\}/).map(section => section.trim()).filter(Boolean),
-    asset('tools/recovery-query.md'),
-    ...['principles', 'communication', 'assignments', 'supervision', 'delivery'].map(name => asset(`collaboration/${name}.md`)),
-  ];
+  return [asset('main.md'), asset('collaboration/principles.md'), asset('collaboration/dispatch.md')];
 }
 
 export class Fixture {

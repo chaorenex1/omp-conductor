@@ -1,6 +1,0 @@
-Main: inspect `board_query({action:"recovery",teamName})` before recovery, even if not bound to that team. Add `groupId` to inspect one branch. Status reads do not claim a lease, start a provider, upgrade data or verify Git. Use the `reconcile` tool, not a slash command or shell, to act on the exact workspace.
-
-Distinguish a confirmed checkpoint from an observed native tail, pending restore or cleanup. A stopped process, missing progress entry or elapsed time does not prove release. When ready to reconcile, call `reconcile({teamName})`. For `VIEWS_BUSY` after native termination, the original Main can also retry its own cleanup this way once the handles or mappings are released. Never force an unmount, take over a running team or relaunch while ownership or effects remain uncertain. For legacy pending effects or an unconfirmed tail, review the returned scope and digest before requesting user confirmation. Do not repeat old writes or Git commands blindly.
-
-After recovery is clear, resume unfinished work with the original exact-case coordinator name, not a team ID in `task`. If the user explicitly stopped the team, record team-scoped resume feedback before dispatching the name again. A historical workspace without a verified coordinator name must be inspected using its original records; do not guess a name.
-

@@ -135,7 +135,7 @@ export async function liveRpc(f: Pick<InstalledFixture, 'args' | 'cwd' | 'env' |
 
 // Native output-schema delivery is a print-mode contract, not an RPC feature.
 export async function livePrint(f: InstalledFixture, e: LiveEvidence, prompt: string) {
-  const args = [...f.args(), '--print', ...(f.plain ? ['--wait-async'] : []), prompt];
+  const args = [...f.args(), '--print', '--wait-async', prompt];
   f.beforeLaunch?.(prompt);
   const start = performance.now();
   const proc = Bun.spawn(args, {

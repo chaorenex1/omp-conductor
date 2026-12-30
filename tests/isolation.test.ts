@@ -37,8 +37,8 @@ test('native task uses directory routing while unrelated host isolation remains 
               const item = { solutionSpace: 'Any', isolated: true,
                 ...(steps ? { steps: ['First step', 'Second step'] } : { task: 'Read a fixture file' }) };
               const shape = item => batch ? { context: 'Fixture', tasks: [item] } : item;
-              if (depth >= 0) assert.throws(() => tool.parameters.assert(shape(item)), /name/);
-              else tool.parameters.assert(shape(item));
+              const anonymous = tool.parameters.assert(shape(item));
+              assert.equal((batch ? anonymous.tasks[0] : anonymous).name, undefined);
               const parsed = tool.parameters.assert(shape({ ...item, name: 'Exact Recovery Name' }));
               const spawn = batch ? parsed.tasks[0] : parsed;
               assert.equal(spawn.name, 'Exact Recovery Name');

@@ -477,6 +477,30 @@ test('bound Main reads a pending handoff receipt without mistaking saved changes
   } finally { reader.close(); }
 }));
 
+test('tool descriptions follow native capabilities after registration without changing authority', () => {
+  const { tools, pi } = registry();
+  const active = new Set<string>();
+  pi.getActiveTools = () => [...active];
+  const noAuthority = (): never => { throw new Error('Prompt rendering must not access a workspace.'); };
+  registerPlanTools(pi, { store: noAuthority, authorize: noAuthority, authorizeTodo: noAuthority }, 'coordinator', true);
+  registerProjectTool(pi, noAuthority, 'coordinator', true);
+  const project = tools.get('project')!;
+  const board = tools.get('board')!;
+  expect(project.description).not.toMatch(/commit\.draft|\?progress/);
+  active.add('eval');
+  expect(project.description).toContain('commit.draft');
+  expect(board.description).toContain('tool.board(');
+  expect(board.description).not.toContain('`write`');
+  active.delete('eval');
+  active.add('write');
+  expect(board.description).toContain('`write`');
+  expect(board.description).not.toContain('tool.board(');
+  expect(project.description).toContain('?progress');
+  expect(project.description).not.toContain('commit.draft');
+  registerProjectTool(pi, noAuthority, 'coordinator', false);
+  expect(tools.get('project')!.description).not.toContain('?progress');
+});
+
 test('coordinator and expert board_query schemas reject the Main-only recovery action', () => {
   for (const role of ['coordinator', 'expert'] as const) {
     const { tools, pi } = registry();

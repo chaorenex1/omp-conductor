@@ -1,11 +1,11 @@
 import { plugin } from 'bun';
 import { readFileSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { checkRegistry } from '../src/collaboration/check-registry.ts';
 import type * as MainModule from '@oh-my-pi/pi-coding-agent/main';
-import { assertWorkspaceAvailable } from '../src/workspace/workspace.ts';
-import { assertWorkspaceProtocol } from '../src/storage/workspace-store.ts';
-import { worktreeCapabilities } from '../src/publication/worktree-capabilities.ts';
+
+if (Bun.isMainThread && process.env.OMP_CONDUCTOR_ROOT) process.chdir(process.env.OMP_CONDUCTOR_ROOT);
 
 // Consume only explicit operator inputs, before OMP parses the remaining argv.
 function launchInput(name: string) {
@@ -33,13 +33,12 @@ if (checks) {
   checkRegistry.current = registry;
 }
 
-// Keep OMP's CLI in charge of profile selection, argument parsing and the TUI.
-// Load the settings SDK only after profile bootstrap, at the launch command boundary.
+const extension = fileURLToPath(new URL('../src/host/extension.ts', import.meta.url));
 const main = import.meta.resolveSync('@oh-my-pi/pi-coding-agent/main');
 const toolViews = import.meta.resolveSync('@oh-my-pi/pi-coding-agent/ui/tools/index');
 const teamViews = import.meta.resolveSync('../src/ui/tool-presenters.ts');
 plugin({
-  name: 'conductor-global-settings',
+  name: 'conductor-launch',
   setup(build) {
     // Detached transcripts have no extension instance. Install their views in
     // the host's own registry after OMP registers its built-ins, only in the UI.
@@ -50,24 +49,15 @@ plugin({
     build.module(main, async () => {
       // Loading the unwrapped module under the registered URL would recurse.
       const original: typeof MainModule = await import(`${main}?conductor-original`);
-      const { globalSession } = await import('./session.ts');
       const runRootCommand: typeof original.runRootCommand = async (args, argv, deps) => {
-        const root = args.cwd ?? process.cwd();
-        const { settings, close } = await globalSession(root, args.mode);
-        try {
-          if (args.mode === 'acp' || args.fork || args.restore) {
-            throw new Error('Unsupported Conductor session entry.');
-          }
-          assertWorkspaceProtocol(root);
-          await assertWorkspaceAvailable();
-          const { issue, volume } = worktreeCapabilities(root);
-          const required = process.platform === 'win32' ? 'NTFS' : process.platform === 'darwin' ? 'apfs' : undefined;
-          if (issue || !volume || (required && volume.fileSystem !== required))
-            throw new Error(`Workspace publication requires a verifiable ${required ?? 'POSIX'} root. ${issue?.reason ?? volume?.fileSystem ?? ''}`);
-          await original.runRootCommand(args, argv, { ...deps, settings });
-        } finally {
-          close();
+        if (args.noTools || args.export || args.help) {
+          delete process.env.OMP_CONDUCTOR_ROOT;
+          return original.runRootCommand(args, argv, deps);
         }
+        // Only an operator-supplied trusted list selects OMP's exclusive mode.
+        const paths = args.trustedExtensions?.length ? args.trustedExtensions : (args.extensions ??= []);
+        if (!paths.includes(extension)) paths.push(extension);
+        return original.runRootCommand(args, argv, deps);
       };
       return { loader: 'object', exports: { ...original, runRootCommand } };
     });

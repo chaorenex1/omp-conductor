@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { withSharedApproval } from '../src/host/approval.ts';
 import { registerNativeJobs } from '../src/host/boundary.ts';
 import { bindNativePoolDrain, bindRouteReviver, captureNativeInput, carryNativeTaskItem, conductorRoutesIsolation, guardRouteStartup, identifyNativeTask,
-  managedNativeTask, nativeSkillInput, prepareNativeTaskJob, rememberNativeRoleSession, requiresNamedNativeTask, routedPrompt, routeSubprocess,
+  managedNativeTask, nativeSkillInput, prepareNativeTaskJob, rememberNativeRoleSession, routedPrompt, routeSubprocess,
   routeWorker, stageNativeTaskItems, validateNativePoolWorker, withNativeWorkspaceShutdown } from '../src/host/route.ts';
 
 // Workers have their own module loader; install the routing hooks before their service imports.
@@ -30,7 +30,7 @@ const nativeSource = (specifier: string) => {
 };
 const structuredSubagent = nativeSource('task/structured-subagent');
 const nativeTask = nativeSource('task/index');
-const nativeTaskTypes = nativeSource('task/types');
+const taskSettings = nativeSource('task/settings');
 const workpool = nativeSource('task/workpool');
 const asyncJobsRemote = nativeSource('thread/services/async-jobs-remote');
 const asyncJobs = nativeSource('thread/services/async-jobs');
@@ -70,7 +70,7 @@ plugin({
     // builder, before rendering any role, task, or context text.
     build.module('conductor-shared-boundaries', () => ({ loader: 'object',
       exports: { bindNativePoolDrain, bindRouteReviver, captureNativeInput, carryNativeTaskItem, conductorRoutesIsolation, guardRouteStartup, identifyNativeTask,
-        managedNativeTask, nativeSkillInput, prepareNativeTaskJob, registerNativeJobs, rememberNativeRoleSession, requiresNamedNativeTask,
+        managedNativeTask, nativeSkillInput, prepareNativeTaskJob, registerNativeJobs, rememberNativeRoleSession,
         routedPrompt, routeSubprocess, routeWorker, stageNativeTaskItems, validateNativePoolWorker, withNativeWorkspaceShutdown, withSharedApproval } }));
     build.onLoad({ filter: nativePathFilter(structuredSubagent) }, ({ path }) => {
       const contents = replaceNative(readFileSync(path, 'utf8'), [
@@ -95,20 +95,12 @@ plugin({
       ], 'eval workpool generation and drain');
       return { loader: 'ts', contents: `${contents}\nimport { bindNativePoolDrain, validateNativePoolWorker } from 'conductor-shared-boundaries';` };
     });
-    build.onLoad({ filter: nativePathFilter(nativeTaskTypes) }, ({ path }) => {
-      return { loader: 'ts', contents: replaceNative(readFileSync(path, 'utf8'), [
-        ['function createTaskSchema(options: {', 'function createTaskSchema(options: {\nconductorNamed?: boolean;'],
-        ['export function getTaskSchema(options: {', 'export function getTaskSchema(options: {\nconductorNamed?: boolean;'],
-        ['const agent = taskAgentSchemaRule(options.defaultAgent);', `const identity = options.conductorNamed
-          ? { name: "string > 0", "agent?": "string" }
-          : { "name?": "string", agent: taskAgentSchemaRule(options.defaultAgent) };`],
-        ['"name?": "string",\n\t\t\t\tagent,\n\t\t\t\t...taskFields,', '...identity,\n\t\t\t\t...taskFields,'],
-        ['const item = type.raw({\n\t\t\t"name?": "string",\n\t\t\tagent,', 'const item = type.raw({\n\t\t\t...identity,'],
-        ['return type.raw({\n\t\t\t"name?": "string",\n\t\t\tagent,', 'return type.raw({\n\t\t\t...identity,'],
-        ['"name?": "string",\n\t\tagent,\n\t\t...taskFields,', '...identity,\n\t\t...taskFields,'],
-        ['if (defaultAgent === "task" && !effortEnabled', 'if (!options.conductorNamed && defaultAgent === "task" && !effortEnabled'],
-        ['${defaultAgent}`;', '${defaultAgent}:${options.conductorNamed === true}`;'],
-      ], 'short names for workspace task items') };
+    // Main → coordinator → expert needs two generations. Change only the
+    // default so project, profile, CLI and live settings keep native precedence.
+    build.onLoad({ filter: nativePathFilter(taskSettings) }, ({ path }) => {
+      const depth = 'id: "task.maxRecursionDepth",\n\tprotocolDefault: ["rpc", "acp"],\n\ttype: "number",\n\tdefault: ';
+      return { loader: 'ts', contents: replaceNative(readFileSync(path, 'utf8'),
+        [[`${depth}1,`, `${depth}2,`]], 'task recursion default') };
     });
     build.onLoad({ filter: nativePathFilter(nativeTask) }, ({ path }) => {
       const contents = replaceNative(readFileSync(path, 'utf8'), [
@@ -119,11 +111,27 @@ plugin({
           batchEnabled: this.#isBatchEnabled(),`],
         ['const isolationEnabled = cfgTaskIsolationEnabled.get(this.session.settings);', `const isolationEnabled =
           !managedNativeTask(this.session.sessionManager?.getSessionId()) && cfgTaskIsolationEnabled.get(this.session.settings);`],
-        ['defaultAgent: this.#defaultAgent(),', `defaultAgent: this.#defaultAgent(),
-          conductorNamed: requiresNamedNativeTask(this.session.sessionManager?.getSessionId()),`],
-        ['if (!cfgTaskSpeculativeLaunch.get(this.session.settings) || !this.#isBatchEnabled()) return undefined;',
-          `if (managedNativeTask(this.session.sessionManager?.getSessionId()) ||
-              !cfgTaskSpeculativeLaunch.get(this.session.settings) || !this.#isBatchEnabled()) return undefined;`],
+        // A streamed spawn can enter its workspace before dispatch registers the
+        // background job. Carry its identity through OMP's actual adopted run.
+        ['readonly #launcher: TaskLauncher = {', `readonly #streamItems = new WeakMap<TaskParams, TaskItem>();
+          readonly #launcher: TaskLauncher = {`],
+        ['return typeof plan === "string" ? undefined : plan.spawns;', `if (typeof plan === "string") return undefined;
+          if (managedNativeTask(this.session.sessionManager?.getSessionId())) {
+            plan.spawns.forEach((spawn, i) => this.#streamItems.set(spawn, plan.items[i]!));
+          }
+          return plan.spawns;`],
+        ['blocking = (await this.#resolveSpawnPreflight(spawn)).effectiveAgent.blocking === true;', `const policy = await this.#resolveSpawnPreflight(spawn);
+          blocking = policy.effectiveAgent.blocking === true;
+          const source = this.#streamItems.get(spawn);
+          if (source) {
+            const item = { ...source };
+            if (stageNativeTaskItems(this.session.sessionManager?.getSessionId(), toolCallId, [item], [policy],
+              spawnAssignment, undefined, index)) return undefined;
+            carryNativeTaskItem(item, spawn);
+          }`],
+        ['return this.#launch({ toolCallId, params: spawn, index, agentId, detached });', `const run = this.#launch({ toolCallId, params: spawn, index, agentId, detached });
+          carryNativeTaskItem(spawn, run);
+          return run;`],
         ['const spawn: TaskParams = { agent: item.agent?.trim() || defaultAgent };', `const spawn: TaskParams = { agent: item.agent?.trim() || defaultAgent };
           carryNativeTaskItem(item, spawn);`],
         ['const spawnItems = plan.items;\n\t\tconst normalizedSpawnParams = spawnItems.map(item => spawnParamsFor(params, item, defaultAgent));',
@@ -138,7 +146,7 @@ plugin({
         ['deliveryGroup: options.deliveryGroup,\n\t\t\t\twidgetInputs:', `deliveryGroup: options.deliveryGroup,
           ...(managedNativeTask(this.session.sessionManager?.getSessionId()) ? { toolCallId } : {}),
           widgetInputs:`],
-        ['const jobId = manager.register(\n\t\t\t"task",\n\t\t\tagentId,', `const conductorRequest = prepareNativeTaskJob(spawnParams, agentId);
+        ['const jobId = manager.register(\n\t\t\t"task",\n\t\t\tagentId,', `const conductorRequest = prepareNativeTaskJob(spawnParams, agentId, run);
           const registerConductorTask = () => manager.register("task", agentId,`],
         ['index: spawnIndex,\n\t\t\t\tparentToolCallId:', 'index: spawnIndex,\n\t\t\t\tconductorTaskParams: params,\n\t\t\t\tparentToolCallId:'],
         ['// A spawn that ends without ever registering its agent', `let jobId: string;
@@ -147,7 +155,7 @@ plugin({
           conductorRequest?.(manager.getJob(jobId));
           // A spawn that ends without ever registering its agent`],
       ], 'authorized task items and job identity');
-      return { loader: 'ts', contents: `${contents}\nimport { carryNativeTaskItem, managedNativeTask, prepareNativeTaskJob, rememberNativeRoleSession, requiresNamedNativeTask, stageNativeTaskItems } from 'conductor-shared-boundaries';` };
+      return { loader: 'ts', contents: `${contents}\nimport { carryNativeTaskItem, managedNativeTask, prepareNativeTaskJob, rememberNativeRoleSession, stageNativeTaskItems } from 'conductor-shared-boundaries';` };
     });
     build.onLoad({ filter: nativePathFilter(skills) }, ({ path }) => {
       const contents = replaceNative(readFileSync(path, 'utf8'), [
@@ -288,7 +296,7 @@ plugin({
         constructor(...args) {
           super(...args);
           this.#checkStartup = guardRouteStartup(args[9]?.id);
-          if (this.#checkStartup || (args[9]?.kind ?? 'main') === 'main' && this.cwd === process.env.OMP_CONDUCTOR_ROOT) {
+          if (this.#checkStartup || (args[9]?.kind ?? 'main') === 'main' && process.env.OMP_CONDUCTOR_ROOT) {
             registerNativeJobs(this, args[8]?.manager);
           }
         }

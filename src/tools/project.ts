@@ -138,7 +138,7 @@ function appendGoal(board: Board, goalPlan: GoalPlan, source: GoalSource, condit
 }
 
 export function registerProjectTool(pi: ExtensionAPI, authority: () => ProjectAuthority | ExpertProjectAuthority,
-  role: 'coordinator' | 'expert' = 'coordinator') {
+  role: 'coordinator' | 'expert' = 'coordinator', messaging = false) {
   const z = pi.zod;
   const text = z.string().regex(/\S/);
   const revision = z.number().int().positive();
@@ -168,7 +168,9 @@ export function registerProjectTool(pi: ExtensionAPI, authority: () => ProjectAu
     ...selection }).strict();
   pi.registerTool<typeof parameters>({
     name: 'project', label: prompt('tools/project-label'), loadMode: 'essential', approval: 'write', strict: false, parameters,
-    description: role === 'expert' ? 'Read the current team goal or its sourced version history.' : prompt('tools/project'),
+    get description() {
+      return prompt('tools/project', { role, messaging, tools: pi.getActiveTools(), fileSelection: prompt('tools/file-selection') });
+    },
     ...toolDisplay('project'),
     async execute(call, args, signal) {
       const input = projectAction.parse(args);

@@ -33,7 +33,7 @@ function coordinator(ctx: ExtensionContext, task: NativeTask): CoordinatorRoute 
 
 function expert(ctx: ExtensionContext, task: NativeTask): ExpertRoute {
   const parentSid = ctx.sessionManager.getSessionId();
-  return { kind: 'expert', member: task.member, parent: ctx.agent.id, parentSid, parentCwd: ctx.cwd,
+  return { kind: 'expert', projectRoot: 'real', member: task.member, parent: ctx.agent.id, parentSid, parentCwd: ctx.cwd,
     role: task.role, cwd: `mount/${task.member}`, callId: task.callId, itemIndex: task.itemIndex, teamId: 'team', provider: 'fixture',
     attempt: { id: task.member, member: task.member, group: task.member, attemptId: 'expert-attempt', authRev: 1, runEpoch: 1,
       parentSid, state: 'starting', role: task.role, session: ctx.agent.id, phase: 'work', version: 1 } };
@@ -173,7 +173,9 @@ if (!Bun.isMainThread) {
         const result = Promise.withResolvers<{ cwd: string; assignment: string; instructions: string }>();
         worker.onmessage = ({ data }) => data.error ? result.reject(new Error(data.error)) : result.resolve(data);
         worker.onerror = event => result.reject(event.error ?? new Error(event.message));
-        expect(actual.agent.tools).toBeUndefined();
+        expect(actual.agent).toBe(opts.agent);
+        expect(actual.agent.tools).toContain('read');
+        expect(actual.agent.tools).not.toContain('write');
         worker.postMessage({ ...actual, onCleanupDeferred: undefined });
         expect(await result.promise).toMatchObject({ cwd: 'mount/Lead.Expert', assignment: opts.assignment,
           instructions: expect.stringContaining('handoff') });

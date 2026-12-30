@@ -187,7 +187,7 @@ test('Main rebinds commands and native launches only on its own session transiti
     const [launch] = dispatch(root, main.ctx, [{ name: 'NewTeam', task: 'New assignment' }], async () => {
       throw new Error('A project without Git must not admit a coordinator.');
     });
-    await expect(launch!).rejects.toThrow(/Git|baseline/i);
+    expect((await rejectedOperation(launch!)).message).toMatch(/Git|baseline/i);
     expect(listTeams(root).find(board => board.workspace?.teamName === 'NewTeam')).toMatchObject({
       hostMainSid: 'next', projectGoal: 'Next goal',
     });
@@ -216,13 +216,14 @@ test('an unmanaged native child retains its host tools without gaining project a
 test('Main rejects a coordinator batch before creating any workspace and keeps the single launch failure', () => project(async root => {
   const main = host(root, 'main-without-git', mainActor, ['task']);
   await main.event('session_start');
+  expect(existsSync(join(root, '.omp', 'conductor'))).toBeFalse();
   try {
     await main.event('input', { source: 'interactive', text: 'Coordinate the project' });
     const never = async () => { throw new Error('Missing Git must prevent entry.'); };
     const items = [{ name: 'Investigate', task: 'Investigate A' }, { name: 'Implement', task: 'Implement B' }];
     expect(() => dispatch(root, main.ctx, items, never)).toThrow(/only one coordinator/);
     expect(listTeams(root)).toEqual([]);
-    await expect(dispatch(root, main.ctx, [items[0]!], never)[0]!).rejects.toThrow(/Git|baseline/i);
+    expect((await rejectedOperation(dispatch(root, main.ctx, [items[0]!], never)[0]!)).message).toMatch(/Git|baseline/i);
     expect(listTeams(root)).toMatchObject([{ goal: 'Investigate A', projectGoal: 'Coordinate the project',
       workspace: { teamName: 'Investigate', coordinatorLaunch: {
         phase: 'settled', settledAt: expect.any(Number), failure: expect.stringMatching(/Git|baseline/i),
@@ -240,27 +241,29 @@ test('restoring a named team keeps its work and goal despite a different native 
   await main.event('session_start');
   try {
     await main.event('input', { source: 'interactive', text: 'Original project' });
-    await expect(dispatch(root, main.ctx, [task], neverEnter)[0]!).rejects.toThrow(/Git|baseline/i);
+    expect((await rejectedOperation(dispatch(root, main.ctx, [task], neverEnter)[0]!)).message).toMatch(/Git|baseline/i);
     const original = listTeams(root)[0]!.workspace!;
     const existing = openWorkspaceStore(root, original.goalId);
     try {
       const retained = existing.claimCoordinator('live-elsewhere');
-      await expect(dispatch(root, main.ctx, [task], neverEnter, '-duplicate')[0]!).rejects.toThrow(/coordinator|owner|reconcile/i);
+      const duplicate = dispatch(root, main.ctx, [task], neverEnter, '-duplicate')[0]!;
+      expect((await rejectedOperation(duplicate)).message).toMatch(/coordinator|owner|reconcile/i);
       expect(existing.view().workspace?.coordinator?.session).toBe(retained.session);
       expect(listTeams(root)).toHaveLength(1);
       existing.releaseCoordinator(retained);
     } finally { existing.close(); }
 
-    await expect(dispatch(root, main.ctx, [{ ...task, task: 'Replacement text must not replace the original goal' }],
-      neverEnter, '-resumed')[0]!).rejects.toThrow(/Git|baseline/i);
+    const resumed = dispatch(root, main.ctx, [{ ...task, task: 'Replacement text must not replace the original goal' }],
+      neverEnter, '-resumed')[0]!;
+    expect((await rejectedOperation(resumed)).message).toMatch(/Git|baseline/i);
     const boards = listTeams(root);
     expect(boards).toHaveLength(1);
     expect(boards[0]).toMatchObject({ goal: task.task, projectGoal: 'Original project', workspace: {
       goalId: original.goalId, teamName: task.name, coordinatorLaunch: { member: 'Main.Investigate-0-resumed' },
     } });
     expect(boards[0]!.workspace!.runEpoch).toBeGreaterThan(original.runEpoch);
-    await expect(dispatch(root, main.ctx, [{ name: 'investigate', task: 'A separate team' }], neverEnter)[0]!)
-      .rejects.toThrow(/exact name Investigate/);
+    const other = dispatch(root, main.ctx, [{ name: 'investigate', task: 'A separate team' }], neverEnter)[0]!;
+    expect((await rejectedOperation(other)).message).toMatch(/exact name Investigate/);
     expect(listTeams(root).map(board => [board.workspace?.teamName, board.goal])).toEqual([['Investigate', task.task]]);
   } finally { await main.event('session_shutdown'); }
 }));
@@ -322,8 +325,8 @@ native('same Main retries after git init, dispatches an expert and delivers with
   const task = { name: 'Lead', task: 'Start a new project' };
   await main.event('session_start');
   try {
-    await expect(dispatch(root, main.ctx, [task], async () => { throw new Error('Unexpected entry'); })[0]!)
-      .rejects.toThrow(/No Git baseline/);
+    const first = dispatch(root, main.ctx, [task], async () => { throw new Error('Unexpected entry'); })[0]!;
+    expect((await rejectedOperation(first)).message).toMatch(/No Git baseline/);
     const teamId = listTeams(root)[0]!.workspace!.goalId;
     execFileSync('git', ['-C', root, 'init', '-qb', 'main']);
     await dispatch(root, main.ctx, [task], async (ctx, _, lead) => {
@@ -382,7 +385,7 @@ native('two Main sessions independently supervise logical teams and receive only
         const other = dispatch(root, main.ctx, [{ name: 'ExtraLead', task: 'Another group' }], async () => {
           throw new Error('Unexpected entry');
         });
-        await expect(other[0]!).rejects.toThrow(/exact name/);
+        expect((await rejectedOperation(other[0]!)).message).toMatch(/exact name/);
         for (const group of ['Implementation', 'Review']) {
           expect((await child.execute('group', { action: 'create', name: group, memberNames: [`${group}Expert`] }, group)).details)
             .toMatchObject({ state: 'accepted', group: { groupId: group } });
@@ -427,7 +430,7 @@ native('two Main sessions independently supervise logical teams and receive only
       expect(main.ctx.cwd).toBe(root);
       expect(main.reports.filter(text => text.includes(`${name} assigned`))).toHaveLength(1);
       expect(main.reports.filter(text => text.includes(`${name} finished`))).toHaveLength(1);
-      for (const report of main.reports) expect(report).toContain(`teamName:"${name}"`);
+      for (const report of main.reports) expect(report).toContain(`for team ${name}.`);
     }
     expect(readFileSync(join(root, 'source.txt'), 'utf8')).toBe('actual input');
     expect(git('show', ':source.txt')).toBe('index');

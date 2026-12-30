@@ -7,9 +7,11 @@ import { directoryIdentity } from '../baseline/baseline-git.ts';
 import { markFeedbackDelivered } from '../planning/control.ts';
 import type { Board } from '../planning/model.ts';
 import { closeAttempt, currentGoalContext } from '../planning/plan.ts';
-import { mainPrompt, prompt } from '../resources/prompts.ts';
+import { worktreeCapabilities } from '../publication/worktree-capabilities.ts';
+import { prompt, rolePrompt } from '../resources/prompts.ts';
 import { processIdentity } from '../storage/process-identity.ts';
-import { listTeams, openNamedTeam, openWorkspaceStore, teamByName, type WorkspaceLease, type WorkspaceStore } from '../storage/workspace-store.ts';
+import { assertWorkspaceProtocol, listTeams, openNamedTeam, openWorkspaceStore, teamByName,
+  type WorkspaceLease, type WorkspaceStore } from '../storage/workspace-store.ts';
 import { coordinatorMonitor } from '../supervision/monitor.ts';
 import { publicOmpTasks, type ProgressReport } from '../supervision/reports.ts';
 import { registerBroadcast } from '../tools/broadcast.ts';
@@ -23,7 +25,7 @@ import { registerSupervision } from '../tools/supervise.ts';
 import { registerSharedPanel } from '../ui/panel.ts';
 import { ContributionError } from '../workspace/contribution-error.ts';
 import { assertHealthyView, connectCoordinatorProvider, connectProvider, serveCoordinatorProvider, type ProviderRelay } from '../workspace/provider.ts';
-import { workspaceBackend, type Workspace, type WorkspaceStatus } from '../workspace/workspace.ts';
+import { assertWorkspaceAvailable, workspaceBackend, type Workspace, type WorkspaceStatus } from '../workspace/workspace.ts';
 import { registerSharedApproval } from './approval.ts';
 import { takeNativeJobs } from './boundary.ts';
 import { bindPreparedExpert, WorkspaceOwner } from './dispatch.ts';
@@ -52,11 +54,11 @@ declare module '../storage/workspace-store.ts' {
   interface WorkspaceState { coordinatorLaunch?: CoordinatorLaunch }
 }
 
-type Session = { store: WorkspaceStore; sid: string; cwd: string; member: string; actor: ExtensionContext['agent'] } & (
+type Session = { sid: string; cwd: string; member: string; actor: ExtensionContext['agent'] } & (
   { kind: 'main'; instructions: string; manager: ExtensionContext['sessionManager']; jobs?: AsyncJobManagerApi } |
-  { kind: 'coordinator'; owner: WorkspaceOwner; jobs?: NativeJobAudit } |
-  { kind: 'expert'; expert: SharedExpert } |
-  { kind: 'delegated'; workspace: Workspace }
+  { kind: 'coordinator'; store: WorkspaceStore; owner: WorkspaceOwner; jobs?: NativeJobAudit } |
+  { kind: 'expert'; store: WorkspaceStore; expert: SharedExpert } |
+  { kind: 'delegated'; store: WorkspaceStore; workspace: Workspace }
 );
 interface Startup {
   parentSid: string;
@@ -65,6 +67,7 @@ interface Startup {
   callId: string;
   itemIndex: number;
   job?: Pick<AsyncJob, 'id' | 'generation'>;
+  updateJob?: (job: NonNullable<CoordinatorLaunch['job']>) => void;
   teamId?: string;
   ready?: true;
   done?: Promise<void>;
@@ -104,9 +107,9 @@ async function expertMount(store: WorkspaceStore, remote: Pick<Workspace, 'statu
 }
 
 export default function registerSharedHost(pi: ExtensionAPI) {
-  const root = process.env.OMP_CONDUCTOR_ROOT;
-  if (!root) throw new Error(guidance.launcher);
-  const projectRoot = root;
+  if (!process.env.OMP_CONDUCTOR_ROOT) throw new Error(guidance.launcher);
+  let projectRoot: string;
+  let projectStore: WorkspaceStore | undefined;
   let session: Session | undefined;
   const lifetime = new AbortController();
   let unregisterParent: (() => void) | undefined;
@@ -141,7 +144,7 @@ export default function registerSharedHost(pi: ExtensionAPI) {
       if (teamId !== undefined && teamId !== item.store.view().workspace?.goalId) throw new Error('This session belongs to a different team.');
       return item.store;
     }
-    if (teamId === undefined) return item.store;
+    if (teamId === undefined) return projectStore ??= openWorkspaceStore(projectRoot);
     const known = teams.get(teamId);
     if (known && known.epoch === known.store.view().workspace?.runEpoch) return known.store;
     const store = openWorkspaceStore(projectRoot, teamId);
@@ -339,7 +342,16 @@ export default function registerSharedHost(pi: ExtensionAPI) {
     }
 
     try {
+      task.onPrepared?.(id);
       signal.throwIfAborted();
+      assertWorkspaceProtocol(projectRoot);
+      const { issue, volume } = worktreeCapabilities(projectRoot);
+      const required = process.platform === 'win32' ? 'NTFS' : process.platform === 'darwin' ? 'apfs' : undefined;
+      if (issue || !volume || (required && volume.fileSystem !== required))
+        throw new Error(`Workspace publication requires a verifiable ${required ?? 'POSIX'} root. ${issue?.reason ?? volume?.fileSystem ?? ''}`);
+      await assertWorkspaceAvailable();
+      signal.throwIfAborted();
+      if (current(ctx) !== main) throw new Error('The Main session changed during workspace preparation.');
       store = openNamedTeam(projectRoot, task.name, task.assignment, projectGoal, main.sid);
       const before = store.view();
       lastReport = before.supervision?.current?.id ?? before.supervision?.history.at(-1)?.id ?? 0;
@@ -354,6 +366,10 @@ export default function registerSharedHost(pi: ExtensionAPI) {
         if (board.supervision) delete board.supervision.final;
       }, { preparation: true });
       const team = store;
+      if (task.onPrepared) launch.updateJob = job => team.mutate(board => {
+        const row = board.workspace?.coordinatorLaunch;
+        if (row?.id === id && row.runEpoch === lease.runEpoch && row.parent === main.member) row.job = job;
+      });
       owner = new WorkspaceOwner(team, projectRoot, lease, task.member, main.member);
       const stopped = new AbortController();
       const preparationSignal = AbortSignal.any([signal, stopped.signal]);
@@ -430,6 +446,7 @@ export default function registerSharedHost(pi: ExtensionAPI) {
         const launch = launches.get(id);
         if (launch && job?.type === 'task' && job.ownerId === ctx.agent.id && job.agentId === launch.member) {
           launch.job = { id: job.id, generation: job.generation };
+          if (!launch.done) launch.updateJob?.(launch.job);
         }
       });
   }
@@ -478,15 +495,16 @@ export default function registerSharedHost(pi: ExtensionAPI) {
       if (session) throw new Error('This extension cannot admit another OMP session.');
       lifetime.signal.throwIfAborted();
       const route = ctx.agent.kind === 'sub' ? consumeRoute(ctx) : undefined;
-      if (!route && (ctx.agent.kind !== 'main' || ctx.agent.depth !== 0 || cwd !== projectRoot)) {
-        throw new Error('The main session is not at the project root.');
-      }
+      if (!route && (ctx.agent.kind !== 'main' || ctx.agent.depth !== 0)) throw new Error('Expected a main session.');
+      // ACP and restored sessions can open a different project from the launch directory.
+      projectRoot = !route ? cwd : route.kind === 'coordinator' ? route.parentCwd :
+        route.kind === 'expert' ? route.projectRoot : route.delegation.expert.projectRoot;
       const teamId = route?.kind === 'coordinator' ? route.goalId : route?.kind === 'expert' ? route.teamId : route?.delegation.expert.teamId;
-      store = openWorkspaceStore(projectRoot, teamId);
-      const binding = { store, sid, cwd, member, actor: ctx.agent };
+      const binding = { sid, cwd, member, actor: ctx.agent };
       const jobs = takeNativeJobs(sid);
-      if (!route) admitted = { kind: 'main', ...binding, instructions: mainPrompt(), manager: ctx.sessionManager, jobs };
+      if (!route) admitted = { kind: 'main', ...binding, instructions: rolePrompt('main'), manager: ctx.sessionManager, jobs };
       else if (route.kind === 'coordinator') {
+        store = openWorkspaceStore(projectRoot, teamId);
         const pending = (board: Board) => {
           const ws = board.workspace;
           const row = ws?.coordinatorLaunch;
@@ -512,15 +530,17 @@ export default function registerSharedHost(pi: ExtensionAPI) {
         owner = new WorkspaceOwner(team, projectRoot, lease, member, route.parent, audit);
         owner.attachProvider(remote);
         detachCoordinator = remote.disconnect;
-        admitted = { kind: 'coordinator', ...binding, owner, jobs: audit };
+        admitted = { kind: 'coordinator', ...binding, store, owner, jobs: audit };
       } else if (route.kind === 'delegated') {
+        store = openWorkspaceStore(projectRoot, teamId);
         const { expert, expertSid } = route.delegation;
         const remote = connectProvider(expert.provider, expert.attempt.group);
         workspace = remote;
         await expertMount(store, remote, expert);
         currentExpertAttempt(store.view(), expert.attempt, expertSid, expert.parent);
-        admitted = { kind: 'delegated', ...binding, workspace };
+        admitted = { kind: 'delegated', ...binding, store, workspace };
       } else {
+        store = openWorkspaceStore(projectRoot, teamId);
         const team = store;
         const remote = connectProvider(route.provider, route.attempt.group);
         workspace = remote;
@@ -542,7 +562,7 @@ export default function registerSharedHost(pi: ExtensionAPI) {
             currentExpertAttempt(resumed.view(), attempt, sid, route.parent);
           } finally { try { await provider.close(); } finally { resumed.close(); } }
         };
-        admitted = { kind: 'expert', ...binding, expert: new SharedExpert(team, remote, attempt, ctx, diskIdentity, remote.departed) };
+        admitted = { kind: 'expert', ...binding, store, expert: new SharedExpert(team, remote, attempt, ctx, diskIdentity, remote.departed) };
       }
       lifetime.signal.throwIfAborted();
       session = admitted;
@@ -551,7 +571,8 @@ export default function registerSharedHost(pi: ExtensionAPI) {
         const native = pi.getActiveTools();
         const role = admitted.kind;
         const project = role === 'main' ? mainTools : role === 'coordinator' ? coordinatorTools : expertTools;
-        const registerTodo = registerPlanTools(pi, planAuthority, role);
+        const messaging = role === 'main' || peerMessaging;
+        const registerTodo = registerPlanTools(pi, planAuthority, role, messaging);
         if (role === 'main') {
           const registerReconcile = registerRecoveryCommands(pi, mainStore,
             (context, teamId) => retryUnmount(teamId, current(context).sid));
@@ -562,7 +583,7 @@ export default function registerSharedHost(pi: ExtensionAPI) {
           if (item.kind !== 'expert') throw new Error('Handoff requires an admitted expert.');
           return item.expert;
         });
-        else registerSupervision(pi, (context, _action, teamName) => {
+        else registerSupervision(pi, role, (context, _action, teamName) => {
           const item = current(context);
           if (item.kind === 'main') {
             if (!teamName) throw new Error('Select a team by teamName.');
@@ -581,10 +602,10 @@ export default function registerSharedHost(pi: ExtensionAPI) {
             const { owner } = item;
             owner.store.assertLease(owner.lease);
             return { root: projectRoot, store: owner.store, lease: owner.lease, workspace: owner.provider!, runTool: owner.runTool.bind(owner) };
-          }, role);
+          }, role, messaging);
         }
         const active = new Set([...native, ...project]);
-        if (role !== 'expert' && native.includes('write') && (role === 'main' || peerMessaging)) {
+        if (role !== 'expert' && native.includes('write') && messaging) {
           registerBroadcast(pi, role, directory);
           active.add('team_broadcast');
         }
@@ -645,7 +666,7 @@ export default function registerSharedHost(pi: ExtensionAPI) {
       } else if (route?.kind === 'expert' && admitted.kind === 'expert') {
         unregisterParent = registerNativeDelegate(ctx, route, sid);
         stopExpertNotices = watchExpert(admitted);
-        const board = store.view();
+        const board = admitted.store.view();
         if (route.preparationId !== undefined && board.preparations?.some(row =>
           row.id === route.preparationId && row.cancelRequestedAt !== undefined)) {
           throw new Error('The original expert job received a cancellation request before session admission completed.');
@@ -753,7 +774,11 @@ export default function registerSharedHost(pi: ExtensionAPI) {
           teams.clear();
         }
       },
-      () => item?.kind === 'coordinator' ? item.owner.closeStore() : item?.store.close(),
+      () => projectStore?.close(),
+      () => {
+        if (item?.kind === 'coordinator') item.owner.closeStore();
+        else if (item && item.kind !== 'main') item.store.close();
+      },
     ]);
   });
 }

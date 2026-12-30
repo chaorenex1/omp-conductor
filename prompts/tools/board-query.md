@@ -1,15 +1,26 @@
-Use `board({})` to find the team and attempt. Main adds `teamName` to team queries; coordinators and experts default to their own team. Use only the selectors for the question at hand.
+{% if role == "main" %}
+Include the exact `teamName` for team queries. Use `board` to find the coordinator name. Another Main's records do not prove current native activity.
+{% elif role == "expert" %}
+Queries default to your team. Branch evidence is limited to your own branch. After final handoff use `receipt` for that attempt's result; leave further branch queries to the coordinator.
+{% else %}
+Queries default to your team.
+{% endif %}
 
-Use `board_query({action:"directory"})` to find project members across teams, optionally filtered by `teamName`. For a compact result, select `detailPath:["teams",0,"experts"]` for the first team's experts or use the returned continuation.
+`view` filters team detail; `directory` finds members across teams, optionally filtered by `teamName`. `plan` and `plans` read personal plans; filter `plans` by member, group, execution or linked ticket, or request `all:true`.
 
-- Did a handoff merge? `board_query({action:"receipt",attemptId,key})` uses the original handoff `opKey` as `key`. Check `receipt.result.disposition`, not just `receipt.state`. For a recorded file push, `detailPath:["receipt","result","push","state"]` selects the push outcome. A pending or save-only receipt may have no push.
-- What changed on a branch? `board_query({action:"changes",groupId})` takes **no `key`**. Read `operations` (not `changes`); each row has `kind`, `key`, `state`, `head` and `paths`. Select `detailPath:["operations"]` for the page. A selected branch's first page also includes `draft` from its checkpoint, not the live mount. A push belongs to the submitting branch; use its receipt to verify integration, not just the `main` operation list.
-- What conflicts remain? `board_query({action:"conflicts",groupId})` returns `conflicts`. For one recorded push, add `key` from its `kind:"push"` row in `operations` and read `operation`. This is a branch operation key, not the handoff key.
-- For changes and current conflicts, pass `nextCursor` as `cursor` for the next page (`limit` up to 50). Experts see only their own branch evidence. `action:"inputs"` shows recorded baseline and mainline versions.
-- `action:"delivery"` shows the latest real-worktree delivery, or the batch with the original operation `key`. Only Main and the team's coordinator can inspect it. `accepted` includes paths already consistent with the team's selected result; `written` records actual writes, and `remaining` and `conflicts` identify unresolved scope. This is not Git evidence.
-- `action:"report"` reads the original execution report. Copy its `reportDetail` from the board, or select the exact `executionId` and `attemptId`, or a legacy final handoff `batchId`. `reportAvailable:false` means no original is visible. A preview is not the original. `action:"history"` instead reads archived legacy commitments; it does not establish current obligations or execution results.
-- `action:"diagnostics"` shows recorded local launch, job, workspace and cleanup evidence. Use `groupId` to focus on a branch. It never submits an issue. Coordinator-only `action:"roles"` lists host-discovered definitions; listing a definition is not proof of an enabled tool.
+{% if "roles" in actions %}
+- `action:"roles"` lists host-discovered OMP Agent definitions and sources, not live people or guaranteed tools. Select a compatible definition for native `task` or omit the agent for a temporary expert. Resume an expert with the exact assigned name to reuse their branch.
+{% endif %}
+- `action:"receipt"`: supply `attemptId` and the original handoff `opKey` as `key`. Check `receipt.result.disposition` and `receipt.result.push`, not just receipt state. A pending or save-only receipt may have no push. Historical publication records do not prove current file contents.
+- `action:"changes"`: select a branch by `groupId` without a key. Read `operations` for kind, key, state, head and paths. The first page's `draft` is a checkpoint, not the live mount. Check a push on the submitting branch, not just the mainline.
+- `action:"conflicts"`: read current `conflicts` or supply a push operation's `key` from `operations` for that specific `operation`, not the handoff key. `inputs` shows recorded baseline and mainline versions. Page with `nextCursor` as `cursor` and `limit` up to 50.
+{% if "delivery" in actions %}
+- `action:"delivery"` shows the latest real-worktree delivery, or the batch with the original delivery `key`. Check the selected revision: `accepted` includes already matching paths, `written` records actual writes, and `remaining` and `conflicts` identify unresolved scope. Neither this receipt nor `reportedGit` independently verifies Git.
+{% endif %}
+- `action:"report"`: copy `reportDetail` or supply `executionId` and `attemptId`, or a legacy final handoff `batchId`. `reportAvailable:false` means no original is visible. A preview cannot replace it. `history` reads archived commitments, not current obligations.
+- `action:"diagnostics"`: inspect launch, workspace and cleanup evidence, optionally by `groupId`. This does not file an issue. If issue reporting is unavailable, say so; do not send project data elsewhere.
+{% if "recovery" in actions %}
+- `action:"recovery"` inspects a named workspace before reconciliation, optionally narrowed by `groupId`. Reading status does not claim a lease, start a provider, upgrade data or verify Git. Distinguish confirmed checkpoints from an observed native tail, pending restore or cleanup. Do not force an unmount or relaunch while ownership or effects are uncertain. For legacy pending effects or an unconfirmed tail, review the exact scope and digest with the user.
+{% endif %}
 
-For a compact `team_todo` result, pass `continuation.next` as returned to read plans. If detail changed, restart the read rather than repeating a write.
-
-{{detailInstructions}}
+{{ detailInstructions }}

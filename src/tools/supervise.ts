@@ -9,7 +9,8 @@ import { response } from './response.ts';
 type Authority = { store: WorkspaceStore; sid: string; lease?: WorkspaceLease };
 type SupervisionAction = 'inspect' | 'feedback' | 'report';
 
-export function registerSupervision(pi: ExtensionAPI, authority: (ctx: ExtensionContext, action: SupervisionAction, teamName?: string) => Authority,
+export function registerSupervision(pi: ExtensionAPI, role: 'main' | 'coordinator',
+  authority: (ctx: ExtensionContext, action: SupervisionAction, teamName?: string) => Authority,
   nativeTasks?: (ctx: ExtensionContext, board: Board) => readonly NativeTaskRow[] | undefined) {
   const z = pi.zod;
   const target = { teamName: z.string().trim().min(1), reportId: z.number().int().positive() };
@@ -22,16 +23,18 @@ export function registerSupervision(pi: ExtensionAPI, authority: (ctx: Extension
     z.object({ state: z.enum(['no_change', 'not_committed', 'blocked']) }).strict(),
   ]);
   const statement = { summary: text, evidence, next: text, git: git.optional() };
+  const report = z.object({ action: z.literal('report'), ...statement }).strict();
   const action = z.union([
     z.object({ action: z.literal('inspect'), ...target }).strict(),
     z.object({ action: z.literal('feedback'), ...target, decision, summary: text, evidence }).strict(),
-    z.object({ action: z.literal('report'), ...statement }).strict(),
+    report,
   ]);
-  const parameters = z.object({ action: z.enum(['inspect', 'feedback', 'report']), teamName: target.teamName.optional(), reportId: target.reportId.optional(),
-    summary: text.optional(), next: text.optional(), evidence: evidence.optional(), decision: decision.optional(), git: git.optional() }).strict();
+  const parameters = role === 'coordinator' ? report : z.object({
+    action: z.enum(['inspect', 'feedback']), ...target, decision: decision.optional(), summary: text.optional(), evidence: evidence.optional(),
+  }).strict();
   pi.registerTool<typeof parameters>({
     name: 'supervise', label: 'Supervision', loadMode: 'essential', approval: 'write', strict: false, parameters,
-    description: prompt('tools/supervise'), ...toolDisplay('supervise'),
+    description: prompt('tools/supervise', { role }), ...toolDisplay('supervise'),
     async execute(_call, args, _signal, _update, ctx) {
       const input = action.parse(args);
       const { store, sid, lease } = authority(ctx, input.action, 'teamName' in input ? input.teamName : undefined);

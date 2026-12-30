@@ -174,6 +174,26 @@ test('failed native session disposal retains the coordinator lease and explains 
   });
 });
 
+test('adoption binds the job to a streamed preparation without reopening its view or losing cancellation', async () => {
+  await withPreparation(async f => {
+    const request = task('Streamed', 'streamed-call', 1);
+    const abort = new AbortController();
+    let id = '';
+    const preparing = f.owner.prepareExpert({ ...request, signal: abort.signal, onPrepared: value => { id = value; } })
+      .then(() => undefined, error => error);
+    f.operations.push(preparing);
+    f.mount.resolve(f.provider);
+    await f.opened.promise;
+    const stage = f.row(id).stage;
+    const { job } = f.observe(request, id, 'adopted');
+    expect(f.row(id)).toMatchObject({ stage, native: { id: job.id, generation: job.generation } });
+    abort.abort();
+    expect(await preparing).toBeInstanceOf(Error);
+    expect(f.row(id).cancelRequestedAt).toBeDefined();
+    expect(f.openCalls).toHaveLength(1);
+  });
+});
+
 test('an accepted short name cannot start a concurrent preparation under a different allocated native member', async () => {
   await withPreparation(async f => {
     const original = task('Writer2', 'original-request');

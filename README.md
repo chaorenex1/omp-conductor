@@ -80,7 +80,7 @@ Linux 预编译程序需要 `libfuse3.so.3`（FUSE 3.10 或更高的 3.x 版本�
 
 ## 第一次使用
 
-1. 选择一个可信的 Git 项目。新项目运行 `git init` 后即可派工，无需首个提交。若此前因未建仓启动失败，用原协调者名称重试即可。已有项目用 `git status` 确认当前在本地分支上，且没有待解决的合并冲突。Conductor 不自动建仓或提交。
+1. 普通 OMP 会话启动不需要团队驱动或 Git 仓库。派工时才检查工作区组件和文件系统。新项目运行 `git init` 后即可派工，无需首个提交。若此前因未建仓派工失败，用原协调者名称重试即可。已有项目用 `git status` 确认当前在本地分支上，且没有待解决的合并冲突。Conductor 不自动建仓或提交。
 2. 按上面的 `--cwd` 示例启动，或在项目根目录直接运行 `omp-conductor`。首次使用 OMP 时，在交互界面用 `/login` 登录，再用 `/model` 选择模型。
 3. 说明目标、限制和验收方式，例如：
 
@@ -88,13 +88,21 @@ Linux 预编译程序需要 `libfuse3.so.3`（FUSE 3.10 或更高的 3.x 版本�
 
 4. 输入 `/team` 直接查看成员，优先打开本会话正在运行的团队。按 `T` 打开团队总览，选中后按 Enter 切换，Esc 取消。也可用 `/team <team-name>` 直达。用左右键或 `1`–`5` 切换成员、任务、变更、交付和记录，`/` 筛选，Enter 展开详情，`L` 查看关联项。查看「交付」确认哪些内容真正写回、哪些仍有冲突，以及协调者报告的 Git 结果。
 
+Conductor 作为扩展与 OMP 的全局插件、项目扩展和钩子一起加载。已安装并启用 OMP Dream 时，直接在持久主会话中输入 `/dream status`。无需重复指定扩展路径。项目扩展可以运行代码，请在可信目录启动。
+
+配置、提示词和会话入口沿用 OMP 的规则，包括 `PI_CONFIG_FILES`、`--config`、`-e` 和 `--hook`。`--no-extensions` 只加载显式指定的扩展（含 Conductor），`--trusted-extension` 使用指定清单及 Conductor，`--no-tools` 不加载任何扩展。团队派工需要两层子任务，`task.maxRecursionDepth` 未配置时默认为 2，显式设置优先。
+
+推测性启动由 OMP 的 `task.speculativeLaunch` 设置和原生授权决定。使用 `--print` 时，如需等待后台任务，请显式传入 `--wait-async`。
+
 主会话保留 OMP 的 `APPEND_SYSTEM.md` 加载规则：优先使用项目级文件，找不到时才使用用户级文件（默认 `~/.omp/agent/APPEND_SYSTEM.md`）。Conductor 在其后追加 Main 指令，无需手动引用。
+
+Conductor 按角色追加职责和判断标准。Main 负责用户沟通与核实结果，协调者负责派工、验收和交付，专家负责执行与交件。操作说明随工具提供：例如 Main 的 `supervise` 只列出查阅和建议，协调者只看到汇报；专家的 `project` 只说明目标和历史查询。依赖原生消息或 `eval` 的操作说明仅在对应能力可用时加入。
 
 ## 分工、名称与进度
 
 一个 Main 会话只派一名协调者。新增团队由协调者用 `group` 组织，不另开主线。**不同 Main 会话可以在同一项目目录同时启动不同名称的工作区**，不必等其他会话退出或清理。同名指向原工作区，仍须遵守该工作区的租约和恢复条件。
 
-创建及恢复都用 `tasks[].name`。协调者用 `SearchLead`、`DocsLead` 这样的短名称，专家用 `ClearResults`、`SearchTests` 这类贴合职责的名称。以英文字母开头，最多 32 个英文字母或数字；不要用随机串或尾号区分角色。按原名称恢复，大小写必须完全相同。协调者名称在项目内标识团队，专家名称在所属团队内标识该专家的分支。看板、监督和恢复工具用同一个 `teamName`，例如 `board({teamName:"SearchLead"})`。`executionId` 仍用于定位执行记录。`tasks[].agent` 可选用 OMP Agent 定义，不填则用临时专家。
+新派工时可省略 `tasks[].name`，由 OMP 自动命名，在看板查看实际名称。手动命名时以英文字母开头，最多 32 个英文字母或数字。恢复时使用原名称，大小写必须完全相同。协调者名称在项目内标识团队，专家名称在所属团队内标识该专家的分支。看板、监督和恢复工具用同一个 `teamName`，例如 `board({teamName:"SearchLead"})`。`tasks[].agent` 可选用 OMP Agent 定义，其原生工具范围不变。例如 `scout` 可以读文件，但不能写文件。
 
 协调者用 `group({action:"create",name:"Search",memberNames:["ClearResults","SearchTests"]})` 组织专家，再用原生 `task` 并行派工。`task.context` 只发给本批成员，写明共同目标、约束、输入版本、谁提供什么给谁、已定接口、待协商问题和共同验收标准。各自的 `task` 只写个人职责。开工后由相关专家通过原生 IRC 直接协商；后续批次和续派不会自动继承前一批的上下文，派工者要带上最新结论和已保存的成果引用。组和工单本身不会派工、取消作业或改变工具权限。协调者可用 `board_query({action:"roles"})` 发现角色定义。
 

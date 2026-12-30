@@ -12,7 +12,7 @@ import type { ToolSession } from '@oh-my-pi/pi-coding-agent/tools/registry';
 import { checkRegistry } from '../collaboration/check-registry.ts';
 import type { Assignment } from '../planning/model.ts';
 import type { SharedAssignment } from '../planning/plan.ts';
-import { prompt, sharedCoordinatorPrompt, sharedExpertPrompt } from '../resources/prompts.ts';
+import { prompt, rolePrompt } from '../resources/prompts.ts';
 import type { WorkspaceLease } from '../storage/workspace-store.ts';
 import { nativeApprovalRelay, type NativeApprovalRelay } from './approval.ts';
 
@@ -45,6 +45,7 @@ export interface NativeTask {
   outerCallId?: string;
   signal?: AbortSignal;
   requestId?: string;
+  onPrepared?: (id: string) => void;
   reportPreparation?: (text: string) => void;
 }
 export interface CoordinatorRoute extends BaseRoute {
@@ -58,11 +59,13 @@ export interface CoordinatorRoute extends BaseRoute {
 }
 export interface ExpertRoute extends BaseRoute {
   kind: 'expert';
+  projectRoot: string;
   teamId: string;
   attempt: SharedAssignment;
   preparationId?: string;
   preparationJob?: Pick<AsyncJob, 'id' | 'ownerId' | 'generation'>;
   preparationStarted?: number;
+  speculative?: boolean;
   provider: string;
   goalContext?: string;
 }
@@ -121,6 +124,7 @@ interface NativeItem {
   requestedAgent: boolean;
   roleSource: NonNullable<Assignment['roleSource']>;
   request?: { member: string; id: string };
+  speculative?: { id?: string; job?: AsyncJob };
   claimed?: boolean;
 }
 interface Options extends Executor.ExecutorOptions {
@@ -283,7 +287,8 @@ export function bindNativePoolDrain(sid: string | undefined, owner: string, mana
 }
 
 export function rememberNativeRoleSession(sid: string | undefined, session: RoleSession) {
-  if (!sid || (!delivery.getStore() && session.cwd !== process.env.OMP_CONDUCTOR_ROOT) || roleSessions.get(sid)?.deref() === session) return;
+  if (!sid || roleSessions.get(sid)?.deref() === session) return;
+  if (!delivery.getStore() && (session.taskDepth || !session.effectiveExtensionRoots?.().explicit.includes(sharedExtension))) return;
   // An already-created native task must not fall back to unmanaged execution once its parent closes.
   const ref = new WeakRef(session);
   roleSessions.set(sid, ref);
@@ -298,11 +303,6 @@ export function conductorRoutesIsolation(sid: string | undefined, kind: 'task' |
   if (kind === 'task') return managedNativeTask(sid);
   const parent = sid ? parents.get(sid) : undefined;
   return parent !== undefined && parent.depth > 0;
-}
-
-export function requiresNamedNativeTask(sid: string | undefined) {
-  const parent = sid ? parents.get(sid) : undefined;
-  return parent !== undefined && parent.depth < 2;
 }
 
 export async function discoverNativeRoles(sid: string) {
@@ -332,27 +332,25 @@ function roleSource(agent: AgentDefinition, requested: boolean): NativeItem['rol
   return { kind: requested ? 'agent' : 'task', name: agent.name, source: agent.source };
 }
 
-// Called by OMP's real task dispatch after its tool approval and native preflight.
+// Both final dispatch and authorized streamed launches pass native preflight.
 // Weak keys follow the parsed item and spawn parameters, not a reused call ID.
 export function stageNativeTaskItems(sid: string | undefined, callId: string, items: readonly TaskItem[],
   policies: readonly Pick<EffectiveSubagentPolicy, 'agent'>[], assignment: (item: TaskItem) => string,
-  reportPreparation?: NativeTask['reportPreparation']) {
+  reportPreparation?: NativeTask['reportPreparation'], streamedIndex?: number) {
   if (!sid) return;
   const parent = parents.get(sid);
   if (!parent) {
     if (managedNativeTask(sid)) throw new Error('The workspace task parent is not active.');
     return;
   }
-  if (parent.depth === 0 && items.length > 1) {
+  if (parent.depth === 0 && (items.length > 1 || (streamedIndex ?? 0) > 0)) {
     return 'Main can start only one coordinator. Send the whole goal in one task; the coordinator organizes teams with group and dispatches experts.';
   }
-  if (parent.depth < 2 && items.some(item => typeof item.name !== 'string' || !item.name.trim())) {
-    return 'Give the coordinator or each expert a short, nonempty `name`. Use the same name to resume it.';
-  }
-  for (const [itemIndex, item] of items.entries()) {
+  for (const [index, item] of items.entries()) {
     const requestedAgent = !!item.agent?.trim();
-    nativeItems.set(item, { parent, sid, callId, itemIndex, name: item.name, assignment: item.task ?? assignment(item),
-      requestedAgent, roleSource: roleSource(policies[itemIndex]!.agent, requestedAgent), reportPreparation });
+    nativeItems.set(item, { parent, sid, callId, itemIndex: streamedIndex ?? index, name: item.name, assignment: item.task ?? assignment(item),
+      requestedAgent, roleSource: roleSource(policies[index]!.agent, requestedAgent), reportPreparation,
+      speculative: streamedIndex === undefined ? undefined : {} });
   }
 }
 
@@ -366,16 +364,27 @@ function taskName(parent: NativeParent, id: string, name?: string) {
 }
 
 function itemTask(item: NativeItem, member: string, source = item.roleSource): NativeTask {
-  return { member, name: item.name ?? taskName(item.parent, member), role: source.name, roleSource: source,
+  return { member, name: taskName(item.parent, member, item.name), role: source.name, roleSource: source,
     callId: item.callId, itemIndex: item.itemIndex, assignment: item.assignment, reportPreparation: item.reportPreparation };
 }
 
-export function prepareNativeTaskJob(params: object, member: string) {
-  const item = nativeItems.get(params);
+export function prepareNativeTaskJob(params: object, member: string, adoptedRun?: object) {
+  const item = nativeItems.get(adoptedRun ?? params);
   if (!item) return;
   const { parent } = item;
   if (parents.get(item.sid) !== parent || item.request) throw new Error('The native job has no current unused task item.');
   if (!parent.request || !parent.registered) return;
+  const early = item.speculative;
+  if (early) {
+    // Job registration and the first workspace request may occur in either order.
+    return (job: AsyncJob | undefined) => {
+      if (!job) return;
+      if (job.agentId !== member || job.ownerId !== parent.member || job.toolCallId !== item.callId || early.job)
+        throw new Error('The adopted native job does not match its streamed task.');
+      early.job = job;
+      if (early.id) parent.registered!(early.id, job);
+    };
+  }
   const id = parent.request(itemTask(item, member));
   item.request = { member, id };
   return (job: AsyncJob | undefined) => { parent.registered!(id, job); };
@@ -397,6 +406,11 @@ export function identifyNativeTask(options: Options, request: NativeLaunchReques
     item.claimed = true;
     const task = itemTask(item, options.id, roleSource(policy.agent, item.requestedAgent));
     task.requestId = item.request?.id;
+    const early = item.speculative;
+    if (early && parent.registered) task.onPrepared = id => {
+      early.id = id;
+      if (early.job) parent.registered!(id, early.job);
+    };
     launches.set(options, { sid, parent, task });
   } else {
     if (!parent?.delegatedPeers) return;
@@ -441,16 +455,8 @@ export async function routeSubprocess(run: typeof Executor.runSubprocess, option
   try {
     if (route.parentSid !== sid || route.parentCwd !== parent.cwd) throw new Error('The route belongs to a different native parent.');
     checkOptions(options, route, parent.cwd);
-    // Bundled role tool lists are workflow defaults, not operator grants.
-    // Preserve plan mode, locally configured agent limits, native settings,
-    // model policy, approvals, and normal extension-tool activation.
-    let agent = options.agent;
-    if (route.kind !== 'delegated' && agent.source === 'bundled') {
-      if (!options.restrictToolNames && agent.tools) agent = { ...agent, tools: undefined };
-      if (route.kind === 'coordinator' && agent.name === 'task') {
-        agent = { ...agent, systemPrompt: prompt('coordinator/role') };
-      }
-    }
+    const agent = route.kind === 'coordinator' && options.agent.source === 'bundled' && options.agent.name === 'task'
+      ? { ...options.agent, systemPrompt: prompt('coordinator/role') } : options.agent;
     let peerMessaging = options.enableIrc !== false && (!agent.tools || agent.tools.includes('write'));
     if (peerMessaging && options.settings) {
       // Do not load native settings from this preload until its hooks are installed.
@@ -504,7 +510,7 @@ export function routedPrompt(member: string, cwd: string) {
   if (item !== delivery.getStore() || item.refused || item.route.cwd !== cwd) {
     throw new Error('The native system prompt could not be bound to its workspace directory.');
   }
-  return item.route.kind === 'coordinator' ? sharedCoordinatorPrompt() : item.route.kind === 'expert' ? sharedExpertPrompt() : undefined;
+  return item.route.kind === 'delegated' ? undefined : rolePrompt(item.route.kind);
 }
 
 // Only the original native warm reviver gets a route; cold task replay cannot reopen a mount.

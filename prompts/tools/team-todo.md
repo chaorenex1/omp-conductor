@@ -1,4 +1,4 @@
-Required for every coordinator and expert assignment, including single-step work. Create and update your own plan as work progresses. Call with no arguments or `op:"view"` for your plan. Use `all:true` for the team, or use `member`, `groupId`, `executionId` or an explicitly linked ticket `id` as filters for current and historical plans. Do not combine `all:true` with filters.
+Call with no arguments or `op:"view"` for your plan. Use `all:true` for the team, or use `member`, `groupId`, `executionId` or an explicitly linked ticket `id` as filters for current and historical plans. Do not combine `all:true` with filters.
 
 Each plan has two levels: phases and steps. Use `init` with `list:[{phase:"Review",items:["Compare inputs","Check the result"]}]`. Use `append` with `revision`, `phase` and `items` to add steps to an existing or new phase. On resume, continue the current plan or initialize one if none exists.
 

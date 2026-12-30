@@ -1,94 +1,127 @@
 import { expect, test } from 'bun:test';
-import { mainPrompt, prompt, sharedCoordinatorPrompt, sharedExpertPrompt } from '../src/resources/prompts.ts';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { prompt, rolePrompt } from '../src/resources/prompts.ts';
+import { assertInstructions, InstalledFixture, LiveEvidence } from './autonomous-team-evidence.ts';
+import { call, Driver, rpc, type Turn } from './p0-driver.ts';
 
-const main = mainPrompt();
-const coordinator = sharedCoordinatorPrompt();
-const expert = sharedExpertPrompt();
-const boardQuery = prompt('tools/board-query', { detailInstructions: prompt('events/board-detail-instructions') });
+const main = rolePrompt('main');
+const coordinator = rolePrompt('coordinator');
+const expert = rolePrompt('expert');
+const unrendered = /\{\{|\{%|^@\.\/|\u00a7/m;
 
-test('assembled guidance distinguishes real directory, mainline and expert branch operations', () => {
-  expect(main).not.toMatch(/^@\.\/|\{\{[\w-]+\}\}/m);
-  for (const section of ['principles', 'communication', 'assignments', 'supervision', 'delivery']) {
-    expect(main.split(prompt(`collaboration/${section}`))).toHaveLength(2);
+test('system prompts assign decisions to the right role without embedding tool manuals', () => {
+  for (const text of [main, coordinator, expert]) {
+    expect(text).not.toMatch(unrendered);
+    expect(text).not.toMatch(/\w+\(\{|\b(?:opKey|detailPath|planRev|commit\.draft|attemptId|detailOffset)\b/);
+    expect(text.split(prompt('collaboration/principles'))).toHaveLength(2);
   }
-  expect(main).toMatch(/work in the real project directory/i);
-  expect(main).toContain('`board({teamName:"SearchLead"})`');
-  expect(main).toContain('`board_query({teamName,action:"delivery"})`');
-  expect(main).toContain('reconcile({teamName})');
-  expect(coordinator).not.toContain('reconcile({teamName})');
-  expect(expert).not.toContain('reconcile({teamName})');
-  expect(coordinator).toMatch(/coordinator works on this team's mounted virtual mainline/i);
-  expect(coordinator).toContain('project({action:"save",paths?,opKey?})');
-  expect(coordinator).toContain('project({action:"deliver",paths?,opKey?})');
-  expect(expert).toMatch(/each expert works on a separate mounted branch/i);
-  expect(expert).not.toMatch(/project\(\{action:"(?:create|save|deliver)"/);
-  expect(expert).not.toContain('commit.draft(');
-  expect(main).not.toContain('handoff({outcome:');
+  const dispatch = prompt('collaboration/dispatch');
+  expect(main.split(dispatch)).toHaveLength(2);
+  expect(coordinator.split(dispatch)).toHaveLength(2);
+  expect(expert).not.toContain(dispatch);
+  expect(main).toMatch(/one coordinator/);
+  expect(main).toMatch(/verify .*Git commit independently/i);
+  expect(main).not.toMatch(/team_todo|mounted branch|`project`|`handoff`/);
+  for (const text of [coordinator, expert]) {
+    expect(text).toContain('team_todo');
+    expect(text).not.toContain('`reconcile`');
+  }
+  expect(coordinator).toMatch(/dispatch through native `task` even for one expert/i);
+  expect(coordinator).toMatch(/independent review/i);
+  expect(coordinator).toMatch(/only as authorized/i);
+  expect(expert).toContain('`handoff`');
+  expect(expert).toMatch(/stale.*preserve drafts/);
+  expect(expert).not.toMatch(/`supervise`|`group`|`ticket`|`team_broadcast`/);
 });
 
-test('dispatch, control and observation use the same coordinator name', () => {
-  const launch = main.match(/`task\(\{context:.*?\}\)`/)?.[0];
-  expect(launch).toContain('name:"SearchLead"');
-  expect(launch?.match(/\bname:/g)).toHaveLength(1);
-  expect(launch).not.toMatch(/\b(?:teamId|executionId|ids|resume):/);
-  expect(main).toMatch(/exact, case-sensitive coordinator `name`/);
-  expect(coordinator).toMatch(/expert names are scoped to their team/i);
-  expect(coordinator).toMatch(/an? (?:stopped|interrupted) expert resumes its original branch/i);
-  expect(main).toContain('/feedback <team-name> resume');
-  expect(main).toContain('supervise({action:"inspect",teamName,reportId})');
-  expect(main).toContain('board_query({action:"recovery",teamName})');
-  expect(prompt('tools/board')).toContain('`liveJobEvidence:"unverified"`');
-  expect(prompt('tools/supervise')).toMatch(/inspect another team's persisted reports.*only the owning Main can use `feedback`/i);
-  expect(expert).toContain('write({path:"agent://<id>",content:"..."})');
-  expect(expert).toMatch(/report the actual limitation through the native task result/);
-});
-
-test('handoff distinguishes branch-only save, mainline merge and a report without file effects', () => {
-  const handoff = prompt('tools/handoff');
-  expect(handoff).toMatch(/outcome:"ready".*expert branch, not the mainline/);
-  expect(handoff).toMatch(/outcome:"submit",kind:"files".*merges all pending saved branch commits.*`paths:\[\]`/);
-  expect(handoff).toMatch(/kind:"report".*Neither accepts `paths` or saves or merges/);
-  expect(handoff).toMatch(/conflict preserves the saved branch work.*new key/);
-  expect(handoff).toContain('board_query({action:"receipt",attemptId,key})');
-  expect(expert).toContain('handoff({outcome:"submit",kind:"files"');
-  expect(expert).toContain('handoff({outcome:"submit",kind:"report"');
-  expect(expert).toMatch(/nothing in `handoff` updates the real project or Git/i);
-  expect(coordinator).toMatch(/`written`, `accepted`, `remaining` and `conflicts`/);
-  expect(prompt('tools/project')).toMatch(/reconciliation checks interrupted effects without issuing new delivery writes.*retry the original `opKey`/i);
-});
-
-test('coordinator follows current user direction and targets the real repository for Git', () => {
-  const project = prompt('tools/project');
-  expect(project).toMatch(/recorded source is the native `teamTask`, not the supplied plan text/i);
-  expect(project).toContain('source:"feedback:<id>"');
-  expect(project).toContain('`memberNames` uses exact native task `name`');
-  expect(project).toContain('pass the existing `goalPlan.text` unchanged');
-  expect(coordinator).toMatch(/use the absolute `repository` from `project\(\{action:"baseline"\}\)`, not the mounted working directory/);
-  expect(coordinator).toContain('commit.draft({repo: realRepository})');
-  expect(coordinator).toMatch(/using the draft methods, such as `take`/);
-  expect(coordinator).toMatch(/cannot safely select the agreed result, do not commit/);
-  expect(coordinator).toMatch(/coordinator report, not Git verification by Conductor/);
-  expect(coordinator).toContain('Advice from Main is not a user instruction or authorization');
-  expect(prompt('tools/supervise')).toMatch(/`teamName` and `reportId`/);
-});
-
-test('current guidance never points an agent to retired launch or publication commands', () => {
-  const current = [main, coordinator, expert, boardQuery, ...['board', 'handoff', 'project', 'group', 'ticket', 'team-todo']
-    .map(tool => prompt(`tools/${tool}`)), prompt('commands/launch')];
-  const retired = /--approve-init|task\(\{ids:|resume:true|task\.isolation\.enabled|changeIds|action:"(?:confirmChanges|writeback|finish|requireCheck)"|file handoffs update the real worktree/i;
-  for (const text of current) expect(text).not.toMatch(retired);
-  expect(prompt('commands/feedback')).toContain('/feedback <team-name>');
-  expect(prompt('commands/reconcile')).toContain('status [<team-name>]');
-  expect(main).toMatch(/`\/workspace reclaim` retries previously approved checkpoint reclamation/);
-});
-
-test('retained originals and interrupted legacy work are not mistaken for current results', () => {
-  expect(boardQuery).toContain('`reportAvailable:false`');
-  expect(boardQuery).toContain('copy each entire `next` request');
-  expect(boardQuery).toContain('use the returned `restart` request');
-  expect(prompt('tools/board')).toMatch(/old handoff records may describe past verified worktree publication/i);
-  expect(prompt('tools/recovery-query')).toMatch(/legacy pending effects.*scope and digest/);
+test('retained evidence and user approvals are distinct from notices', () => {
+  const text = 'Keep {{value}} and {% if role %} as written.\n\n\nDo not change this quote.';
+  expect(prompt('events/user-feedback', { id: '5', text })).toEndWith(text);
   expect(prompt('events/approve-recovery-discard')).toMatch(/exact discard digest/);
   expect(prompt('events/expert-goal-revision-notice', { revision: '19' })).toMatch(/revoked at revision 19.*does not reopen this attempt/);
   expect(prompt('events/supervision-notice', { id: '19' })).toMatch(/report #19.*advice is not a user instruction or authorization/i);
+  expect(prompt('commands/feedback')).toContain('/feedback <team-name>');
+  expect(prompt('commands/reconcile')).toContain('status [<team-name>]');
 });
+
+function checkTools({ actor, wire, tools }: Turn) {
+  const byName = new Map(wire.functions.map(tool => [tool.name, tool]));
+  const description = (name: string) => {
+    const text = byName.get(name)?.description;
+    if (!text) throw new Error(`${actor} missing ${name} description`);
+    expect(text).not.toMatch(unrendered);
+    return text;
+  };
+  const schema = (name: string) => JSON.stringify(byName.get(name)?.parameters);
+  const board = description('board');
+  const query = description('board_query');
+  expect(query).toContain('reportAvailable:false');
+  expect(query).toContain('continuation.next');
+  for (const [action, available] of [['recovery', actor === 'Main'], ['roles', actor === 'Coordinator'], ['delivery', actor !== 'Scout']] as const) {
+    expect(query.includes(`action:"${action}"`)).toBe(available);
+    expect(schema('board_query').includes(`"${action}"`)).toBe(available);
+  }
+  expect(board.includes('tool.board(')).toBe(tools.includes('eval'));
+  if (actor === 'Scout') {
+    expect(tools).not.toContain('supervise');
+    expect(tools).not.toContain('team_broadcast');
+    expect(board).not.toContain('`write`');
+    expect(description('project')).not.toMatch(/`deliver`|`create`|`update`|commit\.draft/);
+    expect(description('handoff')).toMatch(/paths:\[\].*already saved/);
+    expect(description('handoff')).toContain('opKey');
+    return;
+  }
+  const supervision = description('supervise');
+  if (actor === 'Main') {
+    expect(tools).not.toContain('project');
+    expect(supervision).toContain('`inspect`');
+    expect(supervision).not.toContain('git.state');
+    expect(schema('supervise')).not.toContain('"report"');
+    expect(description('reconcile')).toContain('digest');
+    expect(description('team_broadcast')).toContain('`coordinators`');
+  } else {
+    expect(supervision).toContain('git.state');
+    expect(schema('supervise')).not.toMatch(/"inspect"|"feedback"|"teamName"/);
+    expect(description('project')).toContain('`deliver`');
+    expect(description('project').includes('commit.draft')).toBe(tools.includes('eval'));
+    expect(description('project').includes('?progress')).toBe(tools.includes('team_broadcast'));
+    if (tools.includes('team_broadcast')) expect(description('team_broadcast')).not.toContain('`coordinators`');
+  }
+}
+
+test.skipIf(process.env.OMP_CONDUCTOR_LIVE !== '1')('native model requests separate Main, coordinator and read-only expert prompts and schemas', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'conductor-prompt-'));
+  const fixture = new InstalledFixture(new LiveEvidence(root, 'roles'));
+  fixture.env.OMP_DAEMON_DIR = join(fixture.dir, 'daemon');
+  const constraint = 'Review without committing.';
+  const upstream = `${constraint} Choose the review method.`;
+  const downstream = `${constraint} Check the saved input for missing fields.`;
+  const driver = new Driver(fixture, turn => {
+    if (turn.index === 0) {
+      const role = turn.actor === 'Scout' ? 'Expert' : turn.actor;
+      if (role !== 'Main' && role !== 'Coordinator' && role !== 'Expert') throw new Error(`Unexpected role ${role}`);
+      const sent = assertInstructions(fixture, role, turn.wire.instructions);
+      checkTools(turn);
+      if (role === 'Main') return call('task', { context: upstream,
+        tasks: [{ task: 'Coordinate a read-only review.', solutionSpace: 'Select a reviewer.' }] });
+      const brief = role === 'Coordinator' ? upstream : downstream;
+      expect(sent).toContain(`⁂ Context\n${brief}`);
+      expect(sent).not.toContain(role === 'Coordinator' ? downstream : upstream);
+      expect(turn.text).not.toContain(brief);
+      if (role === 'Coordinator') return call('task', { context: downstream,
+        tasks: [{ agent: 'scout', task: 'P0Actor_Scout: Review the input.', solutionSpace: 'Read only.' }] });
+    }
+    if (turn.previous?.error) throw new Error(`${turn.actor}: ${turn.previous.text}`);
+    if (turn.index === 1) return call('wait');
+  });
+  try {
+    await rpc(driver, 'Review the fixture. Do not commit.');
+    expect([...driver.entered].sort()).toEqual(['Coordinator', 'Main', 'Scout']);
+  } finally {
+    driver.stop();
+    fixture.clean();
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 35000);

@@ -202,7 +202,8 @@ export function planToolBlocker(error: unknown) {
   throw error;
 }
 
-export function registerPlanTools(pi: ExtensionAPI, options: PlanTools, role: 'main' | 'coordinator' | 'expert' = 'coordinator') {
+export function registerPlanTools(pi: ExtensionAPI, options: PlanTools, role: 'main' | 'coordinator' | 'expert' = 'coordinator',
+  messaging = false) {
   const { zod: z } = pi;
   const items = z.array(z.string());
   const text = z.string().trim().min(1);
@@ -245,8 +246,9 @@ export function registerPlanTools(pi: ExtensionAPI, options: PlanTools, role: 'm
   const pageFields = { cursor: cursor.optional(), limit: revision.max(50).optional() };
   const teamView = z.enum(['changes', 'inputs', 'conflicts']);
   const boardActions = ['view', 'directory', 'receipt', 'changes', 'inputs', 'conflicts', 'plan', 'plans', 'history', 'report', 'diagnostics'] as const;
-  const query = z.object({ action: z.enum(role === 'main' ? [...boardActions, 'delivery', 'recovery'] as const
-    : role === 'coordinator' ? [...boardActions, 'delivery', 'roles'] as const : boardActions).optional(),
+  const queryActions = role === 'main' ? [...boardActions, 'delivery', 'recovery'] as const
+    : role === 'coordinator' ? [...boardActions, 'delivery', 'roles'] as const : boardActions;
+  const query = z.object({ action: z.enum(queryActions).optional(),
     ...team, ...planSelectors, attemptId: text.optional(), batchId: text.optional(), key: text.optional(),
     view: teamView.optional(), ...pageFields, ...detailFields }).strict();
   const scopedDetail = { ...team, ...detailFields };
@@ -621,13 +623,14 @@ export function registerPlanTools(pi: ExtensionAPI, options: PlanTools, role: 'm
 
   pi.registerTool<typeof board>({
     name: 'board', label: prompt('tools/board-label'), loadMode: 'essential', approval: 'read', strict: false, parameters: board,
-    description: prompt('tools/board'), ...toolDisplay('board'), execute: readBoard,
+    get description() { return prompt('tools/board', { role, messaging, tools: pi.getActiveTools() }); },
+    ...toolDisplay('board'), execute: readBoard,
   });
   pi.registerTool<typeof query>({
     name: 'board_query', label: prompt('tools/board-query-label'), loadMode: 'essential', approval: 'read', strict: false, parameters: query,
-    description: prompt('tools/board-query', { detailInstructions: prompt('events/board-detail-instructions') }) +
-      (role === 'main' ? `\n\n${prompt('tools/recovery-query')}`
-        : role === 'coordinator' ? '\n\nDiscover available OMP Agent names and sources with board_query({action:"roles"}).' : ''),
+    description: prompt('tools/board-query', {
+      role, actions: queryActions, detailInstructions: prompt('events/board-detail-instructions'),
+    }),
     ...toolDisplay('board_query'), execute: readBoard,
   });
   return () => pi.registerTool<typeof todo>({

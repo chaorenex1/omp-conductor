@@ -39,7 +39,7 @@ function fixture(nativeTasks?: () => readonly NativeTaskRow[]) {
   store.mutate(board => { board.hostMainSid = 'main'; board.workspace!.coordinatorMember = 'SearchLead'; }, lease);
   const mainStore = openWorkspaceStore(root, lease.goalId);
   function tools(sid: string, lease?: WorkspaceLease, projection = lease ? store : mainStore) {
-    return toolRunner(pi => registerSupervision(pi, () => ({ store: projection, sid, lease }), nativeTasks));
+    return toolRunner(pi => registerSupervision(pi, lease ? 'coordinator' : 'main', () => ({ store: projection, sid, lease }), nativeTasks));
   }
   const teamName = 'SearchLead';
   const inputs = { inspect: { ...inspect, teamName }, adjust: { ...adjust, teamName }, confirm: { ...confirm, teamName } };
@@ -352,13 +352,13 @@ test('late advice appends only to its exact report, stays separate from user ins
   const { coordinator, main, outsider, lease, store, inputs: { adjust, confirm, inspect } } = f;
   const notices: number[] = [];
   const watch = coordinatorMonitor(store, lease, id => notices.push(id));
-  await expect(main(report)).rejects.toThrow(/coordinator/);
+  await expect(main(report)).rejects.toThrow(/action/);
   await expect(coordinator({ ...report, evidence: [] })).rejects.toThrow();
   await expect(coordinator({ ...report, action: 'resolve', reportId: 1 })).rejects.toThrow();
   await coordinator(report);
   expect(await outsider(inspect)).toMatchObject({ owned: false, liveJobEvidence: 'unverified', report: { summary: claim.summary } });
   await expect(outsider(adjust)).rejects.toThrow(/Main/);
-  await expect(coordinator(adjust)).rejects.toThrow(/Main/);
+  await expect(coordinator(adjust)).rejects.toThrow(/action/);
   await expect(main({ ...adjust, reportId: 404 })).rejects.toThrow(/that ID/);
   await main(confirm);
   await coordinator({ ...report, summary: 'Continued without approval' });
@@ -425,7 +425,7 @@ test('supervision feedback targets the exact team and report even when two activ
       board.workspace!.coordinatorMember = 'ReportLead';
     });
     const byTeam = new Map([['SearchLead', f.mainStore], ['ReportLead', nextStore]]);
-    const main = toolRunner(pi => registerSupervision(pi, (_ctx, _action, teamName) => ({ store: byTeam.get(teamName!)!, sid: 'main' })));
+    const main = toolRunner(pi => registerSupervision(pi, 'main', (_ctx, _action, teamName) => ({ store: byTeam.get(teamName!)!, sid: 'main' })));
     const old = { ...adjust, teamName: 'SearchLead' };
     expect(await coordinator(report)).toMatchObject({ teamName: old.teamName, teamId: lease.goalId, report: { id: old.reportId } });
     const second = { ...report, summary: 'Second team report' };
@@ -531,7 +531,7 @@ test('Main inspects only coordinator-reported Git facts, separately from current
   await expect(coordinator({ ...report, git: { state: 'committed' } })).rejects.toThrow();
   await expect(coordinator({ ...report, git: { state: 'committed', commit: 'short' } })).rejects.toThrow();
   await expect(coordinator({ ...report, git: { state: 'blocked', commit: unknownCommit } })).rejects.toThrow();
-  await expect(main({ ...report, git: { state: 'no_change' } })).rejects.toThrow(/coordinator/);
+  await expect(main({ ...report, git: { state: 'no_change' } })).rejects.toThrow(/action.*report/);
   expect(store.view().supervision).toBeUndefined();
 
   store.mutate(board => {
