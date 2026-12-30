@@ -1,6 +1,6 @@
-Use `board({})` to find the team and attempt. Main adds `teamId` to team queries; coordinators and experts default to their own team. Use only the selectors for the question at hand.
+Use `board({})` to find the team and attempt. Main adds `teamName` to team queries; coordinators and experts default to their own team. Use only the selectors for the question at hand.
 
-Use `board_query({action:"directory"})` to find project members across teams, optionally filtered by `teamId`. For a compact result, select `detailPath:["teams",0,"experts"]` for the first team's experts or use the returned continuation.
+Use `board_query({action:"directory"})` to find project members across teams, optionally filtered by `teamName`. For a compact result, select `detailPath:["teams",0,"experts"]` for the first team's experts or use the returned continuation.
 
 - Did a handoff merge? `board_query({action:"receipt",attemptId,key})` uses the original handoff `opKey` as `key`. Check `receipt.result.disposition`, not just `receipt.state`. For a recorded file push, `detailPath:["receipt","result","push","state"]` selects the push outcome. A pending or save-only receipt may have no push.
 - What changed on a branch? `board_query({action:"changes",groupId})` takes **no `key`**. Read `operations` (not `changes`); each row has `kind`, `key`, `state`, `head` and `paths`. Select `detailPath:["operations"]` for the page. A selected branch's first page also includes `draft` from its checkpoint, not the live mount. A push belongs to the submitting branch; use its receipt to verify integration, not just the `main` operation list.

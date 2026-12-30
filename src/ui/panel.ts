@@ -15,7 +15,7 @@ import type { DirectoryTeam } from '../tools/directory.ts';
 import { branchConflictScopes, teamOverview } from '../tools/plan-tools.ts';
 import { mainStartup } from '../tools/recovery.ts';
 import { createProjectPanelData, createSharedPanelData, readPanelInputs, sharedPanelTabs, type PanelInputs } from './panel-data.ts';
-import { teamNameOf, type WorkspaceStore } from '../storage/workspace-store.ts';
+import { teamByName, teamNameOf, type WorkspaceStore } from '../storage/workspace-store.ts';
 import type { PanelPage } from './types.ts';
 
 interface PanelViewAuthority {
@@ -168,7 +168,7 @@ export function registerSharedPanel(
     async handler(args, ctx) {
       if (!isMainThread || ctx.agent.kind !== 'main' || ctx.agent.depth !== 0 || ctx.mode !== 'tui' || !ctx.hasUI) return;
       const selected = args.trim() || undefined;
-      if (selected && /\s/.test(selected)) { ctx.ui.notify('Usage: /team [team-id]', 'warning'); return; }
+      if (selected && /\s/.test(selected)) { ctx.ui.notify('Usage: /team [team-name]', 'warning'); return; }
       try {
         const { tasks, teams, watchJobs, lifetime } = options;
         if (lifetime?.aborted) return;
@@ -213,7 +213,8 @@ export function registerSharedPanel(
             mainStarting: () => options.mainStarting?.(teamId) ?? false,
           }), switchTeam: () => open('switch') }), undefined, changed => watchProject(changed, teamId), true);
         };
-        let current = selected ?? initialTeam(teams(ctx), mainSid);
+        const boards = teams(ctx);
+        let current = selected ? teamByName(boards, selected).workspace!.goalId : initialTeam(boards, mainSid);
         while (!lifetime?.aborted) {
           if (current) {
             try {

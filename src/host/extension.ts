@@ -9,7 +9,7 @@ import type { Board } from '../planning/model.ts';
 import { closeAttempt, currentGoalContext } from '../planning/plan.ts';
 import { mainPrompt, prompt } from '../resources/prompts.ts';
 import { processIdentity } from '../storage/process-identity.ts';
-import { listTeams, openNamedTeam, openWorkspaceStore, type WorkspaceLease, type WorkspaceStore } from '../storage/workspace-store.ts';
+import { listTeams, openNamedTeam, openWorkspaceStore, teamByName, type WorkspaceLease, type WorkspaceStore } from '../storage/workspace-store.ts';
 import { coordinatorMonitor } from '../supervision/monitor.ts';
 import { publicOmpTasks, type ProgressReport } from '../supervision/reports.ts';
 import { registerBroadcast } from '../tools/broadcast.ts';
@@ -21,6 +21,7 @@ import { prepareStartupBaseline, registerProjectTool } from '../tools/project.ts
 import { registerRecoveryCommands } from '../tools/recovery.ts';
 import { registerSupervision } from '../tools/supervise.ts';
 import { registerSharedPanel } from '../ui/panel.ts';
+import { ContributionError } from '../workspace/contribution-error.ts';
 import { assertHealthyView, connectCoordinatorProvider, connectProvider, serveCoordinatorProvider, type ProviderRelay } from '../workspace/provider.ts';
 import { workspaceBackend, type Workspace, type WorkspaceStatus } from '../workspace/workspace.ts';
 import { registerSharedApproval } from './approval.ts';
@@ -69,8 +70,8 @@ interface Startup {
   done?: Promise<void>;
 }
 const common = ['board', 'board_query'];
-const mainTools = [...common, 'supervise'];
-const coordinatorTools = [...mainTools, 'project', 'group', 'ticket', 'team_todo'];
+const mainTools = [...common, 'supervise', 'reconcile'];
+const coordinatorTools = [...common, 'supervise', 'project', 'group', 'ticket', 'team_todo'];
 const expertTools = [...common, 'project', 'team_todo', 'handoff'];
 
 function mountedView(status: WorkspaceStatus, epoch: number, group: string,
@@ -116,6 +117,9 @@ export default function registerSharedHost(pi: ExtensionAPI) {
   let projectGoal: string | undefined;
   const teams = new Map<string, { store: WorkspaceStore; epoch: number }>();
   const launches = new Map<string, Startup>();
+  const pendingUnmounts = new Map<string, {
+    owner: WorkspaceOwner; parentSid: string; launchId: string; running?: Promise<void>;
+  }>();
 
   function sameHost(item: Session, ctx: ExtensionContext) {
     return ctx.cwd === item.cwd && ctx.agent.id === item.member && ctx.agent.kind === item.actor.kind &&
@@ -167,7 +171,7 @@ export default function registerSharedHost(pi: ExtensionAPI) {
     return { actorSid: item.sid };
   }
 
-  function directory(ctx: ExtensionContext, teamId?: string) {
+  function directory(ctx: ExtensionContext, teamName?: string) {
     const item = current(ctx);
     let mainSid = item.sid;
     if (item.kind !== 'main') {
@@ -179,11 +183,7 @@ export default function registerSharedHost(pi: ExtensionAPI) {
       mainSid = own.hostMainSid;
     }
     const boards = listTeams(projectRoot);
-    const rows = [];
-    for (const board of boards) {
-      if (board.workspace && (!teamId || board.workspace.goalId === teamId)) rows.push(directoryTeam(board, mainSid));
-    }
-    return rows;
+    return (teamName ? [teamByName(boards, teamName)] : boards).map(board => directoryTeam(board, mainSid));
   }
 
   const planAuthority = {
@@ -226,6 +226,31 @@ export default function registerSharedHost(pi: ExtensionAPI) {
     if (errors.length) throw new AggregateError(errors, errors.map(error => error instanceof Error ? error.message : String(error)).join('\n'));
   }
 
+  async function retryUnmount(teamId: string, parentSid: string) {
+    const pending = pendingUnmounts.get(teamId);
+    if (!pending || pending.parentSid !== parentSid) return false;
+    const { owner, launchId } = pending;
+    const { store, lease } = owner;
+    pending.running ??= (async () => {
+      const board = store.view();
+      const launch = board.workspace?.coordinatorLaunch;
+      if (board.hostMainSid !== parentSid || launch?.id !== launchId || launch.runEpoch !== lease.runEpoch ||
+          launch.phase !== 'cleaning') throw new ContributionError('RECOVERY_REQUIRED', 'The original cleanup owner changed.');
+      store.assertLease(lease);
+      try { await owner.drain(); }
+      catch (error) {
+        const blocker = store.view().workspace?.cleanupProgress?.blockers.find(item => item.code === 'VIEWS_BUSY');
+        if (blocker) throw new ContributionError('VIEWS_BUSY', blocker.reason);
+        throw error;
+      }
+      store.settleCoordinatorLaunch(parentSid, launchId, lease.runEpoch);
+      pendingUnmounts.delete(teamId);
+      owner.closeStore();
+    })().finally(() => { pending.running = undefined; });
+    await pending.running;
+    return true;
+  }
+
   function requestCoordinator(task: NativeTask) {
     const id = crypto.randomUUID();
     launches.set(id, { parentSid: current().sid, member: task.member, name: task.name, callId: task.callId, itemIndex: task.itemIndex });
@@ -257,7 +282,7 @@ export default function registerSharedHost(pi: ExtensionAPI) {
         if (report.epoch !== ws.runEpoch || report.id <= lastReport) return;
         const { summary, evidence, next, git } = report;
         pi.sendMessage({ customType: 'conductor-report', display: false, content: prompt('events/main-report', {
-          teamId: ws.goalId, id: String(report.id), reason: report.reason, coordinator: report.coordinator,
+          teamName: task.name, id: String(report.id), reason: report.reason, coordinator: report.coordinator,
           statement: JSON.stringify({ summary, evidence, next, git }),
         }) }, { triggerTurn: true, deliverAs: 'aside' });
         lastReport = report.id;
@@ -269,7 +294,7 @@ export default function registerSharedHost(pi: ExtensionAPI) {
       send(state.current);
     }
 
-    function terminal(failure?: unknown) {
+    function terminal(failure?: unknown, cleanupVerified = true) {
       detach?.();
       return launch!.done ??= (async () => {
         try {
@@ -290,6 +315,20 @@ export default function registerSharedHost(pi: ExtensionAPI) {
             () => store!.settleCoordinatorLaunch(main.sid, id, lease.runEpoch,
               failure === undefined ? undefined : failure instanceof Error ? failure.message : String(failure)),
           ]);
+          // Only this launch still holds the native control pipe after its worker exits.
+          // Retry only after job drain and reservation checks; drain rechecks writers and checkpoints.
+          const progress = ws.cleanupProgress;
+          if (cleanupVerified && !lifetime.signal.aborted && owner.provider && ws.coordinator && board.hostMainSid === main.sid &&
+              ws.coordinatorMember === task.member && progress?.stage === 'blocked' && progress.goalId === lease.goalId &&
+              progress.runEpoch === lease.runEpoch && progress.coordinatorSession === ws.coordinator.session &&
+              progress.completed.includes('checking') && progress.blockers.some(item => item.code === 'VIEWS_BUSY')) {
+            const cleanup = new WorkspaceOwner(store, projectRoot, { ...lease, session: progress.coordinatorSession }, task.member, main.member);
+            cleanup.attachProvider(owner.provider);
+            pendingUnmounts.set(lease.goalId, { owner: cleanup, parentSid: main.sid, launchId: id });
+            owner = undefined;
+            store = undefined;
+            await retryUnmount(lease.goalId, main.sid);
+          }
         } finally {
           relay?.close();
           if (owner) owner.closeStore();
@@ -362,7 +401,7 @@ export default function registerSharedHost(pi: ExtensionAPI) {
       return { route, revalidate: check, terminal(result: SingleResult | undefined, invoked: boolean, cleanupError?: unknown) {
         const failure = cleanupError ?? (!invoked ? 'The native coordinator never entered its directory.' :
           result && result.exitCode !== 0 ? result.stderr || `Native coordinator exited with code ${result.exitCode}.` : undefined);
-        void terminal(failure).catch(error => ctx.ui.notify(`Team ${lease.goalId} cleanup: ${String(error)}`, 'warning'));
+        void terminal(failure, cleanupError === undefined).catch(error => ctx.ui.notify(`Team ${lease.goalId} cleanup: ${String(error)}`, 'warning'));
       } };
     } catch (error) {
       await teardown([() => terminal(error)], [error]);
@@ -513,19 +552,25 @@ export default function registerSharedHost(pi: ExtensionAPI) {
         const role = admitted.kind;
         const project = role === 'main' ? mainTools : role === 'coordinator' ? coordinatorTools : expertTools;
         const registerTodo = registerPlanTools(pi, planAuthority, role);
+        if (role === 'main') {
+          const registerReconcile = registerRecoveryCommands(pi, mainStore,
+            (context, teamId) => retryUnmount(teamId, current(context).sid));
+          registerReconcile();
+        }
         if (role === 'expert') registerHandoff(pi, () => {
           const item = current();
           if (item.kind !== 'expert') throw new Error('Handoff requires an admitted expert.');
           return item.expert;
         });
-        else registerSupervision(pi, (context, _action, teamId?: string) => {
+        else registerSupervision(pi, (context, _action, teamName) => {
           const item = current(context);
           if (item.kind === 'main') {
-            if (!teamId) throw new Error('Select a team by teamId.');
-            return { store: mainStore(context, teamId), sid: item.sid };
+            if (!teamName) throw new Error('Select a team by teamName.');
+            const team = teamByName(listTeams(projectRoot), teamName);
+            return { store: mainStore(context, team.workspace!.goalId), sid: item.sid };
           }
           if (item.kind !== 'coordinator') throw new Error('Supervision is private to Main and the coordinator.');
-          return { store: selected(context, teamId), sid: item.sid, lease: item.owner.lease };
+          return { store: item.store, sid: item.sid, lease: item.owner.lease };
         }, planAuthority.nativeTasks);
         if (role !== 'main') {
           registerTodo();
@@ -566,7 +611,6 @@ export default function registerSharedHost(pi: ExtensionAPI) {
           reportIssueAvailable: planAuthority.reportIssueAvailable,
           mainStarting: planAuthority.mainStarting,
         });
-        registerRecoveryCommands(pi, mainStore);
         pi.registerCommand('feedback', { description: prompt('commands/feedback'), async handler(args, context) {
           recordFeedback(args, context);
         } });
@@ -643,11 +687,12 @@ export default function registerSharedHost(pi: ExtensionAPI) {
     const main = current(ctx);
     if (main.kind !== 'main') throw new Error('Only Main can receive user feedback.');
     const selector = /^\s*(\S+)\s+/.exec(args);
-    if (!selector) throw new Error('Usage: /feedback <teamId> [direction|pause|stop|resume] [--supersedes=N] text');
-    const teamId = selector[1]!;
+    if (!selector) throw new Error(guidance.feedbackUsage);
+    const name = selector[1]!;
     const request = feedbackArguments(args.slice(selector[0].length));
-    const receipt = submitUserFeedback(mainStore(ctx, teamId), main.sid, request.text, request.intent, request.supersedes);
-    ctx.ui.notify(`Team ${teamId} · feedback #${receipt.feedbackId} recorded.`, 'info');
+    const team = teamByName(listTeams(projectRoot), name);
+    const receipt = submitUserFeedback(mainStore(ctx, team.workspace!.goalId), main.sid, request.text, request.intent, request.supersedes);
+    ctx.ui.notify(`Team ${name} · feedback #${receipt.feedbackId} recorded.`, 'info');
   }
 
   pi.on('input', (event, ctx) => {
@@ -698,9 +743,15 @@ export default function registerSharedHost(pi: ExtensionAPI) {
         if (item?.kind === 'expert') return item.expert.workspace.close();
         if (item?.kind === 'delegated') return item.workspace.close();
       },
-      () => {
-        for (const { store } of teams.values()) store.close();
-        teams.clear();
+      async () => {
+        try {
+          await teardown([...pendingUnmounts].map(([id, entry]) => () => retryUnmount(id, entry.parentSid)));
+        } finally {
+          for (const { owner } of pendingUnmounts.values()) owner.closeStore();
+          pendingUnmounts.clear();
+          for (const { store } of teams.values()) store.close();
+          teams.clear();
+        }
       },
       () => item?.kind === 'coordinator' ? item.owner.closeStore() : item?.store.close(),
     ]);

@@ -86,10 +86,10 @@ test('selected legacy delivery journal blocks only its own team and cannot advan
   writeFileSync(join(root, 'source.txt'), 'New user file contents\n');
   expect(epochRecoveryStatus(store)).toMatchObject({ blockers: [expect.stringContaining('original format 5')],
     delivery: { state: 'pending', stage: 'prepared' } });
-  expect(await runCommand(root, select, 'reconcile')).toMatchObject([{ kind: 'warning', text: expect.stringContaining('Select a workspace ID') }]);
-  expect(await runCommand(root, select, 'reconcile', `status ${otherId}`)).toMatchObject([{ kind: 'info',
+  expect(await runCommand(root, select, 'reconcile')).toMatchObject([{ kind: 'warning', text: expect.stringContaining('Select a team name') }]);
+  expect(await runCommand(root, select, 'reconcile', 'status OtherTeam')).toMatchObject([{ kind: 'info',
     text: expect.not.stringContaining('old-finish') }]);
-  expect(await runCommand(root, select, 'reconcile', id)).toMatchObject([{ kind: 'warning',
+  expect(await runCommand(root, select, 'reconcile', 'LegacyLead')).toMatchObject([{ kind: 'warning',
     text: expect.stringMatching(/old-finish.*\/reconcile.*original format 5/) }]);
   expect(() => store.claimCoordinator('new-owner')).toThrow(/original format 5/);
   expect(store.read((_board, db) => controlGoal(db, id))).toEqual(before);

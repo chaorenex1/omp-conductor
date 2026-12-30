@@ -68,7 +68,7 @@ function pageBlocks(data: Fields, args: Fields, blocks: CardBlock[]) {
     ['本页偏移', isPage ? text(data.offset ?? args.detailOffset) : ''],
     [data.restart || data.reportDetail ? '起始偏移' : '下页偏移', text(controls.detailOffset)],
     ['读取版本', text(controls.detailVersion ?? (isPage ? data.version : undefined))],
-    ['团队选择器', reportSelector ? text(controls.teamId) : ''],
+    ['团队名称', reportSelector ? text(controls.teamName) : ''],
     ['执行选择器', reportSelector ? text(controls.executionId) : ''],
     ['尝试选择器', reportSelector ? text(controls.attemptId) : ''],
     ['交件批次', reportSelector ? text(controls.batchId) : ''],

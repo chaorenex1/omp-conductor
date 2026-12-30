@@ -785,7 +785,14 @@ void Mount::close() {
     auto& state = *state_;
     state.operational();
     {
+        // Root verification closes Win32 handles before WinFsp delivers Close.
+        // Let callbacks drain without blocking pending filesystem operations.
+        std::unique_lock lock(state.releaseLock);
+        state.released.wait_for(lock, releaseGrace, [&] { return state.stopped || !state.handles.current.load(); });
+    }
+    {
         std::unique_lock lock(state.lock);
+        state.operational();
         if (const auto open = state.handles.current.load()) throw Failure("VIEWS_BUSY",
             "Workspace still has " + std::to_string(open) + " open handles or active mappings; leave it mounted until they release.");
         for (const auto& [_, branch] : state.branches)

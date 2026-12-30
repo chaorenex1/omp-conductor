@@ -10,9 +10,9 @@
   "exportDirectory": "Use an absolute path to an independent, empty directory without links.",
   "exportUsage": "Usage: /export-team [--goal=ID] ABSOLUTE_EMPTY_DIRECTORY",
   "feedbackIds": "Provide distinct feedback IDs.",
-  "feedbackUsage": "Usage: /feedback <team-id> [direction|pause|stop|resume] [--supersedes=N] [text]",
+  "feedbackUsage": "Usage: /feedback <team-name> [direction|pause|stop|resume] [--supersedes=N] [text]",
   "historyUsage": "Usage: /team-history [BEFORE_ID] or /team-history legacy [ID [CURSOR [OFFSET]]]",
-  "inspectScope": "Check /reconcile status <workspace-id> for the exact discard scope, or run /reconcile <workspace-id> to obtain the current abort proposal.",
+  "inspectScope": "Main can use reconcile({teamName}) without a decision to get the current recovery scope. In the terminal, use /reconcile status <team-name> for discard or /reconcile <team-name> for an abort proposal.",
   "launcher": "Use the omp-conductor launcher in the real project directory.",
   "pendingGit": "Recover the pending initialization or legacy Git operation before releasing the workspace.",
   "prepareDispatch": "A verified startup Git baseline is required before dispatch.",
@@ -33,7 +33,7 @@
   "startWorkspace": "Start a workspace goal first.",
   "stopProvider": "Stop the old provider before discarding an unconfirmed tail.",
   "terminateBatch": "Terminate this partial publication without claiming success?",
-  "verifyShutdown": "Verify shutdown of the owned workspace provider before clearing its identity.",
+  "verifyShutdown": "Verify the workspace provider registration and process exit before clearing its identity. A close reply alone is not proof of exit.",
   "verifyStop": "Verify that already-started work has settled before resuming a stopped team.",
   "waitWorktree": "Wait for the worktree operation to settle."
 }

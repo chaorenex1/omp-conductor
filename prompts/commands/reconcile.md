@@ -1,1 +1,1 @@
-Inspect workspace recovery or reconcile one stopped workspace: /reconcile [status [<workspace-id>]|<workspace-id>|abort <digest> [<workspace-id>]|discard <digest> [<workspace-id>]].
+Inspect or recover a team: /reconcile [status [<team-name>]|[recover] <team-name>|abort <digest> [<team-name>]|discard <digest> [<team-name>]]. Use /reconcile recover <team-name> for names that match a subcommand.

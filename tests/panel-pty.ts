@@ -140,7 +140,7 @@ try {
 
   await painted(['Conductor · Main', 'Panel Offline'], 12000);
   negotiating = false;
-  send('/team\r');
+  send('/team KeepTeam\r');
   await painted(['成员', '任务', '变更', '交付', '记录', '切换团队', '筛选成员']);
   send('t');
   await painted(['团队总览', 'KeepTeam', 'RemoveTeam']);
@@ -166,7 +166,7 @@ try {
   await painted(['Panel Offline']);
   send('/workspace\r');
   await painted([keepId, removeId]);
-  const clean = `/workspace clean ${removeId}\r`;
+  const clean = '/workspace clean RemoveTeam\r';
   send(clean);
   await painted(['Clean selected workspaces?', removeId]);
   send('\x1b[B');

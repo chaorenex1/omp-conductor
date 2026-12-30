@@ -212,7 +212,7 @@ export function registerProjectTool(pi: ExtensionAPI, authority: () => ProjectAu
           const opKey = input.opKey ?? call;
           const result = await current.runTool(shutdown =>
             deliverTeam(store, current.lease, input.paths, opKey, signal ? AbortSignal.any([signal, shutdown]) : shutdown));
-          return boardResponse(result, {}, { action: 'delivery', teamId: goalId, key: opKey });
+          return boardResponse(result, {}, { action: 'delivery', key: opKey });
         }
         signal?.throwIfAborted();
         return response(store.applyPlan({ goalId, runEpoch, actorSid }, call, input, board => {

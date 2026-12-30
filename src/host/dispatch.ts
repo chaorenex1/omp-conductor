@@ -24,7 +24,7 @@ import { pendingBranches } from './wakes.ts';
 type MountedView = { cwd: string; rootIdentity: string; generation: number };
 type PreparedView = MountedView & { instance: string; pid: number; mountRoot: string; mountIdentity: string; epoch: number };
 type CleanupStage = 'stopping' | 'draining' | 'checking' | 'closing-provider' | 'clearing-provider' | 'releasing' | 'blocked' | 'released';
-type CleanupBlocker = { resource: string; reason: string; next: string };
+type CleanupBlocker = { resource: string; reason: string; next: string; code?: string };
 
 declare module '../storage/workspace-store.ts' {
   interface WorkspaceState {
@@ -891,7 +891,8 @@ export class WorkspaceOwner {
   private async shutdown(ctx?: ExtensionContext, disposeNativeResources?: () => void | Promise<void>) {
     const blockers = new Map<string, CleanupBlocker>();
     const completed: CleanupStage[] = [];
-    const next = 'Inspect /reconcile status; reconcile only after the recorded owners stop.';
+    const next = 'Inspect board_query({action:"recovery",teamName}); reconcile only after the recorded owners stop.';
+    const retry = 'Release open handles or mappings. After the native task ends, use reconcile({teamName}) in the original Main to retry cleanup.';
     const block = (resource: string, reason: string) => blockers.set(resource, { resource, reason, next });
     // Listener failure is diagnostic: subscriptions no longer authorize work once closing starts.
     const safe = () => !blockers.size || blockers.size === 1 && blockers.has('supervision-listeners');
@@ -915,7 +916,12 @@ export class WorkspaceOwner {
       work.add(task);
       void task.then(() => work.delete(task), () => work.delete(task));
       try { await wait(task, controller.signal); return true; }
-      catch (error) { block(resource, error === cleanupTimedOut ? `${reason} Shutdown verification timed out.` : `${reason} ${String(error)}`); return false; }
+      catch (error) {
+        if (resource === 'provider' && error instanceof WorkspaceError && error.code === 'VIEWS_BUSY') {
+          blockers.set(resource, { resource, code: error.code, reason: `${reason} ${error.message}`, next: retry });
+        } else block(resource, error === cleanupTimedOut ? `${reason} Shutdown verification timed out.` : `${reason} ${String(error)}`);
+        return false;
+      }
     };
     try {
       this.stop.abort(new Error('The workspace owner is draining.'));
@@ -1012,7 +1018,11 @@ export class WorkspaceOwner {
       clearTimeout(timer);
       const writers = Object.entries(observed.status?.views ?? {}).flatMap(([group, view]) =>
         view.writableHandles ? [`${group}: ${view.writableHandles}`] : []);
-      if (writers.length) block('writable-handles', `Writable handles were still open (${writers.join(', ')}). Close the writing processes or handles.`);
+      if (writers.length) {
+        const reason = `Writable handles were still open (${writers.join(', ')}). Close the writing processes or handles.`;
+        if (completed.includes('checking')) blockers.set('writable-handles', { resource: 'writable-handles', code: 'VIEWS_BUSY', reason, next: retry });
+        else block('writable-handles', reason);
+      }
       if (frozen) manager!.thawProjectJobs(this.member);
       if (!this.leaseReleased && reset) try { report('blocked'); } catch { block('diagnostics', 'Could not save shutdown evidence.'); }
       const pending = [...this.pendingStoreWork(), ...work];

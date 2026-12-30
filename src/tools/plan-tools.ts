@@ -16,7 +16,7 @@ import { readTeamDelivery } from '../publication/team-delivery.ts';
 import { prompt } from '../resources/prompts.ts';
 import { epochRecoveryStatus, publicRecoveryStatus } from '../storage/epoch-recovery.ts';
 import { readExecutionReportText } from '../storage/execution-reports.ts';
-import { teamNameOf, type WorkspaceState, type WorkspaceStore } from '../storage/workspace-store.ts';
+import { teamByName, teamNameOf, type WorkspaceState, type WorkspaceStore } from '../storage/workspace-store.ts';
 import { latestGitReport, publicOmpTasks, type NativeTaskRow, type ReportedGit } from '../supervision/reports.ts';
 import { toolDisplay } from '../ui/tool-renderer.ts';
 import { recordedBranchDraft, type BranchConflictInput } from '../workspace/branch-engine.ts';
@@ -32,7 +32,7 @@ interface PlanTools {
   store(ctx: ExtensionContext, teamId?: string): WorkspaceStore;
   recoveryStore?(ctx: ExtensionContext, teamId?: string): WorkspaceStore;
   teams?(ctx: ExtensionContext): Board[];
-  directory?(ctx: ExtensionContext, teamId?: string): DirectoryTeam[];
+  directory?(ctx: ExtensionContext, teamName?: string): DirectoryTeam[];
   mainStarting?(teamId?: string): boolean;
   reportIssueAvailable?(ctx: ExtensionContext, board?: Board): boolean;
   authorize(ctx: ExtensionContext, access: 'read' | 'write', board: Board): PlanActor;
@@ -235,7 +235,7 @@ export function registerPlanTools(pi: ExtensionAPI, options: PlanTools, role: 'm
     z.object({ action: z.literal('status'), ...recordIdentity, status: recordStatus }).strict(),
     z.object({ action: z.literal('cancel'), ...recordIdentity, reason: text.optional() }).strict(),
   ]);
-  const team = { teamId: text.optional() };
+  const team = { teamName: text.optional() };
   const selectors = { id: text.optional(), groupId, executionId: text.optional() };
   const planSelectors = { ...selectors, member: text.optional(), all: z.boolean().optional() };
   // Keep continuation fields off the startup board schema.
@@ -379,17 +379,17 @@ export function registerPlanTools(pi: ExtensionAPI, options: PlanTools, role: 'm
   const readBoard: ToolDefinition<typeof query>['execute'] = async (_call, args, signal, _update, ctx) => {
     const { detailPath, detailOffset, detailVersion, ...input } = boardAction.parse(args);
     const detail = { detailPath, detailOffset, detailVersion };
-    const { teamId } = input;
+    const { teamName } = input;
     const isMain = role === 'main' && ctx.agent.kind === 'main' && ctx.agent.depth === 0;
     if (role === 'main' && !isMain) throw new Error('Only Main may query the project board across teams.');
     if (input.action === 'directory') {
       signal?.throwIfAborted();
       if (!options.directory) throw new Error('Project member discovery is unavailable.');
-      return boardResponse({ state: 'directory', teams: options.directory(ctx, teamId) }, detail, input);
+      return boardResponse({ state: 'directory', teams: options.directory(ctx, teamName) }, detail, input);
     }
-    if (isMain && teamId === undefined && options.teams) {
+    if (isMain && teamName === undefined && options.teams) {
       if (Object.entries(input).some(([key, value]) => key === 'action' ? value !== undefined && value !== 'view' : value !== undefined)) {
-        throw new Error('Select a teamId for team board queries.');
+        throw new Error('Select a teamName for team board queries.');
       }
       signal?.throwIfAborted();
       const boards = options.teams(ctx).filter(state => state.workspace);
@@ -403,13 +403,19 @@ export function registerPlanTools(pi: ExtensionAPI, options: PlanTools, role: 'm
       return boardResponse({ state: 'project', projectGoal: project?.projectGoal ?? project?.goal,
         starting, teams }, detail, input);
     }
+    const teamId = isMain && teamName && options.teams ? teamByName(options.teams(ctx), teamName).workspace!.goalId : undefined;
+    const assertTeam = (state: Board) => {
+      if (teamName !== undefined && (teamNameOf(state) !== teamName || teamId && state.workspace?.goalId !== teamId)) {
+        throw new PlanError('The board reader belongs to a different team.');
+      }
+    };
     if (input.action === 'recovery') {
       if (!isMain) throw new Error('Only Main can read recovery status.');
       try {
         signal?.throwIfAborted();
         if (!options.recoveryStore) throw new PlanError('The host did not admit a recovery status reader for Main.');
         const reader = options.recoveryStore(ctx, teamId);
-        if (teamId !== undefined && reader.view().workspace?.goalId !== teamId) throw new PlanError('Recovery selected a different team.');
+        assertTeam(reader.view());
         const status = epochRecoveryStatus(reader);
         if (input.groupId && status && !status.branches.some(branch => branch.groupId === input.groupId)) {
           throw new PlanError('No recorded group matches the recovery selector.');
@@ -420,9 +426,6 @@ export function registerPlanTools(pi: ExtensionAPI, options: PlanTools, role: 'm
       } catch (error) { return planToolBlocker(error); }
     }
     const store = options.store(ctx, teamId);
-    const assertTeam = (state: Board) => {
-      if (teamId !== undefined && state.workspace?.goalId !== teamId) throw new PlanError('The board reader belongs to a different team.');
-    };
     if (input.action === 'roles') {
       const authorizeDiscovery = () => store.read(state => {
         assertTeam(state);
@@ -447,13 +450,13 @@ export function registerPlanTools(pi: ExtensionAPI, options: PlanTools, role: 'm
     signal?.throwIfAborted();
     const reportIssueAvailable = (state?: Board) => options.reportIssueAvailable?.(ctx, state) ?? pi.getActiveTools().includes('report_issue');
     const startup = (state?: Board) => boardResponse({ ...mainStartup(state, options.mainStarting?.(teamId), input.action === 'diagnostics'),
-      ...(teamId && { teamId, recoveryQuery: { action: 'recovery', teamId } }),
+      ...(teamName && { teamId, teamName, recoveryQuery: { action: 'recovery', teamName } }),
       ...(input.action === 'diagnostics' && { reportIssue: diagnosticReportState(reportIssueAvailable(state)) }) }, {}, input);
     const project = (state: Board, db: Database) => {
       assertTeam(state);
       const actor = options.authorize(ctx, 'read', state);
       const foreignMain = isMain && state.hostMainSid !== actor.actorSid;
-      if (foreignMain && teamId === undefined) return startup(state);
+      if (foreignMain && teamName === undefined) return startup(state);
       if (input.action === 'history') {
         const archived = historicalCommitments(db, state.workspace!.goalId, input.cursor, input.limit);
         return boardResponse(archived, detail, input);
@@ -476,7 +479,7 @@ export function registerPlanTools(pi: ExtensionAPI, options: PlanTools, role: 'm
         return boardResponse(localDiagnostics(state, db, reportIssueAvailable(state), groupId, attempt, foreignMain), detail, input);
       }
       const visible = (scope?: string) => !attempt || attempt.group === scope;
-      const selectedTeam = isMain ? { teamId: state.workspace!.goalId } : undefined;
+      const selectedTeam = isMain ? { teamName: teamNameOf(state) } : undefined;
       if (input.action === 'delivery') {
         if (attempt) throw new PlanError('Only Main and the coordinator may inspect team delivery.');
         const delivery = readTeamDelivery(db, state.workspace!.goalId, input.key);

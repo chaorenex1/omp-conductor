@@ -119,11 +119,13 @@ test.skipIf(!supported)('cleanup previews without interaction, pins approvals, a
     const handler = register(store).get('workspace')!;
     const messages: string[] = [];
     let confirmations = 0;
-    await handler(`clean ${id}`, context(root, false, messages, () => { confirmations++; return true; }));
+    await handler(`clean ${id}`, context(root, true, messages, () => { confirmations++; return true; }));
+    expect(messages.at(-1)).toContain('No team named');
+    await handler('clean Atlas', context(root, false, messages, () => { confirmations++; return true; }));
     expect(confirmations).toBe(0);
     expect(messages.at(-1)).toContain('team "Atlas"');
     expect(listTeams(root)).toHaveLength(1);
-    await handler(`clean ${id}`, context(root, true, messages, () => false));
+    await handler('clean Atlas', context(root, true, messages, () => false));
     expect(listTeams(root)).toHaveLength(1);
     const stale = previewWorkspaceCleanup(root, { id });
     const lease = store.claimCoordinator('resumed-atlas');
@@ -194,7 +196,7 @@ test.skipIf(!supported)('dirty native drafts require per-team discard and checkp
     expect(removeWorkspaces(stale, new Set([id]), new Set())[0]).toMatchObject({ state: 'skipped', reason: expect.stringContaining('changed') });
     const messages: string[] = [];
     const handler = register(team).get('workspace')!;
-    await handler(`clean ${id}`, context(root, true, messages, title => title !== 'Discard undelivered workspace data?'));
+    await handler('clean Atlas', context(root, true, messages, title => title !== 'Discard undelivered workspace data?'));
     expect(messages.at(-1)).toContain('Discard of undelivered work was not confirmed');
     expect(existsSync(native.checkpoint)).toBe(true);
     const preview = previewWorkspaceCleanup(root, { id });
@@ -224,11 +226,28 @@ test.skipIf(!supported)('recovery status shows coordinator names and an ambiguou
     const ctx = context(root, false, messages);
     await handler('', ctx);
     expect(selected).toEqual([]);
-    expect(messages.at(-1)).toContain('Select a workspace ID');
+    expect(messages.at(-1)).toContain('Select a team name');
     await handler(`status ${b}`, ctx);
+    expect(messages.at(-1)).toContain('No team named');
+    await handler('status Birch', ctx);
     expect(selected).toEqual([b]);
     expect(messages.at(-1)).toContain('coordinator name "Birch"');
     expect(messages.at(-1)).not.toContain('"Atlas"');
+  }));
+
+test.skipIf(!supported)('a team named status can be selected without changing the read-only status command', () =>
+  withProject(async ({ root, named }) => {
+    const team = named('status');
+    const other = named('Other');
+    const messages: string[] = [];
+    const id = team.view().workspace!.goalId;
+    const handler = register(other, key => key === id ? team : other).get('reconcile')!;
+    const ctx = context(root, false, messages);
+    await handler('status', ctx);
+    expect(messages.at(-1)).toContain('Team "Other"');
+    await handler('recover status', ctx);
+    expect(messages.at(-1)).toContain('Team "status"');
+    expect(messages.at(-1)).not.toContain('Team "Other"');
   }));
 
 test.skipIf(!supported)('only a proven stopped launch controller can settle an ownerless current-epoch job record', () =>

@@ -21,7 +21,7 @@ import { ntfsProtection } from '../src/publication/worktree-capabilities.ts';
 import { processIdentity } from '../src/storage/process-identity.ts';
 import { currentGoalFormat, openControlDb } from '../src/storage/control-db.ts';
 import { externalInputs } from '../src/storage/input-history.ts';
-import { assertWorkspaceProtocol, listTeams, openNamedTeam, openWorkspaceStore, teamNameOf } from '../src/storage/workspace-store.ts';
+import { assertWorkspaceProtocol, listTeams, openNamedTeam, openWorkspaceStore, teamByName, teamNameOf } from '../src/storage/workspace-store.ts';
 import type { WorkspaceActor, WorkspaceIntent, WorkspaceLease, WorkspaceReceipt, WorkspaceStore } from '../src/storage/workspace-store.ts';
 import { reconcileWorkspace, registerRecoveryCommands } from '../src/tools/recovery.ts';
 import { issueReport, recordFeedback } from '../src/supervision/reports.ts';
@@ -298,7 +298,9 @@ test('a requested coordinator name resumes its exact team and never uses a runti
   expect(resumed).toMatchObject({ goalId: lease.goalId, runEpoch: lease.runEpoch + 1 });
   same.mutate(board => { board.closed = true; }, resumed);
   same.releaseCoordinator(resumed);
-  expect(open('Investigate', 'Work after the retired team').view().workspace!.goalId).not.toBe(lease.goalId);
+  const fresh = open('Investigate', 'Work after the retired team').view().workspace!.goalId;
+  expect(fresh).not.toBe(lease.goalId);
+  expect(teamByName(listTeams(root), 'Investigate').workspace?.goalId).toBe(fresh);
 });
 
 test('named startup imports a provable legacy coordinator name and rejects ambiguous retained matches', () => {
@@ -317,6 +319,7 @@ test('named startup imports a provable legacy coordinator name and rejects ambig
   other.workspace!.coordinatorNames = ['main.OriginalLead'];
   insertHistoricalWorkspace(root, other);
   expect(() => openNamedTeam(root, 'OriginalLead', 'Do not guess')).toThrow(/Ambiguous retained team name/);
+  expect(() => teamByName(listTeams(root), 'OriginalLead')).toThrow(/Ambiguous retained team name/);
   expect(listTeams(root).map(board => board.workspace!.goalId)).toEqual(['ambiguous-legacy-id', legacy.workspace!.goalId]);
 });
 
@@ -1071,10 +1074,14 @@ test('reconcile explains a released run and does not rotate or upgrade it', asyn
     if (name === 'reconcile') reconcile = command.handler;
   } } as Pick<ExtensionAPI, 'registerCommand'> as ExtensionAPI, () => store);
   const messages: string[] = [];
-  const ctx = { ui: { notify: (text: string) => messages.push(text) } } as unknown as Parameters<Handler>[1];
+  const ctx = { cwd: root, ui: { notify: (text: string) => messages.push(text) } } as unknown as Parameters<Handler>[1];
   for (const command of ['status', '', '']) {
     await reconcile(command, ctx);
-    expect(messages.pop()).toMatch(/没有需要接管的协调者.*继续上次未完成的目标.*升级旧数据/);
+    const notice = messages.pop();
+    expect(notice).toContain('format-2-goal');
+    expect(notice).toContain('ready_to_resume');
+    expect(notice).toContain('no coordinator short name is verified');
+    expect(notice).toContain('next coordinator will upgrade the old data');
   }
   expect(storedGoal(db)).toEqual(before);
 });

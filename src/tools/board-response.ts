@@ -14,7 +14,7 @@ export interface BoardDetailQuery {
 }
 
 type Selectors = Record<string, string | number | boolean | undefined>;
-type ReportSelectors = { action: 'report'; teamId?: string } & ({ executionId: string; attemptId: string } | { batchId: string });
+type ReportSelectors = { action: 'report'; teamName?: string } & ({ executionId: string; attemptId: string } | { batchId: string });
 type BoardReportDetail = ReportSelectors & { detailPath: string[]; detailOffset: number; detailVersion: string };
 function versionFor(text: string, selectors?: Selectors, scope?: string) {
   const entries = Object.entries({ ...selectors, action: selectors?.action ?? 'view' })

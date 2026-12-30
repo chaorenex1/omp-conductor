@@ -21,9 +21,9 @@ const prompt = 'P0-fixture-command: check the survey and deliver only its verifi
 
 const summary = (label: string, text: string, evidence: string) =>
   call('supervise', { action: 'report', summary: text, evidence: [evidence], next: 'Continue the checked fixture work.' }, label);
-const inspect = (label: string, teamId: string, reportId: number) => call('supervise', { action: 'inspect', teamId, reportId }, label);
-const advise = (label: string, teamId: string, reportId: number, text: string, evidence: string) =>
-  call('supervise', { action: 'feedback', teamId, reportId, decision: 'adjust', summary: text, evidence: [evidence] }, label);
+const inspect = (label: string, teamName: string, reportId: number) => call('supervise', { action: 'inspect', teamName, reportId }, label);
+const advise = (label: string, teamName: string, reportId: number, text: string, evidence: string) =>
+  call('supervise', { action: 'feedback', teamName, reportId, decision: 'adjust', summary: text, evidence: [evidence] }, label);
 const reportId = (report: Json) => {
   assert(typeof report.id === 'number' && report.id > 0);
   return report.id;
@@ -62,7 +62,7 @@ function stoppedSupervisionBoard(f: InstalledFixture) {
 
 function* feedbackReply(f: InstalledFixture, step: Step, id: number, ...expectedSummaries: string[]) {
   const applied = yield* snapshot(f, step);
-  assert.equal(applied.teamId, step.args.teamId);
+  assert.equal(applied.teamName, step.args.teamName);
   const report = object(applied.report);
   assert.equal(report.id, id);
   const opinions = rows(report.feedback);
@@ -94,49 +94,49 @@ async function exercise(f: InstalledFixture, e: LiveEvidence, advice: boolean) {
       yield* native(nativeTasks([[adviser, 'Verify the separate survey branch, deliver the checked file, and leave Git untouched.']], 'launch-survey'));
       if (advice) {
         await arrived(d, 'first-report');
-        openTeam = string(object(surveyTeam(f).workspace).goalId);
-        const active = yield* snapshot(f, board('main-reads-report-team', { teamId: openTeam }));
+        openTeam = string(object(surveyTeam(f).workspace).teamName);
+        const active = yield* snapshot(f, board('main-reads-report-team', { teamName: openTeam }));
         assert.equal(active.teamName, adviser);
         const firstReport = result(d, 'first-report');
-        assert.equal(firstReport.teamId, openTeam);
+        assert.equal(firstReport.teamName, openTeam);
         const firstId = reportId(object(firstReport.report));
         const first = yield* snapshot(f, inspect('inspect-first', openTeam, firstId));
-        assert.equal(first.teamId, openTeam);
+        assert.equal(first.teamName, openTeam);
         assert.equal(object(first.report).coordinator, adviser);
         assert(rows(first.tickets).some(t => t.name === 'AlternateSurvey' && t.recordStatus === 'pending'));
         assert(!rows(first.executions).some(t => t.name === 'AlternateSurvey'));
         yield* feedbackReply(f, advise('initial-advice', openTeam, firstId, oldSuggestion, 'An alternate expert was noted but not dispatched.'), firstId, oldSuggestion);
         await arrived(d, 'retained-assignment');
         const nextReport = result(d, 'retained-assignment');
-        assert.equal(nextReport.teamId, openTeam);
+        assert.equal(nextReport.teamName, openTeam);
         const nextId = reportId(object(nextReport.report));
         assert(nextId > firstId);
         yield* feedbackReply(f, advise('late-old-advice', openTeam, firstId, lateSuggestion, 'This addresses the first report only.'), firstId, oldSuggestion, lateSuggestion);
         const next = yield* snapshot(f, inspect('unchanged-new-report', openTeam, nextId));
-        assert.equal(next.teamId, openTeam);
+        assert.equal(next.teamName, openTeam);
         assert.equal(object(next.report).feedback, undefined);
       }
       await finished(d, adviser);
       yield* native(wait('await-native-coordinator-exit'));
-      const teamId = string(object(surveyTeam(f).workspace).goalId);
-      if (openTeam) assert.equal(teamId, openTeam);
-      const state = yield* snapshot(f, board('main-observes-goal-and-report-history', { teamId }));
+      const teamName = string(object(surveyTeam(f).workspace).teamName);
+      if (openTeam) assert.equal(teamName, openTeam);
+      const state = yield* snapshot(f, board('main-observes-goal-and-report-history', { teamName }));
       assert.equal(object(state.completion).revision, 1);
       const final = object(state.reportedGit);
       assert.equal(final.coordinator, adviser);
       assert.equal(final.state, 'not_committed');
       assert.equal(final.source, 'coordinator_report');
       assert.equal(final.commit, undefined);
-      const afterExit = yield* snapshot(f, inspect('read-old-after-exit', teamId, initial));
-      assert.equal(afterExit.teamId, teamId);
+      const afterExit = yield* snapshot(f, inspect('read-old-after-exit', teamName, initial));
+      assert.equal(afterExit.teamName, teamName);
       const archived = object(afterExit.report);
       assert(reports(state).some(r => r.id === initial));
       if (advice) {
         assert(rows(state.tickets).some(row => row.name === 'AlternateSurvey' && row.recordStatus === 'pending'));
         assert(!rows(state.executions).some(row => row.name === 'AlternateSurvey'));
-        rejected(yield advise('post-exit-write-rejected', teamId, initial, 'This must not be recorded.', 'The coordinator exited.'), /current open coordinator run|coordinator has stopped/i);
-        const untouched = yield* snapshot(f, inspect('read-old-after-refusal', teamId, initial));
-        assert.equal(untouched.teamId, teamId);
+        rejected(yield advise('post-exit-write-rejected', teamName, initial, 'This must not be recorded.', 'The coordinator exited.'), /current open coordinator run|coordinator has stopped/i);
+        const untouched = yield* snapshot(f, inspect('read-old-after-refusal', teamName, initial));
+        assert.equal(untouched.teamName, teamName);
         const reread = object(untouched.report);
         assert.deepEqual(reread, archived);
         assert.deepEqual(rows(reread.feedback).map(item => item.summary), [oldSuggestion, lateSuggestion]);

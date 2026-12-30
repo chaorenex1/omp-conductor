@@ -86,7 +86,7 @@ Linux 预编译程序需要 `libfuse3.so.3`（FUSE 3.10 或更高的 3.x 版本�
 
    > 请修复搜索框清空后仍显示旧结果的问题，并补充回归测试。把经检查的修复交付到真实工作树，不要提交 Git。最后告诉我哪些文件实际写回、哪些测试运行过。
 
-4. 输入 `/team` 直接查看成员，优先打开本会话正在运行的团队。按 `T` 打开团队总览，选中后按 Enter 切换，Esc 取消。也可用 `/team <team-id>` 直达。用左右键或 `1`–`5` 切换成员、任务、变更、交付和记录，`/` 筛选，Enter 展开详情，`L` 查看关联项。查看「交付」确认哪些内容真正写回、哪些仍有冲突，以及协调者报告的 Git 结果。
+4. 输入 `/team` 直接查看成员，优先打开本会话正在运行的团队。按 `T` 打开团队总览，选中后按 Enter 切换，Esc 取消。也可用 `/team <team-name>` 直达。用左右键或 `1`–`5` 切换成员、任务、变更、交付和记录，`/` 筛选，Enter 展开详情，`L` 查看关联项。查看「交付」确认哪些内容真正写回、哪些仍有冲突，以及协调者报告的 Git 结果。
 
 主会话保留 OMP 的 `APPEND_SYSTEM.md` 加载规则：优先使用项目级文件，找不到时才使用用户级文件（默认 `~/.omp/agent/APPEND_SYSTEM.md`）。Conductor 在其后追加 Main 指令，无需手动引用。
 
@@ -94,17 +94,17 @@ Linux 预编译程序需要 `libfuse3.so.3`（FUSE 3.10 或更高的 3.x 版本�
 
 一个 Main 会话只派一名协调者。新增团队由协调者用 `group` 组织，不另开主线。**不同 Main 会话可以在同一项目目录同时启动不同名称的工作区**，不必等其他会话退出或清理。同名指向原工作区，仍须遵守该工作区的租约和恢复条件。
 
-创建及恢复都用 `tasks[].name`。协调者用 `SearchLead`、`DocsLead` 这样的短名称，专家用 `ClearResults`、`SearchTests` 这类贴合职责的名称。以英文字母开头，最多 32 个英文字母或数字；不要用随机串或尾号区分角色。按原名称恢复，大小写必须完全相同。协调者名称在项目内标识团队，专家名称在所属团队内标识该专家的分支。`teamId` 是看板和控制选择器，`executionId` 用于定位执行记录；不要把这些 ID 或 OMP 运行时地址作为 `task` 的名称。`tasks[].agent` 可选用 OMP Agent 定义，不填则用临时专家。
+创建及恢复都用 `tasks[].name`。协调者用 `SearchLead`、`DocsLead` 这样的短名称，专家用 `ClearResults`、`SearchTests` 这类贴合职责的名称。以英文字母开头，最多 32 个英文字母或数字；不要用随机串或尾号区分角色。按原名称恢复，大小写必须完全相同。协调者名称在项目内标识团队，专家名称在所属团队内标识该专家的分支。看板、监督和恢复工具用同一个 `teamName`，例如 `board({teamName:"SearchLead"})`。`executionId` 仍用于定位执行记录。`tasks[].agent` 可选用 OMP Agent 定义，不填则用临时专家。
 
 协调者用 `group({action:"create",name:"Search",memberNames:["ClearResults","SearchTests"]})` 组织专家，再用原生 `task` 并行派工。`task.context` 只发给本批成员，写明共同目标、约束、输入版本、谁提供什么给谁、已定接口、待协商问题和共同验收标准。各自的 `task` 只写个人职责。开工后由相关专家通过原生 IRC 直接协商；后续批次和续派不会自动继承前一批的上下文，派工者要带上最新结论和已保存的成果引用。组和工单本身不会派工、取消作业或改变工具权限。协调者可用 `board_query({action:"roles"})` 发现角色定义。
 
 协调者和每位专家各自维护 `team_todo`。每份计划分为**阶段 → 具体步骤**，例如 `team_todo({op:"init",list:[{phase:"修复",items:["清空旧结果","取消旧请求"]},{phase:"验证",items:["复测快速输入","检查空结果"]}]})`。列表顺序只用于展示，可以跨阶段并行、任意顺序完成。`start` 可选，已完成的步骤可直接标记 `done`，不会自动切换其他步骤。用 `team_todo({all:true})` 或 `/team` 的成员详情查看各自进度。
 
-Main 用 `board({})` 查看项目目标和各队摘要，再用 `board({teamId})` 读指定团队已记录的状态。若该队不归本会话管理，`owned:false` 表示只能读取，`liveJobEvidence:"unverified"` 表示没有核实该队当前的原生作业。团队关联在协调者成功登记本轮后建立，读取不会接管该队或取得控制权限。看板区分原生作业受理、目录准备、成员入场、取消待确认和资源清理。先核对原作业及其阻塞，不要遇到长等待就重复派工。作业所有者可用 `write({path:"proc://<当前原生作业 ID>/kill",content:""})` 请求取消；请求送达、作业终止和资源释放是不同的事实。取消不会撤销已合入或写回的成果。
+Main 用 `board({})` 查看项目目标和各队摘要，再用 `board({teamName})` 读指定团队已记录的状态。若该队不归本会话管理，`owned:false` 表示只能读取，`liveJobEvidence:"unverified"` 表示没有核实该队当前的原生作业。团队关联在协调者成功登记本轮后建立，读取不会接管该队或取得控制权限。看板区分原生作业受理、目录准备、成员入场、取消待确认和资源清理。先核对原作业及其阻塞，不要遇到长等待就重复派工。作业所有者可用 `write({path:"proc://<当前原生作业 ID>/kill",content:""})` 请求取消；请求送达、作业终止和资源释放是不同的事实。取消不会撤销已合入或写回的成果。
 
-协调者用 `supervise({action:"report",summary,evidence,next})` 主动汇报分工、阻塞、验收和交付。报告会送到所属 Main，不必轮询。系统也会在里程碑、阻塞变化及默认每 3 分钟生成进度报告（可用 `OMP_CONDUCTOR_REPORT_SECONDS` 调整间隔）。Main 用 `supervise({action:"inspect",teamId,reportId})` 核对证据；只有管理该工作区的 Main 能针对报告提出建议。建议不是用户指令或审批，不阻塞团队工作。IRC 使用看板或原生名单中的准确 `agent://<成员地址>`，消息不传输分支内容，也不会启动新的尝试。
+协调者用 `supervise({action:"report",summary,evidence,next})` 主动汇报分工、阻塞、验收和交付。报告会送到所属 Main，不必轮询。系统也会在里程碑、阻塞变化及默认每 3 分钟生成进度报告（可用 `OMP_CONDUCTOR_REPORT_SECONDS` 调整间隔）。Main 用 `supervise({action:"inspect",teamName,reportId})` 核对证据；只有管理该工作区的 Main 能针对报告提出建议。建议不是用户指令或审批，不阻塞团队工作。IRC 使用看板或原生名单中的准确 `agent://<成员地址>`，消息不传输分支内容，也不会启动新的尝试。
 
-团队详情用 `1`–`5` 或 ← → 切换「成员、任务、变更、交付、记录」，用 ↑ ↓ 选择、`/` 筛选、Enter 查看详情，Esc 返回。保留了报告原文时，可把团队详情中该尝试或旧交件的 `reportDetail` 原样传给 `board_query`。有 `value` 即读完，否则按 `next` 继续，将 `chunk` 按 UTF-16 偏移拼接后解析 JSON。版本改变时按 `restart` 重读，不混用分块。摘要不是报告原文；`board_query({teamId,action:"history"})` 读旧版承诺而不是执行报告。
+团队详情用 `1`–`5` 或 ← → 切换「成员、任务、变更、交付、记录」，用 ↑ ↓ 选择、`/` 筛选、Enter 查看详情，Esc 返回。保留了报告原文时，可把团队详情中该尝试或旧交件的 `reportDetail` 原样传给 `board_query`。有 `value` 即读完，否则按 `next` 继续，将 `chunk` 按 UTF-16 偏移拼接后解析 JSON。版本改变时按 `restart` 重读，不混用分块。摘要不是报告原文；`board_query({teamName,action:"history"})` 读旧版承诺而不是执行报告。
 
 ## 成果在哪里
 
@@ -121,9 +121,9 @@ Main 用 `board({})` 查看项目目标和各队摘要，再用 `board({teamId})
 
 分支提交只记录本次提交者，不逐条追踪工具调用或给每次写入署名。检查点用于恢复，不等于提交。无净变化不造空提交；未选文件和后续写入留在原工作树。
 
-不同专家在相同路径新建相同目录时，虚拟主线可以合并目录下互不冲突的文件；同名文件的内容冲突仍需处理。发生冲突时保留已保存的分支成果，主线不会接收半份冲突批次。在回执或 `board_query({teamId,action:"conflicts",groupId})` 中查看路径、范围和双方输入。专家可在原分支调整后用新 `opKey` 重交；相同请求使用原键读取结果或继续未结操作。
+不同专家在相同路径新建相同目录时，虚拟主线可以合并目录下互不冲突的文件；同名文件的内容冲突仍需处理。发生冲突时保留已保存的分支成果，主线不会接收半份冲突批次。在回执或 `board_query({teamName,action:"conflicts",groupId})` 中查看路径、范围和双方输入。专家可在原分支调整后用新 `opKey` 重交；相同请求使用原键读取结果或继续未结操作。
 
-团队交付会与真实工作树重新比较，保留可独立合并的用户或其他队修改。真实目录可能只写回一部分；用 `board_query({teamId,action:"delivery",key})` 核对实际 `written`、已接纳 `accepted`、`remaining` 与 `conflicts`，不能把部分效果当成整批成功。此类交付中断后，`/reconcile` 只核对已发生的写回；协调者随后明确用原 `opKey` 和路径选择重试，才会按批次原有的主线版本继续可交付的路径。解决冲突后的新成果用新键交付。消息、退出或停止不会发起新的交付。
+团队交付会与真实工作树重新比较，保留可独立合并的用户或其他队修改。真实目录可能只写回一部分；用 `board_query({teamName,action:"delivery",key})` 核对实际 `written`、已接纳 `accepted`、`remaining` 与 `conflicts`，不能把部分效果当成整批成功。此类交付中断后，`/reconcile` 只核对已发生的写回；协调者随后明确用原 `opKey` 和路径选择重试，才会按批次原有的主线版本继续可交付的路径。解决冲突后的新成果用新键交付。消息、退出或停止不会发起新的交付。
 
 ### Git 与检查
 
@@ -133,18 +133,18 @@ Main 用 `board({})` 查看项目目标和各队摘要，再用 `board({teamId})
 
 ## 会话命令、恢复与清理
 
-这些命令在 Conductor 主会话中输入，不是 PowerShell 或 Bash 命令。`<team-id>` 用于按队选择；`<workspace-id>` 从 `/workspace` 的对应条目读取。多队时不会隐式选中某队来恢复或写入反馈。
+这些命令在 Conductor 主会话中输入，不是 PowerShell 或 Bash 命令。`<team-name>` 是 `/workspace` 中的协调者原名，区分大小写。例如 `/team SearchLead`、`/feedback SearchLead pause`、`/reconcile SearchLead`。多队时不会隐式选中某队来恢复或写入反馈。
 
 | 命令 | 作用 |
 | --- | --- |
-| `/team`、`/team <team-id>` | 查看项目或指定团队进度。 |
-| `/feedback <team-id> [direction] <文本>` | 为指定团队追加要求；例如先修复复现用例，暂不改接口。 |
-| `/feedback <team-id> pause`、`/feedback <team-id> stop`、`/feedback <team-id> resume` | 暂停、请求停止或恢复指定团队，不撤销已有写回。 |
-| `/reconcile status [<workspace-id>]` | 只读查看全部或指定工作区的所有者、已确认检查点、未结操作和下一步。 |
-| `/reconcile <workspace-id>` | 在旧协调者和作业停止后，核对并恢复指定工作区的中断操作。 |
-| `/reconcile abort <digest> [<workspace-id>]`、`/reconcile discard <digest> [<workspace-id>]` | 核对恢复报告中的准确范围和摘要，由用户确认终止支持的未结批次或丢弃未确认尾部。 |
+| `/team`、`/team <team-name>` | 查看项目或指定团队进度。 |
+| `/feedback <team-name> [direction] <文本>` | 为指定团队追加要求；例如先修复复现用例，暂不改接口。 |
+| `/feedback <team-name> pause`、`/feedback <team-name> stop`、`/feedback <team-name> resume` | 暂停、请求停止或恢复指定团队，不撤销已有写回。 |
+| `/reconcile status [<team-name>]` | 只读查看全部或指定工作区的所有者、已确认检查点、未结操作和下一步。 |
+| `/reconcile <team-name>` | 在旧协调者和作业停止后，核对并恢复指定工作区的中断操作。若团队名与子命令重名，用 `/reconcile recover <team-name>`，例如 `/reconcile recover status`。 |
+| `/reconcile abort <digest> [<team-name>]`、`/reconcile discard <digest> [<team-name>]` | 核对恢复报告中的准确范围和摘要，由用户确认终止支持的未结批次或丢弃未确认尾部。 |
 | `/workspace [list]` | 列出本项目工作区、团队、状态、最后活动、占用和未交付成果。 |
-| `/workspace clean <workspace-id>`、`/workspace clean --closed`、`/workspace clean --before <ISO timestamp>` | 预览并按用户确认清理指定工作区，或筛选已结束、指定时间前未活动的工作区。 |
+| `/workspace clean <team-name>`、`/workspace clean --closed`、`/workspace clean --before <ISO timestamp>` | 预览并按用户确认清理指定工作区，或筛选已结束、指定时间前未活动的工作区。 |
 | `/workspace reclaim` | 确认后重试此前已获准的私有检查点清理，并在保护允许时回收未引用对象。不移除工作区。 |
 | `/team-history [编号]`、`/team-history legacy [编号]` | 查看归档与升级保留的历史。协调者自报的 Git 结果与旧回执不同。 |
 | `/export-team --goal=12 <空目录绝对路径>` | 从有可导出 Git 树记录的旧归档导出；将 `12` 换为归档编号。Git 报告本身不会生成导出记录。 |
@@ -152,7 +152,9 @@ Main 用 `board({})` 查看项目目标和各队摘要，再用 `board({teamId})
 
 只调整一位专家的条件时，可在反馈中写明专家名称和新要求。协调者用当前 `revision` 和记录的 `source:"feedback:<id>"` 更新条件，例如 `conditions:[{id:"search-cases",text:"验证快速清空时的结果",memberNames:["SearchTests"]}]`，同时保持 `goalPlan.text` 和不受影响的条件不变。更新后的条件不能用已过期的尝试证明；目标更新也不会自动派工。
 
-**异常退出后**，从真实项目目录重新启动，先运行 `/reconcile status`。Main 也可用 `board_query({action:"recovery",teamId})`，或用 `board_query({action:"diagnostics",teamId,groupId})` 查看本地阻塞和下一步。诊断证据存于项目的 `.omp/conductor/state.db`，查询不会自动上报、接管租约或启动挂载。没有进展记录不等于某一步卡住；会话结束也不等于资源已释放。旧所有者和作业停止后按报告恢复未结操作；没有未结事项时，使用原协调者的确切 `name` 继续团队。若团队明确收到过停止指令，先为该队记录 `resume` 再派工。已丢失名称证据的旧团队不要猜测名称。
+**AI 恢复工具**：Main 用 `board_query({action:"recovery",teamName})` 读取状态，再用 `reconcile({teamName})` 恢复指定工作区，无需代输斜杠命令。若作业已结束、检查点已保存，但句柄或映射仍占用挂载（`VIEWS_BUSY`），原 Main 会在原生任务结束后重试正常卸载。若仍受阻，释放占用后可在原 Main 再次调用工具或执行 `/reconcile <team-name>`。不会强拆挂载、跳过租约检查或自动重派。终止旧批次或丢弃未确认尾部仍需用户核对并确认。
+
+**异常退出后**，从真实项目目录重新启动，先运行 `/reconcile status`。Main 也可用 `board_query({action:"recovery",teamName})`，或用 `board_query({action:"diagnostics",teamName,groupId})` 查看本地阻塞和下一步。诊断证据存于项目的 `.omp/conductor/state.db`，查询不会自动上报、接管租约或启动挂载。没有进展记录不等于某一步卡住；会话结束也不等于资源已释放。旧所有者和作业停止后按报告恢复未结操作；没有未结事项时，使用原协调者的确切 `name` 继续团队。若团队明确收到过停止指令，先为该队记录 `resume` 再派工。已丢失名称证据的旧团队不要猜测名称。
 
 旧记录继续保留：旧版已落盘回执不解释为新版分支提交；原共享草稿按原范围保全，不猜测个人归属。未结旧写回应按原证据恢复。状态不明时不要重发整批，必要时按原格式提示使用旧版处理未结操作。真实 Git 结果不明时检查真实分支、提交、索引和工作树，不要盲目补交。不要删除 `.omp/conductor` 或重跑整个任务。
 

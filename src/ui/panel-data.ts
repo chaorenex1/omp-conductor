@@ -62,7 +62,7 @@ export function createProjectPanelData(teams: TeamOverview[], open: (teamId: str
     const blocked = executions.filter(execution => execution.status === 'blocked');
     const blockedText = blocked.length ? `受阻：${list(blocked.map(execution => execution.name))}` : undefined;
     const conflictText = branchConflicts.length ? `分支冲突：${branchConflicts.length} 项` : undefined;
-    const recoveryCommand = `/reconcile status ${teamId}`;
+    const recoveryCommand = `/reconcile status ${teamName ?? ''}`.trimEnd();
     return {
       ...row(teamId, label, teamTask, () => [
         `团队任务：${teamTask}`, ...(goal !== teamTask ? [`当前目标：${goal}`] : []),
@@ -561,10 +561,10 @@ export function createSharedPanelData(board: Board, db?: Database, startingCommi
   const feedback = feedbackStatus(board);
   const goalLink = link(views.record, 'goal', '当前目标');
   const teamName = teamNameOf(board);
+  const reconcile = `/reconcile status ${teamName ?? ''}`.trimEnd();
   const launch = ws.coordinatorLaunch;
   if (ws.nativeScope || launch) {
     const recovery = !!(ws.recovery || board.publicationPending || board.teamDeliveryPending);
-    const reconcile = `/reconcile status ${ws.goalId}`;
     add(views.record, row('workspace-management', '工作区与恢复', teamName, () => [
       ...(recovery ? ['有未结的恢复或工作树交付记录。'] : []),
       ...(launch ? [`协调者启动：${launchStates[launch.phase]}`, ...(launch.failure ? [`启动失败：${launch.failure}`] : [])] : []),
@@ -969,7 +969,7 @@ export function createSharedPanelData(board: Board, db?: Database, startingCommi
         ...(active.length ? [`当前执行：${list(active.map(execution => execution.name))}`] : []),
         ...(group.legacyDraft ? ['保留的旧版草稿尚未转换成已保存分支。'] : []),
         ...(ledger?.state.fence || ledger?.state.issue || ledger?.state.branchInstall
-          ? [`有待核实的分支操作。运行 /reconcile status ${ws.goalId} 查看。`] : []),
+          ? [`有待核实的分支操作。运行 ${reconcile} 查看。`] : []),
         '', `检查点：${ledger?.state.checkpoint?.id ?? unknown}`,
         `用 board_query 的 changes 查询查看保存及合入回执。${access}`,
       ];
@@ -1219,8 +1219,8 @@ export function createSharedPanelData(board: Board, db?: Database, startingCommi
           `${conflictKind(conflict.kind)} · ${paths(conflict.paths)}：${conflict.reason}`),
       ] : ['缺少逐路径记录，仅有数量，不能确定哪些文件已写入。']),
       '写回真实工作树不会改变或核实 Git 交付。',
-      ...(board.teamDeliveryPending ? [`核对未结工作：/reconcile status ${ws.goalId}`] : []),
-      '', `用 board_query 的 delivery 查询读取回执。团队编号 ${ws.goalId} · 操作键 ${summary.opKey}`,
+      ...(board.teamDeliveryPending ? [`核对未结工作：${reconcile}`] : []),
+      '', `用 board_query 的 delivery 查询读取回执。团队名称 ${teamName ?? unknown} · 操作键 ${summary.opKey}`,
     ], () => [...(change ? [change] : []), link(views.delivery, 'worktree', '真实工作树'), gitLink],
     { group: '团队交付', status, tone, preview: () => [
       line(counts, tone), ...(summary.reason ? [line(diagnosticText(summary.reason), tone)] : []),

@@ -4,7 +4,8 @@ import { closeSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, r
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { clearInterval, setInterval } from 'node:timers';
-import type { ExtensionContext } from '@oh-my-pi/pi-coding-agent';
+import type { ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent';
+import * as zod from '@oh-my-pi/omptype/zod';
 import { digest, git } from '../src/baseline/baseline-git.ts';
 import type { BaseEntry } from '../src/baseline/baseline.ts';
 import { WorkspaceOwner } from '../src/host/dispatch.ts';
@@ -13,8 +14,8 @@ import { currentGoalFormat, firstVersionGraphFormat, latestControlGoal } from '.
 import { epochRecoveryStatus, publicRecoveryStatus, reconcileEpoch } from '../src/storage/epoch-recovery.ts';
 import { merklePageTable } from '../src/storage/merkle-pages.ts';
 import { processStopped } from '../src/storage/process-identity.ts';
-import { openWorkspaceStore, type WorkspaceStore } from '../src/storage/workspace-store.ts';
-import { reconcileWorkspace } from '../src/tools/recovery.ts';
+import { openNamedTeam, openWorkspaceStore, type WorkspaceStore } from '../src/storage/workspace-store.ts';
+import { reconcileWorkspace, registerRecoveryCommands } from '../src/tools/recovery.ts';
 import { advanceBranch, insertRevision, prepareRevision, revisionTree } from '../src/workspace/branch-state.ts';
 import { ledger, readLedger, recoverGroup } from '../src/workspace/checkpoints.ts';
 import { WorkspaceTransportError, type WorkspaceMappingProof } from '../src/workspace/workspace.ts';
@@ -31,11 +32,8 @@ async function fixture(run: (root: string, store: WorkspaceStore) => Promise<voi
   const root = mkdtempSync(join(tmpdir(), 'omp-p2-epoch-mount-'));
   try {
     initialize(root);
-    const store = openWorkspaceStore(root);
-    try {
-      store.start('Recover the confirmed branch');
-      await run(root, store);
-    } finally { store.close(); }
+    const store = openNamedTeam(root, 'RecoveryLead', 'Recover the confirmed branch');
+    try { await run(root, store); } finally { store.close(); }
   } finally { rmSync(root, { recursive: true, force: true }); }
 }
 
@@ -1076,8 +1074,25 @@ live('recovery retains the original lease when native installation no longer mat
       expect(state(recovery)?.fence).toMatchObject({ kind: 'restore' });
       expect(readFileSync(join(root, tracked), 'utf8')).toBe(originalText);
 
-      expect(await reconcileWorkspace(recovery, { kind: 'discard', digest: report.discardApproval! }))
-        .toMatchObject({ state: 'rotated' });
+      type Tool = { execute(...args: unknown[]): Promise<{ details: unknown }> };
+      let tool: Tool;
+      const registerTool = registerRecoveryCommands({
+        zod, registerCommand() {}, registerTool(value: Tool) { tool = value; },
+      } as unknown as ExtensionAPI, () => recovery);
+      registerTool();
+      const confirmationsSeen: string[] = [];
+      const run = async (args: object, allow = false) => (await tool.execute('test', { teamName: 'RecoveryLead', ...args }, undefined, undefined, {
+        cwd: root, hasUI: true, ui: { confirm(_title: string, scope: string) { confirmationsSeen.push(scope); return allow; } },
+      })).details;
+      const decision = { action: 'discard', digest: report.discardApproval };
+      expect(await run({})).toMatchObject({ state: 'blocked', discardApproval: decision.digest, discardScopes: report.discardScopes });
+      expect(await run({ action: 'discard', digest: '0'.repeat(64) }, true)).toMatchObject({ state: 'blocked' });
+      expect(confirmationsSeen).toEqual([]);
+      expect(await run(decision)).toMatchObject({ state: 'not_confirmed' });
+      expect(confirmationsSeen[0]).toContain(decision.digest!);
+      expect(confirmationsSeen[0]).not.toContain(token);
+      expect(recovery.view().workspace?.runEpoch).toBe(before.workspace!.runEpoch);
+      expect(await run(decision, true)).toMatchObject({ state: 'rotated', recovery: { state: 'ready_to_resume' } });
       const rotated = recovery.view().workspace!;
       expect(rotated.coordinator).toBeUndefined();
       expect(rotated.runEpoch).toBe(before.workspace!.runEpoch + 1);

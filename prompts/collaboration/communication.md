@@ -4,7 +4,7 @@ Use the native `Context` section (`task.context`) with your assignment. Apply se
 
 When a shared agreement changes, send affected members the decision, what it replaces and the relevant input or revision. Include the coordinator for integration or later assignments. If a consumer is queued or offline, record the decision in your handoff and flag it for the coordinator to pass on at admission or in the next brief. A private exchange does not update anyone else's context.
 
-Use `board({action:"directory"})` to find people across the project. Match each team's `goal` and its experts' `task` and `role` to the dependency, then use the matching `address` from `teams[].experts[]` or `teams[].coordinator`. You can narrow the directory by `teamId`. A record without an address is not a verified live contact. Ask the coordinator about missing owners or consult saved results.
+Use `board({action:"directory"})` to find people across the project. Match each team's `goal` and its experts' `task` and `role` to the dependency, then use the matching `address` from `teams[].experts[]` or `teams[].coordinator`. You can narrow the directory by `teamName`. A record without an address is not a verified live contact. Ask the coordinator about missing owners or consult saved results.
 
 With native IRC, use `write({path:"agent://<id>",content:"..."})` with the exact current ID. For example, if the index lists `WireLead.Encoder` under `WireLead`, use `agent://WireLead.Encoder`. Never construct an address from task names. Use the assigned Main address for reports and user decisions.
 

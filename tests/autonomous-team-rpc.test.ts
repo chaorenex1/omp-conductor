@@ -23,13 +23,13 @@ for await (const line of createInterface({ input: process.stdin })) {
     assert.equal(frame.id, 'initial-goal');
     ack(frame.id, true);
   } else if (step === 2) {
-    assert.equal(frame.message, '/feedback team-a pause Hold now.');
+    assert.equal(frame.message, '/feedback TeamA pause Hold now.');
     send({ type: 'extension_ui_request', id: 'toast-1', method: 'notify', message: 'Feedback #1 recorded.' });
     ack('unrelated-command', false);
     if (process.env.RPC_REJECT_LOCAL === '1') { ack(frame.id, true); done(); }
     else ack(frame.id, false);
   } else {
-    assert.equal(frame.message, '/feedback team-a resume Continue now.');
+    assert.equal(frame.message, '/feedback TeamA resume Continue now.');
     done();
     send({ type: 'session_settled' });
     ack(frame.id, false);
@@ -51,9 +51,9 @@ for (const rejects of [false, true]) test(rejects
       deadline: 3_000,
       onStart(_, command) {
         void Promise.resolve().then(async () => {
-          await command('/feedback team-a pause Hold now.');
+          await command('/feedback TeamA pause Hold now.');
           acknowledged.push('pause');
-          await command('/feedback team-a resume Continue now.');
+          await command('/feedback TeamA resume Continue now.');
           acknowledged.push('resume');
         }).then(control.resolve, control.reject);
       },
@@ -114,7 +114,7 @@ const read = createInterface({ input: process.stdin })[Symbol.asyncIterator]();
 const send = frame => console.log(JSON.stringify(frame));
 send({ type: 'ready' });
 const prompt = JSON.parse((await read.next()).value);
-assert.equal(prompt.message, '/workspace clean team-a');
+assert.equal(prompt.message, '/workspace clean TeamA');
 send({ type: 'extension_ui_request', id: 'notice', method: 'notify', message: 'team-a will be cleaned' });
 send({ type: 'extension_ui_request', id: 'clean', method: 'confirm', title: 'Clean selected workspaces?', message: 'team-a' });
 assert.deepEqual(JSON.parse((await read.next()).value), { type: 'extension_ui_response', id: 'clean', confirmed: true });
@@ -124,7 +124,7 @@ send({ type: 'response', id: prompt.id, command: 'prompt', success: true, data: 
 assert.equal((await read.next()).done, true);
 `;
     const confirmations: string[] = [];
-    await liveRpc({ args: () => [process.execPath, '--eval', source, '--'], cwd: root, env: {} }, evidence, '/workspace clean team-a', {
+    await liveRpc({ args: () => [process.execPath, '--eval', source, '--'], cwd: root, env: {} }, evidence, '/workspace clean TeamA', {
       local: true, deadline: 3_000, confirm(title, scope) {
         expect(scope).toBe('team-a');
         confirmations.push(title);

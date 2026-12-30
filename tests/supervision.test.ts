@@ -41,8 +41,8 @@ function fixture(nativeTasks?: () => readonly NativeTaskRow[]) {
   function tools(sid: string, lease?: WorkspaceLease, projection = lease ? store : mainStore) {
     return toolRunner(pi => registerSupervision(pi, () => ({ store: projection, sid, lease }), nativeTasks));
   }
-  const teamId = lease.goalId;
-  const inputs = { inspect: { ...inspect, teamId }, adjust: { ...adjust, teamId }, confirm: { ...confirm, teamId } };
+  const teamName = 'SearchLead';
+  const inputs = { inspect: { ...inspect, teamName }, adjust: { ...adjust, teamName }, confirm: { ...confirm, teamName } };
   return { root, store, lease, mainStore, tools, inputs, main: tools('main'), coordinator: tools('owner', lease), outsider: tools('other'),
     [Symbol.dispose]() { mainStore.close(); store.close(); rmSync(root, { recursive: true, force: true }); } };
 }
@@ -424,21 +424,21 @@ test('supervision feedback targets the exact team and report even when two activ
       board.hostMainSid = 'main';
       board.workspace!.coordinatorMember = 'ReportLead';
     });
-    const byTeam = new Map([[lease.goalId, f.mainStore], [next.goalId, nextStore]]);
-    const main = toolRunner(pi => registerSupervision(pi, (_ctx, _action, teamId) => ({ store: byTeam.get(teamId!)!, sid: 'main' })));
-    const old = { ...adjust, teamId: lease.goalId };
-    expect(await coordinator(report)).toMatchObject({ teamId: old.teamId, report: { id: old.reportId } });
+    const byTeam = new Map([['SearchLead', f.mainStore], ['ReportLead', nextStore]]);
+    const main = toolRunner(pi => registerSupervision(pi, (_ctx, _action, teamName) => ({ store: byTeam.get(teamName!)!, sid: 'main' })));
+    const old = { ...adjust, teamName: 'SearchLead' };
+    expect(await coordinator(report)).toMatchObject({ teamName: old.teamName, teamId: lease.goalId, report: { id: old.reportId } });
     const second = { ...report, summary: 'Second team report' };
     expect(await f.tools('next-owner', next, nextStore)(second)).toMatchObject({ teamId: next.goalId, report: { id: old.reportId } });
     await main(old);
     expect(nextStore.view().supervision?.current?.feedback).toBeUndefined();
-    expect(await main({ ...confirm, teamId: next.goalId })).toMatchObject({
+    expect(await main({ ...confirm, teamName: 'ReportLead' })).toMatchObject({
       teamId: next.goalId, report: { id: old.reportId, summary: second.summary, feedback: [{ decision: 'confirm' }] },
     });
 
     const misrouted = f.tools('main', undefined, nextStore);
     await expect(misrouted(old)).rejects.toThrow(/different team/);
-    await expect(misrouted({ ...inspect, teamId: lease.goalId })).rejects.toThrow(/different team/);
+    await expect(misrouted({ ...inspect, teamName: 'SearchLead' })).rejects.toThrow(/different team/);
     expect(nextStore.view().supervision?.current?.feedback).toHaveLength(1);
   } finally { nextStore.close(); }
 });
@@ -490,25 +490,25 @@ test('Main sees named teams, launch failure and conflict scopes without loading 
       expect.objectContaining({ teamId: otherTeamId, teamName: 'ReviewLead', branchConflicts: [] }),
     ]) });
     expect(JSON.stringify(aggregate)).not.toMatch(/private body|private-launch-token/);
-    expect(await call('board', { teamId: lease.goalId })).toMatchObject({ owned: true, liveJobEvidence: 'observed', ompTasks: [] });
+    expect(await call('board', { teamName: 'SearchLead' })).toMatchObject({ owned: true, liveJobEvidence: 'observed', ompTasks: [] });
     expect(observations).toBe(1);
     actorSid = 'another-main';
-    expect(await call('board', { teamId: lease.goalId })).toMatchObject({
+    expect(await call('board', { teamName: 'SearchLead' })).toMatchObject({
       owned: false, liveJobEvidence: 'unverified', ompTasks: undefined, supervision: { current: { summary: claim.summary } },
       branchConflicts: [expect.objectContaining({ path: 'search.ts' })],
     });
     expect(await call('board', {})).toMatchObject({ teams: expect.arrayContaining([
       expect.objectContaining({ teamId: lease.goalId, owned: false, progress: expect.objectContaining({ summary: claim.summary }) }),
     ]) });
-    expect(await call('board_query', { action: 'diagnostics', teamId: lease.goalId })).toMatchObject({
+    expect(await call('board_query', { action: 'diagnostics', teamName: 'SearchLead' })).toMatchObject({
       state: 'local_diagnostics', owner: 'unknown', liveJobEvidence: 'unverified',
     });
     expect(observations).toBe(1);
-    expect(await call('board_query', { action: 'conflicts', teamId: lease.goalId, groupId: 'Search', key: 'push-key' })).toMatchObject({
+    expect(await call('board_query', { action: 'conflicts', teamName: 'SearchLead', groupId: 'Search', key: 'push-key' })).toMatchObject({
       operation: { conflicts: [{ content: { ours: { text: 'private body' } } }] },
     });
-    await expect(call('board_query', { action: 'conflicts', groupId: 'Search', key: 'push-key' })).rejects.toThrow(/teamId/);
-    await expect(call('board_query', { action: 'conflicts', teamId: 'missing', groupId: 'Search', key: 'push-key' })).rejects.toThrow(/different team/);
+    await expect(call('board_query', { action: 'conflicts', groupId: 'Search', key: 'push-key' })).rejects.toThrow(/teamName/);
+    await expect(call('board_query', { action: 'conflicts', teamName: 'missing', groupId: 'Search', key: 'push-key' })).rejects.toThrow(/No team named/);
   } finally { second.close(); }
 });
 

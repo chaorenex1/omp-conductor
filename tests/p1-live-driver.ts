@@ -69,7 +69,7 @@ export const ticket = (actor: string, name: string, groupId: string, fields: Jso
   action: 'create', spec: { groupId, name, title: `Fixture ${actor}`, brief: `Record the work of ${name}.`, ...fields },
 }, `ticket-${actor}`);
 export const board = (label: string, fields: Json = {}) =>
-  call(Object.keys(fields).some(key => !['teamId', 'id', 'groupId', 'executionId'].includes(key)) ? 'board_query' : 'board', fields, label);
+  call(Object.keys(fields).some(key => !['teamName', 'id', 'groupId', 'executionId'].includes(key)) ? 'board_query' : 'board', fields, label);
 
 export type NativeFixtureTask = { actor: string; name: string; task?: string; solutionSpace?: string };
 

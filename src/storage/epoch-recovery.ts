@@ -534,12 +534,14 @@ export function publicRecoveryStatus(status: EpochRecoveryStatus | undefined, gr
   const state = active ? 'owner_active' : unknown ? 'owner_unknown'
     : blockers.length || restorationBlockers.length ? 'recovery_required'
     : owner.retained || orphanedLaunch ? 'ready_to_reconcile' : closed ? 'closed' : 'ready_to_resume';
-  const nextStep = active ? 'Let the recorded owner and its jobs finish; recheck before attempting recovery.'
+  const busy = cleanup?.blockers.find(item => item.code === 'VIEWS_BUSY');
+  const nextStep = active ? busy?.next ?? 'Let the recorded owner and its jobs finish; recheck before attempting recovery.'
     : unknown ? 'Verify the recorded owners and jobs have stopped. Do not take over while their state is unknown.'
     : legacyBlocker ? `Use /reconcile under the original format ${format}.`
     : state === 'recovery_required' ? 'Resolve the reported protections, then recheck recovery status. Do not discard or relaunch blindly.'
-    : discardApproval ? `Review the unconfirmed tail scope in /reconcile status ${goalId} before choosing whether to discard it.`
-    : state === 'ready_to_reconcile' ? `Run /reconcile ${goalId} to settle the stopped epoch.`
+    : !teamName && state === 'ready_to_reconcile' ? 'Inspect /reconcile status for this historical workspace without a verified team name.'
+    : discardApproval ? `Review the unconfirmed tail scope returned by reconcile({teamName:${JSON.stringify(teamName)}}) or /reconcile status ${teamName}. Discard requires user confirmation.`
+    : state === 'ready_to_reconcile' ? `Use reconcile({teamName:${JSON.stringify(teamName)}}) to settle the stopped epoch.`
     : closed ? 'The goal is closed; no recovery is needed.'
     : teamName ? `Resume this team with the coordinator short name ${JSON.stringify(teamName)} in native task.`
     : 'This historical team has no verified coordinator short name. Inspect the original team evidence before resuming.';
@@ -564,8 +566,8 @@ export function publicRecoveryStatus(status: EpochRecoveryStatus | undefined, gr
     const requiresDiscardReview = !!discardApproval && gap && !settlement;
     const branchNext = reasons.length ? 'Resolve the unverified evidence before continuing.'
       : state === 'ready_to_resume' && dispositionRecorded ? 'The previous recovery disposition is recorded. Resume through the normal coordinator path.'
-      : state === 'ready_to_reconcile' && settlement ? 'Run /reconcile to verify the stopped restore against its original reservation.'
-      : requiresDiscardReview ? 'Review this group’s exact unconfirmed tail scope in /reconcile status before deciding whether to discard it.'
+      : state === 'ready_to_reconcile' && settlement ? 'Use reconcile({teamName}) to verify the stopped restore against its original reservation.'
+      : requiresDiscardReview ? 'Review this group’s exact unconfirmed tail scope with reconcile({teamName}) or /reconcile status before deciding whether to discard it.'
       : !restorable ? 'No group recovery is needed.' : nextStep;
     const restore = progress && { phase: progress.phase, epoch: progress.epoch, generation: progress.generation, head: progress.head,
       workRev: progress.workRev, lastProgressAt: progress.lastProgressAt,
@@ -643,8 +645,8 @@ async function verifyInterruptedRestores(store: WorkspaceStore, lease: Workspace
 }
 
 /** Resolve original effects under the original epoch, then atomically retire its production authority. */
-export async function reconcileEpoch(store: WorkspaceStore, resolve: (lease: WorkspaceLease) => Promise<unknown>,
-  discardApproval?: string): Promise<unknown> {
+export async function reconcileEpoch<T>(store: WorkspaceStore, resolve: (lease: WorkspaceLease) => Promise<T>,
+  discardApproval?: string) {
   const lease = store.beginEpochRecovery((board, db, format) => {
     const legacyBlocker = legacyRecoveryBlocker(board, db, format);
     if (legacyBlocker) throw new ContributionError('RECOVERY_REQUIRED', legacyBlocker);
@@ -662,7 +664,7 @@ export async function reconcileEpoch(store: WorkspaceStore, resolve: (lease: Wor
     return { state: epoch?.blockers.length || epoch?.restorationBlockers.length ? 'recovery_required' : 'not_needed', epoch };
   }
   let rotated = false;
-  let result: unknown;
+  let result: T;
   try {
     result = await resolve(lease);
     // A durable receipt may be present while its external guard still needs settlement.

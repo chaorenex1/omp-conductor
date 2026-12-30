@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,13 +11,14 @@ import type { ExecutorOptions } from '@oh-my-pi/pi-coding-agent/task/executor';
 import type { SingleResult } from '@oh-my-pi/pi-coding-agent/task/task-details';
 import registerSharedHost from '../src/host/extension.ts';
 import { identifyNativeTask, prepareNativeTaskJob, routeSubprocess, stageNativeTaskItems } from '../src/host/route.ts';
-import { listTeams, openWorkspaceStore } from '../src/storage/workspace-store.ts';
+import { listTeams, openNamedTeam, openWorkspaceStore } from '../src/storage/workspace-store.ts';
 import { prepareBaseline } from '../src/baseline/baseline.ts';
 import { directoryIdentity } from '../src/baseline/baseline-git.ts';
 import { bindAttempt, startAttempt } from '../src/planning/plan.ts';
 import { registerHandoff, SharedExpert } from '../src/tools/expert.ts';
 import type { Workspace } from '../src/workspace/workspace.ts';
 import { beginExecution } from './execution-fixture.ts';
+import { rejectedOperation } from './p2-recovery-fixture.ts';
 
 function host(root: string, sid: string, agent: ExtensionContext['agent'], tools: string[]) {
   const events = new Map<string, (event: never, ctx: ExtensionContext) => unknown>();
@@ -77,9 +78,9 @@ function dispatch(root: string, main: ExtensionContext, items: { task: string; n
       const child = host(cwd, crypto.randomUUID(), { id: member, kind: 'sub', depth: main.agent.depth + 1, parentId: main.agent.id, name: agent.name },
         ['task', 'read', 'write', 'bash', 'eval', 'lsp', 'ast_edit']);
       await child.event('session_start');
+      if (terminalBarrier) onCleanupDeferred?.(terminalBarrier);
       try { await enter(child.ctx, index, child); }
       finally { await child.event('session_shutdown'); }
-      if (terminalBarrier) onCleanupDeferred?.(terminalBarrier);
       return { id: member, exitCode: 0 } as SingleResult;
     }, options);
   });
@@ -123,8 +124,8 @@ test('report handoff replays after release without consulting the retired native
 test('Main retains host tools and explicit feedback only affects the selected team', () => project(async root => {
   const main = host(root, 'active-main', mainActor, ['task', 'read', 'write', 'bash', 'eval', 'lsp', 'ast_edit']);
   await main.event('session_start');
-  const left = openWorkspaceStore(root);
-  const right = openWorkspaceStore(root);
+  const left = openNamedTeam(root, 'Build', 'First team', 'Original project');
+  const right = openNamedTeam(root, 'build', 'Second team', 'Original project');
   try {
     const systemPrompt = Object.freeze(['Native base', 'User instructions with {{delivery}}']);
     for (const base of [systemPrompt, ['Reloaded base', 'Project instructions']]) {
@@ -132,13 +133,25 @@ test('Main retains host tools and explicit feedback only affects the selected te
         systemPrompt: [...base, expect.stringContaining('# Conductor · Main')],
       });
     }
-    left.start('First team', 'Original project');
-    right.start('Second team', 'Original project');
     const a = left.claimCoordinator('left', board => { board.hostMainSid = 'active-main'; });
     const b = right.claimCoordinator('right', board => { board.hostMainSid = 'different-main'; });
-    expect(main.active()).toEqual(expect.arrayContaining(['task', 'read', 'write', 'bash', 'eval', 'lsp', 'ast_edit', 'board', 'supervise']));
-    await main.command('feedback', `${a.goalId} stop Stop this team`);
-    await expect(main.command('feedback', `${b.goalId} pause Do not change this team`)).rejects.toThrow(/current Main/);
+    expect(main.active()).toEqual(expect.arrayContaining(['task', 'read', 'write', 'bash', 'eval', 'lsp', 'ast_edit', 'board', 'supervise', 'reconcile']));
+    await expect(main.execute('reconcile', {})).rejects.toThrow();
+    for (const [teamName, teamId] of [['Build', a.goalId], ['build', b.goalId]] as const) {
+      expect((await main.execute('board', { teamName })).details).toMatchObject({ teamId, teamName });
+      expect((await main.execute('board', { action: 'directory', teamName })).details).toMatchObject({ teams: [{ teamName, teamId }] });
+      expect((await main.execute('board_query', { action: 'recovery', teamName })).details).toMatchObject({ goalId: teamId, teamName });
+      expect((await main.execute('reconcile', { teamName })).details).toMatchObject({
+        teamName, teamId, state: 'blocked', code: 'RECOVERY_REQUIRED', recovery: { state: 'owner_active' },
+      });
+    }
+    await expect(main.execute('reconcile', { teamId: a.goalId })).rejects.toThrow();
+    await expect(main.execute('board', { teamName: 'BUILD' })).rejects.toThrow(/No team named/);
+    await expect(main.command('feedback', `${a.goalId} stop`)).rejects.toThrow(/No team named/);
+    expect(left.view().workspace?.coordinator?.session).toBe('left');
+    expect(right.view().workspace?.coordinator?.session).toBe('right');
+    await main.command('feedback', 'Build stop Stop this team');
+    await expect(main.command('feedback', 'build pause Do not change this team')).rejects.toThrow(/current Main/);
     expect(left.view().control?.mode).toBe('stopping');
     expect(left.view().control?.feedback.map(row => row.text)).toEqual(['Stop this team']);
     expect(right.view().paused).toBe(false);
@@ -149,11 +162,10 @@ test('Main retains host tools and explicit feedback only affects the selected te
 test('Main rebinds commands and native launches only on its own session transitions', () => project(async root => {
   const main = host(root, 'original', mainActor, ['task']);
   await main.event('session_start');
-  const store = openWorkspaceStore(root);
+  const store = openNamedTeam(root, 'Previous', 'Previous team', 'Previous goal');
   try {
-    store.start('Previous team', 'Previous goal');
-    const lease = store.claimCoordinator('lead', board => { board.hostMainSid = 'original'; });
-    const feedback = `${lease.goalId} pause Please pause`;
+    store.claimCoordinator('lead', board => { board.hostMainSid = 'original'; });
+    const feedback = 'Previous pause Please pause';
     await main.event('input', { source: 'interactive', text: 'Previous goal' });
     const stale = { name: 'Previous', task: 'Old assignment' };
     stageNativeTaskItems('original', 'old-call', [stale], [{ agent: getBundledAgent('task')! }], item => item.task!);
@@ -254,6 +266,57 @@ test('restoring a named team keeps its work and goal despite a different native 
 }));
 
 const native = test.skipIf(process.env.OMP_CONDUCTOR_LIVE !== '1');
+
+native('only the original Main can retry a busy terminal mount and resume the same saved team', () => project(async root => {
+  execFileSync('git', ['-C', root, 'init', '-qb', 'main']);
+  writeFileSync(join(root, 'source.txt'), 'unchanged');
+  const main = host(root, 'original-main', mainActor, ['task']);
+  const other = host(root, 'other-main', mainActor, ['task']);
+  const task = { name: 'BusyLead', task: 'Preserve the draft across cleanup' };
+  const handles: number[] = [];
+  const busy = Promise.withResolvers<string>();
+  const terminal = Promise.withResolvers<void>();
+  main.ctx.ui.notify = message => { if (message.includes('cleanup:')) busy.resolve(message); };
+  await main.event('session_start');
+  await other.event('session_start');
+  try {
+    const [run] = dispatch(root, main.ctx, [task], async ctx => {
+      writeFileSync(join(ctx.cwd, 'draft.txt'), 'pending');
+      for (let i = 0; i < 21; i++) handles.push(openSync(join(ctx.cwd, 'source.txt'), 'r'));
+    }, '', terminal.promise);
+    expect((await rejectedOperation(run!)).message).toMatch(/open handles|active mappings/i);
+    const teamId = listTeams(root)[0]!.workspace!.goalId;
+    const teamName = task.name;
+    expect((await main.execute('reconcile', { teamName })).details).toMatchObject({ state: 'blocked', code: 'RECOVERY_REQUIRED' });
+    terminal.resolve();
+    expect(await busy.promise).toContain('VIEWS_BUSY');
+    const original = listTeams(root)[0]!.workspace!;
+    expect(original.coordinatorLaunch?.phase).toBe('cleaning');
+    expect((await main.execute('reconcile', { teamName })).details).toMatchObject({
+      state: 'blocked', code: 'VIEWS_BUSY', recovery: { state: 'owner_active' },
+    });
+    for (const fd of handles.splice(0)) closeSync(fd);
+    expect((await other.execute('reconcile', { teamName })).details).toMatchObject({ state: 'blocked' });
+    expect(listTeams(root)[0]!.workspace?.provider).toEqual(original.provider);
+    const releases = await Promise.all([main.execute('reconcile', { teamName }), main.execute('reconcile', { teamName })]);
+    for (const result of releases) expect(result.details).toMatchObject({ state: 'released', recovery: { state: 'ready_to_resume' } });
+    const after = listTeams(root)[0]!.workspace!;
+    expect(after.provider).toBeUndefined();
+    expect(after.coordinator).toBeUndefined();
+    expect(after.coordinatorLaunch?.phase).toBe('settled');
+    expect((await main.execute('reconcile', { teamName })).details).toMatchObject({ state: 'not_needed' });
+    await dispatch(root, main.ctx, [task], async ctx => {
+      expect(readFileSync(join(ctx.cwd, 'draft.txt'), 'utf8')).toBe('pending');
+    }, '-resume')[0]!;
+    expect(listTeams(root)).toMatchObject([{ workspace: { goalId: teamId, teamName: 'BusyLead' } }]);
+    expect(existsSync(join(root, 'draft.txt'))).toBeFalse();
+  } finally {
+    terminal.resolve();
+    for (const fd of handles) closeSync(fd);
+    await other.event('session_shutdown');
+    await main.event('session_shutdown');
+  }
+}), 15_000);
 native('same Main retries after git init, dispatches an expert and delivers without a first commit', () => project(async root => {
   const main = host(root, 'new-project', mainActor, ['task']);
   const task = { name: 'Lead', task: 'Start a new project' };
@@ -362,10 +425,9 @@ native('two Main sessions independently supervise logical teams and receive only
     for (const [i, main] of mains.entries()) {
       const name = i ? 'Right' : 'Left';
       expect(main.ctx.cwd).toBe(root);
-      const own = listTeams(root).find(board => board.workspace!.teamName === name)!;
       expect(main.reports.filter(text => text.includes(`${name} assigned`))).toHaveLength(1);
       expect(main.reports.filter(text => text.includes(`${name} finished`))).toHaveLength(1);
-      for (const report of main.reports) expect(report).toContain(own.workspace!.goalId);
+      for (const report of main.reports) expect(report).toContain(`teamName:"${name}"`);
     }
     expect(readFileSync(join(root, 'source.txt'), 'utf8')).toBe('actual input');
     expect(git('show', ':source.txt')).toBe('index');

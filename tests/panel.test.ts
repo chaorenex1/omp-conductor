@@ -195,7 +195,7 @@ test('a committed signal refreshes the open panel and session abort stops later 
   }
 });
 
-test('Main lands on an open team, switches to a retained team, cancels the picker and can open by ID', async () => {
+test('Main lands on an open team, switches to a retained team, cancels the picker and can open by name', async () => {
   const root = mkdtempSync(join(tmpdir(), 'conductor-panel-project-'));
   const alpha = openNamedTeam(root, 'Build', 'Implement search', 'Make browsing faster');
   const beta = openNamedTeam(root, 'Review', 'Verify the results', 'Make browsing faster');
@@ -250,7 +250,7 @@ test('Main lands on an open team, switches to a retained team, cancels the picke
     expect(screen(panels[4]!)).toContain('Review · Verify the results');
     panels[4]!.handleInput!('\x1b');
     await opened;
-    const direct = handler(alphaId, ctx);
+    const direct = handler('Build', ctx);
     expect(screen(panels[5]!)).toContain('Build · Implement search');
     panels[5]!.handleInput!('\x1b');
     await direct;
@@ -310,7 +310,7 @@ test('Main opens per-team rosters and sees contactability change without leaving
       },
     } as unknown as ExtensionCommandContext;
 
-    const opened = handler(buildId, ctx);
+    const opened = handler('Build', ctx);
     const detail = panels[0]!;
     const screen = (view: ExtensionRows) => view.render(54).join('\n');
     expect(screen(detail)).toMatch(/BuildLead[\s\S]*Backend[\s\S]*Data/);

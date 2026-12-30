@@ -149,7 +149,7 @@ export async function installedMultiteam(f: InstalledFixture, e: LiveEvidence) {
       const overview = yield* run(board('two-logical-groups'));
       assert.equal(overview.projectGoal, goal);
       assert.deepEqual(rows(overview.teams).map(item => item.teamName), [alpha]);
-      const detail = yield* run(call('board', { teamId: id(f, alpha) }, 'main-board'));
+      const detail = yield* run(call('board', { teamName: alpha }, 'main-board'));
       assert.equal(detail.teamId, id(f, alpha));
       assert.equal(detail.teamName, alpha);
       assert.equal(attempt(f, alpha, author).planningGroupId, 'RequestWork');
@@ -157,13 +157,13 @@ export async function installedMultiteam(f: InstalledFixture, e: LiveEvidence) {
       yield* broadcast('coordinators', [alpha], 'main-leads');
       yield* broadcast('all', [alpha, `${alpha}.${author}`, `${alpha}.${draft}`, `${alpha}.${verifier}`], 'main-everyone');
       await arrived(d, 'alpha-first');
-      await command(`/feedback ${id(f, alpha)} pause Pause between batches.`);
+      await command(`/feedback ${alpha} pause Pause between batches.`);
       assert.equal(rows((yield* run(board('paused'))).teams)[0]!.controlMode, 'paused');
-      await command(`/feedback ${id(f, alpha)} resume Continue with the remaining batch.`);
+      await command(`/feedback ${alpha} resume Continue with the remaining batch.`);
       assert.equal(rows((yield* run(board('resumed'))).teams)[0]!.controlMode, 'running');
       await arrived(d, 'response-report');
       const report = object(rows((yield* run(board('main-inspects-report'))).teams)[0]!.progress);
-      const inspection = yield* run(call('supervise', { action: 'inspect', teamId: id(f, alpha), reportId: report.reportId }, 'report-inspection'));
+      const inspection = yield* run(call('supervise', { action: 'inspect', teamName: alpha, reportId: report.reportId }, 'report-inspection'));
       assert.equal(object(inspection.report).id, report.reportId);
       await finished(d, alpha);
       yield* native(wait('join-coordinator'));
@@ -277,14 +277,14 @@ export async function installedMultiteam(f: InstalledFixture, e: LiveEvidence) {
     async *Main() {
       yield* native(nativeTasks([[alpha, 'Resume the request team and deliver the remaining notes.']], 'same-name-reopen'));
       await arrived(d, 'alternative-conflict');
-      const conflicts = yield* run(call('board_query', { action: 'conflicts', teamId: firstId,
+      const conflicts = yield* run(call('board_query', { action: 'conflicts', teamName: alpha,
         groupId: past!.groupId }, 'request-conflict-by-team'));
       assert.equal(conflicts.teamId, firstId);
       assert(rows(conflicts.conflicts).some(scope => scope.groupId === past!.groupId && rows(scope.conflicts)
         .some(item => (item.paths as string[]).includes(x))));
       await finished(d, alpha);
       yield* native(wait('join-resumed-request'));
-      const detail = yield* run(call('board_query', { action: 'delivery', teamId: firstId, key: 'alpha-final' }, 'inspect-final-delivery'));
+      const detail = yield* run(call('board_query', { action: 'delivery', teamName: alpha, key: 'alpha-final' }, 'inspect-final-delivery'));
       checkDelivery(detail, 'alpha-final', [notes]);
     },
     async *Request() {
@@ -333,7 +333,7 @@ export async function installedMultiteam(f: InstalledFixture, e: LiveEvidence) {
   assertFiles(f, 'three batches in real repository', f.cwd, { [x]: a, [y]: b, [notes]: log, ...user });
   gitUnchanged(f, 'after restart and final batch', before);
 
-  const clean = `/workspace clean ${firstId}`;
+  const clean = `/workspace clean ${alpha}`;
   async function management(input: string, responses: boolean[] = []) {
     const confirmations: string[] = [];
     const start = e.trace.length;
@@ -349,7 +349,7 @@ export async function installedMultiteam(f: InstalledFixture, e: LiveEvidence) {
   const listing = await management('/workspace list');
   assert.deepEqual(listing.confirmations, []);
   assert(listing.notices.includes(firstId) && listing.notices.includes(secondId));
-  const reconcile = await management(`/reconcile status ${secondId}`);
+  const reconcile = await management(`/reconcile status ${beta}`);
   assert.deepEqual(reconcile.confirmations, []);
   assert(reconcile.notices.includes(secondId));
   const prior = team(f, alpha);
@@ -463,7 +463,7 @@ export async function installedExternalWrite(f: InstalledFixture) {
       writeFileSync(join(f.cwd, x), realConflict);
       yield* run(board('overlapping-real-edit-available'));
       await arrived(d, 'refuse-overlapping-delivery');
-      const detail = yield* run(call('board_query', { action: 'delivery', teamId: id(f, alpha), key: 'refuse-overlapping-delivery' },
+      const detail = yield* run(call('board_query', { action: 'delivery', teamName: alpha, key: 'refuse-overlapping-delivery' },
         'inspect-overlapping-delivery'));
       assert.deepEqual(detail.remaining, [x]);
       assert.equal(detail.state, 'conflict');

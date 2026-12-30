@@ -40,7 +40,7 @@ export async function rejectedOperation(operation: Promise<unknown>) {
 export async function recoveryCommand(store: WorkspaceStore, root: string, args?: string) {
   type Handler = Parameters<ExtensionAPI['registerCommand']>[1]['handler'];
   let handler: Handler | undefined;
-  const goalId = store.view().workspace!.goalId;
+  const { goalId, teamName } = store.view().workspace!;
   registerRecoveryCommands({ registerCommand(name, command) {
     if (name === 'reconcile') handler = command.handler;
   } } as Pick<ExtensionAPI, 'registerCommand'> as ExtensionAPI, (_ctx, teamId) => {
@@ -49,7 +49,7 @@ export async function recoveryCommand(store: WorkspaceStore, root: string, args?
   });
   const notices: { text: string; kind: string }[] = [];
   const confirmations: { title: string; scope: string }[] = [];
-  await handler!(args ?? `status ${goalId}`, { cwd: root, hasUI: true, ui: {
+  await handler!(args ?? (teamName ? `status ${teamName}` : 'status'), { cwd: root, hasUI: true, ui: {
     notify(text: string, kind: string) { notices.push({ text, kind }); },
     confirm(title: string, scope: string) { confirmations.push({ title, scope }); return false; },
   } } as unknown as Parameters<Handler>[1]);

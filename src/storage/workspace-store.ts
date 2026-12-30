@@ -341,6 +341,28 @@ export function teamNameOf(board: Board): string | undefined {
   return names.length === 1 ? names[0] : undefined;
 }
 
+/** Closed teams release their name. Resolve like dispatch, without creating or upgrading a workspace. */
+export function teamByName(boards: readonly Board[], name: string): Board {
+  let current: Board | undefined;
+  let archived: Board | undefined;
+  let multipleArchives = false;
+  for (const board of boards) {
+    const names = recordedTeamNames(board);
+    if (!names.includes(name)) continue;
+    if (board.closed) {
+      multipleArchives ||= !!archived || names.length !== 1;
+      archived = board;
+    } else {
+      if (current || names.length !== 1) throw new Error(`Ambiguous retained team name: ${name}.`);
+      current = board;
+    }
+  }
+  if (current) return current;
+  if (multipleArchives) throw new Error(`Multiple closed teams share the name ${name}. Inspect /workspace.`);
+  if (archived) return archived;
+  throw new Error(`No team named ${JSON.stringify(name)}. Use the exact case-sensitive name from the project board.`);
+}
+
 function emptyBoard(goal = ''): Board {
   return { goal, paused: false, closed: false, decisions: [], tickets: [] };
 }

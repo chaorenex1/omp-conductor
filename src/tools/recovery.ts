@@ -15,8 +15,9 @@ import { reconcilePublication, type PublicationRecoveryResult } from '../publica
 import { controlGoal, currentGoalFormat } from '../storage/control-db.ts';
 import { collectWorkspaceObjects, reclaimWorkspaceCheckpoints, workspaceControlSpace } from '../storage/workspace-collection.ts';
 import { previewWorkspaceCleanup, removeWorkspaces, type CleanupSelection } from '../storage/workspace-management.ts';
-import { listTeams, teamNameOf, type WorkspaceStore } from '../storage/workspace-store.ts';
+import { listTeams, teamByName, teamNameOf, type WorkspaceStore } from '../storage/workspace-store.ts';
 import { reconcileTeamDelivery } from '../publication/team-delivery.ts';
+import { response } from './response.ts';
 
 type Decision = { kind: 'abort' | 'discard'; digest: string };
 
@@ -32,7 +33,7 @@ export function mainStartup(board?: Board, starting = false, diagnostics = false
     stage: starting ? 'awaiting_coordinator_binding'
       : !ws || board?.closed && !retained ? 'awaiting_goal_launch' : 'awaiting_authorized_resume',
     runEpoch: ws?.runEpoch,
-    recoveryQuery: ws && { ...recoveryQuery, teamId: ws.goalId },
+    recoveryQuery: teamName ? { ...recoveryQuery, teamName } : undefined,
     teamName,
     ...(diagnostics && ws && {
       evidence: { path: localEvidencePath, runEpoch: ws.runEpoch },
@@ -230,8 +231,8 @@ function recoverySummary(status: EpochRecoveryStatus | undefined, board: Board, 
     teamDelivery && `Team delivery ${clean(teamDelivery.id)}: ${teamDelivery.state}${teamDelivery.state === 'resume' ? ' (retry the original delivery key explicitly)' : ''}`,
     delivery && (delivery.state === 'not_committed' ? 'Git：未提交' : `历史 Git 交付：${delivery.state}${delivery.stage ? ` · ${clean(delivery.stage)}` : ''}`),
     report.state !== 'ready_to_resume' && `下一步：${report.nextStep}`,
-    report.state === 'ready_to_reconcile' && `To settle this workspace: /reconcile ${report.goalId}`,
-    showDiscardProposal && status?.discardApproval && `仅在核对上述标记分组并决定放弃未确认尾部后：/reconcile discard ${status.discardApproval} ${report.goalId}`,
+    report.state === 'ready_to_reconcile' && teamName && `To settle this workspace: /reconcile recover ${teamName}`,
+    showDiscardProposal && status?.discardApproval && `仅在核对上述标记分组并决定放弃未确认尾部后：/reconcile discard ${status.discardApproval} ${teamName ?? ''}`.trimEnd(),
   ].filter(Boolean).join('\n');
 }
 
@@ -245,12 +246,12 @@ function recoveryOutcome(value: unknown, board: Board) {
     result && [result.state, result.batchId, result.commit, result.reason && clean(result.reason)].filter(Boolean).join(' · '),
     result?.opKey && `Original delivery key: ${quoteScope(result.opKey)}; retry explicitly only after recovery permits it.`,
     result?.remaining?.length && `Remaining delivery paths: ${result.remaining.map(quoteScope).join(', ')}`,
-    result?.approval && `终止批次前需核对范围：/reconcile abort ${result.approval} ${board.workspace!.goalId}`,
+    result?.approval && `终止批次前需核对范围：/reconcile abort ${result.approval} ${teamNameOf(board) ?? ''}`.trimEnd(),
     epoch && recoverySummary(epoch, board),
   ].filter(Boolean).join('\n');
 }
 
-function workspaceSelection(input: string): CleanupSelection {
+function workspaceSelection(cwd: string, input: string): CleanupSelection {
   if (input === 'clean --closed') return { closed: true };
   const time = /^clean --before (\S+)$/.exec(input)?.[1];
   const date = time && /^(\d{4})-(\d\d)-(\d\d)(?:T\d\d:\d\d(?::\d\d(?:\.\d{1,3})?)?(?:Z|[+-]\d\d:\d\d))?$/.exec(time);
@@ -260,9 +261,9 @@ function workspaceSelection(input: string): CleanupSelection {
     if (year > 99 && month >= 1 && month <= 12 && day >= 1 && day <= new Date(Date.UTC(year, month, 0)).getUTCDate() &&
         Number.isFinite(before)) return { before };
   }
-  const id = /^clean ([^\s-]\S*)$/.exec(input)?.[1];
-  if (id) return { id };
-  throw new Error('Usage: /workspace [list|clean <workspace-id>|clean --closed|clean --before <ISO timestamp>|reclaim]');
+  const name = /^clean ([^\s-]\S*)$/.exec(input)?.[1];
+  if (name) return { id: teamByName(listTeams(cwd), name).workspace!.goalId };
+  throw new Error('Usage: /workspace [list|clean <team-name>|clean --closed|clean --before <ISO timestamp>|reclaim]');
 }
 
 function workspaceCollectionResult(cwd: string, before = workspaceControlSpace(cwd)) {
@@ -292,8 +293,35 @@ function workspaceCollectionResult(cwd: string, before = workspaceControlSpace(c
   return { lines, deferred };
 }
 
-export function registerRecoveryCommands(pi: ExtensionAPI, main: (ctx: ExtensionContext, teamId?: string) => WorkspaceStore, recoveryStore = main) {
+export function registerRecoveryCommands(pi: ExtensionAPI, main: (ctx: ExtensionContext, teamId?: string) => WorkspaceStore,
+  retryUnmount?: (ctx: ExtensionContext, teamId: string) => Promise<boolean>) {
   const proposals = new Map<string, PublicationRecoveryResult>();
+
+  async function recover(ctx: ExtensionContext, store: WorkspaceStore, teamId: string, decision?: Decision, signal?: AbortSignal) {
+    const board = store.view();
+    if (board.workspace?.goalId !== teamId) throw new Error('The selected workspace changed.');
+    const epoch = board.workspace.runEpoch;
+    if (decision) {
+      const { kind, digest } = decision;
+      const status = kind === 'discard' ? epochRecoveryStatus(store) : undefined;
+      const proposal = proposals.get(teamId);
+      if (kind === 'abort' ? proposal?.approval !== digest || proposal.batchId !== board.publicationPending?.batchId :
+          status?.discardApproval !== digest) throw new ContributionError('RECOVERY_REQUIRED', guidance.inspectScope);
+      const title = kind === 'abort' ? guidance.terminateBatch : guidance.discardTail;
+      const scope = kind === 'abort' ? JSON.stringify(proposal, null, 2) : recoverySummary(status, board);
+      if (!ctx.hasUI || await ctx.ui.confirm(title, `${digest}\n${scope}`) !== true) return;
+    }
+    signal?.throwIfAborted();
+    if (main(ctx, teamId) !== store || store.view().workspace?.runEpoch !== epoch) {
+      throw new Error('The workspace changed while awaiting confirmation.');
+    }
+    if (!decision && retryUnmount && await retryUnmount(ctx, teamId)) return { state: 'released', epoch: epochRecoveryStatus(store) };
+    const result = await reconcileWorkspace(store, decision);
+    const resolved = 'result' in result ? result.result : undefined;
+    if (resolved?.state === 'approval_required' && 'approval' in resolved) proposals.set(teamId, resolved);
+    else proposals.delete(teamId);
+    return result;
+  }
   pi.registerCommand('workspace', {
     description: 'List team workspaces, preview or confirm cleanup, and reclaim unreferenced storage',
     async handler(args, ctx) {
@@ -308,9 +336,9 @@ export function registerRecoveryCommands(pi: ExtensionAPI, main: (ctx: Extension
           return;
         }
         const listing = !command || command === 'list';
-        const preview = previewWorkspaceCleanup(ctx.cwd, listing ? undefined : workspaceSelection(command));
+        const preview = previewWorkspaceCleanup(ctx.cwd, listing ? undefined : workspaceSelection(ctx.cwd, command));
         const views = preview.workspaces.map(item => [
-          `${quoteScope(item.id)} · ${item.name ? `team ${quoteScope(item.name)}` : 'historical team without a verified short name'} · ${item.state} · ${
+          `${item.name ? `team ${quoteScope(item.name)}` : 'historical team without a verified short name'} · ${quoteScope(item.id)} · ${item.state} · ${
             item.updatedAt === undefined ? 'last activity unknown' : new Date(item.updatedAt).toISOString()} · ${clean(item.goal)}`,
           `  Referenced disk data: ${item.privateBytes} private + ${item.sharedBytes} shared logical bytes; ${item.checkpointBytes} native checkpoint bytes included.`,
           ...item.losses.map(loss => `  Undelivered: ${clean(loss)}`),
@@ -388,48 +416,27 @@ ${item.losses.map(quoteScope).join('\n')}`) === true) discard.add(item.id);
         const [action = '', arg, selector, ...extra] = args.trim().split(/\s+/);
         const statusOnly = action === 'status';
         const kind = action === 'abort' || action === 'discard' ? action : undefined;
-        if (extra.length || (kind ? !/^[a-f0-9]{64}$/.test(arg ?? '') : statusOnly ? selector !== undefined : arg !== undefined)) {
-          throw new Error('Usage: /reconcile [status [<workspace-id>]|<workspace-id>|abort <digest> [<workspace-id>]|discard <digest> [<workspace-id>]]');
-        }
-        const explicit = kind ? selector : statusOnly ? arg : action || undefined;
+        const recoverNamed = action === 'recover';
+        if (extra.length || (kind ? !/^[a-f0-9]{64}$/.test(arg ?? '') : statusOnly || recoverNamed ? selector !== undefined : arg !== undefined)
+            || (recoverNamed && !arg)) throw new Error(prompt('commands/reconcile'));
+        const explicit = kind ? selector : statusOnly || recoverNamed ? arg : action || undefined;
         const teams = listTeams(ctx.cwd);
-        const selected = explicit ? teams.filter(board => board.workspace!.goalId === explicit) : teams;
-        if (explicit && !selected.length) throw new Error(`No workspace ${quoteScope(explicit)} in this project. Use /workspace to list workspaces.`);
+        const selected = explicit ? [teamByName(teams, explicit)] : teams;
         if (statusOnly) {
           const lines = selected.map(board => {
             const id = board.workspace!.goalId;
-            try { return recoverySummary(epochRecoveryStatus(recoveryStore(ctx, id)), board, true); }
+            try { return recoverySummary(epochRecoveryStatus(main(ctx, id)), board, true); }
             catch (error) { return `${quoteScope(id)}: could not inspect recovery evidence — ${clean(String(error))}`; }
           });
           ctx.ui.notify(`Workspace recovery status\n${lines.join('\n\n') || 'No recorded workspace.'}`, 'info');
           return;
         }
         if (selected.length !== 1) throw new Error(selected.length
-          ? 'Select a workspace ID for /reconcile. Use /workspace or /reconcile status to list them.' : 'No workspace to reconcile.');
+          ? 'Select a team name for /reconcile. Use /workspace or /reconcile status to list them.' : 'No workspace to reconcile.');
         const selectedId = selected[0]!.workspace!.goalId;
         store = main(ctx, selectedId);
-        const board = store.view();
-        if (board.workspace?.goalId !== selectedId) throw new Error('The selected workspace changed.');
-        const epoch = board.workspace.runEpoch;
-        let decision: Decision | undefined;
-        if (kind && arg) {
-          const title = kind === 'abort' ? guidance.terminateBatch : guidance.discardTail;
-          const status = kind === 'discard' ? epochRecoveryStatus(store) : undefined;
-          const proposal = proposals.get(selectedId);
-          if (kind === 'abort' ? proposal?.approval !== arg || proposal.batchId !== board.publicationPending?.batchId :
-              status?.discardApproval !== arg) throw new Error(guidance.inspectScope);
-          const scope = kind === 'abort' ? JSON.stringify(proposal, null, 2) : recoverySummary(status, board);
-          if (!ctx.hasUI || await ctx.ui.confirm(title, `${arg}\n${scope}`) !== true) return;
-          decision = { kind, digest: arg };
-        }
-        if (main(ctx, selectedId) !== store || store.view().workspace?.runEpoch !== epoch) {
-          throw new Error('The workspace changed while awaiting confirmation.');
-        }
-        const result = await reconcileWorkspace(store, decision);
-        const resolved = (result as { result?: PublicationRecoveryResult }).result;
-        if (resolved?.state === 'approval_required') proposals.set(selectedId, resolved);
-        else proposals.delete(selectedId);
-        ctx.ui.notify(recoveryOutcome(result, board), 'info');
+        const result = await recover(ctx, store, selectedId, kind && arg ? { kind, digest: arg } : undefined);
+        if (result) ctx.ui.notify(recoveryOutcome(result, store.view()), 'info');
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
         let scope = '';
@@ -486,4 +493,42 @@ ${item.losses.map(quoteScope).join('\n')}`) === true) discard.add(item.id);
       } catch (error) { ctx.ui.notify(`Export refused: ${String(error)}`, 'warning'); }
     },
   });
+
+  return function registerReconcile() {
+    const z = pi.zod;
+    const parameters = z.object({ teamName: z.string().trim().min(1), action: z.enum(['recover', 'abort', 'discard']).optional(),
+      digest: z.string().regex(/^[a-f0-9]{64}$/).optional() }).strict();
+    pi.registerTool<typeof parameters>({
+      name: 'reconcile', label: 'Reconcile workspace', loadMode: 'essential', approval: 'write', strict: false, parameters,
+      description: prompt('tools/reconcile'),
+      async execute(_call, args, signal, _update, ctx) {
+        const { teamName, action = 'recover', digest } = parameters.parse(args);
+        signal?.throwIfAborted();
+        main(ctx);
+        const teamId = teamByName(listTeams(ctx.cwd), teamName).workspace!.goalId;
+        const store = main(ctx, teamId);
+        let outcome: { state: string; result?: unknown } | undefined;
+        let blocker: ContributionError | undefined;
+        try {
+          let decision: Decision | undefined;
+          if (action !== 'recover') {
+            if (!digest) throw new ContributionError('RECOVERY_REQUIRED', guidance.inspectScope);
+            decision = { kind: action, digest };
+          } else if (digest) throw new ContributionError('RECOVERY_REQUIRED', guidance.inspectScope);
+          outcome = await recover(ctx, store, teamId, decision, signal);
+        } catch (error) {
+          if (!(error instanceof ContributionError)) throw error;
+          blocker = error;
+        }
+        const status = epochRecoveryStatus(store);
+        const { branches, ...recovery } = publicRecoveryStatus(status);
+        const result = outcome?.result;
+        const data = { teamName, teamId, state: blocker ? 'blocked' : outcome?.state ?? 'not_confirmed',
+          code: blocker?.code, message: blocker?.message,
+          result: result && typeof result === 'object' && 'receipt' in result ? { ...result, receipt: undefined } : result,
+          recovery, branchCount: branches.length, discardApproval: status?.discardApproval, discardScopes: status?.discardScopes };
+        return blocker ? { ...response(data), isError: true } : response(data);
+      },
+    });
+  };
 }

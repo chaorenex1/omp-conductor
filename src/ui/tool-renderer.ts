@@ -210,7 +210,7 @@ function projectOverview(data: Fields, expanded: boolean, join: Join): Summary {
         conflicts.length ? `分支冲突：${conflicts.length} 项` : '',
         ...deliveryLines(delivery, join),
         gitSummary(fields(team.reportedGit)),
-        team.recovery ? `待恢复：/reconcile status ${text(team.teamId)}` : '',
+        team.recovery ? `待恢复：/reconcile status ${text(team.teamName)}`.trimEnd() : '',
       ].filter(Boolean).map(value => line(value, 2)),
     ];
   });
@@ -234,7 +234,7 @@ function deliverySummary(data: Fields, expanded: boolean, join: Join): Summary {
     tone: state === 'delivered' ? 'success' : state && state !== 'no_change' ? 'warning' : 'info',
     meta: [text(data.teamName), data.continuation ? '详情需分页读取' : ''],
     lines: [...deliveryLines({ ...data, state: undefined }, join), text(data.reason),
-      state === 'recovery_required' && data.teamId ? `/reconcile status ${text(data.teamId)}` : ''].filter(Boolean),
+      state === 'recovery_required' ? `/reconcile status ${text(data.teamName)}`.trimEnd() : ''].filter(Boolean),
     blocks: [
       ...fileBlocks(list(data.written), 'applied', '实际写入', expanded),
       ...fileBlocks(list(data.accepted), 'accepted', '确认范围（含原已相符）', expanded),
@@ -385,7 +385,7 @@ function overview(data: Fields, args: Fields, expanded: boolean, join: Join): Su
   const coordinator = text(data.teamName ?? workspace.teamName ?? fields(fields(data.members).coordinator).member ?? workspace.coordinatorMember);
   const experts = fields(data.members).experts;
   const launch = fields(workspace.coordinatorLaunch);
-  const teamId = text(data.teamId ?? workspace.goalId ?? args.teamId);
+  const teamName = text(data.teamName ?? workspace.teamName ?? args.teamName);
   const meta = [data.continuation ? '详情需分页读取' : tickets.length ? `${tickets.length} 张工单` : '',
     report.id ? `报告 #${text(report.id)}` : ''];
   if (expanded && coordinator) lines.push(`协调者：${coordinator}`);
@@ -394,7 +394,7 @@ function overview(data: Fields, args: Fields, expanded: boolean, join: Join): Su
   if (launch.phase && (expanded || launch.phase !== 'admitted')) lines.push(`协调者启动：${label(launchStates, text(launch.phase))}`);
   if (launch.failure) lines.push(`启动失败：${text(launch.failure)}`);
   if (expanded && workspace.head) lines.push(`已保存主线：${text(workspace.head)}`);
-  if (data.recovery || data.deliveryPending) lines.push(`有未结操作 · /reconcile status ${teamId}`.trimEnd());
+  if (data.recovery || data.deliveryPending) lines.push(`有未结操作 · /reconcile status ${teamName}`.trimEnd());
   const conflicts = list(data.branchConflicts);
   if (conflicts.length) lines.push(`分支冲突：${conflicts.length} 项 · board_query conflicts`);
   lines.push(...deliveryLines(fields(data.delivery), join));

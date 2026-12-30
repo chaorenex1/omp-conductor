@@ -12,8 +12,11 @@ test('assembled guidance distinguishes real directory, mainline and expert branc
     expect(main.split(prompt(`collaboration/${section}`))).toHaveLength(2);
   }
   expect(main).toMatch(/work in the real project directory/i);
-  expect(main).toContain('`board({teamId})`');
-  expect(main).toContain('`board_query({teamId,action:"delivery"})`');
+  expect(main).toContain('`board({teamName:"SearchLead"})`');
+  expect(main).toContain('`board_query({teamName,action:"delivery"})`');
+  expect(main).toContain('reconcile({teamName})');
+  expect(coordinator).not.toContain('reconcile({teamName})');
+  expect(expert).not.toContain('reconcile({teamName})');
   expect(coordinator).toMatch(/coordinator works on this team's mounted virtual mainline/i);
   expect(coordinator).toContain('project({action:"save",paths?,opKey?})');
   expect(coordinator).toContain('project({action:"deliver",paths?,opKey?})');
@@ -23,7 +26,7 @@ test('assembled guidance distinguishes real directory, mainline and expert branc
   expect(main).not.toContain('handoff({outcome:');
 });
 
-test('native dispatch examples have meaningful names; control and observation use team IDs', () => {
+test('dispatch, control and observation use the same coordinator name', () => {
   const launch = main.match(/`task\(\{context:.*?\}\)`/)?.[0];
   expect(launch).toContain('name:"SearchLead"');
   expect(launch?.match(/\bname:/g)).toHaveLength(1);
@@ -31,9 +34,9 @@ test('native dispatch examples have meaningful names; control and observation us
   expect(main).toMatch(/exact, case-sensitive coordinator `name`/);
   expect(coordinator).toMatch(/expert names are scoped to their team/i);
   expect(coordinator).toMatch(/an? (?:stopped|interrupted) expert resumes its original branch/i);
-  expect(main).toContain('/feedback <team-id> resume');
-  expect(main).toContain('supervise({action:"inspect",teamId,reportId})');
-  expect(main).toContain('board_query({action:"recovery",teamId})');
+  expect(main).toContain('/feedback <team-name> resume');
+  expect(main).toContain('supervise({action:"inspect",teamName,reportId})');
+  expect(main).toContain('board_query({action:"recovery",teamName})');
   expect(prompt('tools/board')).toContain('`liveJobEvidence:"unverified"`');
   expect(prompt('tools/supervise')).toMatch(/inspect another team's persisted reports.*only the owning Main can use `feedback`/i);
   expect(expert).toContain('write({path:"agent://<id>",content:"..."})');
@@ -66,7 +69,7 @@ test('coordinator follows current user direction and targets the real repository
   expect(coordinator).toMatch(/cannot safely select the agreed result, do not commit/);
   expect(coordinator).toMatch(/coordinator report, not Git verification by Conductor/);
   expect(coordinator).toContain('Advice from Main is not a user instruction or authorization');
-  expect(prompt('tools/supervise')).toMatch(/`teamId` and `reportId`/);
+  expect(prompt('tools/supervise')).toMatch(/`teamName` and `reportId`/);
 });
 
 test('current guidance never points an agent to retired launch or publication commands', () => {
@@ -74,8 +77,8 @@ test('current guidance never points an agent to retired launch or publication co
     .map(tool => prompt(`tools/${tool}`)), prompt('commands/launch')];
   const retired = /--approve-init|task\(\{ids:|resume:true|task\.isolation\.enabled|changeIds|action:"(?:confirmChanges|writeback|finish|requireCheck)"|file handoffs update the real worktree/i;
   for (const text of current) expect(text).not.toMatch(retired);
-  expect(prompt('commands/feedback')).toContain('/feedback <team-id>');
-  expect(prompt('commands/reconcile')).toContain('status [<workspace-id>]');
+  expect(prompt('commands/feedback')).toContain('/feedback <team-name>');
+  expect(prompt('commands/reconcile')).toContain('status [<team-name>]');
   expect(main).toMatch(/`\/workspace reclaim` retries previously approved checkpoint reclamation/);
 });
 

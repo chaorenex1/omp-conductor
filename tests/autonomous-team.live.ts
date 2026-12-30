@@ -119,7 +119,7 @@ export async function runInstalledTeamCase(root: string, installation: Pick<Inst
             for (const field of ['runEpoch', 'coordinator', 'provider', 'recovery', 'recoveries', 'coordinatorLaunch']) {
               assert.deepEqual(currentOwners[field], ws[field], 'The fixture recovery scope changed while checking owners.');
             }
-            await liveRpc(fixture, e, `/reconcile ${id}`, { deadline: 25_000, local: true });
+            await liveRpc(fixture, e, `/reconcile recover ${string(currentOwners.teamName)}`, { deadline: 25_000, local: true });
           }
         } finally { await stopDaemon(); }
       }

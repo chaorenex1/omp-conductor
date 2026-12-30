@@ -17,7 +17,9 @@ if (import.meta.main) {
     store.setBaseline(prepareBaseline(root), lease);
     using db = new Database(controlLocation(root).file);
     db.run(`UPDATE goals SET format=5, snapshot=json_set(json_remove(snapshot,'$.board.workspace.inputHistory',
-      '$.board.workspace.nativeScope', '$.board.workspace.teamName'),'$.board.delivery',json(?)) WHERE id=?`, [JSON.stringify({
+      '$.board.workspace.nativeScope', '$.board.workspace.teamName'),
+      '$.board.workspace.coordinatorNames',json_array(json_extract(snapshot,'$.board.workspace.teamName')),
+      '$.board.delivery',json(?)) WHERE id=?`, [JSON.stringify({
       state: 'pending', key: 'old-finish', journal: { stage: 'prepared' },
     }), controlGoal(db, teamId)!.id]);
   } else {

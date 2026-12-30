@@ -1,1 +1,1 @@
-Open team members and progress; press T to switch teams or use /team <team-id>
+Open team members and progress; press T to switch teams or use /team <team-name>

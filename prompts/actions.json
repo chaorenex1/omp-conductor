@@ -1,5 +1,5 @@
 {
-  "reconcile": "Use /reconcile <workspace-id> after the old executor has stopped.",
+  "reconcile": "After the old executor stops, Main can call reconcile({teamName}) or the user can run /reconcile <team-name>.",
   "inspectBlocker": "Review the blocker before retrying.",
   "verifyRecovery": "Inspect the recovered worktree and retained drafts before continuing work."
 }
