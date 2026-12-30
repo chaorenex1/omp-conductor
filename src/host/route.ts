@@ -12,7 +12,7 @@ import type { ToolSession } from '@oh-my-pi/pi-coding-agent/tools/registry';
 import { checkRegistry } from '../collaboration/check-registry.ts';
 import type { Assignment } from '../planning/model.ts';
 import type { SharedAssignment } from '../planning/plan.ts';
-import { sharedCoordinatorPrompt, sharedExpertPrompt } from '../resources/prompts.ts';
+import { prompt, sharedCoordinatorPrompt, sharedExpertPrompt } from '../resources/prompts.ts';
 import type { WorkspaceLease } from '../storage/workspace-store.ts';
 import { nativeApprovalRelay, type NativeApprovalRelay } from './approval.ts';
 
@@ -444,8 +444,13 @@ export async function routeSubprocess(run: typeof Executor.runSubprocess, option
     // Bundled role tool lists are workflow defaults, not operator grants.
     // Preserve plan mode, locally configured agent limits, native settings,
     // model policy, approvals, and normal extension-tool activation.
-    const agent = route.kind !== 'delegated' && options.agent.source === 'bundled' && !options.restrictToolNames && options.agent.tools
-      ? { ...options.agent, tools: undefined } : options.agent;
+    let agent = options.agent;
+    if (route.kind !== 'delegated' && agent.source === 'bundled') {
+      if (!options.restrictToolNames && agent.tools) agent = { ...agent, tools: undefined };
+      if (route.kind === 'coordinator' && agent.name === 'task') {
+        agent = { ...agent, systemPrompt: prompt('coordinator/role') };
+      }
+    }
     let peerMessaging = options.enableIrc !== false && (!agent.tools || agent.tools.includes('write'));
     if (peerMessaging && options.settings) {
       // Do not load native settings from this preload until its hooks are installed.

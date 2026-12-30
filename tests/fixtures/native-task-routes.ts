@@ -68,6 +68,7 @@ if (lsp) calls.get('BuiltIn')!.push({ name: 'lsp', args: { action: 'rename', fil
 calls.get('Named')!.push({ name: 'bash', args: { command: 'bun run service.ts', name: 'route-probe-service', pty: false,
   ready: { log: 'ROUTE_READY', timeout: 2 } } });
 const turns = new Map<string, number>();
+const initialPrompts = new Map<string, string>();
 const responses = new Map<string, string[]>();
 let failure: unknown;
 const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: async request => {
@@ -80,6 +81,9 @@ const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: async request 
     const call = actor ? calls.get(actor)?.[step] : undefined;
     if (actor) {
       assert.notEqual(actor, 'Denied', 'A native before_subagent_spawn denial must stop the launch');
+      if (step === 0) {
+        initialPrompts.set(actor, JSON.stringify(chat.messages.filter(m => m.role === 'system' || m.role === 'developer')));
+      }
       turns.set(actor, step + 1);
       responses.set(actor, chat.messages.filter(message => message.role === 'tool').map(message => JSON.stringify(message.content)));
     }
@@ -187,6 +191,20 @@ try {
   try { await Promise.race([entered.promise, deadline.promise]); }
   finally { clearTimeout(timeout); }
   if (failure) throw failure;
+  for (const name of mountByTask.keys()) {
+    const instructions = initialPrompts.get(name)!;
+    const coordinator = name === 'North';
+    assert(instructions.includes(coordinator ? 'Supervise both teams' : 'Independent branches'), `${name} lost its batch brief`);
+    assert(!instructions.includes(coordinator ? 'Independent branches' : 'Supervise both teams'), `${name} received another batch's brief`);
+    if (coordinator) {
+      assert(!instructions.includes('Worker agent: delegated tasks.'), 'Coordinator was instructed to act as a worker');
+      assert(instructions.includes('# Conductor · Coordinator'));
+    } else {
+      assert(instructions.includes('# Conductor · Expert'));
+    }
+  }
+  assert(initialPrompts.get('Named')!.includes('Named fixture instructions.'));
+  assert(initialPrompts.get('Temporary')!.includes('Worker agent: delegated tasks.'));
   assert(coordinatorReleasedEval);
   assert.equal(readFileSync(join(north, 'coordinator-eval.txt'), 'utf8'), 'North');
   assert(hasLiveVmContext(mainKey), 'The coordinator disposer must leave Main’s native eval kernel alone.');

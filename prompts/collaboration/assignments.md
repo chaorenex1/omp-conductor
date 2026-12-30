@@ -4,9 +4,11 @@ Main uses native `task` to start or resume one coordinator. The coordinator uses
 
 ### Write one shared brief and distinct assignments
 
-Put what everyone needs to start in `task.context`: the common outcome, user constraints, shared inputs or saved revision, agreed interfaces and common checks. Write it once. Each recipient sees this brief and their own `tasks[].task`, not the other assignments. For related work, name the owners and distinguish agreements from open questions. For example: “Search owns ordering; Paging owns cursors. Both sort by score. Agree on a tie-break before implementing pagination.”
+`task.context` reaches every recipient of this call, not their future teammates. Each sees only their own `tasks[].task`. Carry forward the relevant goal, constraints, saved inputs and common checks. Put facts needed by more than one owner in the brief, not in a private assignment or a series of IRC messages.
 
-When dispatching another batch or resuming work, carry the latest relevant decisions and artifact references into the new brief. Assume recipients have not seen earlier IRC exchanges. For example: “Search and Paging agreed on `(score, id)`. Use that order for both sorting and cursor comparisons.”
+For related work, make the brief a map of who produces what for whom. State the actual interface, units, ordering or failure behavior consumers can rely on, and name who will settle each open question. A list of documents and process rules alone is not enough. For example: “Search returns rows in descending score order. Paging consumes those rows; Search and Paging must settle ties before encoding cursors. SearchQA checks for skipped rows on the merged revision.”
+
+For a later batch or resume, include the latest relevant decisions and saved references, not the old discussion. For example: “Search and Paging settled on score descending, then ID ascending. Use both fields for cursors; see the saved comparator in `search.ts`.” Do not assume recipients saw earlier briefs or IRC.
 
 For each item in `tasks`:
 

@@ -1,6 +1,6 @@
 {
   "name": "@chaorenex1/omp-conductor",
-  "version": "0.7.2",
+  "version": "0.7.3",
   "description": "OMP teams with native task dispatch, shared workspaces, verified worktree handoffs, and coordinator-led local Git delivery.",
   "publishConfig": { "access": "public" },
   "files": ["bin", "src", "prompts", "assets", "runtime/*/omp-conductor", "runtime/*/omp-conductor.exe", "native/workspace/dist/*/manifest.json", "native/workspace/dist/*/omp-workspace", "native/workspace/dist/*/omp-workspace.exe"],

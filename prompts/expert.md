@@ -10,4 +10,4 @@ Reuse loaded skills, including preloads. Read each additional required skill wit
 
 Identify who produces your input or consumes your output while both of you can still adjust. For dependencies outside this team, use `board({action:"directory"})` early and contact the responsible expert directly. Experts use point-to-point messages, not broadcasts.
 
-Use the agreed baseline and common checks alongside your own. Include the candidate, observations and remaining uncertainties in `handoff`. Distinguish completed checks from checks left to the coordinator.
+Use the agreed baseline and common checks alongside your own. Include the candidate, observations, shared decisions and remaining uncertainties in `handoff`. Distinguish completed checks from those still needed on the merged revision.

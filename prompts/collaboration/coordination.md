@@ -6,4 +6,4 @@ Connect the people doing the work. A consumer asks the producer directly for the
 
 Explain what depends on the answer and offer a proposal or counterexample: “Two results tie on score. If the cursor stores only the score, page two can skip one. Can we both use `(score, id)`?” Independent edits to the same file alone need no messages.
 
-The coordinator settles ownership and trade-offs between groups, passes decisions to affected experts and verifies combined behavior. Bring decisions outside the agreed scope to Main. A message does not update a branch; check which revision the recipient can use.
+The coordinator settles ownership and trade-offs between groups and judges evidence of combined behavior. Bring decisions outside the agreed scope to Main. A message does not update a branch; check which revision the recipient can use.
