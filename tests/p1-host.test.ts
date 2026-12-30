@@ -33,7 +33,7 @@ function host(root: string, sid: string, agent: ExtensionContext['agent'], tools
   } as unknown as ExtensionContext;
   registerSharedHost(pi);
   return { ctx, pi, active: () => tools, setSessionId: (next: string) => { sid = next; },
-    event: async (name: string, event: object = {}, context = ctx) => { await events.get(name)?.(event as never, context); },
+    event: async (name: string, event: object = {}, context = ctx) => events.get(name)?.(event as never, context),
     execute: async (name: string, args: unknown) => registered.get(name)!.execute('test-call', args, undefined, undefined, ctx),
     command: (name: string, args: string) => commands.get(name)!.handler(args, ctx) };
 }
@@ -117,6 +117,12 @@ test('Main retains host tools and explicit feedback only affects the selected te
   const left = openWorkspaceStore(root);
   const right = openWorkspaceStore(root);
   try {
+    const systemPrompt = Object.freeze(['Native base', 'User instructions with {{delivery}}']);
+    for (const base of [systemPrompt, ['Reloaded base', 'Project instructions']]) {
+      expect(await main.event('before_agent_start', { systemPrompt: base })).toEqual({
+        systemPrompt: [...base, expect.stringContaining('# Conductor · Main')],
+      });
+    }
     left.start('First team', 'Original project');
     right.start('Second team', 'Original project');
     const a = left.claimCoordinator('left', board => { board.hostMainSid = 'active-main'; });
@@ -180,6 +186,7 @@ test('an unmanaged native child retains its host tools without gaining project a
   const child = host(root, 'unmanaged', { id: 'Main.Native', kind: 'sub', depth: 1, parentId: 'Main', name: 'task' },
     ['read', 'write', 'bash', 'eval', 'lsp', 'ast_edit']);
   await child.event('session_start');
+  expect(await child.event('before_agent_start', { systemPrompt: ['Native child'] })).toBeUndefined();
   expect(child.active()).toEqual(['read', 'write', 'bash', 'eval', 'lsp', 'ast_edit']);
   expect(existsSync(join(root, '.omp', 'conductor', 'state.db'))).toBe(false);
   await child.event('session_shutdown');

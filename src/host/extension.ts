@@ -7,7 +7,7 @@ import { directoryIdentity } from '../baseline/baseline-git.ts';
 import { markFeedbackDelivered } from '../planning/control.ts';
 import type { Board } from '../planning/model.ts';
 import { closeAttempt, currentGoalContext } from '../planning/plan.ts';
-import { prompt } from '../resources/prompts.ts';
+import { mainPrompt, prompt } from '../resources/prompts.ts';
 import { processIdentity } from '../storage/process-identity.ts';
 import { listTeams, openNamedTeam, openWorkspaceStore, type WorkspaceLease, type WorkspaceStore } from '../storage/workspace-store.ts';
 import { coordinatorMonitor } from '../supervision/monitor.ts';
@@ -52,7 +52,7 @@ declare module '../storage/workspace-store.ts' {
 }
 
 type Session = { store: WorkspaceStore; sid: string; cwd: string; member: string; actor: ExtensionContext['agent'] } & (
-  { kind: 'main'; manager: ExtensionContext['sessionManager']; jobs?: AsyncJobManagerApi } |
+  { kind: 'main'; instructions: string; manager: ExtensionContext['sessionManager']; jobs?: AsyncJobManagerApi } |
   { kind: 'coordinator'; owner: WorkspaceOwner; jobs?: NativeJobAudit } |
   { kind: 'expert'; expert: SharedExpert } |
   { kind: 'delegated'; workspace: Workspace }
@@ -417,7 +417,7 @@ export default function registerSharedHost(pi: ExtensionAPI) {
       store = openWorkspaceStore(projectRoot, teamId);
       const binding = { store, sid, cwd, member, actor: ctx.agent };
       const jobs = takeNativeJobs(sid);
-      if (!route) admitted = { kind: 'main', ...binding, manager: ctx.sessionManager, jobs };
+      if (!route) admitted = { kind: 'main', ...binding, instructions: mainPrompt(), manager: ctx.sessionManager, jobs };
       else if (route.kind === 'coordinator') {
         const pending = (board: Board) => {
           const ws = board.workspace;
@@ -632,9 +632,10 @@ export default function registerSharedHost(pi: ExtensionAPI) {
     captureProjectGoal(event.text);
   });
   pi.on('before_agent_start', (event, ctx) => {
-    if (!session || session.kind === 'main' || session.kind === 'delegated') return;
+    if (!session || session.kind === 'delegated') return;
     const item = current(ctx);
-    return { systemPrompt: [...event.systemPrompt, currentGoalContext(item.store.view())] };
+    const instructions = item.kind === 'main' ? item.instructions : currentGoalContext(item.store.view());
+    return { systemPrompt: [...event.systemPrompt, instructions] };
   });
   pi.on('turn_end', async () => {
     if (session?.kind === 'coordinator') await session.owner.reconcile();

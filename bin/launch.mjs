@@ -12,8 +12,7 @@ export async function prepare(bin, cli) {
     process.exit(0);
   }
   const extension = asset('src/host/extension.ts');
-  const instructions = asset('prompts/main.md');
-  const flags = ['--trusted-extension', extension, '--append-system-prompt', instructions];
+  const flags = ['--trusted-extension', extension];
   // The Windows terminal supervisor relaunches the same command with our prefix.
   if (process.connected && args.at(-2) === '__omp_supervised' && flags.every((value, i) => args[i] === value)) {
     args.splice(0, flags.length);
@@ -33,7 +32,6 @@ export async function prepare(bin, cli) {
     process.exit(2);
   }
   accessSync(extension);
-  accessSync(instructions);
   if (options.some(a => /^--(?:system-prompt(?:-template)?|append-system-prompt|extension|trusted-extension|config|hook|no-extensions)(=|$)|^-e/.test(a))) {
     console.error('Conductor manages its extension and prompt. To replace them, launch omp directly.');
     process.exit(2);

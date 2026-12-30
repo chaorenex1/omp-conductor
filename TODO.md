@@ -85,7 +85,7 @@
 - [x] 协调者和专家的固定指令、工具说明使用英文。保留用户输入和工单原文，界面使用中文，协调者用用户的语言回复。
 - [x] 持久化目标、工单、依赖、派工历史、交付证据和决策。会话中断不等于成员已停止；核实停止后才能释放占用。暂停阻止新派工，不自动终止在途任务。
 
-**提示词挂载点：** `bin/omp-conductor.mjs` 通过 `--append-system-prompt` 追加主会话指令，不替换 OMP 默认系统提示。`prompts/main.md` 通过相对引用复用 `collaboration/` 规则。`src/resources/prompts.ts` 组合协调者与专家职责；工具描述、命令和操作指引均来自 `prompts/`。保留原生 Agent 的专业提示词，工单数据不参与模板替换。
+**提示词挂载点：** OMP 原生加载 `APPEND_SYSTEM.md`。`src/resources/prompts.ts` 用共享片段填充 `prompts/main.md` 的模板变量，扩展在 `before_agent_start` 中仅向主会话追加渲染后的全文。协调者与专家分别组装职责，保留原生 Agent 的专业提示词。工具描述、命令和操作指引均来自 `prompts/`，工单数据不参与模板替换。
 
 ### 原生隔离下的任务组与文件协作
 

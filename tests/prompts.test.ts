@@ -1,12 +1,16 @@
 import { expect, test } from 'bun:test';
-import { prompt, sharedCoordinatorPrompt, sharedExpertPrompt } from '../src/resources/prompts.ts';
+import { mainPrompt, prompt, sharedCoordinatorPrompt, sharedExpertPrompt } from '../src/resources/prompts.ts';
 
-const main = prompt('main').replace(/^@\.\/(.+)\.md$/gm, (_line, module: string) => prompt(module));
+const main = mainPrompt();
 const coordinator = sharedCoordinatorPrompt();
 const expert = sharedExpertPrompt();
 const boardQuery = prompt('tools/board-query', { detailInstructions: prompt('events/board-detail-instructions') });
 
 test('assembled guidance distinguishes real directory, mainline and expert branch operations', () => {
+  expect(main).not.toMatch(/^@\.\/|\{\{[\w-]+\}\}/m);
+  for (const section of ['principles', 'communication', 'assignments', 'supervision', 'delivery']) {
+    expect(main.split(prompt(`collaboration/${section}`))).toHaveLength(2);
+  }
   expect(main).toMatch(/work in the real project directory/i);
   expect(main).toContain('`board({teamId})`');
   expect(main).toContain('`board_query({teamId,action:"delivery"})`');

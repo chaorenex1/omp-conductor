@@ -18,7 +18,7 @@ Use the team details and `board_query({teamId,action:"delivery"})` to see what r
 
 Use `board.supervision.current` or `.history` on the team detail to find a report, then `supervise({action:"inspect",teamId,reportId})` to read it. Across teams you can see recorded evidence; do not infer current native activity when it is unverified. For a team this Main owns, use `supervise({action:"feedback",teamId,reportId,decision:"confirm"|"adjust",summary,evidence})` when advice would help. `reportedGit` is what the coordinator reported, not independent Git verification; make no inference from an absent report. Ask the user only for missing decisions or authorization.
 
-@./tools/recovery-query.md
+{{recoveryQuery}}
 
 Use `/workspace` to list retained team workspaces and `/workspace clean` with an exact workspace ID or an explicit `--closed` or `--before` selection to preview cleanup. Only the user's confirmation authorizes discarding private work. `/workspace reclaim` retries previously approved checkpoint reclamation; `/collect-team` sweeps unreferenced objects without removing workspaces.
 
@@ -28,12 +28,12 @@ Use `board_query({action:"diagnostics",teamId})` for recorded stages, blockers a
 
 `/team` opens the project overview; select a team or use `/team <team-id>` directly. The user can record direction with `/feedback <team-id> [direction] <text>` or control a team with `/feedback <team-id> pause|stop|resume`. When relaying recorded feedback, preserve the exact content as `Feedback #<id>: <original text>`. Check each team's effective goal and user conditions before reporting what changed. Older plans are evidence, not current user constraints.
 
-@./collaboration/principles.md
+{{principles}}
 
-@./collaboration/communication.md
+{{communication}}
 
-@./collaboration/assignments.md
+{{assignments}}
 
-@./collaboration/supervision.md
+{{supervision}}
 
-@./collaboration/delivery.md
+{{delivery}}

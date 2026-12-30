@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path';
 import { currentGoalFormat, firstMerkleFormat } from '../src/storage/control-db.ts';
 import { processIdentity } from '../src/storage/process-identity.ts';
 import { realVersionId } from '../src/storage/version-refs.ts';
-import { Evidence, Fixture, json, type Json } from './p0-driver.ts';
+import { Evidence, Fixture, json, mainPromptSections, type Json } from './p0-driver.ts';
 import { object, rows } from './p1-live-driver.ts';
 import { versionRoot } from './scan-background-fixture.ts';
 import { teamWaitChain } from './team-trace.ts';
@@ -136,18 +136,18 @@ export class LiveEvidence extends Evidence {
 
 export function assertInstructions(f: InstalledFixture, role: 'Main' | 'Coordinator' | 'Expert' | 'Plain', instructions: string[]) {
   const sent = normalize(instructions.join('\n\n'));
-  const main = f.promptAsset('main.md');
+  const main = mainPromptSections(path => f.promptAsset(path));
   const coordinator = f.promptAsset('coordinator.md');
   const expert = f.promptAsset('expert.md');
   const planning = f.promptAsset('collaboration/planning.md');
-  const roleAssets = [main.split(/^@\.\//m)[0]!.trim(), coordinator, expert];
+  const roleAssets = [main[0]!, coordinator, expert];
   for (const [i, section] of roleAssets.entries()) {
     const expected = role === (['Main', 'Coordinator', 'Expert'] as const)[i];
     assert.equal(sent.split(section).length - 1, Number(expected), `${role}: wrong count of role instructions ${section.slice(0, 60)}`);
   }
   const count = (section: string) => sent.split(section).length - 1;
   if (role === 'Main') {
-    for (const include of main.matchAll(/^@\.\/(.+\.md)\s*$/gm)) assert.equal(count(f.promptAsset(include[1]!)), 1, `Main includes ${include[1]}`);
+    for (const section of main.slice(1)) assert.equal(count(section), 1, `Main includes ${section.slice(0, 60)}`);
     assert.equal(count(planning), 0);
   } else if (role === 'Plain') {
     assert.equal(count(planning), 0);

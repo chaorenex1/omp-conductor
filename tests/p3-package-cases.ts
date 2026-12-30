@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSy
 import { dirname, join } from 'node:path';
 import { Database } from 'bun:sqlite';
 import { isolateDaemonForSmokeTest } from '@oh-my-pi/pi-coding-agent/daemon/client';
-import { Driver, Evidence, Fixture, terminal } from './p0-driver.ts';
+import { Driver, Evidence, Fixture, mainPromptSections, terminal } from './p0-driver.ts';
 import { sha256 } from './team-acceptance-install.ts';
 const controlFile = (f: Fixture) => join(f.cwd, '.omp', 'conductor', 'state.db');
 const privateControl = (f: Fixture) => join(f.dir, '.omp', 'conductor');
@@ -137,9 +137,7 @@ async function legacyArchive(root: string, launcher: string) {
     f.env.OMP_DAEMON_DIR = process.env.OMP_DAEMON_DIR!;
     const prompts = join(dirname(launcher), '..', 'prompts');
     const packaged = (path: string) => readFileSync(join(prompts, path), 'utf8').trim().replaceAll('\r\n', '\n');
-    const main = packaged('main.md');
-    const sections = [main.split(/^@\.\//m)[0]!.trim(),
-      ...Array.from(main.matchAll(/^@\.\/(.+\.md)\s*$/gm), match => packaged(match[1]!))];
+    const sections = mainPromptSections(packaged);
     const driver = new Driver(f, ({ actor, index, wire }) => {
       assert.equal(actor, 'Main');
       assert.equal(index, 0);

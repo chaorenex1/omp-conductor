@@ -27,6 +27,17 @@ function assemble(paths: string[]) {
   return Array.from(new Set(paths), path => prompt(path)).join('\n\n');
 }
 
+export function mainPrompt(): string {
+  return prompt('main', {
+    recoveryQuery: prompt('tools/recovery-query'),
+    principles: prompt('collaboration/principles'),
+    communication: prompt('collaboration/communication'),
+    assignments: prompt('collaboration/assignments'),
+    supervision: prompt('collaboration/supervision'),
+    delivery: prompt('collaboration/delivery'),
+  });
+}
+
 export function sharedCoordinatorPrompt(): string {
   return assemble([
     'coordinator', ...commonModules, 'coordinator/workspace', 'collaboration/assignments', ...workModules,

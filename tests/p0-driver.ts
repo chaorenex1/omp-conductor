@@ -95,6 +95,14 @@ export class Evidence {
   }
 }
 
+export function mainPromptSections(asset: (path: string) => string) {
+  return [
+    ...asset('main.md').split(/\{\{[\w-]+\}\}/).map(section => section.trim()).filter(Boolean),
+    asset('tools/recovery-query.md'),
+    ...['principles', 'communication', 'assignments', 'supervision', 'delivery'].map(name => asset(`collaboration/${name}.md`)),
+  ];
+}
+
 export class Fixture {
   readonly dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'conductor-p0-')));
   readonly cwd = join(this.dir, 'project');
