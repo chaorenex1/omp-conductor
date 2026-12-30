@@ -27,11 +27,11 @@ export type Baseline = {
   root: string;
   rootIdentity: string;
   targetRef: string;
-  head: string;
+  head: string | null;
   tree: string;
   entries: BaseEntry[];
   repository: GitRepository;
-  headTree: { tree: string; entries: SourceEntry[] };
+  headTree: { tree: string | null; entries: SourceEntry[] };
   index: { fingerprint: string | null; entries: SourceEntry[] };
   workingTree: { tree: string; exclusions: Exclusion[]; origins: UserSource[] };
   worktreeCapabilities?: WorktreeCapabilities;
@@ -45,11 +45,12 @@ function sourceChange(before: GitEntry | undefined, after: GitEntry | undefined)
   return before.oid === after.oid && before.mode === after.mode ? 'unchanged' : 'modified';
 }
 
-type ExistingRepository = Extract<RepositoryState, { kind: 'existing' }>;
+type Worktree = Exclude<RepositoryState, { kind: 'unmanaged' }>;
 
-function requireExistingBaseline(state: RepositoryState): asserts state is ExistingRepository {
-  if (state.kind === 'unmanaged') throw new Error('No Git baseline: the project is not inside an existing Git worktree.');
-  if (state.kind === 'unborn') throw new Error(`No Git baseline: ${state.targetRef} has no starting commit.`);
+function requireWorktree(state: RepositoryState): asserts state is Worktree {
+  if (state.kind === 'unmanaged') {
+    throw new Error('No Git baseline: the project is not inside an existing Git worktree. Initialize Git and retry with the same coordinator name. No commit is required.');
+  }
 }
 
 const stabilityAttempts = 4;
@@ -57,7 +58,7 @@ const stabilityAttempts = 4;
 export async function captureWorkerBaseline<Result>(state: RepositoryState,
   control: CaptureControl & { assertAuthority(): void }, operation: string,
   handoff: (baseline: Baseline, confirmWindow: () => Promise<void>, catalogIdentity?: string) => Promise<Result>): Promise<Result> {
-  requireExistingBaseline(state);
+  requireWorktree(state);
   const { root } = state;
   const signal = control.signal;
   let window = await openBaselineWindow(root, state.rootIdentity, signal);
@@ -213,7 +214,7 @@ export async function captureWorkerBaseline<Result>(state: RepositoryState,
 export function prepareBaseline(root: string, control?: CaptureControl): Baseline {
   control?.signal?.throwIfAborted();
   const state = inspectRepository(root);
-  requireExistingBaseline(state);
+  requireWorktree(state);
   // Standalone capture has no control-store bootstrap (unlike the worker path).
   if (!control) initializeContentObjects(state.root);
   return withContentWriter(state.root, (write, flush) => {
@@ -229,16 +230,16 @@ export function prepareBaseline(root: string, control?: CaptureControl): Baselin
 }
 
 type BaselineInputs = {
-  repository: GitRepository; head: string; gitStamp: string; tree: string; indexFingerprint: string | null;
+  repository: GitRepository; head: string | null; gitStamp: string; tree: string | null; indexFingerprint: string | null;
   internal: (path: string) => boolean; headFiles: GitEntry[]; indexFiles: GitEntry[]; tracked: readonly GitEntry[];
 };
 type GitImages = ReadonlyMap<string, { object: string; size: number }>;
 
-function readBaselineInputs(state: ExistingRepository, signal?: AbortSignal): BaselineInputs {
+function readBaselineInputs(state: Worktree, signal?: AbortSignal): BaselineInputs {
   signal?.throwIfAborted();
   const { repository, head } = state;
   const gitStamp = gitBaselineStamp(repository, state.targetRef);
-  const tree = git(repository.worktree, ['rev-parse', `${head}^{tree}`]).text();
+  const tree = head === null ? null : git(repository.worktree, ['rev-parse', `${head}^{tree}`]).text();
   const indexBytes = optionalFile(repository.indexPath);
   const indexFingerprint = indexBytes ? digest(indexBytes) : null;
   const internal = worktreeBoundary(state.root, repository.gitDir, repository.commonDir, repository.indexPath);
@@ -258,7 +259,7 @@ function agreedGitInputs({ headFiles, indexFiles }: BaselineInputs) {
   return candidates;
 }
 
-function* captureBaselineSteps(state: ExistingRepository, control?: CaptureControl): Generator<ContentSource | undefined, Baseline> {
+function* captureBaselineSteps(state: Worktree, control?: CaptureControl): Generator<ContentSource | undefined, Baseline> {
   const signal = control?.signal;
   const input = readBaselineInputs(state, signal);
   const { repository, tracked, internal } = input;
@@ -294,11 +295,11 @@ function sameWorkImages(before: WorkImages, after: WorkImages) {
     });
 }
 
-function verifyBaselineInputs(state: ExistingRepository, input: BaselineInputs, control?: CaptureControl) {
+function verifyBaselineInputs(state: Worktree, input: BaselineInputs, control?: CaptureControl) {
   const { repository, head, gitStamp, indexFingerprint } = input;
   const afterState = inspectRepository(state.root);
   const afterIndex = optionalFile(repository.indexPath);
-  if (afterState.kind !== 'existing' || state.rootIdentity !== afterState.rootIdentity ||
+  if (afterState.kind !== state.kind || state.rootIdentity !== afterState.rootIdentity ||
     afterState.head !== head || afterState.targetRef !== state.targetRef ||
     JSON.stringify(afterState.repository) !== JSON.stringify(repository) || gitBaselineStamp(repository, state.targetRef) !== gitStamp ||
     (afterIndex ? digest(afterIndex) : null) !== indexFingerprint) {
@@ -309,7 +310,7 @@ function verifyBaselineInputs(state: ExistingRepository, input: BaselineInputs, 
   control?.verified?.(gitStamp);
 }
 
-function buildBaseline(state: ExistingRepository, input: BaselineInputs, { entries, exclusions, identities }: WorkImages,
+function buildBaseline(state: Worktree, input: BaselineInputs, { entries, exclusions, identities }: WorkImages,
   objects: GitImages, capabilities: WorktreeCapabilities): Baseline {
   const { repository, head, tree, indexFingerprint, headFiles, indexFiles } = input;
   const hydrate = (rows: GitEntry[]): SourceEntry[] => rows.map(row => ({ ...row, ...objects.get(row.oid)! }));

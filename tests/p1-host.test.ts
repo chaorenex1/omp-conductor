@@ -67,14 +67,14 @@ function dispatch(root: string, main: ExtensionContext, items: { task: string; n
   if (refusal) throw new Error(refusal);
   return items.map((item, index) => {
     const member = `${main.agent.id}.${item.name}-${index}${nativeSuffix}`;
-    const record = prepareNativeTaskJob(item, member);
-    record?.(undefined);
+    // Experts run synchronously here; registering an absent background job would cancel their preparation.
+    if (main.agent.kind === 'main') prepareNativeTaskJob(item, member)?.(undefined);
     const options = { id: member, cwd: root, parentAgentId: main.agent.id, parentToolCallId: callId, index, agent,
-      taskDepth: 0, task: item.task } as ExecutorOptions;
+      taskDepth: main.agent.depth, task: item.task } as ExecutorOptions;
     identifyNativeTask(options, { session: { sessionManager: main.sessionManager }, invocationKind: 'task',
       assignment: item.task }, { agent }, item);
     return routeSubprocess(async ({ cwd, onCleanupDeferred }) => {
-      const child = host(cwd, crypto.randomUUID(), { id: member, kind: 'sub', depth: 1, parentId: main.agent.id, name: agent.name },
+      const child = host(cwd, crypto.randomUUID(), { id: member, kind: 'sub', depth: main.agent.depth + 1, parentId: main.agent.id, name: agent.name },
         ['task', 'read', 'write', 'bash', 'eval', 'lsp', 'ast_edit']);
       await child.event('session_start');
       try { await enter(child.ctx, index, child); }
@@ -254,6 +254,37 @@ test('restoring a named team keeps its work and goal despite a different native 
 }));
 
 const native = test.skipIf(process.env.OMP_CONDUCTOR_LIVE !== '1');
+native('same Main retries after git init, dispatches an expert and delivers without a first commit', () => project(async root => {
+  const main = host(root, 'new-project', mainActor, ['task']);
+  const task = { name: 'Lead', task: 'Start a new project' };
+  await main.event('session_start');
+  try {
+    await expect(dispatch(root, main.ctx, [task], async () => { throw new Error('Unexpected entry'); })[0]!)
+      .rejects.toThrow(/No Git baseline/);
+    const teamId = listTeams(root)[0]!.workspace!.goalId;
+    execFileSync('git', ['-C', root, 'init', '-qb', 'main']);
+    await dispatch(root, main.ctx, [task], async (ctx, _, lead) => {
+      expect(listTeams(root)).toMatchObject([{ workspace: { goalId: teamId, coordinatorLaunch: { phase: 'admitted' } } }]);
+      expect((await lead.execute('project', { action: 'baseline' })).details)
+        .toMatchObject({ state: 'prepared', targetRef: 'refs/heads/main', head: null, headTree: null, index: null });
+      await dispatch(ctx.cwd, ctx, [{ name: 'Reader', task: 'Inspect the starting files' }], async (expert, _, tools) => {
+        expect(expert.cwd).not.toBe(ctx.cwd);
+        expect(existsSync(join(expert.cwd, '.git'))).toBeFalse();
+        expect((await tools.execute('handoff', { outcome: 'submit', kind: 'report', summary: 'Empty project', opKey: 'report' })).details)
+          .toMatchObject({ state: 'succeeded', disposition: 'report' });
+      })[0]!;
+      writeFileSync(join(ctx.cwd, 'result.txt'), 'first result');
+      expect((await lead.execute('project', { action: 'save', opKey: 'save' })).details)
+        .toMatchObject({ state: 'saved', paths: ['result.txt'] });
+      expect((await lead.execute('project', { action: 'deliver', opKey: 'deliver' })).details)
+        .toMatchObject({ state: 'delivered', written: ['result.txt'] });
+    }, '-retry')[0]!;
+    expect(readFileSync(join(root, 'result.txt'), 'utf8')).toBe('first result');
+    expect(execFileSync('git', ['-C', root, 'for-each-ref'], { encoding: 'utf8' })).toBe('');
+    expect(existsSync(join(root, '.git', 'index'))).toBeFalse();
+  } finally { await main.event('session_shutdown'); }
+}), 15_000);
+
 native('two Main sessions independently supervise logical teams and receive only their own reports in the same project', () => project(async root => {
   const git = (...args: string[]) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8' });
   git('init', '-q');

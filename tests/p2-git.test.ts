@@ -186,7 +186,7 @@ test.each(['blocked', 'no_change', 'not_committed'] as const)('reporting %s does
       evidence: ['Compared worktree and parent'], next: 'Report the outcome', git: { state } }));
     store.releaseCoordinator(lease);
     await reconcileWorkspace(store);
-    expect(git(root, ['rev-parse', 'HEAD']).text()).toBe(base.head);
+    expect(base.head).toBe(git(root, ['rev-parse', 'HEAD']).text());
     expect(readFileSync(base.repository.indexPath)).toEqual(before);
     expect(readFileSync(source)).toEqual(bytes);
     expect(latestGitReport(store.view())).toMatchObject({ git: { state } });

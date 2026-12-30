@@ -85,7 +85,7 @@ test('project baseline cites the independent startup HEAD, index and worktree af
   expect(second.details).toEqual(first.details);
   expect(readFileSync(file, 'utf8')).toBe('later\n');
   expect(readFileSync(join(root, '.git', 'index'))).toEqual(index);
-  expect(git(root, ['rev-parse', 'HEAD']).text()).toBe(startup.head);
+  expect(startup.head).toBe(git(root, ['rev-parse', 'HEAD']).text());
 }));
 
 test('cancelling a staged startup capture leaves Git untouched and permits a new capture', () => fixture(async owner => {
@@ -141,21 +141,25 @@ test('startup confirmation refuses changed authority and a changed index after s
   expect(git(root, ['show', ':source.txt']).text()).toBe('new staged input');
 }, true), 15_000);
 
-test('an unborn branch blocks admission without modifying Git, and the team can retry with a user-created baseline', () => fixture(async owner => {
+test('an unborn baseline stays fixed across a user-created first commit and resume', () => fixture(async owner => {
   const { root, store, lease } = owner;
-  await expect(prepareStartupBaseline(owner)).rejects.toThrow(/No Git baseline.*no starting commit/);
-  expect((await projectTool(() => owner).call('baseline', { action: 'baseline' })).details).toMatchObject({ state: 'baseline_unavailable' });
+  await prepareStartupBaseline(owner);
+  store.assertTarget(lease);
+  const baseline = store.baseline();
+  expect((await projectTool(() => owner).call('baseline', { action: 'baseline' })).details)
+    .toMatchObject({ state: 'prepared', head: null, headTree: null, index: null, targetRef: 'refs/heads/fixture' });
   expect(git(root, ['rev-parse', '--verify', 'HEAD']).code).not.toBe(0);
   expect(existsSync(join(root, '.git', 'index'))).toBeFalse();
   expect(existsSync(join(root, '.gitignore'))).toBeFalse();
-  expect(store.view().workspace?.baselineId).toBeUndefined();
+  expect(store.view().workspace?.baselineId).toBe(baseline.tree);
 
   store.releaseCoordinator(lease);
   git(root, ['add', '--', 'source.txt']).check();
   git(root, ['commit', '-qm', 'User baseline']).check();
   const next = store.claimCoordinator('retry');
   await prepareStartupBaseline({ root, store, lease: next });
-  expect(store.baseline().head).toBe(git(root, ['rev-parse', 'HEAD']).text());
+  store.assertTarget(next);
+  expect(store.baseline()).toEqual(baseline);
   expect(git(root, ['rev-list', '--count', 'HEAD']).text()).toBe('1');
 }, false), 15_000);
 

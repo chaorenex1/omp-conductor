@@ -46,7 +46,7 @@ supported('each delivered path compares against its own prior team bytes, not th
     expect(contents(f.root, 'b.txt')).toBe('from alpha\n');
     expect(contents(f.root, 'untracked.txt')).toBe('outside selection');
     expect(readFileSync(a.baseline.repository.indexPath)).toEqual(index);
-    expect(git(f.root, ['rev-parse', 'HEAD']).text()).toBe(head);
+    expect(head).toBe(git(f.root, ['rev-parse', 'HEAD']).text());
     expect(store.read((board, db) => teamDeliveryOutstanding(board, db))).toBe(false);
     const [image] = store.read((_board, db) => db.query<{ payload: string }, [string]>(
       'SELECT payload FROM workspace_team_delivery_paths WHERE goal_id=? AND path_key=\'a.txt\'').all(lease.goalId).map(row => JSON.parse(row.payload)));

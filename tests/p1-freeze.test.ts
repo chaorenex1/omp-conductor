@@ -97,13 +97,18 @@ test.each([false, true])('startup does not initialize Git or create a first comm
   try {
     const lease = store.claimCoordinator('owner');
     const owner = { root, store, lease };
-    await expect(prepareStartupBaseline(owner)).rejects.toThrow(/No Git baseline/);
     const project = projectTool(() => owner);
-    expect(await project({ action: 'baseline' })).toMatchObject({ state: 'baseline_unavailable' });
+    if (unborn) {
+      await prepareStartupBaseline(owner);
+      expect(await project({ action: 'baseline' })).toMatchObject({ state: 'prepared', head: null, index: null });
+    } else {
+      await expect(prepareStartupBaseline(owner)).rejects.toThrow(/No Git baseline/);
+      expect(await project({ action: 'baseline' })).toMatchObject({ state: 'baseline_unavailable' });
+    }
     await expect(project({ action: 'baseline', approval: '0'.repeat(64) })).rejects.toThrow();
     store.releaseCoordinator(lease);
     await reconcileWorkspace(store);
-    expect(store.view().workspace?.baselineId).toBeUndefined();
+    expect(store.view().workspace?.baselineId).toBe(unborn ? store.baseline().tree : undefined);
     expect(store.view().startupInitialization).toBeUndefined();
     expect(existsSync(join(root, '.git'))).toBe(unborn);
     if (unborn) {

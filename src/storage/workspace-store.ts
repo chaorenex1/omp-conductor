@@ -182,10 +182,11 @@ function checkRepositoryIdentity(repo: GitRepository, root: string, rootIdentity
   }
 }
 
-function checkTarget(workspace: WorkspaceState): void {
+function checkTarget(workspace: WorkspaceState, store: WorkspaceStore): void {
   if (!workspace.repository || !workspace.targetRef) throw new Error(guidance.prepareDispatch);
   const actual = inspectRepository(workspace.root);
-  if (actual.kind !== 'existing' || actual.rootIdentity !== workspace.rootIdentity
+  if (actual.kind === 'unmanaged' || (actual.kind === 'unborn' && store.baselineReport().head !== null)
+    || actual.rootIdentity !== workspace.rootIdentity
     || !isDeepStrictEqual(actual.repository, workspace.repository)) {
     throw new Error('Git worktree or repository mapping changed since the baseline.');
   }
@@ -701,7 +702,7 @@ function openStore(cwd: string, teamId?: string, named?: { name: string; assignm
     function acceptBaseline(board: Board, baseline: Omit<StagedBaseline, 'gitStamp'>, previous: boolean,
       install: () => void, confirmVersion: () => void, lease?: WorkspaceLease, intent?: WorkspaceIntent, catalogIdentity?: string) {
       if (baseline.root !== root || baseline.rootIdentity !== rootIdentity ||
-          !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(baseline.head) ||
+          (baseline.head === null ? baseline.headTree !== null : !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(baseline.head) || !baseline.headTree) ||
           !/^[0-9a-f]{64}$/.test(baseline.tree) || !baseline.targetRef.startsWith('refs/heads/')) {
         throw new Error('Baseline does not identify a real target in this workspace.');
       }
@@ -1607,7 +1608,7 @@ function openStore(cwd: string, teamId?: string, named?: { name: string; assignm
       assertTarget(lease) {
         const { workspace } = current();
         if (lease) assertLeaseAccess(workspace, lease);
-        checkTarget(workspace);
+        checkTarget(workspace, store);
       },
       mutate,
       setBaseline(baseline, lease, intent) {

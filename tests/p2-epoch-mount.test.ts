@@ -1032,7 +1032,7 @@ live('recovery settles the exact interrupted directory installation and reopens 
         expect((await provider.status()).views[branch]).toMatchObject({ seq: native.seq, generation: 2, rootIdentity: mounted.rootIdentity });
         expect(readFileSync(join(mounted.cwd, tracked), 'utf8')).toBe(publishedText);
         expect(readFileSync(join(root, tracked), 'utf8')).toBe(originalText);
-        expect(git(root, ['rev-parse', 'HEAD']).text()).toBe(baseline.head);
+        expect(baseline.head).toBe(git(root, ['rev-parse', 'HEAD']).text());
         expect(readFileSync(baseline.repository.indexPath)).toEqual(index);
       } finally {
         recovery.mutate = mutate;

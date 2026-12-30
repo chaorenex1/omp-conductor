@@ -45,14 +45,14 @@ export async function prepareStartupBaseline({ root, store, lease }: Pick<Projec
   if (realpathSync.native(root) !== ws.root) throw new Error('Startup baseline root does not match the coordinator workspace.');
   if (ws.baselineId) return;
   if (!ws.nativeScope && lease.runEpoch !== 1) {
-    throw new Error('No Git baseline was captured at startup for this historical team; start a new team using existing Git history.');
+    throw new Error('No Git baseline was captured at startup for this historical team; start a new team in a Git worktree.');
   }
   await captureProject(store, lease, options);
 }
 
 function baselineIssue(board: Board) {
   if (board.workspace?.baselineId) return;
-  return { state: 'baseline_unavailable', message: 'No Git baseline was captured at startup for this team. A usable Git history is required.' };
+  return { state: 'baseline_unavailable', message: 'No Git baseline was captured at startup for this team. A Git worktree on a local branch is required, not a first commit.' };
 }
 
 function history(board: Board): GoalVersion[] {

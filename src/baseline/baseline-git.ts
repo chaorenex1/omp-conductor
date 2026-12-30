@@ -210,7 +210,8 @@ export function indexEntries(cwd: string, scope: string): GitEntry[] {
   }).sort(order);
 }
 
-export function headEntries(repository: GitRepository, tree: string): GitEntry[] {
+export function headEntries(repository: GitRepository, tree: string | null): GitEntry[] {
+  if (tree === null) return [];
   const { worktree, scope } = repository;
   const constrained = !!scope && process.platform !== 'win32';
   return records(git(worktree, ['ls-tree', '-r', '-z', tree, ...(constrained ? ['--', scope] : [])],

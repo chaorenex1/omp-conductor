@@ -191,7 +191,7 @@ test('a completed goal permits a new exact goal only after clean lease release, 
   expect(store.view()).toMatchObject({ goal: next, closed: false, workspace: { runEpoch: 0 } });
   expect(store.view().workspace!.goalId).not.toBe(lease.goalId);
   expect(store.view().delivery).toBeUndefined();
-  expect(repoGit(root, ['rev-parse', 'HEAD']).text()).toBe(base.head);
+  expect(base.head).toBe(repoGit(root, ['rev-parse', 'HEAD']).text());
   expect(readFileSync(base.repository.indexPath)).toEqual(originalIndex);
   expect(readFileSync(path, 'utf8')).toBe('Uncommitted final content\n');
 });
@@ -1306,7 +1306,7 @@ test.each([undefined, 'Do not commit to Git'] as const)(
     } finally {
       checkRegistry.current = previousRegistry;
     }
-    expect(repoGit(root, ['rev-parse', 'HEAD']).text()).toBe(baseline.head);
+    expect(baseline.head).toBe(repoGit(root, ['rev-parse', 'HEAD']).text());
     expect(readFileSync(baseline.repository.indexPath)).toEqual(indexBefore);
     expect(readFileSync(source, 'utf8')).toBe('physical input\n');
   },
@@ -1661,7 +1661,7 @@ test.each([true, false])('format-4 publication preserves real input without inve
     expect(reopened.workspace).toMatchObject({ head: publishedRev, realRev: publishedRev });
     expect(reader.read((board, database) => objects.read(currentRealTree(database, board, baseline).get(path)!))).toEqual(content);
     expect(reopened.worktreeWritebacks).toBeUndefined();
-    expect(repoGit(root, ['rev-parse', 'HEAD']).text()).toBe(baseline.head);
+    expect(baseline.head).toBe(repoGit(root, ['rev-parse', 'HEAD']).text());
     if (verified) {
       expect(reopened.sealedBatches?.[0]).toMatchObject({ batchId, historical: true,
         checks: [{ ...proofs[0], definitionDigest }] });
@@ -1724,6 +1724,7 @@ test.each([2, 3, 4, 5] as const)('closed format-%d delivery exports its original
   git('add', 'source.txt');
   git('-c', 'user.name=Workspace Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'Initial fixture');
   const base = prepareBaseline(root);
+  if (!base.head || !base.headTree.tree) throw new Error('Historical delivery requires a committed fixture.');
   const original = oldWorkspace(root, { closed: true });
   const workspace = original.workspace!;
   Object.assign(workspace, { repository: base.repository, baselineId: base.tree, head: base.tree, targetRef: base.targetRef });

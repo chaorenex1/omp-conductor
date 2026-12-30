@@ -30,6 +30,22 @@ test('staged changes canceled on disk are independent, and index drift invalidat
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test('a first commit invalidates an in-flight Git input even when the index stays absent', () => {
+  const root = mkdtempSync(join(tmpdir(), 'conductor-unborn-input-'));
+  try {
+    git(root, ['init', '-b', 'main']).check();
+    const baseline = prepareBaseline(root);
+    const input = readPublicationGitInput(baseline);
+    expect(input).toEqual({ head: null, index: null });
+    assertPublicationInput(baseline, input);
+    const tree = git(root, ['mktree'], { input: Buffer.alloc(0) }).text();
+    const head = git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit-tree', tree, '-m', 'first']).text();
+    git(root, ['update-ref', 'refs/heads/main', head]).check();
+    expect(readPublicationGitInput(baseline)).toEqual({ head, index: null });
+    expect(() => assertPublicationInput(baseline, input)).toThrow('STALE_GIT_INPUT');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 const posix = test.skipIf(process.platform !== 'linux' && process.platform !== 'darwin');
 
 posix('unsupported-path eligibility observes the linked worktree and rejects a byte-identical replacement of its index', () => {

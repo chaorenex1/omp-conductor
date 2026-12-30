@@ -23,7 +23,7 @@ const text = ({ content }: AgentToolResult<unknown>) => {
 };
 
 type MountedCommit = {
-  head: string;
+  head: string | null;
   index: () => Buffer;
   invoke: (params: Record<string, unknown>) => Promise<AgentToolResult<unknown>>;
   deliver: (path: string, after: string) => Promise<void>;
@@ -97,7 +97,7 @@ live('native cross-directory commit selects only the delivered unit in a mixed f
     const untracked = git(root, ['ls-files', '--others', '--exclude-standard']).check();
     const ref = git(root, ['symbolic-ref', 'HEAD']).text();
     await mainline.deliver(mixed, document('private', 'delivered', 'private'));
-    expect(git(root, ['rev-parse', 'HEAD']).text()).toBe(mainline.head);
+    expect(mainline.head).toBe(git(root, ['rev-parse', 'HEAD']).text());
     expect(mainline.index()).toEqual(startIndex);
     expect(bytes(root, mixed)).toBe(document('private', 'delivered', 'private'));
 
@@ -142,7 +142,7 @@ live('native cross-directory selection leaves net-zero and inseparable work unco
     const empty = (await invoke({ action: 'draft', repo: root })).details as { id: string };
     await expect(invoke({ action: 'commit', draft: empty.id, subject: 'No worktree change' }))
       .rejects.toThrow(/Nothing to commit: .* has no changes against HEAD/);
-    expect(git(root, ['rev-parse', 'HEAD']).text()).toBe(mainline.head);
+    expect(mainline.head).toBe(git(root, ['rev-parse', 'HEAD']).text());
     expect(mainline.index()).toEqual(before);
 
     writeFileSync(join(root, path), 'team=old; user=private\n');
@@ -155,7 +155,7 @@ live('native cross-directory selection leaves net-zero and inseparable work unco
     await invoke({ action: 'drop', draft, path });
     await expect(invoke({ action: 'commit', draft, subject: 'Only the team portion' }))
       .rejects.toThrow(/Nothing selected/);
-    expect(git(root, ['rev-parse', 'HEAD']).text()).toBe(mainline.head);
+    expect(mainline.head).toBe(git(root, ['rev-parse', 'HEAD']).text());
     expect(mainline.index()).toEqual(before);
     expect(bytes(root, path)).toBe('team=delivered; user=private\n');
   });

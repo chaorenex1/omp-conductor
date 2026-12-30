@@ -94,7 +94,7 @@ test('selected legacy delivery journal blocks only its own team and cannot advan
   expect(() => store.claimCoordinator('new-owner')).toThrow(/original format 5/);
   expect(store.read((_board, db) => controlGoal(db, id))).toEqual(before);
   expect(other.view()).toEqual(otherBefore);
-  expect(git(root, ['rev-parse', 'HEAD']).text()).toBe(baseline.head);
+  expect(baseline.head).toBe(git(root, ['rev-parse', 'HEAD']).text());
   expect(readFileSync(baseline.repository.indexPath)).toEqual(index);
   expect(readFileSync(join(root, 'source.txt'), 'utf8')).toBe('New user file contents\n');
 }));
@@ -228,6 +228,7 @@ test('selecting a removed legacy delivery exports committed blobs; another teamâ
     const id = goalId(store);
     const lease = store.claimCoordinator('closed');
     const base = prepareBaseline(root);
+    if (!base.head) throw new Error('Historical delivery requires a committed fixture.');
     store.setBaseline(base, lease);
     writeFileSync(path, 'Archived team bytes\n');
     git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false',

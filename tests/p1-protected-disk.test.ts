@@ -84,7 +84,7 @@ windows('holds existing, created and delete-pending names through verification o
   const retired = disk.items.find(item => item.path === 'parent/b.txt')!.temporary!;
   expect(readFileSync(join(root, retired), 'utf8')).toBe('before');
   expect(readFileSync(join(root, `${retired}:label`), 'utf8')).toBe('outside');
-  expect(git(root, ['rev-parse', 'HEAD']).text()).toBe(baseline.head);
+  expect(baseline.head).toBe(git(root, ['rev-parse', 'HEAD']).text());
   expect(readFileSync(baseline.repository.indexPath)).toEqual(index);
 }));
 
@@ -139,7 +139,7 @@ test.skipIf(!posixP2 && !(process.platform === 'win32' && process.arch === 'x64'
       expect(lstatSync(join(root, 'new.txt'), { throwIfNoEntry: false })).toBeUndefined();
       expect(readFileSync(join(root, 'a.txt'), 'utf8')).toBe('before');
     }
-    expect(git(root, ['rev-parse', 'HEAD']).text()).toBe(baseline.head);
+    expect(baseline.head).toBe(git(root, ['rev-parse', 'HEAD']).text());
     expect(readFileSync(baseline.repository.indexPath)).toEqual(index);
   }));
 

@@ -100,7 +100,7 @@ live('two mounted teams stage and deliver disjoint batches without touching draf
     expect(bytes(root, 'moved.txt')).toBe('Alpha selected later; user appended text\n');
     expect(() => bytes(root, 'b.txt')).toThrow();
     expect(readFileSync(a.baseline.repository.indexPath)).toEqual(index);
-    expect(git(root, ['rev-parse', 'HEAD']).text()).toBe(a.baseline.head);
+    expect(a.baseline.head).toBe(git(root, ['rev-parse', 'HEAD']).text());
   } finally {
     try { await Promise.all(mounts.map(mount => mount.close())); }
     finally {

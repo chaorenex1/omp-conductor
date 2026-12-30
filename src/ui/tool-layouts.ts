@@ -278,7 +278,7 @@ export function changeBlocks(items: unknown[], expanded: boolean) {
 export function projectBlocks(data: Fields, args: Fields, expanded: boolean): CardBlock[] {
   const plan = fields(data.goalPlan), blocks: CardBlock[] = [];
   if (data.targetRef || data.head) {
-    if (expanded) blocks.push(...facts([['跟踪引用', text(data.targetRef)], ['起点提交', text(data.head)]]));
+    if (expanded) blocks.push(...facts([['跟踪引用', text(data.targetRef)], ['起点提交', data.head === null ? '尚无提交' : text(data.head)]]));
     blocks.push(line({ text: '启动时记录的 Git 起点，不代表当前分支状态', style: 'dim' }));
   }
   const latest = fields(list(data.history).at(-1));

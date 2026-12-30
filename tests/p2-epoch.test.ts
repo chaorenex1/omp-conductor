@@ -368,7 +368,7 @@ windows('recovery only aborts a stopped writeback that did not prepare a worktre
   const receipt = recovery.receipt({ ...next, actorSid: next.session }, 'coordinator', 'writeback');
   expect(receipt).toMatchObject({ state: 'aborted', runEpoch: prior.runEpoch, payload: { batchIds: ['original'] },
     result: { reason: 'Stopped before durable preparation; no worktree publication was issued.' } });
-  expect(git(root, ['rev-parse', 'HEAD']).text()).toBe(baseline.head);
+  expect(baseline.head).toBe(git(root, ['rev-parse', 'HEAD']).text());
   expect(recovery.view()).not.toHaveProperty('delivery');
 });
 

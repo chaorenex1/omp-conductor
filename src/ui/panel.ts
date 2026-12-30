@@ -96,7 +96,7 @@ export function sharedPanelSource(store: Pick<WorkspaceStore, 'readRecovery' | '
           baselineId = ws.baselineId;
           startingCommit = undefined;
           if (baselineId) {
-            try { startingCommit = store.baselineReport().head; }
+            try { startingCommit = store.baselineReport().head ?? '尚无提交'; }
             catch { /* The Git starting point is unavailable. */ }
           }
         }

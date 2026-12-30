@@ -39,6 +39,7 @@ function fixture(check: (state: { writer: WorkspaceStore; reader: WorkspaceStore
     writer.setBaseline(baseline, lease);
     reader = openWorkspaceStore(root, lease.goalId);
     reader.read((_board, db) => db.exec('PRAGMA query_only=ON'));
+    if (!baseline.head) throw new Error('Panel fixture requires a committed baseline.');
     check({ writer, reader, start: baseline.head });
   } finally {
     reader?.close();

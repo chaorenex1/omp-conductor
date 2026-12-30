@@ -9,9 +9,9 @@ import { ContributionError } from '../workspace/checkpoints.ts';
 
 type RepositoryBinding = Pick<Baseline, 'root' | 'rootIdentity' | 'repository'>;
 
-function checkedHead(baseline: RepositoryBinding): string {
+function checkedHead(baseline: RepositoryBinding) {
   const actual = inspectRepository(baseline.root);
-  if (actual.kind !== 'existing' || !actual.head || actual.rootIdentity !== baseline.rootIdentity ||
+  if (actual.kind === 'unmanaged' || actual.rootIdentity !== baseline.rootIdentity ||
     !isDeepStrictEqual(actual.repository, baseline.repository)) {
     throw new ContributionError('STALE_GIT_INPUT', 'The repository or working tree identity changed.');
   }
@@ -25,7 +25,7 @@ function checkedIndex(path: string) {
   return `${identity(info)}:${digest(readStable(path, info))}`;
 }
 
-export type PublicationGitInput = { head: string; index: string | null };
+export type PublicationGitInput = { head: Baseline['head']; index: string | null };
 
 /** Snapshot only the read inputs used to classify an unsupported real filesystem object. */
 export function readPublicationGitInput(baseline: RepositoryBinding): PublicationGitInput {

@@ -53,8 +53,8 @@ export type BaselineSummary = {
   repository: string;
   scope: string;
   targetRef: string;
-  head: string;
-  headTree: string;
+  head: Baseline['head'];
+  headTree: Baseline['headTree']['tree'];
   index: string | null;
   tree: string;
   initialization?: InitializationReceipt;
@@ -68,7 +68,7 @@ export function baselineSummary(baseline: Baseline): BaselineSummary {
 }
 
 export type StagedBaseline = Pick<Baseline, 'root' | 'rootIdentity' | 'targetRef' | 'head' | 'tree' | 'repository' | 'initialization'> & {
-  headTree: string;
+  headTree: Baseline['headTree']['tree'];
   gitStamp: string;
 };
 export type StagedReview = {

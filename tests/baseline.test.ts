@@ -53,7 +53,7 @@ function isolated(scratch: string) {
   };
 }
 
-test('reports unmanaged and unborn worktrees without writing Git, ignore rules or control state', () => fixture(f => {
+test('requires Git but captures independent index and disk inputs before the first commit', () => fixture(f => {
   const { root, git, put } = f;
   const original = '# user rules\r\n*.log\r\n';
   put('.gitignore', original);
@@ -68,11 +68,16 @@ test('reports unmanaged and unborn worktrees without writing Git, ignore rules o
   git(root, 'add', 'main.txt');
   const indexPath = join(root, '.git', 'index');
   const index = readFileSync(indexPath);
-  expect(() => f.capture()).toThrow(/No Git baseline: refs\/heads\/unborn has no starting commit/);
+  put('main.txt', 'edited\n');
+  const baseline = f.capture();
+  expect(baseline.head).toBeNull();
+  expect(baseline.headTree).toEqual({ tree: null, entries: [] });
+  expect(baseline.workingTree.origins).toContainEqual({ path: 'main.txt', staged: 'added', unstaged: 'modified' });
+  expect(f.object(baseline.index.entries[0]!.object!)).toBe('source\n');
+  expect(f.object(baseline.entries.find(entry => entry.path === 'main.txt')!.object!)).toBe('edited\n');
   expect(() => git(root, 'rev-parse', '--verify', 'HEAD')).toThrow();
   expect(readFileSync(indexPath)).toEqual(index);
   expect(readFileSync(join(root, '.gitignore'), 'utf8')).toBe(original);
-  expect(existsSync(join(root, '.omp'))).toBeFalse();
 }));
 
 test('captures ignored files but keeps control data and effective ignores out of Git selection', () => fixture(f => {
@@ -150,7 +155,11 @@ test('recognizes linked worktrees and scoped paths without creating nested histo
   git(linked, 'checkout', '--detach');
   expect(() => f.capture(component)).toThrow(/detached/);
   git(root, 'checkout', '--orphan', 'unborn-with-history');
-  expect(() => f.capture()).toThrow(/No Git baseline: .*no starting commit/);
+  const orphan = f.capture();
+  expect(orphan.head).toBeNull();
+  expect(orphan.targetRef).toBe('refs/heads/unborn-with-history');
+  expect(orphan.headTree.entries).toEqual([]);
+  expect(orphan.workingTree.origins).toContainEqual({ path: 'outside.txt', staged: 'added', unstaged: 'unchanged' });
 }));
 
 test('a new baseline neither resumes nor adopts an old initialization journal', () => fixture(f => {

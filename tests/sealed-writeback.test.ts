@@ -75,6 +75,6 @@ protectedDisk('only the verified effect is eligible for a physical receipt; stal
     } finally { await disk.close(); }
     expect(readFileSync(original)).toEqual(bytes);
     expect(readFileSync(baseline.repository.indexPath)).toEqual(index);
-    expect(git(root, ['rev-parse', 'HEAD']).text()).toBe(baseline.head);
+    expect(baseline.head).toBe(git(root, ['rev-parse', 'HEAD']).text());
   } finally { store?.close(); rmSync(root, { recursive: true, force: true }); }
 });
