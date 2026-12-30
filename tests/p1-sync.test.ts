@@ -66,6 +66,76 @@ test('push integrates just saved versions, preserves coordinator drafts and isol
   } finally { f.close(); }
 });
 
+test('isolated branches keep their directory IDs across saves while repeated pushes share mainline scaffolding', async () => {
+  const f = branchFixture();
+  try {
+    const { store, workspace, lease } = f;
+    const root = 'stage-migrate', src = `${root}/src`, a = `${src}/a.ts`, b = `${src}/b.ts`, c = `${src}/c.ts`;
+    for (const [group, id, path] of [['one', 100, a], ['two', 200, b]] as const) {
+      f.seed(group);
+      await workspace.switchView!(group, 1, 0, [root, src].map((path, i) =>
+        ({ path, fileId: String(id + i), mode: 0o040000, object: null, size: 0 })));
+      f.edit(group, path, group, String(id + 2));
+      expect(await saveBranch(store, workspace, lease, group, group, [path], 'save'))
+        .toMatchObject({ state: 'saved', paths: [root, src, path] });
+    }
+    const [first, second] = await Promise.all(['one', 'two'].map(group => pushBranch(store, workspace, lease, group, 'push')));
+    expect(first).toMatchObject({ state: 'merged', paths: [root, src, a] });
+    expect(second).toMatchObject({ state: 'merged', paths: [b] });
+    expect(await pushBranch(store, workspace, lease, 'two', 'push')).toEqual(second);
+    expect((await pushBranch(store, workspace, lease, 'two', 'again')).state).toBe('no_change');
+
+    f.edit('two', b, 'updated', '202');
+    f.edit('two', c, 'new', '203');
+    expect(await saveBranch(store, workspace, lease, 'two', 'two', undefined, 'next-save'))
+      .toMatchObject({ state: 'saved', paths: [b, c] });
+    expect(await pushBranch(store, workspace, lease, 'two', 'next-push')).toMatchObject({ state: 'merged', paths: [b, c] });
+    expect(f.committed('main', a)).toBe('one');
+    expect(f.committed('main', b)).toBe('updated');
+    expect(f.committed('main', c)).toBe('new');
+    for (const [group, ids] of [['main', ['100', '101']], ['two', ['200', '201']]] as const) {
+      const point = f.points.get(group)!;
+      expect([root, src].map(path => point.changes.find(row => row.path === path)?.fileId)).toEqual([...ids]);
+    }
+    expect((await saveBranch(store, workspace, lease, 'main', 'Coordinator', undefined, 'check')).state).toBe('no_change');
+
+    const main = f.points.get('main')!;
+    await workspace.switchView!('main', 1, main.seq, [
+      main.changes.find(row => row.path === root)!, { path: src, fileId: '300', mode: 0o040000, object: null, size: 0 },
+    ]);
+    await saveBranch(store, workspace, lease, 'main', 'Coordinator', undefined, 'replace');
+    f.edit('two', `${src}/late.ts`, 'late', '204');
+    await saveBranch(store, workspace, lease, 'two', 'two', undefined, 'late-save');
+    expect((await pushBranch(store, workspace, lease, 'two', 'late-push')).state).toBe('conflict');
+    expect(f.committed('main', `${src}/late.ts`)).toBeUndefined();
+  } finally { f.close(); }
+});
+
+test('a fresh coordinator draft directory keeps its ID without committing its private children', async () => {
+  const f = branchFixture();
+  try {
+    const { store, workspace, lease } = f;
+    f.seed('one');
+    for (const [group, fileId] of [['main', '100'], ['one', '200']] as const) {
+      await workspace.switchView!(group, 1, 0, [{ path: 'fresh', fileId, mode: 0o040000, object: null, size: 0 }]);
+      f.edit(group, `fresh/${group}`, group, `${fileId}1`);
+    }
+    await saveBranch(store, workspace, lease, 'one', 'one', undefined, 'save');
+    f.afterSwitch(() => { throw new WorkspaceTransportError('Reply lost after switch.'); });
+    await expect(pushBranch(store, workspace, lease, 'one', 'push')).rejects.toMatchObject({ code: 'UNCONFIRMED_TAIL' });
+    expect(await pushBranch(store, workspace, lease, 'one', 'push')).toMatchObject({ state: 'merged', paths: ['fresh', 'fresh/one'] });
+    expect(f.committed('main', 'fresh/main')).toBeUndefined();
+    expect(f.working('main', 'fresh/main')).toBe('main');
+    expect(f.points.get('main')!.changes.find(row => row.path === 'fresh')?.fileId).toBe('100');
+    expect(await saveBranch(store, workspace, lease, 'main', 'Coordinator', undefined, 'draft'))
+      .toMatchObject({ state: 'saved', paths: ['fresh/main'] });
+    f.edit('one', 'fresh/next', 'next', '2002');
+    await saveBranch(store, workspace, lease, 'one', 'one', undefined, 'next');
+    expect(await pushBranch(store, workspace, lease, 'one', 'next')).toMatchObject({ state: 'merged', paths: ['fresh/next'] });
+    expect(f.committed('main', 'fresh/main')).toBe('main');
+  } finally { f.close(); }
+});
+
 test('a lost native switch reply settles the original push without applying it again', async () => {
   const f = branchFixture();
   try {

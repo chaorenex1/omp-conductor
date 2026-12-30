@@ -12,8 +12,8 @@ function fixture() {
   const board: Board = { goal: 'Ship pagination', paused: false, closed: false, decisions: [], tickets: [], groups: [], hostMainSid: mainSid,
     workspace: { goalId: 'pagination', root: 'project', rootIdentity: 'device:inode', protocol: 1, runEpoch: 1, goalRev: 7,
       coordinator: { session: leadSid, pid: process.pid }, coordinatorMember: 'Main.PageLead', baselineId: head, head } };
-  function assign(id: string, groupId: string, name: string, sid = `expert-private-session-${id}`) {
-    const claim = beginExecution(board, { name, parentSid: leadSid });
+  function assign(id: string, groupId: string, name: string, sid = `expert-private-session-${id}`, member?: string) {
+    const claim = beginExecution(board, { name, member, parentSid: leadSid });
     const attempt = bindAttempt(board, startAttempt(board, claim, groupId, `view:${groupId}`), sid);
     return { group: logicalGroup(board, attempt.group), execution: planExecution(board, attempt.id), attempt, actor: { actorSid: sid, attempt } };
   }
@@ -48,7 +48,6 @@ test('plans initialize independently, append in order, and preserve the identity
   expect(third.list[0]!.items.slice(0, 2)).toEqual(second.list[0]!.items.slice(0, 2));
 
   applyTodo(board, expert, { op: 'start', revision: 3, itemId: b!.itemId });
-  expect(() => applyTodo(board, expert, { op: 'done', revision: 4, itemId: a!.itemId })).toThrow(/cannot apply done.+pending/i);
   const parallel = applyTodo(board, expert, { op: 'start', revision: 4, itemId: a!.itemId });
   expect(parallel.list[0]!.items.map(item => item.status)).toEqual(['in_progress', 'in_progress', 'pending']);
   const complete = applyTodo(board, expert, { op: 'done', revision: 5, itemId: b!.itemId });
@@ -56,6 +55,21 @@ test('plans initialize independently, append in order, and preserve the identity
   expect(complete.list[1]!.items[0]!.status).toBe('pending');
   expect(viewTodos(board, coordinator, {})).toEqual([{ ...overall, member: 'PageLead', historical: false }]);
   expect(viewTodos(board, expert, { op: 'view' })).toEqual([{ ...complete, member: 'Reader', historical: false }]);
+});
+
+test('steps can run across phases and finish in any order without a prior start or an automatic next step', () => {
+  const { board, lead } = fixture();
+  const owner = todoOwner(board, lead);
+  const plan = applyTodo(board, owner, init);
+  const [first, second] = plan.list[0]!.items;
+  const last = plan.list[1]!.items[0]!;
+  const update = (op: 'start' | 'done', itemId: string, revision: number) =>
+    applyTodo(board, owner, { op, itemId, revision }).list.map(phase => phase.items.map(item => item.status));
+  expect(update('start', last.itemId, 1)).toEqual([['pending', 'pending'], ['in_progress']]);
+  expect(update('start', second!.itemId, 2)).toEqual([['pending', 'in_progress'], ['in_progress']]);
+  expect(update('done', last.itemId, 3)).toEqual([['pending', 'in_progress'], ['completed']]);
+  expect(update('done', first!.itemId, 4)).toEqual([['completed', 'in_progress'], ['completed']]);
+  expect(update('done', second!.itemId, 5)).toEqual([['completed', 'completed'], ['completed']]);
 });
 
 test('invalid operations and stale revisions do not partially change the plan', () => {

@@ -26,7 +26,7 @@ test('assembled guidance distinguishes real directory, mainline and expert branc
 test('native dispatch examples have meaningful names; control and observation use team IDs', () => {
   const launch = main.match(/`task\(\{context:.*?\}\)`/)?.[0];
   expect(launch).toContain('name:"SearchLead"');
-  expect(launch).toContain('name:"DocsLead"');
+  expect(launch?.match(/\bname:/g)).toHaveLength(1);
   expect(launch).not.toMatch(/\b(?:teamId|executionId|ids|resume):/);
   expect(main).toMatch(/exact, case-sensitive coordinator `name`/);
   expect(coordinator).toMatch(/expert names are scoped to their team/i);

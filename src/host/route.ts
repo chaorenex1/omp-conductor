@@ -343,8 +343,11 @@ export function stageNativeTaskItems(sid: string | undefined, callId: string, it
     if (managedNativeTask(sid)) throw new Error('The workspace task parent is not active.');
     return;
   }
+  if (parent.depth === 0 && items.length > 1) {
+    return 'Main can start only one coordinator. Send the whole goal in one task; the coordinator organizes teams with group and dispatches experts.';
+  }
   if (parent.depth < 2 && items.some(item => typeof item.name !== 'string' || !item.name.trim())) {
-    return 'Give each team or expert a short, nonempty `name`. Use the same name to resume it.';
+    return 'Give the coordinator or each expert a short, nonempty `name`. Use the same name to resume it.';
   }
   for (const [itemIndex, item] of items.entries()) {
     const requestedAgent = !!item.agent?.trim();

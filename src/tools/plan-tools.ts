@@ -204,7 +204,7 @@ export function planToolBlocker(error: unknown) {
 
 export function registerPlanTools(pi: ExtensionAPI, options: PlanTools, role: 'main' | 'coordinator' | 'expert' = 'coordinator') {
   const { zod: z } = pi;
-  const strings = z.array(z.string());
+  const items = z.array(z.string());
   const text = z.string().trim().min(1);
   const references = z.array(text);
   const revision = z.number().int().positive();
@@ -267,15 +267,15 @@ export function registerPlanTools(pi: ExtensionAPI, options: PlanTools, role: 'm
     z.object({ action: z.literal('plan'), ...scopedDetail }).strict(),
     z.object({ action: z.literal('plans'), ...planSelectors, ...scopedDetail }).strict(),
   ]);
-  const list = z.array(z.object({ phase: z.string(), items: strings }).strict());
+  const list = z.array(z.object({ phase: z.string(), items }).strict());
   const itemAction = z.enum(['start', 'done', 'rm', 'abandon']);
   const todo = z.object({ op: z.enum(['init', 'append', 'start', 'done', 'rm', 'abandon', 'view']).optional(),
-    list: list.optional(), phase: z.string().optional(), items: strings.optional(), revision: revision.optional(),
+    list: list.optional(), phase: z.string().optional(), items: items.optional(), revision: revision.optional(),
     itemId: text.optional(), ...planSelectors }).strict();
   const todoAction = z.union([
     z.object({ op: z.literal('view').optional(), ...planSelectors }).strict(),
     z.object({ op: z.literal('init'), list }).strict(),
-    z.object({ op: z.literal('append'), revision, phase: z.string(), items: strings }).strict(),
+    z.object({ op: z.literal('append'), revision, phase: z.string(), items }).strict(),
     z.object({ op: itemAction, revision, itemId: text }).strict(),
   ]);
   type PlanSelectors = { id?: string; groupId?: string; executionId?: string; member?: string; all?: boolean };
@@ -371,7 +371,7 @@ export function registerPlanTools(pi: ExtensionAPI, options: PlanTools, role: 'm
     const rows = main ? publicPlans(state) : viewTodos(state, todoOwner(state, options.authorizeTodo(ctx, state)), { all: all || filtered });
     if (!filtered) return rows;
     const refs = id && recordReferences(state, id);
-    return rows.filter(plan => (!groupId || plan.group === groupId) && (!executionId || plan.executionId === executionId) &&
+    return rows.filter(plan => (!groupId || plan.group === groupId || plan.planningGroupId === groupId) && (!executionId || plan.executionId === executionId) &&
       (!member || plan.member === teamMemberName(member)) && (!refs || plan.executionId && refs.executionIds.has(plan.executionId) ||
         plan.attemptId && refs.attemptIds.has(plan.attemptId) || plan.legacy && plan.ticket === id));
   }
@@ -399,7 +399,8 @@ export function registerPlanTools(pi: ExtensionAPI, options: PlanTools, role: 'm
       const byTeam = Map.groupBy(conflictRows, conflict => conflict.teamId);
       const teams = boards.map(state => teamOverview(state, actor.actorSid, byTeam.get(state.workspace!.goalId) ?? []));
       const starting = options.mainStarting?.() ?? false;
-      return boardResponse({ state: 'project', projectGoal: boards[0]?.projectGoal ?? boards[0]?.goal,
+      const project = boards.find(state => state.hostMainSid === actor.actorSid) ?? boards[0];
+      return boardResponse({ state: 'project', projectGoal: project?.projectGoal ?? project?.goal,
         starting, teams }, detail, input);
     }
     if (input.action === 'recovery') {
@@ -601,7 +602,7 @@ export function registerPlanTools(pi: ExtensionAPI, options: PlanTools, role: 'm
             ticket.attemptIds?.some(attemptId => selectedAttempts?.has(attemptId)) ||
             ticket.handoffIds?.some(batchId => selectedHandoffs?.has(batchId)))).map(publicTicket),
         executions: publicExecutions,
-        plans: publicPlans(state).filter(plan => (!groupId || plan.group === groupId) &&
+        plans: publicPlans(state).filter(plan => (!groupId || plan.group === groupId || plan.planningGroupId === groupId) &&
           (!selectedExecution || plan.executionId === selectedExecution) && (!refs ||
             plan.executionId && refs.executionIds.has(plan.executionId) || plan.attemptId && refs.attemptIds.has(plan.attemptId) ||
             plan.legacy && plan.ticket === id)),
@@ -644,7 +645,8 @@ export function registerPlanTools(pi: ExtensionAPI, options: PlanTools, role: 'm
         signal?.throwIfAborted();
         const plan = store.applyTodo({ goalId: workspace.goalId, runEpoch: workspace.runEpoch, actorSid: actor.actorSid }, call, input,
           current => todoOwner(current, actor));
-        return boardResponse({ plan: publicTodo(plan, false) }, {}, { action: 'plan' });
+        const planningGroupId = plan.executionId ? executions(state).find(row => row.id === plan.executionId)?.planningGroupId : undefined;
+        return boardResponse({ plan: publicTodo(plan, false, planningGroupId) }, {}, { action: 'plan' });
       } catch (error) {
         if (error instanceof TodoRevisionError) {
           return { ...response({ state: 'blocked', code: 'PLAN_REVISION_CHANGED', revision: error.revision, message: error.message }), isError: true };

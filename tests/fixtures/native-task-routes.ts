@@ -54,10 +54,10 @@ for (const name of mountByTask.keys()) {
     { name: 'read', args: { path: 'native-cwd.txt' } }]);
 }
 calls.get('North')!.push({ name: 'task', args: { context: 'Independent branches', tasks: [
-  taskItem('Temporary'), taskItem('BuiltIn', 'scout'), taskItem('Named', 'named'), taskItem('Denied'),
+  taskItem('South'), taskItem('Temporary'), taskItem('BuiltIn', 'scout'), taskItem('Named', 'named'), taskItem('Denied'),
 ] } });
-calls.get('South')!.push({ name: 'eval', args: { language: 'js',
-  code: 'await tool.write({path: "coordinator-eval.txt", content: "South"})' } });
+calls.get('North')!.push({ name: 'eval', args: { language: 'js',
+  code: 'await tool.write({path: "coordinator-eval.txt", content: "North"})' } });
 calls.get('Temporary')!.push({ name: 'read', args: { path: 'skill://routing-check/ref.md' } },
   { name: 'eval', args: { language: 'js', code: 'await tool.write({path: "nested.txt", content: "nested native eval"})' } });
 calls.get('BuiltIn')!.push(
@@ -143,7 +143,7 @@ const observe: ExtensionFactory = pi => {
   pi.on('session_shutdown', async (_event, ctx) => {
     const dispose = nativeWorkspaceResourceDisposer(ctx);
     stop?.();
-    if (ctx.cwd !== south) return;
+    if (ctx.cwd !== north) return;
     try {
       const key = namespaceSessionId(defaultEvalSessionId({ cwd: ctx.cwd, getSessionFile: () => ctx.sessionManager.getSessionFile() ?? null }));
       assert(hasLiveVmContext(key), 'The coordinator must still own a real eval kernel at session_shutdown entry.');
@@ -175,7 +175,10 @@ try {
     { task: 'Anonymous team', solutionSpace: 'Fixture' },
   ] });
   assert(anonymous.isError, JSON.stringify(anonymous.content));
-  const launched = await task.execute('parallel-teams', { context: 'Separate team directories', tasks: [taskItem('North'), taskItem('South')] });
+  const refused = await task.execute('parallel-teams', { context: 'Separate team directories', tasks: [taskItem('North'), taskItem('South')] });
+  assert(refused.isError && JSON.stringify(refused.content).includes('only one coordinator'));
+  assert.equal(accepted.length, 0);
+  const launched = await task.execute('one-coordinator', { context: 'Supervise both teams', tasks: [taskItem('North')] });
   assert(!launched.isError, JSON.stringify(launched.content));
   const deadline = Promise.withResolvers<void>();
   const timeout = setTimeout(() => deadline.reject(new Error(JSON.stringify({ accepted: accepted.map(item => item.name),
@@ -185,7 +188,7 @@ try {
   finally { clearTimeout(timeout); }
   if (failure) throw failure;
   assert(coordinatorReleasedEval);
-  assert.equal(readFileSync(join(south, 'coordinator-eval.txt'), 'utf8'), 'South');
+  assert.equal(readFileSync(join(north, 'coordinator-eval.txt'), 'utf8'), 'North');
   assert(hasLiveVmContext(mainKey), 'The coordinator disposer must leave Main’s native eval kernel alone.');
   console.log('Native coordinator released its retained eval while Main kept its own.');
   assert.equal(readFileSync(join(real, 'native-cwd.txt'), 'utf8'), 'Main');

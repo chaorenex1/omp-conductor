@@ -5,10 +5,10 @@ import { join, parse, relative } from 'node:path';
 import { type InstalledFixture, type LiveEvidence } from './autonomous-team-evidence.ts';
 import { liveRpc, type UserCommand } from './autonomous-team-rpc.ts';
 import { call, json, original, read, shell, write, x, y, type Driver, type Json } from './p0-driver.ts';
-import { arrived, assertFiles, board, finished, marked, native, object, project, rows, run, scripted, string, wait } from './p1-live-driver.ts';
+import { arrived, assertFiles, board, finished, group, marked, native, object, project, rows, run, scripted, string, wait } from './p1-live-driver.ts';
 
 const alpha = 'Request', beta = 'Response', author = 'RequestWriter', draft = 'Alternative', verifier = 'ResponseWriter';
-const tasks = { [alpha]: 'Correct the request and publish verification notes.', [beta]: 'Correct the separate response file.' };
+const tasks = { [alpha]: 'Supervise both corrections and publish verification notes.', [beta]: 'Check the delivered response without edits.' };
 const a = 'request=corrected\nresponse=old\n';
 // Replace all original bytes in the request value so this overlaps the other
 // edit even when the merge can align shared characters within the same line.
@@ -137,50 +137,50 @@ export async function installedMultiteam(f: InstalledFixture, e: LiveEvidence) {
   const before = f.gitState('initial real repository');
   const seen: string[] = [];
   let command: UserCommand;
-  let aStart: string, bStart: string, past: Json, delivered: Json;
+  let aStart: string, past: Json, delivered: Json;
   let d: Driver = scripted(f, {
     async *Main() {
       assert.equal(relative(f.cwd, yield* cwd(f, 'main-before-parallel-task')), '');
-      const launched = yield* native(nativeTasks(Object.entries(tasks), 'parallel-coordinators'));
+      const launched = yield* native(nativeTasks([[alpha, tasks[alpha]]], 'one-coordinator'));
       assert.match(launched, /Request/);
-      assert.match(launched, /Response/);
-      await Promise.all([arrived(d, 'plan-Request'), arrived(d, 'plan-Response')]);
+      await arrived(d, 'expert-directory');
       assert.equal(f.git('worktree', 'list', '--porcelain').split(/\r?\n/).filter(line => line.startsWith('worktree ')).length, 1,
         'Coordinator admission must not create native Git worktrees');
-      const overview = yield* run(board('both-teams'));
+      const overview = yield* run(board('two-logical-groups'));
       assert.equal(overview.projectGoal, goal);
-      assert.deepEqual(rows(overview.teams).map(item => item.teamName).sort(), [alpha, beta]);
-      for (const name of [alpha, beta]) {
-        const detail = yield* run(call('board', { teamId: id(f, name) }, `main-board-${name}`));
-        assert.equal(detail.teamId, id(f, name));
-        assert.equal(detail.teamName, name);
-      }
-      await arrived(d, 'expert-directory');
-      yield* broadcast('coordinators', [alpha, beta], 'main-leads');
-      yield* broadcast('all', [alpha, beta, `${alpha}.${author}`, `${alpha}.${draft}`, `${beta}.${verifier}`], 'main-everyone');
+      assert.deepEqual(rows(overview.teams).map(item => item.teamName), [alpha]);
+      const detail = yield* run(call('board', { teamId: id(f, alpha) }, 'main-board'));
+      assert.equal(detail.teamId, id(f, alpha));
+      assert.equal(detail.teamName, alpha);
+      assert.equal(attempt(f, alpha, author).planningGroupId, 'RequestWork');
+      assert.equal(attempt(f, alpha, verifier).planningGroupId, 'ResponseWork');
+      yield* broadcast('coordinators', [alpha], 'main-leads');
+      yield* broadcast('all', [alpha, `${alpha}.${author}`, `${alpha}.${draft}`, `${alpha}.${verifier}`], 'main-everyone');
       await arrived(d, 'alpha-first');
-      await command(`/feedback ${id(f, alpha)} pause Temporarily pause the request team after its first batch.`);
-      const paused = yield* run(board('only-request-paused'));
-      for (const item of rows(paused.teams)) assert.equal(item.controlMode, item.teamName === alpha ? 'paused' : 'running');
-      await arrived(d, 'beta-first');
-      await command(`/feedback ${id(f, alpha)} resume Continue with the remaining verified notes on restart.`);
-      await arrived(d, 'beta-report');
-      const report = object(object(rows((yield* run(board('main-inspects-beta'))).teams).find(item => item.teamName === beta)).progress);
-      const inspection = yield* run(call('supervise', { action: 'inspect', teamId: id(f, beta), reportId: report.reportId }, 'beta-report-inspection'));
+      await command(`/feedback ${id(f, alpha)} pause Pause between batches.`);
+      assert.equal(rows((yield* run(board('paused'))).teams)[0]!.controlMode, 'paused');
+      await command(`/feedback ${id(f, alpha)} resume Continue with the remaining batch.`);
+      assert.equal(rows((yield* run(board('resumed'))).teams)[0]!.controlMode, 'running');
+      await arrived(d, 'response-report');
+      const report = object(rows((yield* run(board('main-inspects-report'))).teams)[0]!.progress);
+      const inspection = yield* run(call('supervise', { action: 'inspect', teamId: id(f, alpha), reportId: report.reportId }, 'report-inspection'));
       assert.equal(object(inspection.report).id, report.reportId);
-      await Promise.all([finished(d, alpha), finished(d, beta)]);
-      yield* native(wait('join-first-coordinators'));
+      await finished(d, alpha);
+      yield* native(wait('join-coordinator'));
     },
     async *Request() {
       const main = yield* mounted(f, alpha); seen.push(main);
       yield* create(f, alpha);
       aStart = head(f, alpha);
-      yield* native(nativeTasks([[author, 'Correct the request.'], [draft, 'Try a different request correction.']], 'competing-experts'));
+      yield* run(group('RequestWork', { memberNames: [author, draft] }));
+      yield* run(group('ResponseWork', { memberNames: [verifier] }));
+      yield* native(nativeTasks([[author, 'Correct the request.'], [draft, 'Try a different request correction.'],
+        [verifier, 'Correct only the response.']], 'parallel-experts'));
       await arrived(d, 'main-everyone');
-      yield* broadcast('coordinators', [beta], 'other-lead');
-      yield* broadcast('experts', [`${alpha}.${author}`, `${alpha}.${draft}`], 'my-experts');
-      await Promise.all([finished(d, author), finished(d, draft)]);
-      yield* native(wait('join-competing-experts'));
+      yield* broadcast('experts', [`${alpha}.${author}`, `${alpha}.${draft}`, `${alpha}.${verifier}`], 'my-experts');
+      await Promise.all([finished(d, author), finished(d, draft), finished(d, verifier)]);
+      yield* native(wait('join-experts'));
+      assertFiles(f, 'two groups integrated on one mainline', main, { [x]: a, [y]: b, ...user });
       yield* native(marked(write(notes, log), 'coordinator-native-edit'));
       const saved = yield* run(project('save', { paths: [notes], opKey: 'save-notes' }, 'save-notes'));
       assert.equal(saved.state, 'saved');
@@ -188,32 +188,21 @@ export async function installedMultiteam(f: InstalledFixture, e: LiveEvidence) {
       assertFiles(f, 'before-first-writeback', f.cwd, { [x]: original, [y]: 'other\n', [notes]: null, ...user });
       gitUnchanged(f, 'Git before first writeback', before, true);
       delivered = yield* deliver('alpha-first', [x]);
-      await arrived(d, 'only-request-paused');
-      await arrived(d, 'beta-first');
-    },
-    async *Response() {
-      seen.push(yield* mounted(f, beta));
-      yield* create(f, beta);
-      bStart = head(f, beta);
-      assertFiles(f, 'beta captured actual dirty baseline', viewPath(f, beta), user);
-      yield* native(nativeTasks([[verifier, 'Correct only the response.']], 'response-expert'));
-      await finished(d, verifier);
-      yield* native(wait('join-response-expert'));
-      await arrived(d, 'only-request-paused');
-      assertFiles(f, 'only alpha first batch visible', f.cwd, { [x]: a, [y]: 'other\n', [notes]: null, ...user });
-      yield* deliver('beta-first', [y]);
+      await arrived(d, 'resumed');
+      assertFiles(f, 'only first batch visible', f.cwd, { [x]: a, [y]: 'other\n', [notes]: null, ...user });
+      yield* deliver('response-batch', [y]);
       yield* run(call('supervise', { action: 'report', summary: 'Response delivered; Git unchanged.', evidence: ['Independent repository inspection.'],
-        next: 'Collect the remaining request notes.', git: { state: 'not_committed' } }, 'beta-report'));
+        next: 'Collect the remaining request notes.', git: { state: 'not_committed' } }, 'response-report'));
     },
     async *RequestWriter() {
       const branch = yield* mounted(f, alpha, author); seen.push(branch);
-      await Promise.all([arrived(d, `${alpha}-${draft}-cwd`), arrived(d, `${beta}-${verifier}-cwd`)]);
+      await Promise.all([arrived(d, `${alpha}-${draft}-cwd`), arrived(d, `${alpha}-${verifier}-cwd`)]);
       const directory = yield* run(call('board', { action: 'directory' }, 'expert-directory'));
-      const foreign = object(rows(directory.teams).find(row => row.teamName === beta));
-      const peer = object(rows(foreign.experts).find(row => row.member === verifier));
+      const current = object(rows(directory.teams).find(row => row.teamName === alpha));
+      const peer = object(rows(current.experts).find(row => row.member === verifier));
       assert.equal(peer.task, `P0Actor_${verifier}: Correct only the response.`);
-      assert.equal(peer.address, `agent://${beta}.${verifier}`);
-      assert.equal(object(foreign.coordinator).address, `agent://${beta}`);
+      assert.equal(peer.address, `agent://${alpha}.${verifier}`);
+      assert.equal(object(current.coordinator).address, `agent://${alpha}`);
       assert.doesNotMatch(JSON.stringify(directory), /\"(?:cwd|rootIdentity|sid|session|parentSid|provider)\":/);
       await arrived(d, 'my-experts');
       yield* native(marked(write(string(peer.address), 'Is the response change isolated to the response file?'), 'direct-question'));
@@ -236,10 +225,11 @@ export async function installedMultiteam(f: InstalledFixture, e: LiveEvidence) {
       assertSubmit(yield* run(fileHandoff('keep-alternative', 'ready', [x])), 'saved', [x]);
     },
     async *ResponseWriter() {
-      const branch = yield* mounted(f, beta, verifier); seen.push(branch);
+      const branch = yield* mounted(f, alpha, verifier); seen.push(branch);
       await arrived(d, 'direct-question');
       assertFiles(f, 'response starts at own baseline', branch, { [x]: original });
-      yield* native(marked(write(y, b), 'beta-private-edit'));
+      yield* native(marked(write(y, b), 'response-private-edit'));
+      await arrived(d, 'author-submit');
       assertSubmit(yield* run(fileHandoff('response-submit', 'submit')), 'merged', [y]);
     },
   }, turn => {
@@ -252,13 +242,31 @@ export async function installedMultiteam(f: InstalledFixture, e: LiveEvidence) {
     if (d.failure) throw d.failure;
     assert(d.completed.has('Main'));
   } finally { d.stop(); }
-  assert.equal(new Set(seen).size, 5, 'Two coordinator roots and three expert roots must be distinct');
+  assert.equal(new Set(seen).size, 4, 'One coordinator and three expert roots must be distinct');
   assert.equal(f.git('worktree', 'list', '--porcelain').split(/\r?\n/).filter(line => line.startsWith('worktree ')).length, 1);
-  assert.notEqual(head(f, beta), bStart!);
+  assert.notEqual(head(f, alpha), aStart!);
+  release(f, 'after first exit', [alpha], seen);
+  seen.length = 0;
+  d = scripted(f, {
+    async *Main() {
+      yield* native(nativeTasks([[beta, tasks[beta]]], 'independent-main'));
+      await finished(d, beta);
+      yield* native(wait('join-independent-check'));
+    },
+    async *Response() {
+      const path = yield* mounted(f, beta); seen.push(path);
+      assertFiles(f, 'independent session sees both delivered batches', path, { [x]: a, [y]: b, ...user });
+    },
+  });
+  try {
+    await liveRpc(f, e, 'P0-fixture-command: check the delivered response in an independent session.', { deadline: 50_000 });
+    if (d.failure) throw d.failure;
+    assert(d.completed.has(beta));
+  } finally { d.stop(); }
   const firstId = id(f, alpha), secondId = id(f, beta);
   const firstEpoch = Number(workspace(team(f, alpha)).runEpoch);
   const betaSnapshot = team(f, beta);
-  release(f, 'after first exit', [alpha, beta], seen);
+  release(f, 'after independent inspection', [alpha, beta], seen);
   past = attempt(f, alpha, draft);
   assert.equal(object(rows(past.history).at(-1)).state, 'interrupted');
   gitUnchanged(f, 'after both first batches', before);
@@ -372,7 +380,7 @@ export async function installedMultiteam(f: InstalledFixture, e: LiveEvidence) {
       assert.equal(id(f, beta), secondId);
       assert(Number(workspace(team(f, beta)).runEpoch) > Number(workspace(betaSnapshot).runEpoch));
       const mountedResponse = yield* mounted(f, beta); seen.push(mountedResponse);
-      assertFiles(f, 'the retained team restores shared and delivered content', mountedResponse, { [x]: original, [y]: b, ...user });
+      assertFiles(f, 'the retained team restores shared and delivered content', mountedResponse, { [x]: a, [y]: b, ...user });
     },
   });
   try {

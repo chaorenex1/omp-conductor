@@ -8,6 +8,7 @@ import { prepareBaseline } from '../src/baseline/baseline.ts';
 import { git } from '../src/baseline/baseline-git.ts';
 import type { ChangeNotice } from '../src/collaboration/collaboration.ts';
 import { receiveFeedback } from '../src/planning/control.ts';
+import type { Board } from '../src/planning/model.ts';
 import { beginNativeAttempt, bindAttempt, closeAttempt, createPlanGroup, planExecution, startAttempt } from '../src/planning/plan.ts';
 import { todoOwner } from '../src/planning/team-todo.ts';
 import { preparePublication, savePublicationPlan, type PublicationPlan, type SealedBatch } from '../src/publication/publication-state.ts';
@@ -117,8 +118,12 @@ test('narrow Members show the real attempt plan and leave a same-name historical
     return current;
   });
   const { goalId, runEpoch } = writer.view().workspace!;
-  writer.applyTodo({ goalId, runEpoch, actorSid: attempt.sid! }, 'current-plan', { op: 'init',
-    list: [{ phase: 'Review', items: ['Read actual result'] }] }, board => todoOwner(board, { actorSid: attempt.sid!, attempt }));
+  const actor = { goalId, runEpoch, actorSid: attempt.sid! };
+  const owner = (board: Board) => todoOwner(board, { actorSid: attempt.sid!, attempt });
+  const plan = writer.applyTodo(actor, 'current-plan', { op: 'init', list: [
+    { phase: 'Review', items: ['Read actual result'] }, { phase: 'Evidence', items: ['Collect sample'] },
+  ] }, owner);
+  writer.applyTodo(actor, 'sample', { op: 'done', revision: plan.revision, itemId: plan.list[1]!.items[0]!.itemId }, owner);
   let currentTool = 'read';
   const trackedJob: AsyncJobSnapshot['running'][number] = { id: 'expert-job', agentId: attempt.member, label: 'Read result',
     type: 'task', status: 'running', startTime: Date.now() - 1000 };
@@ -147,9 +152,9 @@ test('narrow Members show the real attempt plan and leave a same-name historical
     expect(fallback!.detail()).toEqual(expect.arrayContaining(['角色：备用评审员', '联系：未确认可联系']));
     expect(past!.detail().join('\n')).not.toMatch(/agent:\/\/|核对新结果/);
     expect(past!.preview?.()).toContainEqual(expect.objectContaining({ kind: 'completed', text: 'Only the earlier attempt' }));
-    expect(live!.preview?.()).toContainEqual(expect.objectContaining({ progress: { done: 0, total: 1 } }));
+    expect(live!.preview?.()).toContainEqual(expect.objectContaining({ progress: { done: 1, total: 2 } }));
     term.key('\r');
-    expect(term.screen()).toContain('Read actual result');
+    expect(term.screen()).toMatch(/Review[\s\S]*Read actual result[\s\S]*Evidence[\s\S]*Collect sample/);
     expect(term.screen()).toContain('当前工具 read');
     expect(term.screen()).not.toContain('Only the earlier attempt');
     currentTool = 'grep';

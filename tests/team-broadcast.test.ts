@@ -33,7 +33,9 @@ test('broadcasts reject wider scopes and report empty or partial delivery withou
   try {
     await expect(send('all')).rejects.toThrow();
     await expect(main('experts')).rejects.toThrow();
-    expect((await send('coordinators')).details).toEqual({ scope: 'coordinators', state: 'empty', delivered: 0, failed: 0, recipients: [] });
+    await expect(send('coordinators')).rejects.toThrow();
+    expect((await sender('main', 'Main', [])('coordinators')).details)
+      .toEqual({ scope: 'coordinators', state: 'empty', delivered: 0, failed: 0, recipients: [] });
     expect(await send('experts')).toMatchObject({ isError: true, details: { state: 'partial', delivered: 1, failed: 1,
       recipients: [{ address: `agent://${first}`, outcome: 'injected' }, { address: `agent://${lost}`, outcome: 'failed' }] } });
     expect(delivered).toEqual(['Integration check moved']);

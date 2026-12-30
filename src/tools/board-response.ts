@@ -327,9 +327,13 @@ export function boardResponse(projection: Record<string, unknown>, query: BoardD
     for (const count of [preview.length, 10, 3, 1]) if (add('handoffs', preview.slice(0, count))) break;
   }
   add('tickets', outlineRows(projection.tickets, ['id', 'name', 'groupId', 'title', 'assignee', 'recordStatus', 'recordRev', 'recordBy', 'migrationWarning']));
-  const planFields = ['member', 'group', 'executionId', 'ticket', 'revision', 'runEpoch', 'attemptId', 'historical'];
+  const planFields = ['ownerKey', 'member', 'phase', 'group', 'planningGroupId',
+    'executionId', 'ticket', 'revision', 'runEpoch', 'attemptId', 'historical'];
   add('plan', outlineRow(projection.plan, planFields));
-  add('plans', outlineRows(projection.plans, planFields));
+  if (Array.isArray(projection.plans)) {
+    const plans = projection.plans.slice(0, previewRows).map(plan => outlineRow(plan, planFields));
+    for (const count of [plans.length, 10, 3, 1]) if (add('plans', plans.slice(0, count))) break;
+  }
   add('ompTasks', outlineRows(projection.ompTasks, ['executionId', 'attemptId', 'member', 'status', 'stale', 'currentTool', 'toolCount']));
   add('items', outlineRows(projection.items, ['seq', 'eventId', 'kind', 'batchId', 'targetRev']));
   add('commitments', outlineRows(projection.commitments, ['groupId', 'promiseId', 'output']));

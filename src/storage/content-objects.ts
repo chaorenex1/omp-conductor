@@ -196,7 +196,8 @@ function openCatalog(root: string, mode: 'read' | 'write' | 'batch' | 'initializ
   const db = new Database(path.file, { strict: true, ...(mode === 'read' ? { readonly: true } : { readwrite: true }) });
   const close = () => db.close();
   try {
-    db.exec(`PRAGMA busy_timeout = ${mode === 'batch' ? 0 : busyLimit}`);
+    // Concurrent baseline readers can be opening or recovering the WAL before a batch reaches the writer queue.
+    db.exec(`PRAGMA busy_timeout = ${busyLimit}`);
     const modeRow = db.query<{ journal_mode: string }, []>('PRAGMA journal_mode').get();
     if (modeRow?.journal_mode !== 'wal') throw new Error(`Conductor object catalog is not in WAL mode: ${path.file}`);
     if (mode !== 'read') db.exec(writerPragmas);
@@ -304,6 +305,7 @@ function openCatalog(root: string, mode: 'read' | 'write' | 'batch' | 'initializ
       return digest === source.id && size === source.byte_length && !get(digest, size) &&
         verifyRetainedSource(db, digest, size) && removeRetainedSource(db, source);
     }
+    if (mode === 'batch') db.exec('PRAGMA busy_timeout = 0');
     return { db, path, reader, get, verify, available, read, retireSource, close };
   } catch (error) { close(); throw error; }
 }

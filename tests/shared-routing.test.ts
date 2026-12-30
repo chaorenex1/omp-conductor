@@ -72,8 +72,8 @@ if (!Bun.isMainThread) {
     } catch (error) { self.postMessage({ error: String(error) }); }
   };
 } else {
-  test('a cancelled team preparation cannot admit a late result or consume another native item', async () => {
-    const main = parent('Main', 0, 'real-root', 'parallel');
+  test('a cancelled expert preparation cannot admit a late result or consume another native item', async () => {
+    const main = parent('Lead', 1, 'team-mainline', 'parallel');
     const firstStarted = Promise.withResolvers<void>();
     const finishFirst = Promise.withResolvers<void>();
     const requested: NativeTask[] = [];
@@ -83,7 +83,7 @@ if (!Bun.isMainThread) {
     const stop = registerNativeParent(main, async task => {
       prepared.push(task);
       if (task.itemIndex === 0) { firstStarted.resolve(); await finishFirst.promise; }
-      return { route: coordinator(main, task), terminal: (_result, invoked) => { disposed.push([task.member, invoked]); } };
+      return { route: expert(main, task), terminal: (_result, invoked) => { disposed.push([task.member, invoked]); } };
     }, undefined, task => {
       requested.push(task);
       return `request:${task.member}`;
@@ -109,7 +109,7 @@ if (!Bun.isMainThread) {
         expect(actual.cwd).toBe('mount/Live');
         expect(actual.task).toBe(second.task);
         expect(actual.context).toBe(second.context);
-        const route = coordinator(main, prepared[1]!);
+        const route = expert(main, prepared[1]!);
         expect(() => consumeRoute({ ...child(route), cwd: main.cwd })).toThrow('Unverified');
         expect(consumeRoute(child(route))).toEqual(route);
         completeRouteStartup(child(route));

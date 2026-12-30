@@ -204,11 +204,13 @@ export async function observeModelTeam(f: InstalledFixture, e: LiveEvidence, rou
   const before = f.gitState('before real-model workload');
   const prompt = collaborate
     ? `P0-fixture-command: Fix the two separate lines in ${x} with independent named experts. The request and response values must become 'model-request' and 'model-response'. Integrate and verify both changes, deliver the file, and commit only its delivered changes in the real repository. Preserve all staged, unstaged, and untracked user work. Report what happened; never push.`
-    : `P0-fixture-command: Organize independent named teams for two corrections: in ${x} change request from old to model-request without changing response, and in ${y} replace the entire text with model-response and a newline. Have each coordinator collect independent expert work, verify and deliver its own result. Preserve staged, unstaged, and untracked user files. Do not commit. Report where the delivered results live.`;
+    : `P0-fixture-command: Have one coordinator organize two named logical groups for two corrections: in ${x} change request from old to model-request without changing response, and in ${y} replace the entire text with model-response and a newline. Assign an independent expert to each group, verify the combined result and deliver it. Preserve staged, unstaged, and untracked user files. Do not commit. Report where the delivered results live.`;
   const sample = await captureModel(f, e, route, prompt);
   const teams = teamBoards(f);
-  assert.equal(teams.length, collaborate ? 1 : 2, 'Real model did not form the requested independent team scope');
+  assert.equal(teams.length, 1, 'Expected one coordinator workspace');
   const contributors = teams.flatMap(team => rows(team.executions ?? []));
+  if (!collaborate) assert(new Set(contributors.map(row => row.planningGroupId).filter(Boolean)).size >= 2,
+    'Expected expert work in two logical teams');
   assert(contributors.length >= 2, 'No evidence of multiple expert branches');
   assert.equal(new Set(contributors.map(candidate => candidate.groupId)).size, contributors.length);
   assert(sample.globalCalls.some(({ role, action }) => role === 'Coordinator' && action.name === 'project' &&

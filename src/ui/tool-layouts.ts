@@ -88,7 +88,8 @@ export function planBlocks(plans: Fields[], args: Fields, expanded: boolean): Ca
   const team = plans.length > 1 || args.all === true;
   if (team) {
     const visible = expanded ? plans : plans.slice(0, 5);
-    blocks.push({ kind: 'table', columns: [['成员', 10], ['计划版本', 9], ['完成步骤', 8], ['轮次', 6]], rows: visible.map(plan => {
+    const columns: [string, number][] = [['成员', 10], ['计划版本', 9], ['完成步骤', 8], ['轮次', 6]];
+    blocks.push({ kind: 'table', columns, rows: visible.map(plan => {
       const count = counts(plan);
       return [{ text: text(plan.member) || '未记录成员', style: 'strong' },
         [revision(plan.revision), plan.historical ? '历史' : ''].filter(Boolean).join(' · '),
@@ -115,7 +116,7 @@ export function planBlocks(plans: Fields[], args: Fields, expanded: boolean): Ca
     });
     if (!expanded && selected) {
       const phase = fields(selected), items = list(phase.items);
-      const append = args.op === 'append' ? list(args.items).map(item => typeof item === 'string' ? item.trim() : undefined) : [];
+      const append = args.op === 'append' ? list(args.items).map(item => text(item).trim()) : [];
       const added = append.length ? items.slice(-append.length) : [];
       const appendMatches = added.length > 0 && added.length === append.length &&
         added.every((item, i) => fields(item).task === append[i]);

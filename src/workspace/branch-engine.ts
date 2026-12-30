@@ -38,17 +38,25 @@ declare module '../planning/plan.ts' {
   }
 }
 
+type DirectoryIds = [source: string, main: string][];
+
+declare module './checkpoints.ts' {
+  interface LedgerState {
+    branchDirectoryIds?: DirectoryIds;
+  }
+}
+
 export type BranchInstall = {
   token: string; epoch: number; generation: number; groupId: string; opKey: string; source: string; base: string;
   main: string; from: { id: string; seq: number }; mapping: string; revision: RevisionReference; paths: string[];
-  overlay: TreeEntry[]; appliedPaths: string[];
+  overlay: TreeEntry[]; appliedPaths: string[]; directoryIds?: DirectoryIds;
 };
 
 type Authorize = (board: Board) => void;
 type Root = NativeRoot;
 type Kind = 'save' | 'push';
 type ImageContext = { db: Database; baseline: BaselineBinding; goalId: string };
-type Source = { groupId: string; head: string; base: string; fork: string; conflict?: BranchConflictInput };
+type Source = { groupId: string; head: string; base: string; fork: string; conflict?: BranchConflictInput; directoryIds?: DirectoryIds };
 const mainId = 'main';
 const noSignal = new AbortController().signal;
 const stale = (message: string) => new ContributionError('STALE_WORKSPACE', message);
@@ -105,6 +113,18 @@ function exactEntries(ctx: ImageContext, rev: string, paths: ReadonlySet<string>
     else if (entry !== exact) result.set(path, exact);
   }
   return result;
+}
+
+// Pushing does not switch the expert's view. Compare its saved images using
+// only directory identities joined by a previously accepted push.
+function sourceEntries(ctx: ImageContext, rev: string, paths: ReadonlySet<string>, directoryIds: ReadonlyMap<string, string>): Tree {
+  const tree = exactEntries(ctx, rev, paths);
+  if (directoryIds.size) for (const [path, entry] of tree) {
+    if (entry.mode !== directoryMode || !entry.fileId) continue;
+    const fileId = directoryIds.get(entry.fileId);
+    if (fileId) tree.set(path, { ...entry, fileId });
+  }
+  return tree;
 }
 
 function treeAtPoint(ctx: ImageContext, point: WorkspaceCheckpoint, paths: ReadonlySet<string>): Tree {
@@ -264,7 +284,8 @@ export async function saveBranch(store: WorkspaceStore, workspace: Workspace, le
 function sourceFor({ group, state }: LedgerTransaction): Source {
   assertBranch(group);
   if (group.kind !== 'branch' || !group.fork) throw stale('The team mainline cannot push to itself.');
-  return { groupId: group.groupId, head: group.head, base: group.pushedHead ?? group.fork, fork: group.fork, conflict: state.branchConflict };
+  return { groupId: group.groupId, head: group.head, base: group.pushedHead ?? group.fork, fork: group.fork,
+    conflict: state.branchConflict, directoryIds: state.branchDirectoryIds };
 }
 
 function unchangedSource(board: Board, db: Database, groupId: string, source: Source) {
@@ -309,9 +330,9 @@ function intersects(start: number, end: number, lo: number, hi: number) {
 }
 
 function resolvePrevious(ctx: ImageContext, objects: ContributionObjects, previous: BranchConflictInput, paths: ReadonlySet<string>, base: Tree,
-  incoming: Tree, latest: Tree): MergeResult | undefined {
+  incoming: Tree, latest: Tree, joinedDirectories: Map<string, string>): MergeResult | undefined {
   const priorMain = exactEntries(ctx, previous.main, paths);
-  const expertBase = exactEntries(ctx, previous.source, paths);
+  const expertBase = sourceEntries(ctx, previous.source, paths, joinedDirectories);
   const accepted = new Map<string, { start: number; end: number }[]>();
   const replaced = new Set<string>();
   for (const conflict of previous.conflicts) {
@@ -354,8 +375,8 @@ function resolvePrevious(ctx: ImageContext, objects: ContributionObjects, previo
       if (base.has(path)) comparison.set(path, base.get(path)!); else comparison.delete(path);
     }
   }
-  const resolved = mergeBranchTrees(base, incoming, comparison, objects, { resolveRanges: path => accepted.get(path) });
-  return resolved.conflicts.length ? undefined : mergeBranchTrees(priorMain, resolved.tree, latest, objects);
+  const resolved = mergeBranchTrees(base, incoming, comparison, objects, { joinedDirectories, resolveRanges: path => accepted.get(path) });
+  return resolved.conflicts.length ? undefined : mergeBranchTrees(priorMain, resolved.tree, latest, objects, { joinedDirectories });
 }
 
 function installOverlay(ctx: ImageContext, point: WorkspaceCheckpoint, files: readonly FileDelta[]): TreeEntry[] {
@@ -405,23 +426,33 @@ function planPush(tx: LedgerTransaction, source: Source, point: WorkspaceCheckpo
   }
   const versions = [source.base, source.head, head, ...(previous ? [previous.main, previous.source] : [])];
   includeRevisionSubtrees(ctx.db, ctx.baseline, versions, directories, ctx.goalId, paths);
-  const base = exactEntries(ctx, source.base, paths), ours = exactEntries(ctx, source.head, paths), main = exactEntries(ctx, head, paths);
-  const direct = mergeBranchTrees(base, ours, main, objects);
+  const joinedDirectories = new Map(source.directoryIds);
+  const base = sourceEntries(ctx, source.base, paths, joinedDirectories), ours = sourceEntries(ctx, source.head, paths, joinedDirectories);
+  const main = exactEntries(ctx, head, paths);
+  const direct = mergeBranchTrees(base, ours, main, objects, { joinedDirectories });
   const merged = direct.conflicts.length && previous
-    ? resolvePrevious(ctx, objects, previous, paths, base, ours, main) ?? direct : direct;
+    ? resolvePrevious(ctx, objects, previous, paths, base, ours, main, joinedDirectories) ?? direct : direct;
   if (merged.conflicts.length) {
     const root = tx.board.workspace!.root;
     const conflicts = reportConflicts(root, 'main', merged.conflicts);
     return { conflicts, retryConflicts: direct === merged ? conflicts : reportConflicts(root, 'main', direct.conflicts) };
   }
-  if (!merged.files.length) return {};
+  if (!merged.files.length) return { directoryIds: joinedDirectories.size ? [...joinedDirectories] : undefined };
   const work = treeAtPoint(ctx, point, paths);
-  const rebased = draft.length ? mergeBranchTrees(main, merged.tree, work, objects) : merged;
+  const rebased = draft.length ? mergeBranchTrees(main, merged.tree, work, objects, { joinedDirectories }) : merged;
   if (rebased.conflicts.length) return { conflicts: reportConflicts(tx.board.workspace!.root, 'draft', rebased.conflicts) };
+  // If the coordinator already created this directory in a private draft,
+  // seal its installed identity, not the expert's, without sealing draft children.
+  if (draft.length && joinedDirectories.size) for (const file of merged.files) {
+    const entry = file.after;
+    if (file.before || entry?.mode !== directoryMode || !entry.fileId) continue;
+    const fileId = joinedDirectories.get(entry.fileId);
+    if (fileId) file.after = { ...entry, fileId };
+  }
   const prepared = prepareDelta(ctx, crypto.randomUUID(), head, merged.files, 'branch-push',
     JSON.stringify([source.groupId, source.base, source.head]), signal);
   return { prepared, overlay: rebased.files.length ? installOverlay(ctx, point, rebased.files) : undefined,
-    paths: names(merged.files), appliedPaths: names(rebased.files) };
+    paths: names(merged.files), appliedPaths: names(rebased.files), directoryIds: joinedDirectories.size ? [...joinedDirectories] : undefined };
 }
 
 function matchesInstall(intent: BranchInstall, point: WorkspaceCheckpoint) {
@@ -430,6 +461,13 @@ function matchesInstall(intent: BranchInstall, point: WorkspaceCheckpoint) {
   const scope = new Set(intent.appliedPaths);
   const relevant = ({ path }: TreeEntry) => scope.has(path);
   return mapping(point.changes.filter(relevant)) === mapping(intent.overlay.filter(relevant));
+}
+
+function acceptPush(expert: LedgerTransaction, head: string, directoryIds?: DirectoryIds) {
+  expert.group.pushedHead = head;
+  if (directoryIds) expert.state.branchDirectoryIds = directoryIds;
+  delete expert.state.branchConflict;
+  writeState(expert);
 }
 
 function branchInstallResult(tx: LedgerTransaction, intent: BranchInstall, point: WorkspaceCheckpoint): BranchPushResult {
@@ -441,9 +479,7 @@ function branchInstallResult(tx: LedgerTransaction, intent: BranchInstall, point
   if (!expert || (expert.group.pushedHead ?? expert.group.fork) !== intent.base) throw stale('The branch push base changed during installation.');
   assertVersionExists(tx.db, readVersionRefs(tx.db, tx.board), intent.source);
   confirmStagedRevision(tx.db, intent.revision);
-  expert.group.pushedHead = intent.source;
-  delete expert.state.branchConflict;
-  writeState(expert);
+  acceptPush(expert, intent.source, intent.directoryIds);
   delete tx.state.branchInstall;
   advance(tx, intent.revision.revision, point);
   const result: BranchPushResult = { state: 'merged', head: intent.revision.revision, paths: intent.paths };
@@ -550,7 +586,7 @@ async function integrate(store: WorkspaceStore, workspace: Workspace, lease: Wor
         const intent: BranchInstall = { token: crypto.randomUUID(), epoch: lease.runEpoch, generation: root.generation,
           groupId, opKey, source: source.head, base: source.base, main, from: { id: point.id, seq: point.seq },
           mapping: mapping(compared.overlay), revision: receipt, paths: compared.paths!, overlay: compared.overlay,
-          appliedPaths: compared.appliedPaths! };
+          appliedPaths: compared.appliedPaths!, directoryIds: compared.directoryIds };
         advance(tx, main, point);
         tx.state.branchInstall = intent;
         writeState(tx);
@@ -558,9 +594,7 @@ async function integrate(store: WorkspaceStore, workspace: Workspace, lease: Wor
       }
       if (receipt) confirmStagedRevision(tx.db, receipt);
       const head = receipt?.revision ?? main;
-      expert.group.pushedHead = source.head;
-      delete expert.state.branchConflict;
-      writeState(expert);
+      acceptPush(expert, source.head, compared.directoryIds);
       advance(tx, head, point);
       const result: BranchPushResult = { state: receipt ? 'merged' : 'no_change', head, paths: compared.paths ?? [] };
       writeOperation(tx, groupId, 'push', opKey, '', result, { base: source.base, head: source.head });

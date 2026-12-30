@@ -508,12 +508,12 @@ export function openWorkspaceStore(cwd: string, teamId?: string): WorkspaceStore
   return openStore(cwd, teamId);
 }
 
-export function openNamedTeam(cwd: string, name: string, assignment: string, projectGoal?: string): WorkspaceStore {
+export function openNamedTeam(cwd: string, name: string, assignment: string, projectGoal?: string, mainSid?: string): WorkspaceStore {
   assertTeamName(emptyBoard(), name);
-  return openStore(cwd, undefined, { name, assignment, projectGoal });
+  return openStore(cwd, undefined, { name, assignment, projectGoal, mainSid });
 }
 
-function openStore(cwd: string, teamId?: string, named?: { name: string; assignment: string; projectGoal?: string }): WorkspaceStore {
+function openStore(cwd: string, teamId?: string, named?: { name: string; assignment: string; projectGoal?: string; mainSid?: string }): WorkspaceStore {
   const { root, directory } = controlLocation(cwd);
   const rootIdentity = directoryIdentity(root);
   const decode = (row: ControlGoal | null) => boardAt(row, root, rootIdentity);
@@ -1101,12 +1101,24 @@ function openStore(cwd: string, teamId?: string, named?: { name: string; assignm
       return prepareClaim(true);
     }
 
+    // Lookup and claim commit separately. Only a launch belonging to this Main can reserve its coordinator.
+    function assertMainCoordinator() {
+      if (!named?.mainSid) return;
+      const previous = db.query<{ name: string }, [string]>(`SELECT json_extract(snapshot,'$.board.workspace.teamName') AS name
+        FROM goals WHERE json_valid(snapshot) AND json_extract(snapshot,'$.board.hostMainSid')=? AND json_extract(snapshot,'$.board.closed')=0
+          AND json_type(snapshot,'$.board.workspace.teamName')='text' ORDER BY id DESC LIMIT 1`).get(named.mainSid);
+      if (previous && previous.name !== named.name) {
+        throw new Error(`Resume this Main session's coordinator with the exact name ${previous.name}. Use group for additional teams.`);
+      }
+    }
+
     function claim(session: string, bind?: (board: Board) => void, options?: { preparation: true }): WorkspaceLease {
       if (!session.trim()) throw new Error('A coordinator session is required.');
       const prepared = prepareClaim();
       let workspace: WorkspaceState;
       try {
         workspace = edit((board, ws) => {
+          if (options?.preparation) assertMainCoordinator();
           delete ws.provider;
           delete ws.cleanupProgress;
           delete ws.coordinatorMember;
@@ -1132,6 +1144,7 @@ function openStore(cwd: string, teamId?: string, named?: { name: string; assignm
     }
 
     function namedTeam(name: string): WorkspaceState | undefined {
+      assertMainCoordinator();
       let match: { row: ControlGoal; workspace: WorkspaceState } | undefined;
       // Closed teams retain their name for history, but don't reserve it for new work.
       const rows = db.query<ControlGoal, [string]>(`SELECT id,format,snapshot FROM goals
@@ -1314,6 +1327,7 @@ function openStore(cwd: string, teamId?: string, named?: { name: string; assignm
             const { pid, identity } = workspace.coordinator;
             if (processStopped(pid, identity!)) throw new Error('The coordinator has stopped.');
           } else assertLeaseAccess(workspace, actor);
+          const previousReport = board.supervision?.current?.id;
           const before = JSON.stringify(board.supervision);
           const result = change(board);
           requireSynchronous(result);
@@ -1322,6 +1336,7 @@ function openStore(cwd: string, teamId?: string, named?: { name: string; assignm
             if (before !== after) {
               saveReports.run(after, Date.now(), row.id);
               noteWorkspaceSignal(db, workspace, 'board');
+              if (board.supervision.current?.id !== previousReport) noteWorkspaceSignal(db, workspace, 'report');
             }
           }
           return result;

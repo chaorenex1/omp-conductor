@@ -11,7 +11,7 @@ import { mainPrompt, prompt } from '../resources/prompts.ts';
 import { processIdentity } from '../storage/process-identity.ts';
 import { listTeams, openNamedTeam, openWorkspaceStore, type WorkspaceLease, type WorkspaceStore } from '../storage/workspace-store.ts';
 import { coordinatorMonitor } from '../supervision/monitor.ts';
-import { publicOmpTasks } from '../supervision/reports.ts';
+import { publicOmpTasks, type ProgressReport } from '../supervision/reports.ts';
 import { registerBroadcast } from '../tools/broadcast.ts';
 import { directoryTeam } from '../tools/directory.ts';
 import { registerHandoff, SharedExpert } from '../tools/expert.ts';
@@ -245,6 +245,29 @@ export default function registerSharedHost(pi: ExtensionAPI) {
     let relay: ProviderRelay | undefined;
     let detach: (() => void) | undefined;
     let prepared = false;
+    let lastReport = 0;
+
+    function forwardReports(board: Board) {
+      const ws = board.workspace;
+      const state = board.supervision;
+      if (session?.kind !== 'main' || session.sid !== main.sid || ctx.sessionManager.getSessionId() !== main.sid ||
+          board.hostMainSid !== main.sid || ws?.coordinatorLaunch?.id !== id || !state?.current || state.current.id <= lastReport) return;
+      // Signals coalesce. Include every report committed since the previous wake, including the final one before exit.
+      const send = (report: ProgressReport) => {
+        if (report.epoch !== ws.runEpoch || report.id <= lastReport) return;
+        const { summary, evidence, next, git } = report;
+        pi.sendMessage({ customType: 'conductor-report', display: false, content: prompt('events/main-report', {
+          teamId: ws.goalId, id: String(report.id), reason: report.reason, coordinator: report.coordinator,
+          statement: JSON.stringify({ summary, evidence, next, git }),
+        }) }, { triggerTurn: true, deliverAs: 'aside' });
+        lastReport = report.id;
+      };
+      if (state.current.id > lastReport + 1) {
+        const start = state.history.findLastIndex(report => report.id <= lastReport) + 1;
+        for (let i = start; i < state.history.length; i++) send(state.history[i]!);
+      }
+      send(state.current);
+    }
 
     function terminal(failure?: unknown) {
       detach?.();
@@ -252,9 +275,11 @@ export default function registerSharedHost(pi: ExtensionAPI) {
         try {
           if (!owner || !store) return;
           const { lease } = owner;
-          const ws = store.view().workspace;
+          const board = store.view();
+          const ws = board.workspace;
           if (ws?.runEpoch !== lease.runEpoch || ws.coordinatorLaunch?.id !== id) return;
           await teardown([
+            () => { if (prepared) forwardReports(board); },
             async () => {
               // After transfer, only the bound owner can stop its workers and release the lease.
               if (ws.coordinator?.session === lease.session) {
@@ -276,8 +301,9 @@ export default function registerSharedHost(pi: ExtensionAPI) {
 
     try {
       signal.throwIfAborted();
-      store = openNamedTeam(projectRoot, task.name, task.assignment, projectGoal);
+      store = openNamedTeam(projectRoot, task.name, task.assignment, projectGoal, main.sid);
       const before = store.view();
+      lastReport = before.supervision?.current?.id ?? before.supervision?.history.at(-1)?.id ?? 0;
       launch.teamId = before.workspace!.goalId;
       const controller = { pid: process.pid, identity: processIdentity(process.pid) };
       const lease = store.claimCoordinator(crypto.randomUUID(), board => {
@@ -301,8 +327,11 @@ export default function registerSharedHost(pi: ExtensionAPI) {
         }
       };
       detach = team.watchSignals(event => {
-        if (event.goalId !== lease.goalId || event.runEpoch !== lease.runEpoch || prepared) return;
-        try { check(); } catch (error) { stopped.abort(error); }
+        if (event.goalId !== lease.goalId || event.runEpoch !== lease.runEpoch) return;
+        if (event.type === 'report') forwardReports(team.view());
+        if (!prepared) {
+          try { check(); } catch (error) { stopped.abort(error); }
+        }
       });
       await prepareStartupBaseline(owner, { signal: preparationSignal });
       check();

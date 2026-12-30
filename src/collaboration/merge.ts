@@ -39,6 +39,8 @@ export type MergeOptions = {
 
 type BranchMergeOptions = Pick<MergeOptions, 'mappingPaths'> & {
   physicalPaths?: boolean;
+  // Output only: successful virtual joins, from the source provider ID to the target's.
+  joinedDirectories?: Map<string, string>;
   resolveRanges?: (path: string) => readonly Interval[] | undefined;
 };
 export type MergeResult = {
@@ -516,10 +518,29 @@ function compareTrees(base: Tree, ours: Tree, theirs: Tree, objects: Contributio
     }
     return { nodes, paths };
   }
-  const { nodes: A } = index(base, 'base');
+  const { nodes: A, paths: basePaths } = index(base, 'base');
   const { nodes: B, paths: localPaths } = index(ours, 'ours');
   const { nodes: C, paths: targetPaths } = index(theirs, 'theirs');
   if (conflicts.length) return failed();
+
+  // Only independently created virtual directories can share a namespace slot.
+  // Rekey before comparing children so nested joins do not depend on tree order.
+  let joined: Map<string, string> | undefined;
+  if (branch && !branch.physicalPaths) for (const [path, local] of ours) {
+    if (local.mode !== directoryMode || !local.fileId || local.baseFileId) continue;
+    const target = theirs.get(path);
+    if (!target?.fileId || target.baseFileId || !equalEntry(local, target) || local.fileId === target.fileId) continue;
+    const from = idKey(local.fileId), to = idKey(target.fileId), name = namespaceKey(path);
+    if (basePaths.has(name) || origin.some(ids => ids?.has(path)) || A.has(from) || A.has(to) || C.has(from) || B.has(to)) continue;
+    const node = B.get(from)!;
+    B.delete(from);
+    B.set(to, node);
+    localPaths.set(name, to);
+    (joined ??= new Map()).set(local.fileId, target.fileId);
+  }
+  if (joined) for (const node of B.values()) {
+    if (node.parent) node.parent = localPaths.get(namespaceKey(dir(node.entry.path)))!;
+  }
   const chosen = new Map<string, Node>();
   const mergedSpans = new Map<string, Span[]>();
   const oursOnly = new Map<string, Span[]>();
@@ -785,6 +806,7 @@ function compareTrees(base: Tree, ours: Tree, theirs: Tree, objects: Contributio
     const spans = exactSpans(history.ours, file.before, file.after);
     if (spans) file.spans = spans;
   }
+  if (joined && branch?.joinedDirectories) for (const [from, to] of joined) branch.joinedDirectories.set(from, to);
   return { tree: files.length ? result : theirs, conflicts, files, provenance };
 }
 

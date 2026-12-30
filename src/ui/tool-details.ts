@@ -252,7 +252,8 @@ function planContext(data: Fields, blocks: CardBlock[]) {
   const content: CardBlock[] = [];
   for (const value of plans) {
     const plan = fields(value);
-    const extra = facts([['所属分组', text(plan.group)], ['关联工单', text(plan.ticket)], ['更新时间', dateText(plan.updatedAt)]]);
+    const extra = facts([['所属分组', text(plan.group)],
+      ['关联工单', text(plan.ticket)], ['更新时间', dateText(plan.updatedAt)]]);
     if (extra.length) content.push(heading([text(plan.member) || '未记录成员', revision(plan.revision), plan.historical ? '历史计划' : ''].filter(Boolean).join(' · ')), ...extra);
   }
   section(blocks, '计划记录', content);

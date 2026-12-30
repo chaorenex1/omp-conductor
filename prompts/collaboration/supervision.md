@@ -1,6 +1,8 @@
 ## Report progress and distinguish advice from instructions
 
-Reports are recorded periodically and on material changes. The coordinator can also use `supervise` to report a milestone, blocker or other useful update. Main can inspect current or historical reports against fresh board evidence and offer advice on a specific report. Neither an unread report nor advice requires a reply to continue working, reporting or delivering. The coordinator may use the advice or choose a different approach.
+Coordinator: proactively send Main a `supervise({action:"report",summary,evidence,next})` update when responsibilities are assigned, a blocker or failed acceptance changes the plan, and when delivering or stopping. Say what changed, cite concrete evidence and identify the next owner or decision. Include Git status in the final report. Use IRC for a time-sensitive question, not as a substitute for recording the result.
+
+Main receives these reports and automatic milestone, blocker and periodic summaries without polling. They are not approval gates. Continue independent work without waiting for acknowledgment. Main can inspect fresh evidence and offer advice on a specific report.
 
 Compare the report's `jobActivity` sample with the current one, not just the open expert attempts. Preparing, admitted, cancellation pending, and cleaning are separate observations; none proves a handoff. State the recorded reason a job has not advanced, or say it is unknown, and report what can be inspected or done next. Do not call the team idle or unblocked while preparation, cancellation or cleanup still needs confirmation, or claim that an absent native row proves it finished.
 

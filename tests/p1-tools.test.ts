@@ -765,6 +765,31 @@ test('plan ownership and read selectors resolve explicit record references, not 
   expect(() => start('NotStarted')).toThrow(/not accepting native tasks/);
 }));
 
+test('logical group views show steps completed in a later phase while the first phase is pending', () => fixture(async ({
+  execute, group, start,
+}) => {
+  await group('Backend', ['Author']);
+  const author = start('Author');
+  const peer = start('Peer');
+  await execute('team_todo', 'lead-plan', planInit);
+  const result = await execute('team_todo', 'author-plan', { op: 'init', list: [
+    { phase: 'Fix', items: ['Handle ties'] }, { phase: 'Test', items: ['Reproduce duplicate results'] },
+  ] }, author.sid);
+  const itemId = planResult.parse(result).plan.list[1]!.items[0]!.itemId;
+  const row = { planningGroupId: 'Backend', group: author.group, executionId: author.id, revision: 2, list: [
+    { phase: 'Fix', items: [{ task: 'Handle ties', status: 'pending' }] },
+    { phase: 'Test', items: [{ itemId, task: 'Reproduce duplicate results', status: 'completed' }] },
+  ] };
+  expect(await execute('team_todo', 'finish-test', { op: 'done', itemId, revision: 1 }, author.sid)).toMatchObject({ plan: row });
+  for (const tool of ['team_todo', 'board', 'board_query']) {
+    const input = tool === 'board_query' ? { action: 'plans', groupId: 'Backend' } : { groupId: 'Backend' };
+    expect(await execute(tool, 'group-plans', input, tool === 'team_todo' ? peer.sid : main)).toMatchObject({ plans: [row] });
+  }
+  expect(await execute('team_todo', 'all-plans', { all: true }, peer.sid)).toMatchObject({ plans: [
+    { revision: 1, list: [{ phase: 'Work', items: [{ status: 'pending' }, { status: 'pending' }] }] }, row,
+  ] });
+}));
+
 test('long plan writes and reads have scoped continuations that expire after a plan edit', () => fixture(async ({ run, execute }) => {
   const summary = '证据"\\\n😀'.repeat(2500);
   const long = { op: 'init', list: [{ phase: 'Long investigation', items: [summary, 'Final item'] }] };

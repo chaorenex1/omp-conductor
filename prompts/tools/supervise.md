@@ -1,4 +1,4 @@
-Coordinator: use `report` with `summary`, `evidence` (1–6 references or observations) and `next`. When reporting native Git delivery, include `git:{state:"committed"|"no_change"|"not_committed"|"blocked"}` and the full `commit` ID only for `committed`. This is your report; the tool does not verify or execute Git.
+Coordinator: `report` records an update and notifies the owning Main. Supply `summary`, `evidence` (1–6 references or observations) and `next`. When reporting native Git delivery, include `git:{state:"committed"|"no_change"|"not_committed"|"blocked"}` and the full `commit` ID only for `committed`. This is your report; the tool does not verify or execute Git.
 
 `jobActivity` in a report is historical; `inspect` returns current job facts separately. `goalSource` describes the effective goal revision, while `reportGoalSource` describes the revision the report observed. Use team board detail or `board_query({action:"diagnostics",teamId})` for more current evidence. This tool does not submit an issue.
 

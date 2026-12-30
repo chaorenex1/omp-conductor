@@ -23,7 +23,11 @@ function host(root: string, sid: string, agent: ExtensionContext['agent'], tools
   const events = new Map<string, (event: never, ctx: ExtensionContext) => unknown>();
   const commands = new Map<string, { handler(args: string, ctx: ExtensionContext): Promise<void> }>();
   const registered = new Map<string, { name: string; execute(...args: unknown[]): Promise<{ details?: unknown }> }>();
-  const pi = { zod, sendMessage() {}, getActiveTools: () => tools, setActiveTools: (active: string[]) => { tools = active; },
+  const reports: string[] = [];
+  const received = Promise.withResolvers<void>();
+  const pi = { zod, sendMessage(message: { customType: string; content: string }) {
+    if (message.customType === 'conductor-report') { reports.push(message.content); received.resolve(); }
+  }, getActiveTools: () => tools, setActiveTools: (active: string[]) => { tools = active; },
     registerTool: (tool: { name: string; execute(...args: unknown[]): Promise<{ details?: unknown }> }) => registered.set(tool.name, tool),
     registerCommand: (name: string, command: { handler(args: string, ctx: ExtensionContext): Promise<void> }) => commands.set(name, command),
     on: (name: string, fn: (event: never, ctx: ExtensionContext) => unknown) => events.set(name, fn),
@@ -32,9 +36,9 @@ function host(root: string, sid: string, agent: ExtensionContext['agent'], tools
     ui: { setStatus() {}, notify() {} }, getAsyncJobSnapshot: () => null,
   } as unknown as ExtensionContext;
   registerSharedHost(pi);
-  return { ctx, pi, active: () => tools, setSessionId: (next: string) => { sid = next; },
+  return { ctx, pi, reports, received: received.promise, active: () => tools, setSessionId: (next: string) => { sid = next; },
     event: async (name: string, event: object = {}, context = ctx) => events.get(name)?.(event as never, context),
-    execute: async (name: string, args: unknown) => registered.get(name)!.execute('test-call', args, undefined, undefined, ctx),
+    execute: async (name: string, args: unknown, call = 'test-call') => registered.get(name)!.execute(call, args, undefined, undefined, ctx),
     command: (name: string, args: string) => commands.get(name)!.handler(args, ctx) };
 }
 
@@ -50,12 +54,17 @@ async function project(run: (root: string) => Promise<void>) {
   }
 }
 
+interface ChildTools {
+  execute(name: string, args: unknown, call?: string): Promise<{ details?: unknown }>;
+}
+
 function dispatch(root: string, main: ExtensionContext, items: { task: string; name: string }[],
-  enter: (ctx: ExtensionContext, index: number) => Promise<void>, nativeSuffix = '', terminalBarrier?: Promise<void>) {
+  enter: (ctx: ExtensionContext, index: number, child: ChildTools) => Promise<void>, nativeSuffix = '', terminalBarrier?: Promise<void>) {
   const agent = getBundledAgent('task')!;
   const callId = crypto.randomUUID();
   const sid = main.sessionManager.getSessionId();
-  stageNativeTaskItems(sid, callId, items, items.map(() => ({ agent })), item => item.task!);
+  const refusal = stageNativeTaskItems(sid, callId, items, items.map(() => ({ agent })), item => item.task!);
+  if (refusal) throw new Error(refusal);
   return items.map((item, index) => {
     const member = `${main.agent.id}.${item.name}-${index}${nativeSuffix}`;
     const record = prepareNativeTaskJob(item, member);
@@ -68,7 +77,7 @@ function dispatch(root: string, main: ExtensionContext, items: { task: string; n
       const child = host(cwd, crypto.randomUUID(), { id: member, kind: 'sub', depth: 1, parentId: main.agent.id, name: agent.name },
         ['task', 'read', 'write', 'bash', 'eval', 'lsp', 'ast_edit']);
       await child.event('session_start');
-      try { await enter(child.ctx, index); }
+      try { await enter(child.ctx, index, child); }
       finally { await child.event('session_shutdown'); }
       if (terminalBarrier) onCleanupDeferred?.(terminalBarrier);
       return { id: member, exitCode: 0 } as SingleResult;
@@ -192,31 +201,22 @@ test('an unmanaged native child retains its host tools without gaining project a
   await child.event('session_shutdown');
 }));
 
-test('parallel native task items retain individual assignments when missing Git prevents entry', () => project(async root => {
+test('Main rejects a coordinator batch before creating any workspace and keeps the single launch failure', () => project(async root => {
   const main = host(root, 'main-without-git', mainActor, ['task']);
   await main.event('session_start');
   try {
     await main.event('input', { source: 'interactive', text: 'Coordinate the project' });
-    const results = await Promise.allSettled(dispatch(root, main.ctx, [
-      { name: 'Investigate', task: 'Investigate A' }, { name: 'Implement', task: 'Implement B' },
-    ], async () => {
-      throw new Error('A coordinator must never enter before the baseline and mount are ready.');
-    }));
-    for (const result of results) {
-      expect(result.status).toBe('rejected');
-      expect((result as PromiseRejectedResult).reason.message).toMatch(/Git|baseline/i);
-    }
-    const teams = listTeams(root);
-    expect(teams.map(board => [board.workspace?.teamName, board.goal, board.projectGoal]).sort()).toEqual([
-      ['Implement', 'Implement B', 'Coordinate the project'], ['Investigate', 'Investigate A', 'Coordinate the project'],
-    ]);
-    for (const { workspace } of teams) {
-      expect(workspace?.coordinator).toBeUndefined();
-      expect(workspace?.provider).toBeUndefined();
-      expect(workspace?.coordinatorLaunch).toMatchObject({
+    const never = async () => { throw new Error('Missing Git must prevent entry.'); };
+    const items = [{ name: 'Investigate', task: 'Investigate A' }, { name: 'Implement', task: 'Implement B' }];
+    expect(() => dispatch(root, main.ctx, items, never)).toThrow(/only one coordinator/);
+    expect(listTeams(root)).toEqual([]);
+    await expect(dispatch(root, main.ctx, [items[0]!], never)[0]!).rejects.toThrow(/Git|baseline/i);
+    expect(listTeams(root)).toMatchObject([{ goal: 'Investigate A', projectGoal: 'Coordinate the project',
+      workspace: { teamName: 'Investigate', coordinatorLaunch: {
         phase: 'settled', settledAt: expect.any(Number), failure: expect.stringMatching(/Git|baseline/i),
-      });
-    }
+      } } }]);
+    expect(listTeams(root)[0]!.workspace?.coordinator).toBeUndefined();
+    expect(listTeams(root)[0]!.workspace?.provider).toBeUndefined();
     expect(existsSync(join(root, '.git'))).toBe(false);
   } finally { await main.event('session_shutdown'); }
 }));
@@ -247,15 +247,14 @@ test('restoring a named team keeps its work and goal despite a different native 
       goalId: original.goalId, teamName: task.name, coordinatorLaunch: { member: 'Main.Investigate-0-resumed' },
     } });
     expect(boards[0]!.workspace!.runEpoch).toBeGreaterThan(original.runEpoch);
-    await expect(dispatch(root, main.ctx, [{ name: 'investigate', task: 'A separate team' }], neverEnter)[0]!).rejects.toThrow(/Git|baseline/i);
-    expect(listTeams(root).map(board => [board.workspace?.teamName, board.goal]).sort()).toEqual([
-      ['Investigate', task.task], ['investigate', 'A separate team'],
-    ]);
+    await expect(dispatch(root, main.ctx, [{ name: 'investigate', task: 'A separate team' }], neverEnter)[0]!)
+      .rejects.toThrow(/exact name Investigate/);
+    expect(listTeams(root).map(board => [board.workspace?.teamName, board.goal])).toEqual([['Investigate', task.task]]);
   } finally { await main.event('session_shutdown'); }
 }));
 
 const native = test.skipIf(process.env.OMP_CONDUCTOR_LIVE !== '1');
-native('two native coordinators enter independent prepared mounts while Main remains at the real project', () => project(async root => {
+native('two Main sessions independently supervise logical teams and receive only their own reports in the same project', () => project(async root => {
   const git = (...args: string[]) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8' });
   git('init', '-q');
   writeFileSync(join(root, 'source.txt'), 'HEAD');
@@ -265,31 +264,47 @@ native('two native coordinators enter independent prepared mounts while Main rem
   git('add', 'source.txt');
   writeFileSync(join(root, 'source.txt'), 'actual input');
   writeFileSync(join(root, 'untracked.txt'), 'untracked input');
-  const main = host(root, 'main-native', mainActor, ['task']);
-  const entered = Promise.withResolvers<void>();
+  const mains = ['Left', 'Right'].map(name => host(root, `main-${name}`, mainActor, ['task']));
   const terminal = Promise.withResolvers<void>();
-  void entered.promise.catch(() => {});
   const cwds: string[] = [];
   const head = git('rev-parse', 'HEAD');
-  await main.event('session_start');
+  for (const main of mains) await main.event('session_start');
   try {
-    await main.event('input', { source: 'interactive', text: 'One project, two teams' });
-    const tasks = dispatch(root, main.ctx, [{ name: 'Left', task: 'Left changes' }, { name: 'Right', task: 'Right changes' }], async (ctx, i) => {
-      try {
+    const enter = Promise.withResolvers<void>();
+    const tasks = mains.map((main, index) => {
+      const name = index ? 'Right' : 'Left';
+      return dispatch(root, main.ctx, [{ name, task: `${name} changes` }], async (ctx, _, child) => {
         const board = listTeams(root).find(board => board.workspace?.coordinator?.session === ctx.sessionManager.getSessionId());
         expect(board?.workspace?.coordinatorLaunch?.phase).toBe('admitted');
         expect(board?.workspace?.provider?.state).toBe('mounted');
         expect(ctx.cwd).not.toBe(root);
         expect(readFileSync(join(ctx.cwd, 'source.txt'), 'utf8')).toBe('actual input');
         expect(readFileSync(join(ctx.cwd, 'untracked.txt'), 'utf8')).toBe('untracked input');
-        writeFileSync(join(ctx.cwd, 'source.txt'), `team ${i}`);
+        writeFileSync(join(ctx.cwd, 'source.txt'), `team ${index}`);
         cwds.push(ctx.cwd);
-        if (cwds.length === 2) entered.resolve();
-        await entered.promise;
-        expect(readFileSync(join(ctx.cwd, 'source.txt'), 'utf8')).toBe(`team ${i}`);
-      } catch (error) { entered.reject(error); throw error; }
-    }, '', terminal.promise);
-    for (const task of tasks) void task.catch(entered.reject);
+        if (cwds.length === 2) enter.resolve();
+        await enter.promise;
+        expect((await main.execute('board', {})).details).toMatchObject({ projectGoal: `${name} changes` });
+        const other = dispatch(root, main.ctx, [{ name: 'ExtraLead', task: 'Another group' }], async () => {
+          throw new Error('Unexpected entry');
+        });
+        await expect(other[0]!).rejects.toThrow(/exact name/);
+        for (const group of ['Implementation', 'Review']) {
+          expect((await child.execute('group', { action: 'create', name: group, memberNames: [`${group}Expert`] }, group)).details)
+            .toMatchObject({ state: 'accepted', group: { groupId: group } });
+        }
+        const active = listTeams(root).find(row => row.workspace?.goalId === board!.workspace!.goalId)!;
+        expect(active.groups!.filter(group => group.kind === 'main')).toHaveLength(1);
+        expect(active.groups!.filter(group => !group.kind).map(group => group.name)).toEqual(['Implementation', 'Review']);
+        const report = { action: 'report', summary: `${name} assigned`, evidence: [`${name} evidence`], next: 'Verify' };
+        await child.execute('supervise', report);
+        await main.received;
+        const final = await child.execute('supervise', { ...report, summary: `${name} finished`, git: { state: 'not_committed' } });
+        expect(final.details).toMatchObject({ teamId: board!.workspace!.goalId });
+        expect(readFileSync(join(ctx.cwd, 'source.txt'), 'utf8')).toBe(`team ${index}`);
+      }, '', terminal.promise)[0]!;
+    });
+    for (const task of tasks) void task.catch(enter.reject);
     const results = await Promise.allSettled(tasks);
     for (const result of results) if (result.status === 'rejected') throw result.reason;
     for (const { workspace } of listTeams(root)) {
@@ -297,6 +312,13 @@ native('two native coordinators enter independent prepared mounts while Main rem
       expect(workspace?.provider).toBeUndefined();
       expect(workspace?.coordinatorLaunch?.phase).toBe('admitted');
     }
+    const independent = host(root, 'main-during-cleanup', mainActor, ['task']);
+    await independent.event('session_start');
+    try {
+      await dispatch(root, independent.ctx, [{ name: 'Third', task: 'Read while both launches await cleanup' }], async ctx => {
+        expect(readFileSync(join(ctx.cwd, 'source.txt'), 'utf8')).toBe('actual input');
+      })[0]!;
+    } finally { await independent.event('session_shutdown'); }
     const turn = Promise.withResolvers<void>();
     terminal.resolve();
     setImmediate(turn.resolve);
@@ -305,12 +327,20 @@ native('two native coordinators enter independent prepared mounts while Main rem
       expect(workspace?.coordinatorLaunch).toMatchObject({ phase: 'settled', settledAt: expect.any(Number) });
     }
     expect(new Set(cwds).size).toBe(2);
-    expect(main.ctx.cwd).toBe(root);
+    expect(listTeams(root)).toHaveLength(3);
+    for (const [i, main] of mains.entries()) {
+      const name = i ? 'Right' : 'Left';
+      expect(main.ctx.cwd).toBe(root);
+      const own = listTeams(root).find(board => board.workspace!.teamName === name)!;
+      expect(main.reports.filter(text => text.includes(`${name} assigned`))).toHaveLength(1);
+      expect(main.reports.filter(text => text.includes(`${name} finished`))).toHaveLength(1);
+      for (const report of main.reports) expect(report).toContain(own.workspace!.goalId);
+    }
     expect(readFileSync(join(root, 'source.txt'), 'utf8')).toBe('actual input');
     expect(git('show', ':source.txt')).toBe('index');
     expect(git('rev-parse', 'HEAD')).toBe(head);
   } finally {
     terminal.resolve();
-    await main.event('session_shutdown');
+    for (const main of mains) await main.event('session_shutdown');
   }
 }), 15_000);

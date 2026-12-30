@@ -9,7 +9,7 @@ export type TodoWrite =
   | { op: 'start' | 'done' | 'rm' | 'abandon'; revision: number; itemId: string };
 export type TodoView = { op?: 'view'; all?: boolean; member?: string; groupId?: string; id?: string };
 export type TodoOwner = Pick<TeamPlan, 'ownerKey' | 'member' | 'executionId' | 'group' | 'phase' | 'runEpoch' | 'attemptId'>;
-export type PublicTeamPlan = TeamPlan & { historical: boolean };
+export type PublicTeamPlan = TeamPlan & { historical: boolean; planningGroupId?: string };
 
 export class TodoRevisionError extends PlanError {
   constructor(readonly revision: number) {
@@ -69,11 +69,11 @@ export function todoOwner(board: Board, actor: { actorSid: string; attempt?: Sha
   throw new PlanError('Only the current coordinator or a bound expert with a current group duty may access team plans.');
 }
 
-function isCurrent(board: Board, owner: TodoOwner, legacy = false) {
+function isCurrent(board: Board, owner: TodoOwner,
+  execution = owner.executionId ? executions(board).find(row => row.id === owner.executionId) : undefined) {
   const workspace = currentWorkspace(board);
-  if (legacy || !workspace || owner.runEpoch !== workspace.runEpoch) return false;
+  if (!workspace || owner.runEpoch !== workspace.runEpoch) return false;
   if (owner.phase === 'coordinator') return coordinatorOwner(board)?.ownerKey === owner.ownerKey;
-  const execution = executions(board).find(candidate => candidate.id === owner.executionId);
   const attempt = execution?.active;
   return !!(execution && attempt && attempt.attemptId === owner.attemptId && attempt.group === owner.group &&
     attempt.member === owner.member && attempt.phase === owner.phase && currentExpert(board, execution, attempt) &&
@@ -93,14 +93,13 @@ function phaseName(raw: string) {
   return name;
 }
 
-function tasks(raw: string[]) {
-  const items = raw.map(task => task.trim());
-  if (items.length === 0 || items.some(task => !task)) throw new PlanError('Supply at least one non-empty task.');
-  return items;
-}
-
 function pending(items: string[]): TeamPhase['items'] {
-  return items.map(task => ({ itemId: crypto.randomUUID(), task, status: 'pending' }));
+  if (!items.length) throw new PlanError('Supply at least one non-empty task.');
+  return items.map(raw => {
+    const task = raw.trim();
+    if (!task) throw new PlanError('Supply at least one non-empty task.');
+    return { itemId: crypto.randomUUID(), task, status: 'pending' };
+  });
 }
 
 function isPlan(plan: TeamPlan | LegacyTeamPlan): plan is TeamPlan {
@@ -114,20 +113,20 @@ export function applyTodo(board: Board, owner: TodoOwner, input: TodoWrite): Tea
   let list: TeamPhase[];
   if (input.op === 'init') {
     if (!input.list.length) throw new PlanError('Supply at least one phase.');
-    const phases = new Map<string, string[]>();
+    const phases = new Map<string, TeamPhase['items']>();
     for (const entry of input.list) {
       const phase = phaseName(entry.phase);
       if (phases.has(phase)) throw new PlanError(`Duplicate plan phase: ${phase}.`);
-      phases.set(phase, tasks(entry.items));
+      phases.set(phase, pending(entry.items));
     }
     if (previous) return previous;
-    list = Array.from(phases, ([phase, items]) => ({ phase, items: pending(items) }));
+    list = Array.from(phases, ([phase, items]) => ({ phase, items }));
   } else {
     if (!previous) throw new PlanError('Initialize your own plan before updating it.');
     if (input.revision !== previous.revision) throw new TodoRevisionError(previous.revision);
     if (input.op === 'append') {
       const phase = phaseName(input.phase);
-      const items = pending(tasks(input.items));
+      const items = pending(input.items);
       const existing = previous.list.findIndex(entry => entry.phase === phase);
       list = previous.list.slice();
       list[existing < 0 ? list.length : existing] = { phase, items: existing < 0 ? items : [...list[existing]!.items, ...items] };
@@ -138,7 +137,7 @@ export function applyTodo(board: Board, owner: TodoOwner, input: TodoWrite): Tea
       const itemIndex = phase.items.findIndex(item => item.itemId === input.itemId);
       const item = phase.items[itemIndex]!;
       if (((input.op === 'start' || input.op === 'rm') && item.status !== 'pending') ||
-          (input.op === 'done' && item.status !== 'in_progress')) {
+          (input.op === 'done' && item.status !== 'pending' && item.status !== 'in_progress')) {
         throw new PlanError(`Cannot apply ${input.op} to a plan item in status ${item.status}.`);
       }
       const items = phase.items.slice();
@@ -185,18 +184,22 @@ export function migrateTodos(board: Board): void {
   });
 }
 
-export function publicTodo(plan: TeamPlan, historical: boolean): PublicTeamPlan {
+export function publicTodo(plan: TeamPlan, historical: boolean, planningGroupId?: string): PublicTeamPlan {
   const { member, ticket, executionId, group, phase, updatedAt, runEpoch, attemptId, ownerKey, revision, legacy, list } = plan;
   return { member: teamMemberName(member), ticket: historical ? ticket : undefined, executionId, group,
-    phase, updatedAt, runEpoch, attemptId, ownerKey, revision, legacy, list, historical };
+    phase, updatedAt, runEpoch, attemptId, ownerKey, revision, legacy, list, historical,
+    ...(planningGroupId && { planningGroupId }) };
 }
 
-function projectPlans(board: Board, matches?: (plan: TeamPlan | LegacyTeamPlan) => boolean): PublicTeamPlan[] {
+function projectPlans(board: Board, matches?: (plan: TeamPlan, execution?: Execution) => boolean): PublicTeamPlan[] {
   const plans: PublicTeamPlan[] = [];
+  let byId: Map<string, Execution> | undefined;
   for (const [index, row] of (board.todos ?? []).entries()) {
-    if (matches && !matches(row)) continue;
     const plan = isPlan(row) ? row : legacyPlan(board, row, index);
-    plans.push(publicTodo(plan, !isCurrent(board, plan, plan.legacy)));
+    if (plan.executionId && !byId) byId = new Map(executions(board).map(execution => [execution.id, execution]));
+    const execution = plan.executionId ? byId?.get(plan.executionId) : undefined;
+    if (matches && !matches(plan, execution)) continue;
+    plans.push(publicTodo(plan, !!plan.legacy || !isCurrent(board, plan, execution), execution?.planningGroupId));
   }
   return plans;
 }
@@ -213,8 +216,12 @@ export function viewTodos(board: Board, owner: TodoOwner, input: TodoView): Publ
   }
   if (all) return publicPlans(board);
   if (member === undefined && groupId === undefined && id === undefined) {
-    return projectPlans(board, plan => isPlan(plan) && plan.ownerKey === owner.ownerKey);
+    const own = board.todos?.find((row): row is TeamPlan => isPlan(row) && !row.legacy && row.ownerKey === owner.ownerKey);
+    if (!own) return [];
+    const group = own.executionId ? planExecution(board, own.executionId).planningGroupId : undefined;
+    return [publicTodo(own, false, group)];
   }
-  return projectPlans(board, plan => (member === undefined || plan.member === member || teamMemberName(plan.member) === member) &&
-    (groupId === undefined || plan.group === groupId) && (id === undefined || (isPlan(plan) && plan.executionId === id) || plan.ticket === id));
+  return projectPlans(board, (plan, execution) => (member === undefined || plan.member === member || teamMemberName(plan.member) === member) &&
+    (groupId === undefined || plan.group === groupId || execution?.planningGroupId === groupId) &&
+    (id === undefined || plan.executionId === id || plan.ticket === id));
 }

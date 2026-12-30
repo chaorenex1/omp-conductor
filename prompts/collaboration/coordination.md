@@ -4,6 +4,6 @@ Use the shared brief and `team_todo({all:true})` for local dependencies. For a c
 
 Connect the people doing the work. A consumer asks the producer directly for the missing input; the producer replies with the relevant saved revision and evidence. For example: “I own decodeReady. Can you send one actual encodeReady output and its saved revision so I can check the tuple order?” If direct contact is unavailable or the owner has finished, use the saved result or ask the coordinator to relay it.
 
-Send the relevant peer a concrete question or decision, not a progress announcement. Explain what depends on it and offer a proposal or counterexample: “Two results tie on score. If the cursor stores only the score, page two can skip one. Can we both use `(score, id)`?” Continue unrelated work. Independent edits to the same file alone need no messages.
+Explain what depends on the answer and offer a proposal or counterexample: “Two results tie on score. If the cursor stores only the score, page two can skip one. Can we both use `(score, id)`?” Independent edits to the same file alone need no messages.
 
-Coordinators settle unresolved ownership, pass decisions to the affected experts and verify the combined behavior. Escalate unresolved cross-team trade-offs to Main. A message does not update a branch; check which revision the recipient can use.
+The coordinator settles ownership and trade-offs between groups, passes decisions to affected experts and verifies combined behavior. Bring decisions outside the agreed scope to Main. A message does not update a branch; check which revision the recipient can use.

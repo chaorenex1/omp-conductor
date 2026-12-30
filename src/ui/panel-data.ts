@@ -172,7 +172,7 @@ function planDetails(plans: readonly PublicTeamPlan[]) {
     '',
     `${plan.historical ? '历史计划' : '执行计划'} r${plan.revision} · 轮次 ${plan.runEpoch || unknown}${plan.legacy ? ' · 升级前记录' : ''}`,
     ...plan.list.flatMap(phase => [phase.phase, ...phase.items.map(item =>
-      `${item.status === 'abandoned' ? '已放弃' : stateName(item.status)}：${item.task}${item.reason ? ` · ${item.reason}` : ''}`)]),
+      `  ${item.status === 'abandoned' ? '已放弃' : stateName(item.status)}：${item.task}${item.reason ? ` · ${item.reason}` : ''}`)]),
   ]);
 }
 
@@ -197,8 +197,8 @@ function planPreview(plans: readonly PublicTeamPlan[]): PanelLine[] {
     }
     return [
       { ...section(`${plan.historical ? '历史计划' : '执行计划'} r${plan.revision}`), progress: { done, total } },
-      ...plan.list.flatMap((phase): PanelLine[] => !phase.items.length ? [] : [
-        line(phase.phase, 'muted'),
+      ...plan.list.flatMap((phase): PanelLine[] => [
+        line(phase.phase, 'accent'),
         ...phase.items.map((item): PanelLine => ({
           text: item.reason ? `${item.task} · ${item.reason}` : item.task,
           kind: item.status === 'blocked' ? 'pending' : item.status,
@@ -500,8 +500,7 @@ export function createSharedPanelData(board: Board, db?: Database, startingCommi
   const plans = publicPlans(board);
   const plansByAttempt = Map.groupBy(plans, plan => id(plan.executionId ?? plan.ticket ?? '', plan.runEpoch, plan.attemptId ?? ''));
   const observed = Map.groupBy(ompTasks ?? [], task => id(task.executionId, task.attemptId));
-  const shownPlans = new Set<string>();
-  const planLinks: PanelLink[] = [];
+  const planLinks = new Map<string, PanelLink>();
   const batches = board.sealedBatches ?? [];
   const batchNames = new Map<string, string>();
   for (const batch of board.publications ?? []) {
@@ -650,8 +649,7 @@ export function createSharedPanelData(board: Board, db?: Database, startingCommi
     const status = board.closed ? '已归档' : launch?.failure ? '启动失败'
       : lead ? directoryState(lead.status, true) : coordinatorActive ? '协调中' : launch ? launchStates[launch.phase] : '未确认在线';
     const reportHeading = recent === latest && coordinatorActive ? '最近汇报' : '最近记录的汇报';
-    for (const plan of current) shownPlans.add(plan.ownerKey);
-    if (current.length) planLinks.push(link(views.member, key, `协调者计划 · ${author}`));
+    for (const plan of current) planLinks.set(plan.ownerKey, link(views.member, key, `协调者计划 · ${author}`));
     add(views.member, row(key, author, titleLine(task), () => [
       `任务：${task}`, role, `状态：${status}`, context, contact(address),
       ...(step ? [`当前工作：${step.task}`, ...(step.reason ? [step.reason] : [])] : []),
@@ -714,10 +712,7 @@ export function createSharedPanelData(board: Board, db?: Database, startingCommi
         matches.push(member);
       }
       attemptLinks.set(key, member);
-      if (owned.length) {
-        for (const plan of owned) shownPlans.add(plan.ownerKey);
-        planLinks.push(member);
-      }
+      for (const plan of owned) planLinks.set(plan.ownerKey, member);
       const citations = unique([...(recordsByAttempt.get(ref) ?? []), ...executionRecords]);
       const citation = citations[0];
       const batch = summary?.batchId;
@@ -892,7 +887,7 @@ export function createSharedPanelData(board: Board, db?: Database, startingCommi
     if (record.groupId) forGroup(record.groupId, target);
   }
   for (const plan of plans) {
-    if (shownPlans.has(plan.ownerKey)) continue;
+    if (planLinks.has(plan.ownerKey)) continue;
     const key = id('plan', plan.ownerKey);
     const title = `${plan.historical ? '历史计划' : '计划'} · ${teamMemberName(plan.member)}`;
     const ref = plan.executionId ?? plan.ticket;
@@ -903,7 +898,7 @@ export function createSharedPanelData(board: Board, db?: Database, startingCommi
       ...planDetails([plan]), ...(ref ? [`执行引用：${ref}`] : []),
     ], undefined, { group: plan.historical ? `执行历史 · ${group}` : group,
       status: plan.historical ? '历史记录' : '已记录', preview: () => planPreview([plan]) }));
-    planLinks.push(link(views.member, key, title));
+    planLinks.set(plan.ownerKey, link(views.member, key, title));
   }
   let preferredPicked = false;
   for (const { current } of [...memberRows.values()].sort((a, b) => Number(b.current.some(item => item.preferred)) - Number(a.current.some(item => item.preferred)))) {
@@ -922,7 +917,7 @@ export function createSharedPanelData(board: Board, db?: Database, startingCommi
   }
   for (const { historical } of memberRows.values()) for (const member of historical) add(views.member, member);
   if (plans.length) add(views.record, row('plans', '团队计划', `已记录 ${plans.length} 份`, () =>
-    ['计划与 OMP 活动、工单和交件证据独立记录。可在「成员」查看具体步骤。'], () => planLinks,
+    ['计划与 OMP 活动、工单和交件证据独立记录。可在「成员」查看具体步骤。'], () => unique(planLinks.values()),
     { group: '执行历史', preview: () => [line(`已记录 ${plans.length} 份计划，可关联到成员查看步骤。`)] }));
   if (ompTasks) add(views.record, row('omp', 'OMP 执行活动', `观察到 ${ompTasks.length} 项`, () =>
     ompTasks.length ? ompTasks.map(task =>

@@ -40,6 +40,43 @@ test('virtual merges preserve disjoint byte changes and reject a replaced identi
   expect(refused.conflicts).toMatchObject([{ path: 'x', kind: 'identity', theirs: { fileId: '3' } }]);
 });
 
+test('only virtual branches share identical fresh directories, keeping target identities at every depth', () => {
+  const { objects, dir, file, tree, bytes } = fixture();
+  const base = tree();
+  const ours = tree(dir('d/sub', '3'), dir('d', '2'), file('d/sub/a', '4', 'ours'));
+  const theirs = tree(dir('d', '5'), dir('d/sub', '6'), file('d/sub/b', '7', 'theirs'));
+  const merged = mergeBranchTrees(base, ours, theirs, objects);
+  expect(merged.conflicts).toEqual([]);
+  expect(merged.files.map(row => row.path)).toEqual(['d/sub/a']);
+  expect(merged.tree.get('d')?.fileId).toBe('5');
+  expect(merged.tree.get('d/sub')?.fileId).toBe('6');
+  expect(bytes(merged.tree, 'd/sub/a').toString()).toBe('ours');
+  expect(bytes(merged.tree, 'd/sub/b').toString()).toBe('theirs');
+  expect(ours.get('d/sub')?.fileId).toBe('3');
+  expect(mergeTrees(base, ours, theirs, objects).conflicts[0]?.kind).toBe('occupied');
+  expect(mergeBranchTrees(base, ours, theirs, objects, { physicalPaths: true }).conflicts[0]?.kind).toBe('occupied');
+});
+
+test('sharing a fresh parent neither approves identical file creations nor hides directory replacements or moves', () => {
+  const { objects, dir, file, tree } = fixture();
+  const ours = tree(dir('d', '2'), file('d/x', '3', 'same'), file('d/y', '4', 'independent'));
+  const theirs = tree(dir('d', '5'), file('d/x', '6', 'same'));
+  const collision = mergeBranchTrees(tree(), ours, theirs, objects);
+  expect(collision.files).toEqual([]);
+  expect(collision.conflicts).toMatchObject([{ path: 'd/x', kind: 'occupied' }]);
+  for (const [base, left, right] of [
+    [tree(), tree(dir('d', '2')), tree(file('d', '5', 'file'))],
+    [tree(dir('d', '1')), tree(dir('d', '2')), tree(dir('d', '5'))],
+    [tree(dir('old', '2')), tree(dir('d', '2')), tree(dir('old', '2'), dir('d', '5'))],
+    [tree(), tree(dir('d', '2')), tree(dir('other', '2'), dir('d', '5'))],
+  ] as const) {
+    for (const result of [mergeBranchTrees(base, left, right, objects), mergeBranchTrees(base, right, left, objects)]) {
+      expect(result.files).toEqual([]);
+      expect(result.conflicts[0]?.kind).toBe('occupied');
+    }
+  }
+});
+
 test('physical merge compares in-place edits only when no contradictory identity is supplied', () => {
   const { objects, file, tree, bytes } = fixture();
   const base = tree(file('x', '2', 'left=0; right=0'));

@@ -8,13 +8,13 @@ import { response } from './response.ts';
 export function registerBroadcast(pi: ExtensionAPI, role: 'main' | 'coordinator',
   directory: (ctx: ExtensionContext) => DirectoryTeam[]) {
   const z = pi.zod;
-  const scopes = role === 'main' ? ['all', 'coordinators'] as const : ['experts', 'coordinators'] as const;
+  const scopes = role === 'main' ? ['all', 'coordinators'] as const : ['experts'] as const;
   const parameters = z.object({ scope: z.enum(scopes), message: z.string().trim().min(1) }).strict();
   pi.registerTool<typeof parameters>({
     name: 'team_broadcast', label: 'Team broadcast', loadMode: 'essential', approval: 'write', strict: false, parameters,
     description: prompt('tools/team-broadcast', { scopes: role === 'main'
-      ? 'Use `all` for all coordinators and experts or `coordinators` for all coordinators.'
-      : 'Use `experts` for your own experts or `coordinators` for the other coordinators.' }),
+      ? 'Use `all` for the coordinator and experts or `coordinators` for the project coordinator.'
+      : 'Use `experts` for the experts across your logical teams.' }),
     ...toolDisplay('team_broadcast'),
     async execute(_call, args, signal, _update, ctx) {
       const { scope, message } = parameters.parse(args);

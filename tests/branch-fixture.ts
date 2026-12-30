@@ -56,7 +56,7 @@ export function branchFixture(mockMount = true) {
     const bytes = Buffer.from(text);
     const baseFileId = ids.get(path);
     const entry = { path, revision: String(point.seq + 1), fileId: id ?? baseFileId ?? String(10000 + point.seq),
-      baseFileId, object: writeContent(root, bytes), size: bytes.length, mode: 0o100644 };
+      ...(baseFileId && { baseFileId }), object: writeContent(root, bytes), size: bytes.length, mode: 0o100644 };
     replace(groupId, [...point.changes.filter(entry => entry.path !== path), entry]);
   }
   const checkpoint: Workspace['checkpoint'] = async (groupId, paths) => {
@@ -78,8 +78,11 @@ export function branchFixture(mockMount = true) {
     async switchView(groupId, generation, seq, changes) {
       if (generation !== roots.get(groupId)?.generation || seq !== points.get(groupId)?.seq) throw new WorkspaceError('STALE', groupId);
       if (!Array.isArray(changes)) throw new Error('Expected directly encoded entries.');
-      const installed = replace(groupId, changes.map((entry): WorkspaceEntry => ({ ...entry,
-        fileId: entry.fileId ?? ids.get(entry.path)!, revision: String(seq + 1) })));
+      const installed = replace(groupId, changes.map(({ path, object, mode, size, fileId }): WorkspaceEntry => {
+        const baseFileId = ids.get(path);
+        return { path, object, mode, size, fileId: fileId ?? baseFileId!, revision: String(seq + 1),
+          ...(baseFileId && { baseFileId }) };
+      }));
       if (afterSwitch) { const action = afterSwitch; afterSwitch = undefined; action(); }
       return installed;
     },

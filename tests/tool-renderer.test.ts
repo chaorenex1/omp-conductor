@@ -263,6 +263,16 @@ test('plan receipts show their own revision and preserve paging and execution id
   expect(plain(query.renderResult(paged, expanded, theme).render(57))).toContain('plan-snapshot-version');
 });
 
+test('plan cards keep steps under their own phases when a later phase finishes first', () => {
+  const display = toolDisplay('team_todo');
+  const plan = { member: 'Paging', revision: 2, list: [
+    { phase: '修复', items: [{ itemId: 'a', task: '调整排序', status: 'pending' }] },
+    { phase: '测试', items: [{ itemId: 'b', task: '复现重复结果', status: 'completed' }] },
+  ] };
+  const card = display.renderResult(response({ plan }), expanded, theme, { op: 'done', itemId: 'b' });
+  expect(plain(card.render(60))).toMatch(/修复.*0\/1[\s\S]*调整排序[\s\S]*测试.*1\/1[\s\S]*复现重复结果/);
+});
+
 test('a completed ticket and compact admission state are not execution completion', () => {
   const ticket = { id: 'T7', title: 'Verify files', recordStatus: 'completed', recordRev: 2 };
   const card = plain(toolDisplay('ticket').renderResult(response({ state: 'accepted', ticket }), compact, theme).render(64));
