@@ -360,13 +360,14 @@ ${item.losses.map(quoteScope).join('\n')}`) === true) discard.add(item.id);
         main(ctx);
         const before = workspaceControlSpace(ctx.cwd);
         const result = removeWorkspaces(preview, confirmed, discard);
-        const lines = result.map(item => `${quoteScope(item.id)}: ${item.state}${item.reason ? ` — ${clean(item.reason)}` : ''}${
+        const labels = new Map(preview.workspaces.map(item => [item.id, quoteScope(item.name ?? item.id)]));
+        const lines = result.map(item => `${labels.get(item.id)}: ${item.state}${item.reason ? ` — ${clean(item.reason)}` : ''}${
           item.logicalBytes === undefined ? '' : `; ${item.logicalBytes} logical state bytes removed`}.`);
         if (result.some(item => item.state === 'removed')) {
           const collection = workspaceCollectionResult(ctx.cwd, before);
           lines.push(...collection.lines);
           if (collection.deferred) for (const item of result) if (item.state === 'removed') {
-            lines.push(`${quoteScope(item.id)}: up to ${item.pendingBytes ?? 0} private logical bytes may still await physical reclamation.`);
+            lines.push(`${labels.get(item.id)}: up to ${item.pendingBytes ?? 0} private logical bytes may still await physical reclamation.`);
           }
         }
         ctx.ui.notify(lines.join('\n'), 'info');
@@ -426,7 +427,7 @@ ${item.losses.map(quoteScope).join('\n')}`) === true) discard.add(item.id);
           const lines = selected.map(board => {
             const id = board.workspace!.goalId;
             try { return recoverySummary(epochRecoveryStatus(main(ctx, id)), board, true); }
-            catch (error) { return `${quoteScope(id)}: could not inspect recovery evidence — ${clean(String(error))}`; }
+            catch (error) { return `${quoteScope(teamNameOf(board) ?? id)}: could not inspect recovery evidence — ${clean(String(error))}`; }
           });
           ctx.ui.notify(`Workspace recovery status\n${lines.join('\n\n') || 'No recorded workspace.'}`, 'info');
           return;

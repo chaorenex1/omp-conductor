@@ -178,7 +178,7 @@ try {
   await painted(['Clean selected workspaces?', removeId]);
   // OMP's Yes/No selector starts with Yes. Home makes the choice explicit.
   send('\x1b[H\r');
-  await painted([`${JSON.stringify(removeId)}: removed`]);
+  await painted(['"RemoveTeam": removed']);
   assert.deepEqual(listTeams(cwd).map(board => board.workspace!.goalId), [keepId]);
   assert.equal(git('rev-parse', 'HEAD'), head);
   assert.deepEqual(readFileSync(join(cwd, '.git', 'index')), index);

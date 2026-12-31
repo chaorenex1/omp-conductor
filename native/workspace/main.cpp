@@ -34,13 +34,13 @@ constexpr auto backend = "macfuse";
 constexpr auto backend = "fuse3";
 #endif
 
-constexpr uint32_t protocol = 11;
+constexpr uint32_t protocol = 12;
 constexpr uint32_t maxFrame = 128 * 1024 * 1024;
 constexpr size_t envelopeSize = 17;
 constexpr uint32_t maxInspectPaths = 256;
 constexpr uint64_t maxControlInteger = (uint64_t{1} << 53) - 1;
 enum class Command : uint8_t { hello = 1, open, status, checkpoint, snapshot, close, capture, inspect, switchView,
-    snapshotStatus, inspectSnapshot, stats, restoreBaseIds, releaseRestore };
+    snapshotStatus, inspectSnapshot, stats, restoreBaseIds, releaseRestore, watchHandles };
 
 struct ProtocolError : Failure {
     explicit ProtocolError(const char* detail) : Failure("WORKSPACE_PROTOCOL", detail) {}
@@ -260,9 +260,9 @@ enum class CollectCommand : uint8_t { hello = 1, list, read, flush, close, cance
 enum class CollectReply : uint8_t { ack, page, directory, files, itemError, closed, progress, heartbeat };
 
 #ifdef __APPLE__
-constexpr auto componentCapability = "content-objects+collect-v2+discovery-fence-v0+mapping-attestation-v2+retained-sources-v1+directory-mount-v1+writer-release-v1";
+constexpr auto componentCapability = "content-objects+collect-v2+discovery-fence-v0+mapping-attestation-v2+retained-sources-v1+directory-mount-v1+writer-release-v1+mount-idle-v1";
 #else
-constexpr auto componentCapability = "content-objects+collect-v2+discovery-fence-v1+mapping-attestation-v2+retained-sources-v1+directory-mount-v1+writer-release-v1";
+constexpr auto componentCapability = "content-objects+collect-v2+discovery-fence-v1+mapping-attestation-v2+retained-sources-v1+directory-mount-v1+writer-release-v1+mount-idle-v1";
 #endif
 
 Output collectReply(uint32_t request, CollectReply kind) {
@@ -489,20 +489,29 @@ struct FrozenView {
     Root root;
 };
 
-class WriterNotifications {
+class MountNotifications {
 public:
-    WriterNotifications(const Pipe& pipe, uint64_t epoch) : emitter_([this, &pipe, epoch] {
+    MountNotifications(const Pipe& pipe, uint64_t epoch) : emitter_([this, &pipe, epoch] {
         try {
             std::unique_lock lock(mutex_);
             while (!stopped_) {
-                ready_.wait(lock, [this] { return stopped_ || pending_; });
+                ready_.wait(lock, [this] { return stopped_ || pending_ || idle_; });
                 if (stopped_) break;
+                if (std::exchange(idle_, false)) {
+                    lock.unlock();
+                    Output response(0, epoch, true);
+                    response.number<uint8_t>(2);
+                    pipe.send(response);
+                    lock.lock();
+                    continue;
+                }
                 auto* notice = pending_;
                 pending_ = notice->next;
                 auto view = std::exchange(notice->view, std::nullopt);
                 lock.unlock();
                 view->flushReleasedWriters();
                 Output response(0, epoch, true);
+                response.number<uint8_t>(1);
                 response.text(notice->group);
                 response.number(notice->generation);
                 pipe.send(response);
@@ -515,13 +524,21 @@ public:
             stopped_ = true;
         }
     }) {}
-    ~WriterNotifications() {
+    ~MountNotifications() {
         {
             std::lock_guard lock(mutex_);
             stopped_ = true;
         }
         ready_.notify_one();
         emitter_.join();
+    }
+
+    void idle() noexcept {
+        {
+            std::lock_guard lock(mutex_);
+            idle_ = true;
+        }
+        ready_.notify_one();
     }
 
     void watch(View& view, const std::string& group, uint64_t generation) {
@@ -551,6 +568,7 @@ private:
     };
     std::list<Notice> notices_;
     Notice* pending_ = nullptr;
+    bool idle_ = false;
     bool stopped_ = false;
     std::mutex mutex_;
     std::condition_variable ready_;
@@ -660,7 +678,7 @@ public:
         auto view = engine_->openView(nativeGroup(group), generation, restore, discard != 0, token);
         notifications_.watch(*view, group, generation);
         const auto seq = view->sequence();
-        auto root = mount_->add(view);
+        auto root = mount_->add(view, group);
         const auto attested = !token.empty();
         const auto result = groups_.emplace(group, MountedView{generation, restore, discard != 0, std::move(view),
             std::move(root), std::move(token), seq, {}, {}});
@@ -816,7 +834,7 @@ public:
         const auto changes = input.entries();
         input.done();
         auto view = engine_->openSnapshot(id, changes);
-        auto root = mount_->add(view);
+        auto root = mount_->add(view, "snapshot");
         response.root(snapshots_.emplace(id, FrozenView{digest, std::move(view), std::move(root)}).first->second.root);
     }
     void snapshotStatus(Input& input, Output& response) const {
@@ -824,7 +842,8 @@ public:
         input.done();
         response.root(frozenView(id).root);
     }
-    void close() { mount_->close(); }
+    void watchHandles(Output& response) { response.text(mount_->watchHandles([this] { notifications_.idle(); })); }
+    void close() { mount_->close([this] { notifications_.idle(); }); }
 private:
     std::string nativeGroup(const std::string& group) const {
         if (group.empty()) throw Error(Code::invalidPath, "Workspace group must not be empty.");
@@ -888,7 +907,7 @@ private:
     std::unique_ptr<Engine> engine_;
     std::map<std::string, MountedView> groups_;
     std::map<std::string, FrozenView> snapshots_;
-    WriterNotifications notifications_;
+    MountNotifications notifications_;
     std::unique_ptr<Mount> mount_;
 };
 
@@ -1014,6 +1033,7 @@ int run() {
             case Command::snapshotStatus: provider->snapshotStatus(input, response); break;
             case Command::inspectSnapshot: provider->inspect(input, response, true); break;
             case Command::stats: input.done(); provider->stats(response); break;
+            case Command::watchHandles: input.done(); provider->watchHandles(response); break;
             case Command::restoreBaseIds: provider->restoreBaseIds(input, response); break;
             case Command::releaseRestore: provider->releaseRestore(input); break;
             case Command::close:

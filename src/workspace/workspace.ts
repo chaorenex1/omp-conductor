@@ -18,7 +18,7 @@ const maxInspectPaths = 256;
 const controlTimeout = 30_000;
 const Command = {
   hello: 1, open: 2, status: 3, checkpoint: 4, snapshot: 5, close: 6, capture: 7, inspect: 8,
-  switchView: 9, snapshotStatus: 10, inspectSnapshot: 11, stats: 12, restoreBaseIds: 13, releaseRestore: 14,
+  switchView: 9, snapshotStatus: 10, inspectSnapshot: 11, stats: 12, restoreBaseIds: 13, releaseRestore: 14, watchHandles: 15,
 } as const;
 const faultOperations = ['read', 'write', 'flush', 'delete'] as const;
 const restoreToken = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
@@ -103,6 +103,9 @@ export interface Workspace {
   checkpoint(groupId: string, paths?: readonly string[]): Promise<WorkspaceCheckpoint>;
   capture(groupId: string, paths?: readonly string[]): Promise<WorkspaceCheckpoint>;
   onWritersReleased?(listener: (event: WorkspaceWritersReleased) => void): () => void;
+  /** Owner pipe only. A busy close arms one wakeup when all mounted handles drain. */
+  onHandlesReleased?(listener: () => void): () => void;
+  watchHandles?(): Promise<string>;
   snapshot(id: string, changes: readonly BaseEntry[]): Promise<string>;
   snapshotRoot?(id: string, changes: readonly BaseEntry[]): Promise<MountedRoot>;
   snapshotStatus?(id: string): Promise<MountedRoot>;
@@ -324,14 +327,16 @@ class Control implements Workspace {
   private opens = new Map<string, Promise<OpenedRoot>>();
   private initial?: WorkspaceStatus;
   private readonly writerListeners = new Set<(event: WorkspaceWritersReleased) => void>();
+  private readonly idleListeners = new Set<() => void>();
 
   constructor(private readonly provider: ChildProcessWithoutNullStreams, private readonly epoch: number,
     private readonly instance: string, private readonly teamId?: string) {
-    this.reader = new PipeReader(provider.stdout, r => this.writerReleased(r));
+    this.reader = new PipeReader(provider.stdout, r => this.mountNotification(r));
     const exit = Promise.withResolvers<number | null>();
     this.exited = exit.promise;
     provider.once('exit', code => {
       this.writerListeners.clear();
+      this.idleListeners.clear();
       exit.resolve(code);
     });
     provider.once('error', error => { this.reader.fail(new WorkspaceTransportError(error.message)); exit.resolve(null); });
@@ -414,9 +419,25 @@ class Control implements Workspace {
     return () => { this.writerListeners.delete(listener); };
   }
 
-  private writerReleased(response: Reader) {
+  watchHandles() { return this.call(Command.watchHandles, () => {}, r => r.text(4096)); }
+
+  onHandlesReleased(listener: () => void) {
+    this.idleListeners.add(listener);
+    return () => { this.idleListeners.delete(listener); };
+  }
+
+  private mountNotification(response: Reader) {
     if (response.word() !== protocol || response.word() !== 0 || response.integer() !== this.epoch || response.byte() !== 0)
-      throw new Error('Workspace writer notification protocol or epoch does not match.');
+      throw new Error('Workspace notification protocol or epoch does not match.');
+    const kind = response.byte();
+    if (kind === 2) {
+      response.done();
+      if (this.idleListeners.size) queueMicrotask(() => {
+        for (const listener of this.idleListeners) listener();
+      });
+      return;
+    }
+    if (kind !== 1) throw new Error('Unknown workspace notification.');
     const groupId = response.text(1024);
     const generation = response.integer();
     response.done();

@@ -271,8 +271,12 @@ live('opens the directory mount from Node and refuses to unmount a held director
     try {
       const handle = kernel.symbols.CreateFileW(ptr(Buffer.from(`${view.cwd}\0`, 'utf16le')), 1, 7, null, 3, 0x02000000, null);
       expect(BigInt(handle)).not.toBe(0xffffffffffffffffn);
-      try { await expectRefusal(workspace.close(), 'VIEWS_BUSY'); }
+      const idle = Promise.withResolvers<void>();
+      const detach = workspace.onHandlesReleased!(idle.resolve);
+      try { await expectRefusal(workspace.close(), 'VIEWS_BUSY', 'group-a:/'); }
       finally { expect(kernel.symbols.CloseHandle(handle)).toBe(true); }
+      await idle.promise;
+      detach();
     } finally { kernel.close(); }
   });
 });
@@ -291,11 +295,17 @@ live('honors native exclusive shares and refuses checkpoint or unmount while ret
 
     const [baselineFile] = await workspace.inspect('group-a', ['mapped.bin']);
     const releaseMapping = await holdingFile(a.cwd, 'mapped.bin', true);
+    const idle = Promise.withResolvers<void>();
+    const detach = workspace.onHandlesReleased!(idle.resolve);
     try {
       expect((await workspace.inspect('group-a', ['mapped.bin']))[0]).toEqual(baselineFile);
       await expectRefusal(workspace.checkpoint('group-a'), 'WRITERS_PENDING');
-      await expectRefusal(workspace.close(), 'VIEWS_BUSY');
+      await expectRefusal(workspace.close(), 'VIEWS_BUSY', 'group-a:/mapped.bin');
+      expect(await workspace.watchHandles!()).toContain('group-a:/mapped.bin');
+      await expectRefusal(workspace.checkpoint('group-a'), 'WRITERS_PENDING');
     } finally { await releaseMapping(); }
+    await idle.promise;
+    detach();
     expect(readFileSync(join(a.cwd, 'mapped.bin'))[7]).toBe(0x5a);
     expect(readFileSync(join(b.cwd, 'mapped.bin'))[7]).toBe(0x61);
     const [updatedFile] = await workspace.inspect('group-a', ['mapped.bin']);

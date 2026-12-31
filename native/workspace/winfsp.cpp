@@ -14,6 +14,7 @@
 #include <map>
 #include <mutex>
 #include <shared_mutex>
+#include <thread>
 #include <type_traits>
 
 namespace workspace::mount {
@@ -167,8 +168,12 @@ struct BranchRoot {
     std::shared_ptr<View> view;
     uint64_t prefix;
     BranchHealth health;
+    std::string label;
 
-    BranchRoot(std::shared_ptr<View> view, uint64_t prefix) : view(std::move(view)), prefix(prefix) {}
+    std::wstring volumePath;
+
+    BranchRoot(std::shared_ptr<View> view, uint64_t prefix, std::string label, std::wstring volumePath)
+        : view(std::move(view)), prefix(prefix), label(std::move(label)), volumePath(std::move(volumePath)) {}
     std::shared_ptr<View> current() const { return std::atomic_load(&view); }
     void install(std::shared_ptr<View> next) noexcept { std::atomic_store(&view, std::move(next)); }
 };
@@ -178,6 +183,10 @@ struct Path {
     std::wstring_view mountName;
 };
 struct Open {
+    Open* next = nullptr;
+    Open** link = nullptr;
+    bool dataAccess = false;
+    bool cleaned = false;
     std::shared_ptr<BranchRoot> branch;
     std::shared_ptr<View> view; // Keep the exact tree opened, not the current branch contents.
     Handle file;
@@ -253,6 +262,11 @@ struct Mount::State {
     detail::MemoryCounter handles, probeBuffers;
     detail::MemoryCounter& buffers;
     std::mutex releaseLock;
+    Open* firstOpen = nullptr;
+    std::function<void()> onIdle;
+    std::thread purgeWorker;
+    bool stopPurge = false;
+    size_t cleanedFiles = 0;
     std::condition_variable released;
     const uint32_t driverVersion;
     bool closing = false;
@@ -273,9 +287,51 @@ struct Mount::State {
         GetSystemTimePreciseAsFileTime(&now);
         time = (uint64_t(now.dwHighDateTime) << 32) | now.dwLowDateTime;
     }
+    // Cleanup can precede the last unmap. Windows can then keep the section on
+    // standby indefinitely without issuing Close. A metadata-only open/close
+    // lets FlushAndPurgeOnCleanup run again; only the real Close retires a handle.
+    void drainSections() {
+        std::unique_lock guard(releaseLock);
+        while (!stopPurge) {
+            released.wait(guard, [&] { return stopPurge || (onIdle && cleanedFiles); });
+            auto delay = std::chrono::milliseconds(125);
+            while (!stopPurge && onIdle && cleanedFiles) {
+                if (released.wait_for(guard, delay, [&] { return stopPurge || !onIdle || !cleanedFiles; })) break;
+                std::vector<std::wstring> paths;
+                for (auto* h = firstOpen; h; h = h->next) {
+                    if (!h->cleaned) continue;
+                    try {
+                        auto path = widen(h->view->canonicalPath(h->file));
+                        std::replace(path.begin(), path.end(), L'/', L'\\');
+                        paths.push_back(h->branch->volumePath + path);
+                    } catch (const Error&) {
+                        // An unlinked entry has no path to reopen. Keep waiting for Close.
+                    }
+                }
+                guard.unlock();
+                std::sort(paths.begin(), paths.end());
+                paths.erase(std::unique(paths.begin(), paths.end()), paths.end());
+                for (const auto& path : paths) {
+                    WinHandle probe{CreateFileW(path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr)};
+                }
+                guard.lock();
+                delay = std::min(delay * 2, std::chrono::milliseconds(4000));
+            }
+        }
+    }
+
     ~State() { unmount(); }
     void unmount() noexcept {
         if (!fs) return;
+        if (purgeWorker.joinable()) {
+            {
+                std::lock_guard guard(releaseLock);
+                stopPurge = true;
+            }
+            released.notify_all();
+            purgeWorker.join();
+        }
         // WinFsp created the junction with a delete-on-close handle. Remove
         // only that handle, never resolve or recursively delete its pathname.
         api().FspFileSystemRemoveMountPoint(fs);
@@ -417,6 +473,7 @@ struct Mount::State {
             }
             state.attributes(*handle, out);
             const auto directory = (out->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            handle->dataAccess = !directory && (access & (FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_EXECUTE));
             if ((options & FILE_DIRECTORY_FILE) && !directory) return STATUS_NOT_A_DIRECTORY;
             if ((options & FILE_NON_DIRECTORY_FILE) && directory) return STATUS_FILE_IS_A_DIRECTORY;
             const auto normalized = normalizedName(path, *handle, openInfo);
@@ -436,6 +493,12 @@ struct Mount::State {
                 if (!NT_SUCCESS(status)) return status;
             }
             if (options & FILE_DELETE_ON_CLOSE) handle->view->prepareDelete(handle->file, path.inner, true);
+            // Intrusive list: no separate allocation or pathname copy on the open path.
+            std::lock_guard guard(state.releaseLock);
+            handle->link = &state.firstOpen;
+            handle->next = state.firstOpen;
+            if (handle->next) handle->next->link = &handle->next;
+            state.firstOpen = handle.get();
             state.handles.add(1);
             *context = handle.release();
             return STATUS_SUCCESS;
@@ -454,9 +517,15 @@ struct Mount::State {
         return setSize(fs, context, 0, FALSE, out);
     }
     static VOID cleanup(FSP_FILE_SYSTEM* fs, PVOID context, PWSTR name, ULONG flags) noexcept {
-        if (!(flags & FspCleanupDelete)) return;
         auto& state = get(fs);
         auto& handle = opened(context);
+        if (handle.dataAccess) {
+            std::lock_guard guard(state.releaseLock);
+            handle.cleaned = true;
+            ++state.cleanedFiles;
+            if (state.onIdle) state.released.notify_all();
+        }
+        if (!(flags & FspCleanupDelete)) return;
         const auto status = attempt([&]() -> NTSTATUS {
             std::shared_lock lock(state.lock);
             const auto resolved = state.path(name);
@@ -470,8 +539,13 @@ struct Mount::State {
         auto& state = get(fs);
         {
             std::lock_guard lock(state.releaseLock);
-            delete static_cast<Open*>(context);
+            auto* handle = static_cast<Open*>(context);
+            *handle->link = handle->next;
+            if (handle->next) handle->next->link = handle->link;
+            if (handle->cleaned) --state.cleanedFiles;
+            delete handle;
             state.handles.subtract(1);
+            if (!state.firstOpen && state.onIdle) std::exchange(state.onIdle, {})();
         }
         state.released.notify_all();
     }
@@ -741,7 +815,7 @@ void Mount::drainWriters(const View& view) const {
     state.operational();
 }
 
-Root Mount::add(std::shared_ptr<View> view) {
+Root Mount::add(std::shared_ptr<View> view, std::string group) {
     auto& state = *state_;
     verify(state.mounted);
     std::unique_lock lock(state.lock);
@@ -750,7 +824,9 @@ Root Mount::add(std::shared_ptr<View> view) {
     auto label = privateName(viewPrefix);
     auto path = state.directory + L"\\" + label;
     const auto prefix = uint64_t(slot) << viewBits;
-    auto branch = std::make_shared<BranchRoot>(std::move(view), prefix);
+    // Address this exact device, never a replaceable junction in the temp directory.
+    auto volumePath = std::wstring(L"\\\\?\\GLOBALROOT") + state.fs->VolumeName + L"\\" + label + L"\\";
+    auto branch = std::make_shared<BranchRoot>(std::move(view), prefix, std::move(group), std::move(volumePath));
     const auto inserted = state.branches.emplace(std::move(label), branch);
     if (!inserted.second) throw Failure("WORKSPACE_RESOURCE", "Cannot assign a unique workspace root name.");
     lock.unlock();
@@ -781,7 +857,23 @@ std::pair<std::shared_ptr<View>, Checkpoint> Mount::switchView(const Root& root,
     return result;
 }
 
-void Mount::close() {
+std::string Mount::watchHandles(std::function<void()> onIdle) {
+    auto& state = *state_;
+    std::lock_guard guard(state.releaseLock);
+    if (!state.firstOpen) return {};
+    state.onIdle = std::move(onIdle);
+    if (!state.purgeWorker.joinable()) {
+        state.purgeWorker = std::thread([&state] { state.drainSections(); });
+    }
+    state.released.notify_all();
+    BusyHandles busy;
+    for (auto* h = state.firstOpen; h; h = h->next) {
+        if (!busy.sample(h->branch ? std::string_view(h->branch->label) : std::string_view{}, h->view.get(), h->file)) break;
+    }
+    return busy.describe(state.handles.current.load());
+}
+
+void Mount::close(std::function<void()> onIdle) {
     auto& state = *state_;
     state.operational();
     {
@@ -793,8 +885,9 @@ void Mount::close() {
     {
         std::unique_lock lock(state.lock);
         state.operational();
-        if (const auto open = state.handles.current.load()) throw Failure("VIEWS_BUSY",
-            "Workspace still has " + std::to_string(open) + " open handles or active mappings; leave it mounted until they release.");
+        // Admission is closed and Close cannot pass between the check and arming the wakeup.
+        const auto busy = watchHandles(std::move(onIdle));
+        if (!busy.empty()) throw Failure("VIEWS_BUSY", busy);
         for (const auto& [_, branch] : state.branches)
             check(State::flushBranch(*branch, *branch->current(), 0), "WORKSPACE_IO_FAULT", "Cannot flush workspace before unmount");
         state.closing = true;

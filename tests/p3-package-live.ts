@@ -135,13 +135,13 @@ function install(staging: string, evidence: string): Install {
   const executable = join(pkg, dist, filename);
   const manifest = join(pkg, dist, 'manifest.json');
   const metadata = JSON.parse(readFileSync(manifest, 'utf8'));
-  const capability = `content-objects+collect-v2+discovery-fence-v${platform === 'darwin' ? 0 : 1}+mapping-attestation-v2+retained-sources-v1+directory-mount-v1+writer-release-v1`;
-  assert.deepEqual(metadata, { platform, arch, backend, protocol: 11, capability,
+  const capability = `content-objects+collect-v2+discovery-fence-v${platform === 'darwin' ? 0 : 1}+mapping-attestation-v2+retained-sources-v1+directory-mount-v1+writer-release-v1+mount-idle-v1`;
+  assert.deepEqual(metadata, { platform, arch, backend, protocol: 12, capability,
     sha256: sha256(readFileSync(executable)), enabled: true });
   if (!windows) assert(lstatSync(executable).mode & 0o111, 'npm stripped provider execute permission');
   const probe = execFileSync(executable, ['--probe'], { cwd: consumer, encoding: 'utf8', timeout: 5_000 });
   const reported = /^OMP-WORKSPACE (\d+) (\w+) [1-9]\d* ([\w+-]+)$/.exec(probe.trim());
-  assert.deepEqual(reported?.slice(1), ['11', backend, capability]);
+  assert.deepEqual(reported?.slice(1), ['12', backend, capability]);
   dump(join(evidence, 'installed.json'), { packageName, target, launcher, manifest: metadata, executable, dependencies });
   return { launcher, executable, manifest, archive: tarball };
 }
@@ -172,7 +172,7 @@ async function componentRefusals(root: string, staged: Install) {
     const marker = Buffer.from(metadata.capability + '\0', 'ascii');
     assert(oldProvider.includes(marker), 'Missing the compiled probe capability');
     for (let at = oldProvider.indexOf(marker); at >= 0; at = oldProvider.indexOf(marker, at + marker.length)) {
-      oldProvider[at + marker.length - 2] = 0x30; // Advertise the older writer-release capability.
+      oldProvider[at + marker.length - 2] = 0x30;
     }
     writeFileSync(executable, oldProvider);
     dump(manifest, { ...metadata, sha256: sha256(oldProvider) });
@@ -181,9 +181,9 @@ async function componentRefusals(root: string, staged: Install) {
     writeFileSync(executable, program);
     writeFileSync(manifest, expected);
   }
-  for (const [field, value] of [['arch', arch === 'x64' ? 'arm64' : 'x64'], ['protocol', 10],
+  for (const [field, value] of [['arch', arch === 'x64' ? 'arm64' : 'x64'], ['protocol', 11],
     ['backend', backend === 'winfsp' ? 'fuse3' : 'winfsp'],
-    ['capability', metadata.capability.replace(/\+writer-release-v1$/, '')], ['enabled', false]] as const) {
+    ['capability', metadata.capability.replace(/\+mount-idle-v1$/, '')], ['enabled', false]] as const) {
     dump(manifest, { ...metadata, [field]: value });
     try { await reject(`wrong-manifest-${field}`, new RegExp(`Workspace component ${field} mismatch`, 'i')); }
     finally { writeFileSync(manifest, expected); }

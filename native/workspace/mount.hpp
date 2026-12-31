@@ -36,6 +36,36 @@ struct HandleStats {
     size_t vnodes = 0, vnodePeak = 0;
 };
 
+// Resolve names only on refusal, using the tree held by each descriptor.
+class BusyHandles {
+    std::vector<std::string> paths_;
+    size_t inspected_ = 0;
+public:
+    bool sample(std::string_view group, const View* view, const Handle& file) {
+        std::string path = view ? std::string(group) + ":/" : "<mount root>";
+        if (view) {
+            try { path += view->canonicalPath(file); }
+            catch (const Error&) { path += "<unlinked or stale>"; }
+        }
+        if (path.size() > 256) {
+            size_t end = 256;
+            while ((static_cast<unsigned char>(path[end]) & 0xc0) == 0x80) --end;
+            path.resize(end);
+            path += "...";
+        }
+        for (auto& c : path) if (static_cast<unsigned char>(c) < 32 || c == 127) c = '?';
+        ++inspected_;
+        for (const auto& prior : paths_) if (prior == path) return inspected_ < 32;
+        paths_.push_back(std::move(path));
+        return paths_.size() < 6 && inspected_ < 32;
+    }
+    std::string describe(size_t count) const {
+        auto message = "Workspace still has " + std::to_string(count) + " open handles or active mappings. Sample:";
+        for (const auto& path : paths_) message += " " + path;
+        return message;
+    }
+};
+
 class Mount {
 public:
 #ifdef _WIN32
@@ -51,10 +81,11 @@ public:
     const Root& root() const;
     HandleStats handles() const;
     void verify(const Root& root) const;
-    Root add(std::shared_ptr<View> view);
+    Root add(std::shared_ptr<View> view, std::string label);
     std::pair<std::shared_ptr<View>, Checkpoint> switchView(const Root& root, Engine& engine, std::string_view group,
         uint64_t generation, uint64_t expectedSeq, const std::vector<Entry>& changes, std::string_view restoreToken = {});
-    void close();
+    std::string watchHandles(std::function<void()> onIdle);
+    void close(std::function<void()> onIdle = {});
 
 private:
 #ifdef _WIN32

@@ -91,6 +91,8 @@ live('retained subprocess writer fences proofs, flushes cross-block bytes and pr
     const peer = await workspace.checkpoint('other');
 
     const writer = await startLateWriter(a.cwd);
+    const idle = Promise.withResolvers<void>();
+    const detachIdle = workspace.onHandlesReleased!(idle.resolve);
     const released = Promise.withResolvers<WorkspaceWritersReleased>();
     const unsubscribe = workspace.onWritersReleased!(event => {
       if (event.groupId === 'writer') released.resolve(event);
@@ -107,7 +109,9 @@ live('retained subprocess writer fences proofs, flushes cross-block bytes and pr
       expect(readFileSync(aFile).equals(initial)).toBe(true);
       await writer.writeAndExit();
       expect(await released.promise).toEqual({ groupId: 'writer', generation: 1 });
+      await idle.promise;
     } finally {
+      detachIdle();
       unsubscribe();
       await writer.stop();
     }

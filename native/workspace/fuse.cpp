@@ -96,7 +96,9 @@ struct Branch {
     std::shared_mutex names;
     std::shared_ptr<Epoch> current;
 
-    explicit Branch(std::shared_ptr<Epoch> epoch) : inode(epoch->inode(rootFileId)), current(std::move(epoch)) {}
+    std::string label;
+    Branch(std::shared_ptr<Epoch> epoch, std::string label)
+        : inode(epoch->inode(rootFileId)), current(std::move(epoch)), label(std::move(label)) {}
 };
 
 struct Node {
@@ -191,6 +193,7 @@ struct Mount::State {
     uint64_t nextEpoch = 1;
     std::mutex handlesLock;
     std::condition_variable handlesChanged;
+    std::function<void()> onIdle;
     std::unordered_map<uint64_t, std::unique_ptr<Open>> handles;
     size_t handlePeak = 0;
     detail::MemoryCounter probeBuffers;
@@ -292,6 +295,17 @@ struct Mount::State {
         return it->second;
     }
 
+    std::string watchHandles(std::function<void()> wake) {
+        if (handles.empty()) return {};
+        onIdle = std::move(wake);
+        BusyHandles busy;
+        for (const auto& [_, h] : handles) {
+            if (!busy.sample(h->node ? std::string_view(h->node->branch->label) : std::string_view{},
+                    h->epoch ? h->epoch->view.get() : nullptr, h->file)) break;
+        }
+        return busy.describe(handles.size());
+    }
+
     void roomForHandle() {
         std::lock_guard lock(handlesLock);
         require(handles.size() < maxHandles, ENFILE);
@@ -314,6 +328,7 @@ struct Mount::State {
             handle = handles.extract(id);
             if (!handle) return;
             handle.mapped()->file.releaseWriter();
+            if (handles.empty() && onIdle) std::exchange(onIdle, {})();
         }
         handlesChanged.notify_all();
     }
@@ -897,12 +912,12 @@ void Mount::verify(const Root& root) const {
         throw Failure("PROVIDER_LOST", "Mounted workspace identity changed; do not reuse this root.");
 }
 
-Root Mount::add(std::shared_ptr<View> view) {
+Root Mount::add(std::shared_ptr<View> view, std::string group) {
     auto& state = *state_;
     verify(state.mounted);
     if (state.nextEpoch > UINT16_MAX) throw Failure("WORKSPACE_RESOURCE", "The mount's inode generation space is exhausted.");
     auto epoch = std::make_shared<Epoch>(Epoch{state.nextEpoch << identityBits, std::move(view)});
-    auto branch = std::make_shared<Branch>(std::move(epoch));
+    auto branch = std::make_shared<Branch>(std::move(epoch), std::move(group));
     auto node = std::make_shared<Node>(branch, nullptr, Handle{}, rootFileId);
     const auto label = std::string(viewPrefix) + posix::secret();
     Root root{state.point.path + '/' + label, state.identity(label), branch->health};
@@ -953,7 +968,12 @@ std::pair<std::shared_ptr<View>, Checkpoint> Mount::switchView(const Root& root,
     return result;
 }
 
-void Mount::close() {
+std::string Mount::watchHandles(std::function<void()> onIdle) {
+    std::lock_guard guard(state_->handlesLock);
+    return state_->watchHandles(std::move(onIdle));
+}
+
+void Mount::close(std::function<void()> onIdle) {
     auto& state = *state_;
     verify(state.mounted);
     {
@@ -966,8 +986,9 @@ void Mount::close() {
             // A last close or munmap can queue RELEASE after the client has returned.
             // Leave admission open so preceding flush and writeback requests can finish.
             lock.unlock();
-            if (!state.handlesChanged.wait_until(handles, deadline, [&] { return state.stopped || state.handles.empty(); }))
-                throw Failure("VIEWS_BUSY", "Workspace still has open handles or active mappings; release them before unmounting.");
+            if (!state.handlesChanged.wait_until(handles, deadline, [&] { return state.stopped || state.handles.empty(); })) {
+                throw Failure("VIEWS_BUSY", state.watchHandles(std::move(onIdle)));
+            }
             handles.unlock();
             lock.lock();
         }

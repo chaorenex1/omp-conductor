@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, writeFileSync, writeSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -309,11 +309,11 @@ native('only the original Main can retry a busy terminal mount and resume the sa
   writeFileSync(join(root, 'source.txt'), 'unchanged');
   const main = host(root, 'original-main', mainActor, ['task']);
   const other = host(root, 'other-main', mainActor, ['task']);
-  const task = { name: 'BusyLeadTeam', task: 'Preserve the draft across cleanup' };
+  const task = { name: 'busy-lead', task: 'Preserve the draft across cleanup' };
   const handles: number[] = [];
   const busy = Promise.withResolvers<string>();
   const terminal = Promise.withResolvers<void>();
-  main.ctx.ui.notify = message => { if (message.includes('cleanup:')) busy.resolve(message); };
+  main.ctx.ui.notify = (message, kind) => { if (kind === 'warning') busy.resolve(message); };
   await main.event('session_start');
   await other.event('session_start');
   try {
@@ -323,18 +323,23 @@ native('only the original Main can retry a busy terminal mount and resume the sa
     }, { terminalBarrier: terminal.promise });
     expect((await rejectedOperation(run!)).message).toMatch(/open handles|active mappings/i);
     const teamId = listTeams(root)[0]!.workspace!.goalId;
-    const teamName = task.name;
+    const teamName = 'BusyLeadTeam';
     expect((await main.execute('reconcile', { teamName })).details).toMatchObject({ state: 'blocked', code: 'RECOVERY_REQUIRED' });
     terminal.resolve();
-    expect(await busy.promise).toContain('VIEWS_BUSY');
+    const warning = await busy.promise;
+    expect(warning).toContain(`Team ${teamName}`);
+    expect(warning).not.toContain(teamId);
+    expect(warning).toContain('VIEWS_BUSY');
+    expect(warning).toContain('source.txt');
+    expect(warning).toContain(`/reconcile recover ${teamName}`);
     const original = listTeams(root)[0]!.workspace!;
     expect(original.coordinatorLaunch?.phase).toBe('cleaning');
     expect((await main.execute('reconcile', { teamName })).details).toMatchObject({
       state: 'blocked', code: 'VIEWS_BUSY', recovery: { state: 'owner_active' },
     });
-    for (const fd of handles.splice(0)) closeSync(fd);
     expect((await other.execute('reconcile', { teamName })).details).toMatchObject({ state: 'blocked' });
     expect(listTeams(root)[0]!.workspace?.provider).toEqual(original.provider);
+    for (const fd of handles.splice(0)) closeSync(fd);
     const releases = await Promise.all([main.execute('reconcile', { teamName }), main.execute('reconcile', { teamName })]);
     for (const result of releases) expect(result.details).toMatchObject({ state: 'released', recovery: { state: 'ready_to_resume' } });
     const after = listTeams(root)[0]!.workspace!;
@@ -354,6 +359,52 @@ native('only the original Main can retry a busy terminal mount and resume the sa
     await main.event('session_shutdown');
   }
 }), 15_000);
+
+for (const mode of ['r', 'r+']) native(`last ${mode} handle release automatically unmounts without a command or Main exit`, () => project(async root => {
+  execFileSync('git', ['-C', root, 'init', '-qb', 'main']);
+  writeFileSync(join(root, 'reader.txt'), 'source');
+  const main = host(root, 'idle-main', mainActor, ['task']);
+  const task = { name: 'AutoReleaseTeam', task: 'Leave a recoverable draft' };
+  const handles: number[] = [];
+  const blocked = Promise.withResolvers<string>();
+  const released = Promise.withResolvers<string>();
+  main.ctx.ui.notify = (message, kind) => {
+    if (kind === 'warning') blocked.resolve(message);
+    if (kind === 'info' && message.includes(task.name)) released.resolve(message);
+  };
+  await main.event('session_start');
+  try {
+    const [run] = dispatch(root, main.ctx, [task], async ctx => {
+      writeFileSync(join(ctx.cwd, 'draft.txt'), 'saved');
+      for (let i = 0; i < 6; ++i) handles.push(openSync(join(ctx.cwd, 'reader.txt'), mode));
+    });
+    expect((await rejectedOperation(run!)).message).toMatch(/open handles|active mappings|writable handles/i);
+    expect(await blocked.promise).toContain('reader.txt');
+    const original = listTeams(root)[0]!.workspace!;
+    for (const fd of handles.splice(1)) closeSync(fd);
+    expect(readFileSync(join(original.coordinatorLaunch!.cwd!, 'reader.txt'), 'utf8')).toBe('source');
+    expect(listTeams(root)[0]!.workspace?.provider).toEqual(original.provider);
+    if (mode === 'r+') writeSync(handles[0]!, 'latest');
+    closeSync(handles.pop()!);
+    expect(await released.promise).not.toContain(original.goalId);
+    const after = listTeams(root)[0]!.workspace!;
+    expect(after.coordinatorLaunch?.phase).toBe('settled');
+    expect(after.provider).toBeUndefined();
+    expect(after.coordinator).toBeUndefined();
+    expect(original.provider?.state).toBe('mounted');
+    expect(existsSync(original.coordinatorLaunch!.cwd!)).toBeFalse();
+    await dispatch(root, main.ctx, [task], async ctx => {
+      expect(readFileSync(join(ctx.cwd, 'draft.txt'), 'utf8')).toBe('saved');
+      expect(readFileSync(join(ctx.cwd, 'reader.txt'), 'utf8')).toBe(mode === 'r+' ? 'latest' : 'source');
+    })[0]!;
+    expect(existsSync(join(root, 'draft.txt'))).toBeFalse();
+    expect(readFileSync(join(root, 'reader.txt'), 'utf8')).toBe('source');
+  } finally {
+    for (const fd of handles) closeSync(fd);
+    await main.event('session_shutdown');
+  }
+}), 15_000);
+
 native('same Main retries after git init, dispatches an expert and delivers without a first commit', () => project(async root => {
   const main = host(root, 'new-project', mainActor, ['task']);
   const task = { name: 'nif-diff', task: 'Start a new project' };

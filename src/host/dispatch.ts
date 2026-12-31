@@ -856,7 +856,7 @@ export class WorkspaceOwner {
     return this.providerClose.completion;
   }
 
-  private async idleViews(provider: Workspace, deadline: AbortSignal, observe: (status: WorkspaceStatus) => void) {
+  private async idleViews(provider: Workspace, deadline: AbortSignal, observe: (status: WorkspaceStatus, handles?: string) => void) {
     let released = Promise.withResolvers<void>();
     const detach = provider.onWritersReleased?.(() => released.resolve());
     try {
@@ -869,6 +869,7 @@ export class WorkspaceOwner {
         observe(status);
         for (const group of Object.keys(status.views)) assertHealthyView(status, group);
         if (!Object.values(status.views).some(view => view.writableHandles)) return status;
+        if (provider.watchHandles) observe(status, await provider.watchHandles());
         await wait(wake, deadline);
         released = Promise.withResolvers<void>();
       }
@@ -892,7 +893,7 @@ export class WorkspaceOwner {
     const blockers = new Map<string, CleanupBlocker>();
     const completed: CleanupStage[] = [];
     const next = 'Inspect board_query({action:"recovery",teamName}); reconcile only after the recorded owners stop.';
-    const retry = 'Release open handles or mappings. After the native task ends, use reconcile({teamName}) in the original Main to retry cleanup.';
+    const retry = 'Release open handles or mappings for automatic cleanup. If still blocked after the task ends, retry with reconcile({teamName}) in the original Main.';
     const block = (resource: string, reason: string) => blockers.set(resource, { resource, reason, next });
     // Listener failure is diagnostic: subscriptions no longer authorize work once closing starts.
     const safe = () => !blockers.size || blockers.size === 1 && blockers.has('supervision-listeners');
@@ -908,8 +909,8 @@ export class WorkspaceOwner {
       updatedAt: Date.now(), stage, completed, blockers: [...blockers.values()],
     });
     const work = new Set<Promise<unknown>>();
-    const observed: { status?: WorkspaceStatus } = {};
-    const observe = (status: WorkspaceStatus) => { observed.status = status; };
+    const observed: { status?: WorkspaceStatus; handles?: string } = {};
+    const observe = (status: WorkspaceStatus, handles?: string) => { observed.status = status; observed.handles = handles; };
     const settle = async (resource: string, reason: string, run: () => Promise<unknown>) => {
       if (this.drainExpired || performance.now() >= deadline) { block(resource, `${reason} Shutdown verification timed out.`); return false; }
       const task = Promise.resolve().then(run);
@@ -1019,7 +1020,7 @@ export class WorkspaceOwner {
       const writers = Object.entries(observed.status?.views ?? {}).flatMap(([group, view]) =>
         view.writableHandles ? [`${group}: ${view.writableHandles}`] : []);
       if (writers.length) {
-        const reason = `Writable handles were still open (${writers.join(', ')}). Close the writing processes or handles.`;
+        const reason = `Writable handles were still open (${writers.join(', ')}). ${observed.handles || 'Close the writing processes or handles.'}`;
         if (completed.includes('checking')) blockers.set('writable-handles', { resource: 'writable-handles', code: 'VIEWS_BUSY', reason, next: retry });
         else block('writable-handles', reason);
       }

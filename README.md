@@ -55,7 +55,7 @@ Linux 上的协作锁只约束 Conductor。写回或提交期间，请暂停会�
 
 ### 可选：检查实际挂载
 
-`--help` 只检查启动入口。若挂载失败，可对 npm 全局安装的工作区程序执行 `--probe`。它在临时目录核对内容库读写、挂载和卸载，不读取项目文件。当前程序成功时输出 `OMP-WORKSPACE 11`、挂载后端和能力标记，其中包含 `directory-mount-v1` 和 `writer-release-v1`。
+`--help` 只检查启动入口。若挂载失败，可对 npm 全局安装的工作区程序执行 `--probe`。它在临时目录核对内容库读写、挂载和卸载，不读取项目文件。当前程序成功时输出 `OMP-WORKSPACE 12`、挂载后端和能力标记，其中包含 `directory-mount-v1`、`writer-release-v1` 和 `mount-idle-v1`。
 
 **Windows PowerShell**
 
@@ -171,7 +171,7 @@ Main 用 `board({})` 查看各队名称、当前目标 `goal` 和进度。总览
 
 只调整一位专家的条件时，可在反馈中写明专家名称和新要求。协调者用当前 `revision` 和记录的 `source:"feedback:<id>"` 更新条件，例如 `conditions:[{id:"search-cases",text:"验证快速清空时的结果",memberNames:["SearchTestsExpert"]}]`，同时保持 `goalPlan.text` 和不受影响的条件不变。更新后的条件不能用已过期的尝试证明；目标更新也不会自动派工。
 
-**AI 恢复工具**：Main 用 `board_query({action:"recovery",teamName})` 读取状态，再用 `reconcile({teamName})` 恢复指定工作区，无需代输斜杠命令。若作业已结束、检查点已保存，但句柄或映射仍占用挂载（`VIEWS_BUSY`），原 Main 会在原生任务结束后重试正常卸载。若仍受阻，释放占用后可在原 Main 再次调用工具或执行 `/reconcile <team-name>`。不会强拆挂载、跳过租约检查或自动重派。终止旧批次或丢弃未确认尾部仍需用户核对并确认。
+**AI 恢复工具**：Main 用 `board_query({action:"recovery",teamName})` 读取状态，再用 `reconcile({teamName})` 恢复指定工作区，无需代输斜杠命令。若原生任务结束后仍有句柄或映射阻止卸载（`VIEWS_BUSY`），提示会显示团队名和占用路径样例。关闭相关文件、目录或映射后，仍在运行的原 Main 会在收到释放通知时重新核对租约、写入和检查点，自动重试正常卸载。若系统仍报告忙碌，可在原 Main 再次调用工具或执行 `/reconcile recover <team-name>`。不会强拆挂载、跳过租约检查或自动重派。终止旧批次或丢弃未确认尾部仍需用户核对并确认。
 
 **异常退出后**，从真实项目目录重新启动，先运行 `/reconcile status`。Main 也可用 `board_query({action:"recovery",teamName})`，或用 `board_query({action:"diagnostics",teamName,groupId})` 查看本地阻塞和下一步。诊断证据存于项目的 `.omp/conductor/state.db`，查询不会自动上报、接管租约或启动挂载。没有进展记录不等于某一步卡住；会话结束也不等于资源已释放。旧所有者和作业停止后按报告恢复未结操作；没有未结事项时，使用原协调者的确切 `name` 继续团队。若团队明确收到过停止指令，先为该队记录 `resume` 再派工。已丢失名称证据的旧团队不要猜测名称。
 

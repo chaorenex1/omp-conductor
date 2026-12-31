@@ -119,6 +119,7 @@ export default function registerSharedHost(pi: ExtensionAPI) {
   const launches = new Map<string, Startup>();
   const pendingUnmounts = new Map<string, {
     owner: WorkspaceOwner; parentSid: string; launchId: string; running?: Promise<void>;
+    detach: () => void; wake: () => void; released: boolean;
   }>();
 
   function sameHost(item: Session, ctx: ExtensionContext) {
@@ -232,6 +233,7 @@ export default function registerSharedHost(pi: ExtensionAPI) {
     const { owner, launchId } = pending;
     const { store, lease } = owner;
     pending.running ??= (async () => {
+      pending.released = false;
       const board = store.view();
       const launch = board.workspace?.coordinatorLaunch;
       if (board.hostMainSid !== parentSid || launch?.id !== launchId || launch.runEpoch !== lease.runEpoch ||
@@ -244,9 +246,20 @@ export default function registerSharedHost(pi: ExtensionAPI) {
         throw error;
       }
       store.settleCoordinatorLaunch(parentSid, launchId, lease.runEpoch);
+      pending.detach();
       pendingUnmounts.delete(teamId);
       owner.closeStore();
-    })().finally(() => { pending.running = undefined; });
+    })().catch(error => {
+      if (!(error instanceof ContributionError && error.code === 'VIEWS_BUSY')) {
+        pending.detach();
+        pending.released = false;
+      }
+      throw error;
+    }).finally(() => {
+      pending.running = undefined;
+      // The last Close can race the VIEWS_BUSY reply on the same pipe.
+      if (pending.released) pending.wake();
+    });
     await pending.running;
     return true;
   }
@@ -269,6 +282,13 @@ export default function registerSharedHost(pi: ExtensionAPI) {
     let owner: WorkspaceOwner | undefined;
     let relay: ProviderRelay | undefined;
     let detach: (() => void) | undefined;
+
+    function warnCleanup(name: string, error: unknown) {
+      const detail = error instanceof Error ? error.message : String(error);
+      const retry = error instanceof ContributionError && error.code === 'VIEWS_BUSY'
+        ? ` Release the handles for automatic cleanup. If still blocked, use /reconcile recover ${name} in the original Main.` : '';
+      ctx.ui.notify(`Team ${name} cleanup: ${detail}${retry}`, 'warning');
+    }
 
     function terminal(failure?: unknown, cleanupVerified = true) {
       detach?.();
@@ -298,8 +318,25 @@ export default function registerSharedHost(pi: ExtensionAPI) {
               progress.runEpoch === lease.runEpoch && progress.coordinatorSession === ws.coordinator.session &&
               progress.completed.includes('checking') && progress.blockers.some(item => item.code === 'VIEWS_BUSY')) {
             const cleanup = new WorkspaceOwner(store, projectRoot, { ...lease, session: progress.coordinatorSession }, task.member, main.member);
-            cleanup.attachProvider(owner.provider);
-            pendingUnmounts.set(lease.goalId, { owner: cleanup, parentSid: main.sid, launchId: id });
+            const provider = owner.provider;
+            cleanup.attachProvider(provider);
+            const name = ws.teamName!;
+            const wake = () => {
+              const entry = pendingUnmounts.get(lease.goalId);
+              if (lifetime.signal.aborted || entry?.owner !== cleanup) return;
+              if (entry.running) { entry.released = true; return; }
+              void retryUnmount(lease.goalId, main.sid).then(released => {
+                if (released && !lifetime.signal.aborted) ctx.ui.notify(`Team ${name} cleanup: workspace unmounted.`, 'info');
+              }, error => {
+                if (!lifetime.signal.aborted && !(error instanceof ContributionError && error.code === 'VIEWS_BUSY'))
+                  warnCleanup(name, error);
+              });
+            };
+            // A writer can block checkpointing before the provider gets a close request.
+            const detachIdle = provider.onHandlesReleased?.(wake);
+            const detachWriters = provider.onWritersReleased?.(wake);
+            pendingUnmounts.set(lease.goalId, { owner: cleanup, parentSid: main.sid, launchId: id, wake, released: false,
+              detach() { detachIdle?.(); detachWriters?.(); } });
             owner = undefined;
             store = undefined;
             await retryUnmount(lease.goalId, main.sid);
@@ -325,7 +362,8 @@ export default function registerSharedHost(pi: ExtensionAPI) {
       signal.throwIfAborted();
       if (current(ctx) !== main) throw new Error('The Main session changed during workspace preparation.');
       store = openNamedTeam(projectRoot, task.generatedName ? { generated: task.name } : { requested: task.name }, task.assignment, task.context);
-      launch.teamId = store.view().workspace!.goalId;
+      const { goalId, teamName } = store.view().workspace!;
+      launch.teamId = goalId;
       const controller = { pid: process.pid, identity: processIdentity(process.pid) };
       const lease = store.claimCoordinator(crypto.randomUUID(), board => {
         const ws = board.workspace!;
@@ -384,7 +422,7 @@ export default function registerSharedHost(pi: ExtensionAPI) {
       return { route, revalidate: check, terminal(result: SingleResult | undefined, invoked: boolean, cleanupError?: unknown) {
         const failure = cleanupError ?? (!invoked ? 'The native coordinator never entered its directory.' :
           result && result.exitCode !== 0 ? result.stderr || `Native coordinator exited with code ${result.exitCode}.` : undefined);
-        void terminal(failure, cleanupError === undefined).catch(error => ctx.ui.notify(`Team ${lease.goalId} cleanup: ${String(error)}`, 'warning'));
+        void terminal(failure, cleanupError === undefined).catch(error => warnCleanup(teamName!, error));
       } };
     } catch (error) {
       await teardown([() => terminal(error)], [error]);
@@ -715,7 +753,10 @@ export default function registerSharedHost(pi: ExtensionAPI) {
         try {
           await teardown([...pendingUnmounts].map(([id, entry]) => () => retryUnmount(id, entry.parentSid)));
         } finally {
-          for (const { owner } of pendingUnmounts.values()) owner.closeStore();
+          for (const { owner, detach } of pendingUnmounts.values()) {
+            detach();
+            owner.closeStore();
+          }
           pendingUnmounts.clear();
           for (const { store } of teams.values()) store.close();
           teams.clear();

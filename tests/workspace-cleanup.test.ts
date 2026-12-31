@@ -198,6 +198,8 @@ test.skipIf(!supported)('dirty native drafts require per-team discard and checkp
     const handler = register(team).get('workspace')!;
     await handler('clean Atlas', context(root, true, messages, title => title !== 'Discard undelivered workspace data?'));
     expect(messages.at(-1)).toContain('Discard of undelivered work was not confirmed');
+    expect(messages.at(-1)).toContain('Atlas');
+    expect(messages.at(-1)).not.toContain(id);
     expect(existsSync(native.checkpoint)).toBe(true);
     const preview = previewWorkspaceCleanup(root, { id });
     expect(preview.workspaces[0]?.losses.join(' ')).toContain('unconfirmed checkpoint');
@@ -233,6 +235,11 @@ test.skipIf(!supported)('recovery status shows coordinator names and an ambiguou
     expect(selected).toEqual([b]);
     expect(messages.at(-1)).toContain('coordinator name "Birch"');
     expect(messages.at(-1)).not.toContain('"Atlas"');
+    const unavailable = register(first, () => { throw new Error('Cannot open workspace'); }).get('reconcile')!;
+    await unavailable('status Birch', ctx);
+    expect(messages.at(-1)).toContain('Birch');
+    expect(messages.at(-1)).not.toContain(b);
+    expect(messages.at(-1)).toContain('Cannot open workspace');
   }));
 
 test.skipIf(!supported)('a team named status can be selected without changing the read-only status command', () =>

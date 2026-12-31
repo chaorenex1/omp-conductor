@@ -3,12 +3,12 @@ import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const protocol = 11;
+export const protocol = 12;
 export const collectionProtocol = 2;
 const fenceProtocolFor = platform => platform === 'darwin' ? 0 : 1;
 export const discoveryFenceProtocol = fenceProtocolFor(process.platform);
 const capabilityFor = platform =>
-  `content-objects+collect-v${collectionProtocol}+discovery-fence-v${fenceProtocolFor(platform)}+mapping-attestation-v2+retained-sources-v1+directory-mount-v1+writer-release-v1`;
+  `content-objects+collect-v${collectionProtocol}+discovery-fence-v${fenceProtocolFor(platform)}+mapping-attestation-v2+retained-sources-v1+directory-mount-v1+writer-release-v1+mount-idle-v1`;
 export const target = `${process.platform}-${process.arch}`;
 export const native = fileURLToPath(new URL('../native/workspace/', import.meta.url));
 // An installation never searches
