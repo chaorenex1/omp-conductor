@@ -10,4 +10,6 @@ Resolve overlapping work with the affected peers first. Preserve both results wh
 
 ## Hand off
 
-Use `handoff` to save progress, submit files for integration, or close with a report or blocker. Confirm whether the submission merged. Resolve conflicts on your branch before resubmitting. Include inputs, decisions, actual changes, checks, remaining risks and anything still needing verification on the merged revision. Write evidence in English and preserve original quotes.
+Plan the work and checks, not submission or receipt confirmation. Update `team_todo` to reflect actual progress **before** your final `handoff` (files, report or blocker). Leave unfinished work unfinished. A `ready` save keeps the attempt open.
+
+Check the handoff result. If a conflict keeps the attempt open, resolve it on your branch and update your plan before resubmitting. Once the attempt closes, you can check your receipt but cannot update the plan. Include inputs, decisions, actual changes, checks, remaining risks and anything still needing verification on the merged revision. Write evidence in English and preserve original quotes.

@@ -29,6 +29,7 @@ import { takeNativeJobs } from './boundary.ts';
 import { bindPreparedExpert, WorkspaceOwner } from './dispatch.ts';
 import { NativeJobAudit } from './jobs.ts';
 import { currentExpertAttempt, exactNativeRef } from './peer.ts';
+import { RuntimeAlerts, sendRuntimeAlert } from './runtime-alerts.ts';
 import { bindDelegatedPeer, completeRouteStartup, consumeRoute, discoverNativeRoles, failRouteStartup, nativeWorkspaceResourceDisposer,
   registerNativeDelegate, registerNativeParent, routeSessionAuthority, type CoordinatorRoute, type ExpertRoute, type NativeTask } from './route.ts';
 
@@ -419,7 +420,7 @@ export default function registerSharedHost(pi: ExtensionAPI) {
       detach();
       detach = undefined;
       launch.ready = true;
-      return { route, revalidate: check, terminal(result: SingleResult | undefined, invoked: boolean, cleanupError?: unknown) {
+      return { route, alerts: runtimeAlerts(ctx, route), revalidate: check, terminal(result: SingleResult | undefined, invoked: boolean, cleanupError?: unknown) {
         const failure = cleanupError ?? (!invoked ? 'The native coordinator never entered its directory.' :
           result && result.exitCode !== 0 ? result.stderr || `Native coordinator exited with code ${result.exitCode}.` : undefined);
         void terminal(failure, cleanupError === undefined).catch(error => warnCleanup(teamMemberName(task.member), error));
@@ -442,6 +443,35 @@ export default function registerSharedHost(pi: ExtensionAPI) {
       revision = next;
       pi.sendMessage({ customType: 'conductor-goal-revision', display: false,
         content: prompt('events/expert-goal-revision-notice', { revision: String(next) }) }, { triggerTurn: true, deliverAs: 'aside' });
+    });
+  }
+
+  function runtimeAlerts(ctx: ExtensionContext, route: CoordinatorRoute | ExpertRoute) {
+    const parent = session;
+    const currentParent = () => session === parent && parent?.sid === route.parentSid &&
+      parent.member === route.parent && ctx.sessionManager.getSessionId() === route.parentSid;
+    async function notify(text: string, irc: boolean) {
+      if (!currentParent()) return;
+      let handoff = '';
+      if (route.kind === 'expert' && parent?.kind === 'coordinator') {
+        const board = parent.store.view();
+        if (board.workspace?.runEpoch !== route.attempt.runEpoch || board.workspace.coordinator?.session !== parent.sid ||
+            board.control?.mode === 'stopping' || board.control?.mode === 'stopped' ||
+            board.preparations?.some(row => row.id === route.preparationId && row.cancelRequestedAt !== undefined)) return;
+        const execution = board.executions?.find(row => row.id === route.attempt.id);
+        const report = execution?.history.find(row => row.attemptId === route.attempt.attemptId)?.report;
+        handoff = `; final handoff: ${report?.outcome ?? 'not recorded'}`;
+      }
+      const body = `[Conductor runtime] ${route.member}: ${text}${handoff}`;
+      await sendRuntimeAlert(route.member, route.parent, body, irc, () => {
+        if (currentParent()) pi.sendMessage({ customType: 'conductor-runtime', display: false, content: body },
+          { triggerTurn: true, deliverAs: 'aside' });
+      });
+    }
+    return (irc: boolean) => new RuntimeAlerts(text => {
+      void notify(text, irc).catch(() => {
+        if (currentParent()) ctx.ui.notify(`Runtime notice delivery failed for ${route.member}: ${text}`, 'warning');
+      });
     });
   }
 
@@ -633,8 +663,10 @@ export default function registerSharedHost(pi: ExtensionAPI) {
             (row.name === name || executionMemberName(row) === name));
           return { ...task, name: prior?.name ?? roleName(name, 'Expert') };
         };
-        unregisterParent = registerNativeParent(ctx, task => owner.prepareExpert(expertTask(task)),
-          task => owner.requestExpert(expertTask(task)), (id, job) => owner.observeExpertJob(id, job));
+        unregisterParent = registerNativeParent(ctx, async task => {
+          const grant = await owner.prepareExpert(expertTask(task));
+          return { ...grant, alerts: runtimeAlerts(ctx, grant.route) };
+        }, task => owner.requestExpert(expertTask(task)), (id, job) => owner.observeExpertJob(id, job));
         const notice = (text: string, customType = 'conductor-notice') => {
           if (session !== admitted) return false;
           owner.store.assertLease(owner.lease);

@@ -16,6 +16,7 @@ import { roleName } from '../planning/names.ts';
 import { prompt, rolePrompt } from '../resources/prompts.ts';
 import type { WorkspaceLease } from '../storage/workspace-store.ts';
 import { nativeApprovalRelay, type NativeApprovalRelay } from './approval.ts';
+import type { RuntimeAlerts } from './runtime-alerts.ts';
 
 export interface NativeRouteContext extends Pick<ExtensionContext, 'agent' | 'cwd'> {
   sessionManager: Pick<ExtensionContext['sessionManager'], 'getSessionId'>;
@@ -98,7 +99,7 @@ interface Grant {
   route: Route;
   terminal?: (result: SingleResult | undefined, invoked: boolean, cleanupError?: unknown) => void;
   revalidate?: () => void;
-  observe?: () => void;
+  alerts?: (irc: boolean) => RuntimeAlerts;
 }
 interface NativeParent {
   member: string;
@@ -455,32 +456,44 @@ export async function routeSubprocess(run: typeof Executor.runSubprocess, option
     checkOptions(options, route, parent.cwd);
     const agent = route.kind === 'coordinator' && options.agent.source === 'bundled' && options.agent.name === 'task'
       ? { ...options.agent, systemPrompt: prompt('coordinator/role') } : options.agent;
-    let peerMessaging = options.enableIrc !== false && (!agent.tools || agent.tools.includes('write'));
-    if (peerMessaging && options.settings) {
+    let irc = options.enableIrc !== false;
+    if (irc && options.settings) {
       // Do not load native settings from this preload until its hooks are installed.
       const { cfgTaskPeerMessaging } = await import('@oh-my-pi/pi-coding-agent/task/settings');
-      peerMessaging = cfgTaskPeerMessaging.get(options.settings);
+      irc = cfgTaskPeerMessaging.get(options.settings);
     }
+    const peerMessaging = irc && (!agent.tools || agent.tools.includes('write'));
     if (parents.get(sid) !== parent) throw new Error('The native task parent ended before child admission.');
     options.signal?.throwIfAborted();
     grant.revalidate?.();
+    const alerts = grant.alerts?.(irc);
     const routed: Options = { ...options, agent, cwd: route.cwd, conductorRoute: route,
       conductorChecks: checkRegistry.current, conductorPeerMessaging: peerMessaging,
       conductorPeers: route.kind === 'delegated' ? parent.delegatedPeers : undefined,
       conductorApproval: nativeApprovalRelay(route),
       onCleanupDeferred(completion) { cleanup = completion; options.onCleanupDeferred?.(completion); },
-      ...(grant.observe && { onProgress(progress: AgentProgress) {
+      ...(alerts && { onProgress(progress: AgentProgress) {
+        if (progress.id === route.member && !options.signal?.aborted) alerts.progress(progress);
         options.onProgress?.(progress);
-        grant.observe?.();
+      } }),
+      ...(alerts && route.kind === 'expert' && peerMessaging && { onWakeJob(update: Executor.WakeJobUpdate) {
+        if (update.progress.id === route.member) alerts.wake(update);
+        options.onWakeJob?.(update);
       } }),
       keepAlive: options.keepAlive !== false && (route.kind === 'expert' && peerMessaging ||
         route.kind === 'delegated' && options.conductorPoolWorker === true),
       preloadedExtensionPaths: options.preloadedExtensionPaths?.includes(sharedExtension)
         ? options.preloadedExtensionPaths : [...options.preloadedExtensionPaths ?? [], sharedExtension] };
-    result = await deliver(route, () => {
-      invoked = true;
-      return run(routed);
-    }, peerMessaging, routed);
+    try {
+      result = await deliver(route, () => {
+        invoked = true;
+        return run(routed);
+      }, peerMessaging, routed);
+    } catch (error) {
+      if (invoked) alerts?.finish(undefined, error, options.signal);
+      throw error;
+    }
+    if (result.id === route.member) alerts?.finish(result, undefined, options.signal);
     return result;
   } finally {
     if (cleanup && route.kind === 'delegated') await cleanup;

@@ -12,7 +12,8 @@ import type { AgentReviver } from '@oh-my-pi/pi-coding-agent/registry/agent-life
 import type { AgentSessionHandle } from '@oh-my-pi/pi-coding-agent/session/agent-session-handle';
 import { getBundledAgent } from '@oh-my-pi/pi-coding-agent/task/agents';
 import type { ExecutorOptions } from '@oh-my-pi/pi-coding-agent/task/executor';
-import type { SingleResult } from '@oh-my-pi/pi-coding-agent/task/task-details';
+import type { AgentProgress, SingleResult } from '@oh-my-pi/pi-coding-agent/task/task-details';
+import { RuntimeAlerts } from '../src/host/runtime-alerts.ts';
 import { registerSharedApproval, withSharedApproval } from '../src/host/approval.ts';
 import { bindRouteReviver, carryNativeTaskItem, completeRouteStartup, consumeRoute, failRouteStartup, guardRouteStartup,
   identifyNativeTask, prepareNativeTaskJob, registerNativeParent, routeSessionAuthority, routedPrompt, routeSubprocess, routeWorker,
@@ -109,6 +110,37 @@ if (!Bun.isMainThread) {
         .toEqual([[1, 'Build', false, 'Build', context, 'agent'], [1, 'Auto', true, '  Write code  ', 'Other batch', 'task'],
           [0, 'Report', false, '  Report only  ', context, 'task'], [0, 'Other', false, 'Direct request', undefined, 'task']]);
       expect(registered).toEqual(['Main.Build', 'Main.Auto']);
+    } finally { stop(); }
+  });
+
+  test('the dispatching parent observes retries before any output and still receives the original result or error', async () => {
+    const lead = parent('Lead', 1, 'team-mainline', 'runtime-parent');
+    const notices: string[] = [];
+    const stop = registerNativeParent(lead, task => ({ route: expert(lead, task),
+      alerts: () => new RuntimeAlerts(text => notices.push(text)) }));
+    try {
+      const opts = options(lead, 'Lead.ReaderExpert', 'read-call', 0, getBundledAgent('scout')!);
+      const frames: AgentProgress[] = [];
+      opts.onProgress = row => frames.push(row);
+      stage(lead, opts);
+      const frame: AgentProgress = { id: opts.id, index: 0, agent: 'scout', agentSource: 'bundled', task: opts.task,
+        recentTools: [], recentOutput: [], requests: 1, toolCount: 0, durationMs: 78000, cost: 0, tokens: 0, status: 'running' };
+      const result: SingleResult = { ...frame, exitCode: 0, output: 'done', stderr: '', truncated: false };
+      expect(await routeSubprocess(async actual => {
+        const retry = { attempt: 1, maxAttempts: 10, delayMs: 500, startedAtMs: 10, errorMessage: 'ECONNRESET' };
+        actual.onProgress?.({ ...frame, retryState: retry });
+        expect(notices).toEqual([expect.stringContaining('retry 1/10: ECONNRESET')]);
+        actual.onProgress?.({ ...frame, requests: 2, recentOutput: ['done'] });
+        return result;
+      }, opts)).toBe(result);
+      expect(frames.map(row => row.requests)).toEqual([1, 2]);
+      expect(notices[1]).toContain('recovered after 1 retry');
+      const broken = options(lead, 'Lead.FailedExpert', 'crash-call', 0);
+      stage(lead, broken);
+      const crash = new Error('Subagent worker 4 exited mid-run: internal diagnostic');
+      await expect(routeSubprocess(async () => { throw crash; }, broken)).rejects.toBe(crash);
+      expect(notices[2]).toContain('executor threw: worker exited mid-run');
+      expect(notices).toHaveLength(3);
     } finally { stop(); }
   });
 
