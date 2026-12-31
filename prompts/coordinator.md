@@ -22,4 +22,4 @@ Verify integration through receipts and have an expert check the saved candidate
 
 ## Deliver
 
-Use `project` to deliver only verified, agreed changes to the real worktree. Confirm the full selected scope; preserve user edits and report unresolved conflicts. Leave virtual-only results on the team mainline. Handle Git separately in the real repository only as authorized, preserving unrelated changes and verifying the actual commit. Record completion for the accepted revision. Report delivery, Git status, checks and any unfinished work to Main.
+Use `project` to deliver only verified, agreed changes to the real worktree. Confirm the full selected scope; preserve user edits and report unresolved conflicts. Leave virtual-only results on the team mainline. Main owns local Git commits. Leave delivered changes uncommitted unless Main explicitly assigns you that commit. Record completion for the accepted revision. Report delivery, Git status, checks and any unfinished work to Main.

@@ -7,7 +7,7 @@ import { baselineSummary, type CaptureRequest, type CaptureResult, type StagedRe
 import type { CaptureControl } from './baseline-files.ts';
 import { directoryIdentity, identity, inspectRepository, stat } from './baseline-git.ts';
 import { initializationJournal } from './baseline-legacy.ts';
-import { captureWorkerBaseline, type Baseline } from './baseline.ts';
+import { captureWorkerBaseline } from './baseline.ts';
 
 serveBackground<CaptureRequest, CaptureResult>(async ({ authority, legacyDigest }, { signal, progress }) => {
   const { root, rootIdentity, goalId, runEpoch, session, database, databaseIdentity, coordinatorPid, recoveryToken, id, revision, intent } = authority;
@@ -76,8 +76,7 @@ serveBackground<CaptureRequest, CaptureResult>(async ({ authority, legacyDigest 
       report();
     }
     report();
-    let proof: string | undefined;
-    const control = { signal, assertAuthority, legacyLooseObjects, verified: stamp => { proof = stamp; }, scan(name) {
+    const control = { signal, assertAuthority, legacyLooseObjects, scan(name) {
       setStage(name);
       return { onEntry() { files++; batch(); }, onBytes(count) { bytes += count; batch(); } };
     } } satisfies CaptureControl;
@@ -95,9 +94,25 @@ serveBackground<CaptureRequest, CaptureResult>(async ({ authority, legacyDigest 
       setStage('baseline-staged');
       return { state: 'staged', id };
     }
-    async function stageBaseline(baseline: Baseline, confirmWindow: () => Promise<void>, catalogIdentity?: string): Promise<CaptureResult> {
-      const gitStamp = proof;
-      if (!gitStamp || baseline.root !== root || baseline.rootIdentity !== rootIdentity) throw new Error('Baseline root or Git proof changed.');
+    try {
+      const repository = inspectRepository(root);
+      const journal = legacyDigest === undefined ? undefined : initializationJournal(repository);
+      if (legacyDigest !== undefined) {
+        if (!journal) return { state: 'no-journal' };
+        const { receipt, candidate } = journal;
+        if (!receipt || !candidate || journal.plan.digest !== legacyDigest || receipt.plan !== legacyDigest ||
+            repository.kind !== 'existing' || repository.repository.gitIdentity !== journal.gitIdentity ||
+            receipt.targetRef !== repository.targetRef || receipt.head !== repository.head ||
+            receipt.head !== candidate.head || receipt.tree !== candidate.tree) return { state: 'unsealed' };
+      }
+      const { baseline, gitStamp, catalogIdentity } = await captureWorkerBaseline(repository, control, id);
+      if (baseline.root !== root || baseline.rootIdentity !== rootIdentity) throw new Error('Baseline root changed.');
+      if (journal?.receipt && journal.candidate) {
+        if (baseline.index.fingerprint !== journal.candidate.index || baseline.headTree.tree !== journal.receipt.tree) {
+          throw new Error('The sealed Git initialization index or tree no longer matches its receipt.');
+        }
+        baseline.initialization = journal.receipt;
+      }
       setStage('staging-baseline');
       let version: Extract<StagedReview, { kind: 'baseline' }>['version'];
       if (format >= firstVersionGraphFormat) {
@@ -115,26 +130,7 @@ serveBackground<CaptureRequest, CaptureResult>(async ({ authority, legacyDigest 
           root: baseline.root, rootIdentity, targetRef: baseline.targetRef, head: baseline.head, tree: baseline.tree,
           repository: baseline.repository, initialization: baseline.initialization, headTree: baseline.headTree.tree, gitStamp,
         } };
-      await confirmWindow();
       return stageResult(encoded, review);
-    }
-    try {
-      const repository = inspectRepository(root);
-      if (legacyDigest === undefined) return await captureWorkerBaseline(repository, control, id, stageBaseline);
-      const journal = initializationJournal(repository);
-      if (!journal) return { state: 'no-journal' };
-      const { receipt, candidate } = journal;
-      if (!receipt || !candidate || journal.plan.digest !== legacyDigest || receipt.plan !== legacyDigest ||
-          repository.kind !== 'existing' || repository.repository.gitIdentity !== journal.gitIdentity ||
-          receipt.targetRef !== repository.targetRef || receipt.head !== repository.head ||
-          receipt.head !== candidate.head || receipt.tree !== candidate.tree) return { state: 'unsealed' };
-      return await captureWorkerBaseline(repository, control, id, (baseline, confirmWindow, catalogIdentity) => {
-        if (baseline.index.fingerprint !== candidate.index || baseline.headTree.tree !== receipt.tree) {
-          throw new Error('The sealed Git initialization index or tree no longer matches its receipt.');
-        }
-        baseline.initialization = receipt;
-        return stageBaseline(baseline, confirmWindow, catalogIdentity);
-      });
     } catch (error) {
       report(1);
       throw error;

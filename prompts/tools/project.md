@@ -19,6 +19,6 @@ Use `write` to `members.main.address` from `board` to explain what changed in re
 `complete` records completion of the supplied `revision` only. It does not deliver files. No project action modifies the Git index or refs.
 {% if "eval" in tools %}
 
-For authorized local commits, use native `eval` with `await commit.draft({repo: realRepository})`, using the absolute `repository` from `baseline`, not the mount. Verify branch, parent, index and worktree. Delivered edits may need explicit selection with `take`. Review `draft.diff()` and exclude unrelated hunks, including staged changes. If selection is unsafe or empty, do not commit. Verify the resulting ID, parent, tree and remaining changes. Do not push or replay an interrupted commit blindly.
+Only for a commit explicitly assigned by Main, use native `eval` with `await commit.draft({repo: realRepository})`, using the absolute `repository` from `baseline`, not the mount. Verify branch, parent, index and worktree. Delivered edits may need explicit selection with `take`. Review `draft.diff()` and exclude unrelated hunks, including staged changes. If selection is unsafe or empty, do not commit. Verify the resulting ID, parent, tree and remaining changes. Do not push or replay an interrupted commit blindly.
 {% endif %}
 {% endif %}

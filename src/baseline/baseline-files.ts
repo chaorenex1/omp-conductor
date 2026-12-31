@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { closeSync, constants, fsyncSync, fstatSync, linkSync, mkdirSync, openSync, readFileSync, readSync,
   readdirSync, realpathSync, renameSync, rmSync, writeFileSync, writeSync, type BigIntStats } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { checkPath, controlPath, decode, digest, directoryIdentity, directoryMode, fold, git, gitBufferLimit, gitEnv, identity, isWorktreeInternal, order,
+import { checkPath, controlPath, decode, digest, directoryIdentity, directoryMode, fold, git, gitBufferLimit, gitEnv, identity, order,
   relativePosix, stat, type GitEntry } from './baseline-git.ts';
 import { blobLimit } from '../storage/content-object-files.ts';
 import type { ContentInput, ContentSource, ContentWriter } from '../storage/content-objects.ts';
@@ -16,7 +16,6 @@ export type CaptureControl = {
   signal?: AbortSignal;
   scan?: (stage: string) => { onEntry: () => void; onBytes: (bytes: number) => void };
   assertAuthority?: () => void;
-  verified?: (gitStamp: string) => void;
   legacyLooseObjects?: true;
 };
 
@@ -149,15 +148,9 @@ export function hashStable(path: string, info: BigIntStats, options: {
 }
 
 type ScanOptions = {
-  identities?: Map<string, string>; versions?: Map<string, string>; internal?: (path: string) => boolean;
+  identities: Map<string, string>; internal: (path: string) => boolean;
   signal?: AbortSignal; onEntry?: () => void; onBytes?: (bytes: number) => void;
 };
-
-export function scanWorkingTree(root: string, tracked: readonly GitEntry[], options: ScanOptions = {}): Scan {
-  const result = scanWorkingTreeSources(root, tracked, options).next();
-  if (!result.done) throw new Error('A read-only baseline scan cannot yield objects.');
-  return result.value;
-}
 
 export function baselineTrackedModes(tracked: readonly GitEntry[], internal: (path: string) => boolean, signal?: AbortSignal) {
   const modes = new Map<string, number>();
@@ -199,13 +192,12 @@ export function finishWorkingScan(entries: BaseEntry[], exclusions: Exclusion[],
   return { entries: entries.sort(order), exclusions: exclusions.sort(order) };
 }
 
-export function* scanWorkingTreeSources(root: string, tracked: readonly GitEntry[], options: ScanOptions,
-  capture = false): Generator<ContentSource, Scan> {
+export function* scanWorkingTreeSources(root: string, tracked: readonly GitEntry[], options: ScanOptions): Generator<ContentSource, Scan> {
   const entries: BaseEntry[] = [], exclusions: Exclusion[] = [];
-  const internal = options.internal ?? isWorktreeInternal;
+  const { internal } = options;
   const modes = baselineTrackedModes(tracked, internal, options.signal);
   let source: ContentSource | undefined;
-  const fileOptions = capture ? { ...options, write: (value: ContentSource) => { source = value; } } : options;
+  const fileOptions = { ...options, write: (value: ContentSource) => { source = value; } };
   const stack: { path: string; info?: BigIntStats }[] = [{ path: '' }];
   while (stack.length) {
     options.signal?.throwIfAborted();
@@ -223,7 +215,7 @@ export function* scanWorkingTreeSources(root: string, tracked: readonly GitEntry
     const children = readdirSync(fullDir, { encoding: 'buffer' });
     if (dir) {
       entries.push({ path: dir, mode: directoryMode, size: 0, object: null });
-      options.identities?.set(dir, identity(original));
+      options.identities.set(dir, identity(original));
       options.onEntry?.();
     }
     const seen = new Set<string>();
@@ -252,14 +244,13 @@ export function* scanWorkingTreeSources(root: string, tracked: readonly GitEntry
         const mode = baselineFileMode(modes, path, Number(info.mode));
         entries.push({ path, mode, size, object });
         options.onEntry?.();
-        options.identities?.set(path, identity(info));
-        options.versions?.set(path, `${info.mtimeNs}:${info.ctimeNs}`);
+        options.identities.set(path, identity(info));
       } else {
         exclusions.push(baselineSpecialPath(path));
       }
     }
     const after = stat(fullDir);
-    if (!after?.isDirectory() || !unchanged(original, after)) throw new Error(`Working directory changed while collecting: ${dir || root}`);
+    if (!after?.isDirectory() || identity(original) !== identity(after)) throw new Error(`Working directory changed while collecting: ${dir || root}`);
   }
   return finishWorkingScan(entries, exclusions, options.identities);
 }

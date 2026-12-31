@@ -2,10 +2,10 @@ import { Database } from 'bun:sqlite';
 import { expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { addAbortListener } from 'node:events';
-import { existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync,
+  writeFileSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
-import { git, inspectRepository } from '../src/baseline/baseline-git.ts';
-import { captureWorkerBaseline } from '../src/baseline/baseline.ts';
+import { git } from '../src/baseline/baseline-git.ts';
 import { nativeCaptureBatchSize, withNativeCollector } from '../src/baseline/native-collector.ts';
 import { watchRealInputs } from './real-watch-fixture.ts';
 import { currentRealTree, reconcileRealInputs, settleRealInputs } from '../src/publication/external-input.ts';
@@ -67,46 +67,53 @@ test('startup independently persists HEAD, index and disk evidence, including ig
   } finally { store.close(); }
 }, 12_000);
 
-test.each(process.platform === 'linux' ? ['direct write', 'shared mmap'] : ['direct write'])(
-  'the baseline final native fence rejects a %s after stable acquisition', async change => {
+test.each(process.platform === 'linux' ? ['open writer', 'shared mmap'] : ['open writer'])(
+  'startup keeps sampled bytes when an %s changes the worktree during staging', async change => {
   using fixture = scanFixture(2, 4097);
   const { root } = fixture, target = join(root, largePath);
-  const mapped = change === 'shared mmap' ? Bun.mmap(target, { shared: true }) : undefined;
-  if (mapped) mapped[0] = mapped[0]!; // Dirty the page before the native observation window opens.
+  const original = readFileSync(target);
+  const updated = Buffer.from(original);
+  updated[0] = updated[0]! ^ 0xff;
   const store = start(root);
   try {
-    const lease = store.claimCoordinator('late-baseline');
-    const before = confirmedInput(root), authority = store.reserveBaselineCapture(lease);
-    let changed: Files | undefined;
+    const lease = store.claimCoordinator('concurrent-startup');
+    const mapped = change === 'shared mmap' ? Bun.mmap(target, { shared: true }) : undefined;
+    const fd = openSync(target, 'r+');
     try {
-      const error = await rejectedOperation(captureWorkerBaseline(inspectRepository(root),
-        { assertAuthority: () => store.assertBaselineCapture(authority) }, authority.id, async (captured, fence) => {
-          const sampled = captured.entries.find(entry => entry.path === largePath)!;
-          const prior = fixture.initial.get(largePath)!;
-          expect(sampled).toMatchObject(prior);
-          expect(readContent(root, sampled.object!).length).toBe(prior.size);
-          if (mapped) {
-            const stamp = lstatSync(target, { bigint: true });
-            mapped[0] = mapped[0]! ^ 0xff;
-            const after = lstatSync(target, { bigint: true });
-            expect([after.size, after.mtimeNs, after.ctimeNs]).toEqual([stamp.size, stamp.mtimeNs, stamp.ctimeNs]);
-            const object = createHash('sha256').update(readFileSync(target)).digest('hex');
-            expect(object).not.toBe(prior.object);
-            changed = new Map(fixture.initial).set(largePath, { ...prior, object });
-          } else changed = fixture.rewrite(5, fixture.initial, [largePath]);
-          await fence();
-        }));
-      expect(error.message).toMatch(mapped
-        ? /working inputs changed during baseline capture and could not be confirmed/i
-        : /working inputs changed (?:or lost observation coverage|during baseline capture)/i);
-    } finally { store.discardBaselineCapture(authority); }
-    expect(confirmedInput(root)).toEqual(before);
-    expect(changed).toBeDefined();
-    await prepareStartupBaseline({ store, root, lease });
-    verifyTrees(store, changed!);
-    const latest = changed!.get(largePath)!;
-    expect(createHash('sha256').update(readContent(root, latest.object)).digest('hex')).toBe(await hashFile(join(root, largePath)));
+      await prepareStartupBaseline({ store, root, lease }, { onProgress({ stage }) {
+        if (stage !== 'staging-baseline') return;
+        if (mapped) mapped[0] = updated[0]!;
+        else writeSync(fd, updated, 0, 1, 0);
+        writeFileSync(join(root, 'late.txt'), 'created during startup');
+      } });
+    } finally { closeSync(fd); }
+    verifyTrees(store, fixture.initial);
+    const baseline = store.baseline();
+    const sampled = baseline.entries.find(entry => entry.path === largePath)!;
+    expect(readContent(root, sampled.object!, sampled.size)).toEqual(original);
+    expect(baseline.entries.some(entry => entry.path === 'late.txt')).toBeFalse();
+    expect(readFileSync(target)).toEqual(updated);
+    await reconcileRealInputs(store, { lease });
+    const real = store.read((board, db) => currentRealTree(db, board, baseline));
+    expect(real.get(largePath)?.object).toBe(createHash('sha256').update(updated).digest('hex'));
+    expect(real.get('late.txt')?.object).toBe(createHash('sha256').update('created during startup').digest('hex'));
     fixture.checkGit();
+  } finally { store.close(); }
+}, 12_000);
+
+test('a Git index change before acceptance still invalidates startup without reverting the user edit', async () => {
+  using fixture = scanFixture(1, 12);
+  const { root } = fixture;
+  const store = start(root);
+  try {
+    const lease = store.claimCoordinator('changing-index');
+    const before = confirmedInput(root);
+    writeFileSync(join(root, 'user.txt'), 'selected by user\n');
+    await expect(prepareStartupBaseline({ store, root, lease }, { onProgress({ stage }) {
+      if (stage === 'baseline-staged') git(root, ['add', 'user.txt']).check();
+    } })).rejects.toThrow(/Git index or reference changed/);
+    expect(confirmedInput(root)).toEqual(before);
+    expect(git(root, ['show', ':user.txt']).text()).toBe('selected by user');
   } finally { store.close(); }
 }, 12_000);
 

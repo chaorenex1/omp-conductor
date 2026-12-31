@@ -8,7 +8,7 @@ import { dirname, join } from 'node:path';
 import { providerPath } from '../bin/workspace-component.mjs';
 import { captureProject } from '../src/baseline/baseline-capture.ts';
 import { directoryIdentity, git, identity, stat, worktreeBoundary } from '../src/baseline/baseline-git.ts';
-import { projectNativeTree, sampleNativeTree } from '../src/baseline/baseline-native-tree.ts';
+import { sampleNativeTree } from '../src/baseline/baseline-native-tree.ts';
 import { currentRealTree, reconcileRealInputs, type RealInputSettlement } from '../src/publication/external-input.ts';
 import { externalInputs, realInputs } from '../src/storage/input-history.ts';
 import { revisionTree } from '../src/workspace/branch-state.ts';
@@ -179,16 +179,10 @@ async function productionCapture(root: string, store: WorkspaceStore, lease: Wor
     previous = bytes;
   }
   const expected = workload(files);
-  const nativeWorkingBytes = (stageBytes['capturing-working-tree'] ?? 0) + (stageBytes['reconciling-working-tree'] ?? 0);
-  const verifiedWholeTree = Object.hasOwn(stageBytes, 'verifying-working-tree');
-  const wholeTreeVerificationBytes = stageBytes['verifying-working-tree'] ?? 0;
+  const nativeWorkingBytes = stageBytes['capturing-working-tree'] ?? 0;
   assert(nativeWorkingBytes >= expected.sourceBytes);
-  if (verifiedWholeTree) {
-    assert(wholeTreeVerificationBytes >= expected.sourceBytes, 'gap verification progress omitted bytes from a completed full pass');
-  }
   return { captureToConfirmationMs, routeObservationMs: observationMs, ...expected, verifiedObjects, progress, stageBytes,
-    nativeWorkingBytes, wholeTreeVerificationBytes,
-    singleWorkingAcquisitionObserved: nativeWorkingBytes === expected.sourceBytes && !verifiedWholeTree,
+    nativeWorkingBytes, singleWorkingAcquisitionObserved: nativeWorkingBytes === expected.sourceBytes,
     catalogRoute: installed ? 'private-install-receipt-matches' : before ? 'existing-wal-same-identity' : 'new-catalog-no-private-install-receipt',
     walBytesAfterConfirmation: contentWalBytes(root) };
 }
@@ -224,14 +218,14 @@ async function readerSample(smallFiles: number, round: number, readers: typeof r
   const started = performance.now();
   const tree = await withNativeCollector(root, { rootIdentity, readers, onStats: stats => { native = stats; },
     onReadBytes: bytes => { readBytes += bytes; } }, collector => sampleNativeTree(collector,
-    { rootIdentity, internal, modes: new Map(), requireWriteExclusion: false }));
+    { rootIdentity, internal, modes: new Map() }));
   const collectorToCloseMs = elapsed(started);
   assert.equal(readBytes, expected.sourceBytes, 'stable traversal did not report exactly one acquisition pass');
   assert.equal(native.objectsWritten, expected.distinctObjects);
   assert.equal(native.objectsReused, expected.files - expected.distinctObjects);
   assert.equal(native.bytesWritten, expected.distinctBytes);
   assert.equal(native.bytesReused, expected.sourceBytes - expected.distinctBytes);
-  checkFiles(projectNativeTree(tree).entries, files);
+  checkFiles(tree.entries, files);
   await assertPhysicalImages(root, fixture.initial);
   emit({ type: 'raw-sample', path: 'withNativeCollector/sampleNativeTree',
     phase: repeated ? 'native-dedup-heavy' : 'native-readers', readers, round,
@@ -739,8 +733,7 @@ async function evidenceRound(count: number, round: number, profile: 'mixed' | 's
         if (rewrite) assert(scan.scanStats.bytesWritten >= expectedWorkload.newLogicalBytes);
         else assert.equal(scan.scanStats.objectsWritten, 0, 'identical rewrite inserted new content');
       }
-      const readBytes = cold ? (stageBytes['capturing-working-tree'] ?? 0) + (stageBytes['reconciling-working-tree'] ?? 0) +
-        (stageBytes['verifying-working-tree'] ?? 0) : null;
+      const readBytes = cold ? stageBytes['capturing-working-tree'] ?? 0 : null;
       emit({ type: 'sample', valid: true, phase, round, totalMs, workload: expectedWorkload, cache, durability, filesystemType,
         scope: 'production file-to-confirmed-versions, no mount',
         timings: { openMs, operationMs, closeMs, startupStagesMs: cold ? firstStageAt : null,
@@ -807,7 +800,7 @@ else if (section === 'evidence' || section === '--evidence-round') {
     section, smallFiles, rounds, platform: process.platform, arch: process.arch, bun: Bun.version,
     providerSha256: await hashFile(providerPath()),
     timing: 'fixture generation, provider checksum and independent Git/worktree/SQLite/loose-object oracles excluded; OS caches not dropped',
-    attribution: 'captureProject uses the production default with its coverage/retry policy; exact reader counts and writer counters are bridge-only. Native read bytes are reported source payload bytes, not physical I/O or SHA-256 invocations.',
+    attribution: 'captureProject uses the production retry policy; exact reader counts and writer counters are bridge-only. Native read bytes are reported source payload bytes, not physical I/O or SHA-256 invocations.',
     unmeasured: ['native stage timings or writer counters inside captureProject', 'exact SQLite queue age and commit vs fsync split',
       'OS cache misses or storage I/O', 'physical ENOSPC', 'concurrent first builds', 'lost receipt after durable stream installation',
       'signal delivery at an exact stream offset'] });

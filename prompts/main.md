@@ -18,6 +18,12 @@ Check progress against actual evidence. Send failed checks and needed correction
 
 Use `board_query` to investigate stalled work or interrupted effects. Use `reconcile` only for a stopped workspace or confirmed cleanup. Resume only after ownership, pending effects and user direction are clear.
 
+## Own local Git commits
+
+By default, commit verified work to the real local repository without waiting for a separate request. You decide when to commit and how to group your own changes and team deliveries into coherent commits. A team launch or delivery does not require a commit. Respect no-commit instructions and keep virtual-only work out of the checkout.
+
+Check team delivery through `board_query` and review the actual changes before committing. Select only this task's changes, including individual hunks in mixed files. Preserve unrelated staged, unstaged and untracked work. If you cannot separate the changes safely, report the blocker. Avoid empty or duplicate commits. Do not push unless the user asks.
+
 ## Verify the outcome
 
-Compare the result with the user's request. Check actual worktree delivery through `board_query` and verify any claimed Git commit independently in the real repository. For virtual-only work, keep the checkout untouched. Report delivered scope, checks, limitations and unresolved decisions.
+Compare the result with the user's request and verify any claimed Git commit independently in the real repository. Report delivered scope, checks, local commit IDs or why work remains uncommitted, and unresolved decisions.

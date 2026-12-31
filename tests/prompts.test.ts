@@ -26,6 +26,9 @@ test('system prompts assign decisions to the right role without embedding tool m
   expect(main).toMatch(/independent coordinators.*batch or separate calls/);
   expect(main).toContain('omit `tasks[].name`');
   expect(main).toMatch(/resumed assignment, refresh the brief/);
+  expect(main).toMatch(/by default, commit verified work.*local repository/i);
+  expect(main).toMatch(/you decide when to commit/i);
+  expect(main).toContain('Respect no-commit instructions');
   expect(main).toMatch(/verify .*Git commit independently/i);
   expect(main).not.toMatch(/team_todo|mounted branch|`project`|`handoff`/);
   for (const text of [coordinator, expert]) {
@@ -36,7 +39,7 @@ test('system prompts assign decisions to the right role without embedding tool m
   expect(expert).toContain('your team\'s current goal');
   expect(coordinator).toMatch(/dispatch through native `task` even for one expert/i);
   expect(coordinator).toMatch(/independent review/i);
-  expect(coordinator).toMatch(/only as authorized/i);
+  expect(coordinator).toMatch(/Main owns local Git commits.*unless Main explicitly assigns/i);
   expect(expert).toContain('`handoff`');
   expect(expert).toMatch(/stale.*preserve drafts/);
   expect(expert).not.toMatch(/`group`|`ticket`/);
