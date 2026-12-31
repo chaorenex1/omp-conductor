@@ -281,6 +281,29 @@ live('opens the directory mount from Node and refuses to unmount a held director
   });
 });
 
+live('unmounts on the first close after native modules have been unloaded', async () => {
+  await withWorkspace(async workspace => {
+    const { cwd } = await workspace.openView('modules', 1);
+    const image = readFileSync(join(process.env.SystemRoot!, 'System32', 'version.dll'));
+    const kernel = dlopen('kernel32.dll', {
+      LoadLibraryExW: { args: ['ptr', 'ptr', 'u32'], returns: 'u64' },
+      FreeLibrary: { args: ['u64'], returns: 'bool' },
+    });
+    try {
+      for (let i = 0; i < 6; i++) {
+        const path = join(cwd, `extension-${i}.pyd`);
+        writeFileSync(path, image);
+        // Map a real executable image without running its initialization code.
+        const module = kernel.symbols.LoadLibraryExW(ptr(Buffer.from(`${path}\0`, 'utf16le')), null, 1);
+        expect(BigInt(module)).not.toBe(0n);
+        expect(kernel.symbols.FreeLibrary(module)).toBe(true);
+      }
+      await workspace.close();
+      expect(existsSync(cwd)).toBe(false);
+    } finally { kernel.close(); }
+  });
+});
+
 live('honors native exclusive shares and refuses checkpoint or unmount while retained mappings can write', async () => {
   await withWorkspace(async workspace => {
     const a = await workspace.openView('group-a', 1);

@@ -265,6 +265,7 @@ struct Mount::State {
     Open* firstOpen = nullptr;
     std::function<void()> onIdle;
     std::thread purgeWorker;
+    bool purging = false;
     bool stopPurge = false;
     size_t cleanedFiles = 0;
     std::condition_variable released;
@@ -287,16 +288,21 @@ struct Mount::State {
         GetSystemTimePreciseAsFileTime(&now);
         time = (uint64_t(now.dwHighDateTime) << 32) | now.dwLowDateTime;
     }
+    void startPurge() {
+        if (!purgeWorker.joinable()) purgeWorker = std::thread([this] { drainSections(); });
+        purging = true;
+        released.notify_all();
+    }
+
     // Cleanup can precede the last unmap. Windows can then keep the section on
     // standby indefinitely without issuing Close. A metadata-only open/close
     // lets FlushAndPurgeOnCleanup run again; only the real Close retires a handle.
     void drainSections() {
         std::unique_lock guard(releaseLock);
         while (!stopPurge) {
-            released.wait(guard, [&] { return stopPurge || (onIdle && cleanedFiles); });
+            released.wait(guard, [&] { return stopPurge || (purging && cleanedFiles); });
             auto delay = std::chrono::milliseconds(125);
-            while (!stopPurge && onIdle && cleanedFiles) {
-                if (released.wait_for(guard, delay, [&] { return stopPurge || !onIdle || !cleanedFiles; })) break;
+            while (!stopPurge && purging && cleanedFiles) {
                 std::vector<std::wstring> paths;
                 for (auto* h = firstOpen; h; h = h->next) {
                     if (!h->cleaned) continue;
@@ -316,6 +322,7 @@ struct Mount::State {
                         nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr)};
                 }
                 guard.lock();
+                if (released.wait_for(guard, delay, [&] { return stopPurge || !purging || !cleanedFiles; })) break;
                 delay = std::min(delay * 2, std::chrono::milliseconds(4000));
             }
         }
@@ -523,7 +530,7 @@ struct Mount::State {
             std::lock_guard guard(state.releaseLock);
             handle.cleaned = true;
             ++state.cleanedFiles;
-            if (state.onIdle) state.released.notify_all();
+            if (state.purging) state.released.notify_all();
         }
         if (!(flags & FspCleanupDelete)) return;
         const auto status = attempt([&]() -> NTSTATUS {
@@ -545,7 +552,10 @@ struct Mount::State {
             if (handle->cleaned) --state.cleanedFiles;
             delete handle;
             state.handles.subtract(1);
-            if (!state.firstOpen && state.onIdle) std::exchange(state.onIdle, {})();
+            if (!state.firstOpen) {
+                state.purging = false;
+                if (state.onIdle) std::exchange(state.onIdle, {})();
+            }
         }
         state.released.notify_all();
     }
@@ -862,10 +872,7 @@ std::string Mount::watchHandles(std::function<void()> onIdle) {
     std::lock_guard guard(state.releaseLock);
     if (!state.firstOpen) return {};
     state.onIdle = std::move(onIdle);
-    if (!state.purgeWorker.joinable()) {
-        state.purgeWorker = std::thread([&state] { state.drainSections(); });
-    }
-    state.released.notify_all();
+    state.startPurge();
     BusyHandles busy;
     for (auto* h = state.firstOpen; h; h = h->next) {
         if (!busy.sample(h->branch ? std::string_view(h->branch->label) : std::string_view{}, h->view.get(), h->file)) break;
@@ -880,6 +887,9 @@ void Mount::close(std::function<void()> onIdle) {
         // Root verification closes Win32 handles before WinFsp delivers Close.
         // Let callbacks drain without blocking pending filesystem operations.
         std::unique_lock lock(state.releaseLock);
+        // Revisit standby images within the grace period, before reporting a busy mount.
+        // Arm the owner's idle notification only if the final check still refuses close.
+        if (state.cleanedFiles) state.startPurge();
         state.released.wait_for(lock, releaseGrace, [&] { return state.stopped || !state.handles.current.load(); });
     }
     {
