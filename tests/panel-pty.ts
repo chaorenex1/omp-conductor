@@ -61,9 +61,20 @@ try {
   writeFileSync(join(cwd, 'fixture.txt'), 'unstaged\n');
   const head = git('rev-parse', 'HEAD');
   const index = readFileSync(join(cwd, '.git', 'index'));
-  const team = openNamedTeam(cwd, 'KeepTeam', 'Keep this result', 'Inspect parallel teams');
-  const keepId = team.view().workspace!.goalId;
+  const team = openNamedTeam(cwd, 'KeepTeam', 'Inspect the result', 'Inspect parallel teams');
+  const first = team.claimCoordinator('first');
+  const keepId = first.goalId;
+  team.mutate(board => { board.goalPlan = { revision: 1, text: 'First review', conditions: [] }; }, first);
+  team.releaseCoordinator(first);
   team.close();
+  const resumed = openNamedTeam(cwd, 'KeepTeam', 'Keep this result', 'Retain reviewed work');
+  const second = resumed.claimCoordinator('second', board => {
+    const ws = board.workspace!;
+    ws.coordinatorLaunch = { id: 'second', runEpoch: ws.runEpoch, member: 'KeepTeam-2', parent: 'Main', role: 'task',
+      callId: 'review', itemIndex: 0, phase: 'settled' };
+  }, { preparation: true });
+  resumed.releaseCoordinator(second);
+  resumed.close();
   const retired = openNamedTeam(cwd, 'RemoveTeam', 'Review before removing', 'Inspect parallel teams');
   const removeId = retired.view().workspace!.goalId;
   retired.close();
@@ -140,10 +151,24 @@ try {
 
   await painted(['Conductor · Main', 'Panel Offline'], 12000);
   negotiating = false;
-  send('/team KeepTeam\r');
-  await painted(['成员', '任务', '变更', '交付', '记录', '切换团队', '筛选成员']);
+  send('/team KeepTeam-2\r');
+  await painted(['成员', '任务', '变更', '交付', '记录', '切换团队', '筛选成员', 'KeepTeam-2 · Keep this result']);
+  send('\r');
+  await painted(['当前目标：Keep this result', '团队：KeepTeam-2 · 目标 r2', '角色：协调者']);
+  send('\x1b');
+  await painted(['Enter 展开详情']);
   send('t');
-  await painted(['团队总览', 'KeepTeam', 'RemoveTeam']);
+  await painted(['团队总览', 'KeepTeam-2', 'First review', 'RemoveTeam']);
+  send('/First review\r');
+  await painted(['筛选：First review']);
+  send('\r');
+  await painted(['KeepTeam · First review', '历史派工', '成员']);
+  send('\r');
+  await painted(['本轮派工：Inspect the result', '本轮简报：Inspect parallel teams']);
+  send('\x1b');
+  await painted(['Enter 展开详情']);
+  send('t');
+  await painted(['团队总览', 'KeepTeam-2', 'RemoveTeam']);
   send('/RemoveTeam\r');
   await painted(['筛选：RemoveTeam']);
   send('\r');
@@ -162,6 +187,10 @@ try {
   await painted(['团队总览', 'KeepTeam']);
   send('\x1b');
   await painted(['RemoveTeam · Review before removing']);
+  send('\x1b');
+  await painted(['Panel Offline']);
+  send('/team KeepTeam\r');
+  await painted(['KeepTeam · First review', '历史派工']);
   send('\x1b');
   await painted(['Panel Offline']);
   send('/workspace\r');

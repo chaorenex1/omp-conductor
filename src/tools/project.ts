@@ -2,11 +2,11 @@ import type { ExtensionAPI } from '@oh-my-pi/pi-coding-agent';
 import { realpathSync } from 'node:fs';
 import { captureProject, type CaptureOptions, type InitializationSummary } from '../baseline/baseline-capture.ts';
 import type { InitializationPlan } from '../baseline/baseline-legacy.ts';
-import { applyGoalDirection, revokeChangedGoalInputs } from '../planning/control.ts';
+import { applyGoalDirection } from '../planning/control.ts';
 import type { Assignment, Board } from '../planning/model.ts';
 import { mainBranchId } from '../planning/names.ts';
-import { effectiveGoal, goalSource, PlanError, requireActiveAttempt, type ConditionChange, type GoalConditionDefinition,
-  type GoalPlan, type GoalSource, type GoalVersion } from '../planning/plan.ts';
+import { effectiveGoal, goalHistory, PlanError, recordGoal, requireActiveAttempt, teamMemberName, type ConditionChange, type GoalConditionDefinition,
+  type GoalPlan, type GoalSource } from '../planning/plan.ts';
 import { deliverTeam } from '../publication/team-delivery.ts';
 import { prompt } from '../resources/prompts.ts';
 import { teamNameOf, type WorkspaceLease, type WorkspaceStore } from '../storage/workspace-store.ts';
@@ -54,12 +54,6 @@ export async function prepareStartupBaseline({ root, store, lease }: Pick<Projec
 function baselineIssue(board: Board) {
   if (board.workspace?.baselineId) return;
   return { state: 'baseline_unavailable', message: 'No Git baseline was captured at startup for this team. A Git worktree on a local branch is required, not a first commit.' };
-}
-
-function history(board: Board): GoalVersion[] {
-  if (board.goalHistory) return board.goalHistory;
-  if (!board.goalPlan) return [];
-  return [{ goalPlan: board.goalPlan, source: goalSource(board)! }];
 }
 
 function completion(board: Board, revision: number | undefined) {
@@ -131,10 +125,7 @@ function expectRevision(board: Board, revision: number) {
 }
 
 function appendGoal(board: Board, goalPlan: GoalPlan, source: GoalSource, conditionChanges?: ConditionChange[]) {
-  const previousIntent = board.goalPlan?.intentRevision;
-  (board.goalHistory ??= history(board)).push({ goalPlan, source, conditionChanges });
-  board.goalPlan = goalPlan;
-  if (conditionChanges?.length || goalPlan.intentRevision !== previousIntent) revokeChangedGoalInputs(board, goalPlan.revision);
+  recordGoal(board, goalPlan, source, conditionChanges);
   return { ...currentGoal(board), state: 'accepted' };
 }
 
@@ -181,9 +172,12 @@ export function registerProjectTool(pi: ExtensionAPI, authority: () => ProjectAu
       try {
         if ('lease' in current) store.assertLease(current.lease);
         if (action === 'view' || action === 'history') return store.read(board => {
-          if ('attempt' in current) requireActiveAttempt(board, current.attempt, current.sid);
-          return response(action === 'view' ? currentGoal(board) : { ...startupText(board),
-            history: history(board).map(item => ({ ...item, completion: completion(board, item.goalPlan.revision) })) });
+          const attempt = 'attempt' in current ? requireActiveAttempt(board, current.attempt, current.sid) : undefined;
+          const result = action === 'view' ? currentGoal(board) : { ...startupText(board),
+            dispatchHistory: board.dispatchHistory?.map(({ snapshot, ...dispatch }) => dispatch),
+            history: goalHistory(board).map(item => ({ ...item, completion: completion(board, item.goalPlan.revision) })) };
+          return response(attempt ? { ...result, expertName: teamMemberName(attempt.member),
+            expertTask: attempt.task, expertContext: attempt.context } : result);
         });
         if (role === 'expert' || !('lease' in current)) throw new PlanError('Experts can only view the current goal and its history.');
         if (action === 'baseline') {

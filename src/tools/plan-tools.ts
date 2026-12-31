@@ -8,7 +8,7 @@ import { preparationOwnerState, projectPreparations } from '../host/preparations
 import { attemptSuperseded, feedbackStatus } from '../planning/control.ts';
 import type { Assignment, Board, RecordEntry, TicketRecord, TicketRecordStatus } from '../planning/model.ts';
 import { NamingError, roleName } from '../planning/names.ts';
-import { createPlanGroup, discardPlanGroup, effectiveGoal, executions, executionStatus, logicalGroup, pausePlanGroup, PlanError, requireActiveAttempt,
+import { createPlanGroup, discardPlanGroup, effectiveGoal, executionMemberName, executions, executionStatus, logicalGroup, pausePlanGroup, PlanError, requireActiveAttempt,
   revisePlanGroup, teamMemberName, type LogicalGroup, type SharedAssignment,
 } from '../planning/plan.ts';
 import { publicPlans, publicTodo, TodoRevisionError, todoOwner, viewTodos } from '../planning/team-todo.ts';
@@ -164,8 +164,11 @@ export function teamOverview(board: Board, actorSid: string, conflicts: readonly
   const report = board.supervision?.current;
   const currentGroups = new Set(board.groups?.filter(group => group.state !== 'discarded').map(group => group.groupId));
   const activeConflicts = conflicts.filter(conflict => currentGroups.has(conflict.groupId));
-  const executionRows = executions(board);
-  const recentExecutions = executionRows.slice(-12).map(execution => ({ executionId: execution.id, name: execution.name,
+  const executionRows = executions(board).filter(execution => {
+    const epoch = (execution.active ?? execution.history.at(-1))?.runEpoch;
+    return epoch === undefined || epoch === ws.runEpoch;
+  });
+  const recentExecutions = executionRows.slice(-12).map(execution => ({ executionId: execution.id, name: executionMemberName(execution),
     groupId: execution.groupId, status: executionStatus(execution, board) }));
   return {
     teamId: ws.goalId, teamName: teamNameOf(board), goal: board.goalPlan?.text ?? board.goal,
@@ -336,7 +339,7 @@ export function registerPlanTools(pi: ExtensionAPI, options: PlanTools, role: 'm
           if (input.action === 'create') {
             const { groupId, depends, ...fields } = input.spec;
             const entry: TicketRecord = { ...fields, id: randomUUID(), groupId: groupId ?? undefined, depends: depends ?? [],
-              recordStatus: input.status ?? 'pending', recordRev: 1, recordBy };
+              recordStatus: input.status ?? 'pending', recordRev: 1, recordBy, recordEpoch: state.workspace!.runEpoch };
             state.tickets.push(entry);
             return publicTicket(entry);
           }
@@ -356,6 +359,7 @@ export function registerPlanTools(pi: ExtensionAPI, options: PlanTools, role: 'm
             else if (status !== 'cancelled') delete entry.reason;
           }
           entry.recordBy = recordBy;
+          entry.recordEpoch = state.workspace!.runEpoch;
           entry.recordRev = recordRev + 1;
           return publicTicket(entry);
         });
@@ -549,7 +553,7 @@ export function registerPlanTools(pi: ExtensionAPI, options: PlanTools, role: 'm
       let handedOff: Map<string, RecordEntry> | undefined;
       const publicExecutions = relevant.map(row => {
         const groupAccess = visible(row.groupId);
-        return { executionId: row.id, name: row.name, groupId: row.groupId, planningGroupId: row.planningGroupId, status: executionStatus(row, state),
+        return { executionId: row.id, name: executionMemberName(row), groupId: row.groupId, planningGroupId: row.planningGroupId, status: executionStatus(row, state),
           active: row.active && publicAttempt(state, row, row.active, groupAccess),
           history: row.history.map(entry => {
             const ownReport = !attempt || row.id === attempt.id;

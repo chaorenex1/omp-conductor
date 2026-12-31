@@ -5,7 +5,7 @@ import { safeText } from './text.ts';
 const proseFields: Readonly<Record<string, string>> = {
   summary: '摘要', evidence: '证据', evidencePreview: '证据摘要', task: '步骤', constraints: '全局约束',
   exclusions: '排除项', reason: '原因', text: '正文', nextStep: '下一步',
-  goal: '当前目标', teamTask: '启动派工', projectGoal: '启动简报',
+  goal: '当前目标', teamTask: '本轮派工', projectGoal: '本轮简报',
 };
 const detailNames: Readonly<Record<string, string>> = {
   ...proseFields,
@@ -313,8 +313,11 @@ function resultDetails(name: string, args: Fields, data: Fields, blocks: CardBlo
   const action = args.action;
   if (name !== 'handoff') blocks.push(...evidenceBlocks('补充证据', data.evidence, true));
   if (data.teamTask) {
-    if (data.teamTask !== data.goal) blocks.push(...evidenceBlocks('启动派工', data.teamTask, true));
-    if (data.projectGoal !== data.teamTask) blocks.push(...evidenceBlocks('启动简报', data.projectGoal, true));
+    if (data.expertContext) blocks.push(...evidenceBlocks('本批共享简报', data.expertContext, true));
+    if (data.teamTask !== data.goal) blocks.push(...evidenceBlocks(data.expertName ? '协调者派工' : '本轮派工', data.teamTask, true));
+    if (data.projectGoal !== data.teamTask && data.projectGoal !== data.expertContext) {
+      blocks.push(...evidenceBlocks(data.expertName ? '团队简报' : '本轮简报', data.projectGoal, true));
+    }
   }
   if (name === 'board' || name === 'board_query') {
     executionHistory(data, blocks);
@@ -372,6 +375,11 @@ function resultDetails(name: string, args: Fields, data: Fields, blocks: CardBlo
       if (rows.length) history.push(heading(revision(goal.revision) || '历史版本'), ...rows);
     }
     section(blocks, '历史目标要求', history);
+    for (const value of list(data.dispatchHistory)) {
+      const dispatch = fields(value);
+      section(blocks, `历史派工 · 第 ${text(dispatch.runEpoch)} 轮`, facts([['团队', text(dispatch.teamName)],
+        ['派工', text(dispatch.teamTask)], ['简报', text(dispatch.projectGoal)], ['目标版本', revision(dispatch.goalRevision)]]));
+    }
   }
   if (name === 'board_query' && (action === 'recovery' || data.state === 'local_diagnostics')) recoveryDetails(data, blocks);
   if (name === 'board_query' && action === 'history') {

@@ -14,7 +14,7 @@ import { submissionCheckDefinition } from '../collaboration/submission-check.ts'
 import { canConfirmControlStopped, confirmControlStopped, feedbackStatus, receiveFeedback, type FeedbackRecord } from '../planning/control.ts';
 import type { Board, Execution, TeamPlan, Ticket } from '../planning/model.ts';
 import { roleName } from '../planning/names.ts';
-import { assertTeamName, assertWorkNotCancelled, executions, PlanError, requireActiveAttempt, teamMemberName } from '../planning/plan.ts';
+import { assertTeamName, assertWorkNotCancelled, executions, PlanError, recordGoal, requireActiveAttempt, teamMemberName } from '../planning/plan.ts';
 import { applyTodo, assertTodoWritable, type TodoOwner, type TodoWrite } from '../planning/team-todo.ts';
 import { ContributionError, fragmentHistory, readConfirmedSyncImage, readLedger, unfinished } from '../workspace/checkpoints.ts';
 import { mainlineSteps } from '../publication/external-input.ts';
@@ -60,6 +60,7 @@ export interface WorkspaceState {
   protocol: number;
   /** New teams namespace native journals; historical journals keep their original names. */
   nativeScope?: string;
+  /** Original dispatch key for reopening the draft. Use teamNameOf for the current native name. */
   teamName?: string;
   legacyReceiptRevision?: number;
   legacyMainline?: string;
@@ -313,11 +314,9 @@ export function listTeams(cwd: string): Board[] {
   return teams;
 }
 
-function recordedTeamNames(board: Board): string[] {
+function legacyTeamNames(board: Board): string[] {
   const workspace = board.workspace;
-  if (!workspace) return [];
-  if (workspace.teamName) return [workspace.teamName];
-  if (workspace.nativeScope !== undefined) return [];
+  if (!workspace || workspace.nativeScope !== undefined) return [];
   const names = new Set<string>();
   const add = (member?: string) => {
     if (!member) return;
@@ -336,12 +335,20 @@ function recordedTeamNames(board: Board): string[] {
 }
 
 export function teamNameOf(board: Board): string | undefined {
-  if (board.workspace?.teamName !== undefined) return board.workspace.teamName;
-  const names = recordedTeamNames(board);
+  const workspace = board.workspace;
+  if (workspace?.teamName) {
+    const member = workspace.coordinatorMember ?? workspace.coordinatorLaunch?.member;
+    return member ? teamMemberName(member) : workspace.teamName;
+  }
+  const names = legacyTeamNames(board);
   return names.length === 1 ? names[0] : undefined;
 }
 
-/** Closed teams release their name. Resolve like dispatch, without creating or upgrading a workspace. */
+function recordedTeamNames(board: Board): string[] {
+  return board.workspace?.teamName ? [teamNameOf(board)!] : legacyTeamNames(board);
+}
+
+/** Public selectors identify the current coordinator, not earlier occupants of the workspace. */
 export function teamByName(boards: readonly Board[], name: string): Board {
   let current: Board | undefined;
   let archived: Board | undefined;
@@ -531,10 +538,42 @@ export function openWorkspaceStore(cwd: string, teamId?: string): WorkspaceStore
   return openStore(cwd, teamId);
 }
 
+function startDispatch(board: Board, assignment: string, projectGoal: string) {
+  const ws = board.workspace!;
+  const previous = board.goalPlan;
+  if (ws.runEpoch) {
+    const launch = ws.coordinatorLaunch;
+    const runEpoch = launch?.runEpoch ?? ws.runEpoch;
+    const history = board.dispatchHistory ??= [];
+    // Only mutable records need a snapshot. Attempts, plans and reports already carry their epoch.
+    history.push({ runEpoch, teamName: teamNameOf(board), teamTask: board.goal,
+      projectGoal: board.projectGoal ?? board.goal, goalRevision: previous?.revision,
+      snapshot: {
+        updatedAt: ws.updatedAt, head: ws.head, realRev: ws.realRev, coordinator: ws.coordinatorMember ?? launch?.member,
+        role: launch?.role, failure: launch?.failure, feedbackCount: board.control?.feedback.length ?? 0,
+        tickets: history.length ? board.tickets.filter(ticket => ticket.recordEpoch === runEpoch) : board.tickets,
+        groups: board.groups?.map(({ groupId, name, kind, head, purpose }) => ({ groupId, name, kind, head, purpose })),
+        delivery: board.teamDelivery && !history.some(item => item.snapshot?.delivery?.id === board.teamDelivery!.id)
+          ? board.teamDelivery : undefined,
+      } });
+  }
+  if (board.supervision?.current) {
+    board.supervision.history.push(board.supervision.current);
+    delete board.supervision.current;
+  }
+  board.goal = assignment;
+  board.projectGoal = projectGoal;
+  if (previous) {
+    const revision = previous.revision + 1;
+    recordGoal(board, { text: assignment, revision, intentRevision: revision, constraints: previous.constraints,
+      exclusions: previous.exclusions, conditions: previous.conditions }, { kind: 'startup', text: assignment });
+  }
+}
+
 type TeamName = string | { generated: string } | { requested: string };
 
 export function openNamedTeam(cwd: string, name: TeamName, assignment: string, projectGoal?: string): WorkspaceStore {
-  if (typeof name === 'string') assertTeamName(emptyBoard(), name);
+  if (typeof name === 'string') assertTeamName(emptyBoard(), name.replace(/(?<=Team)(?:-\d+)+$/, ''));
   return openStore(cwd, undefined, { name, assignment, projectGoal: projectGoal?.trim() ? projectGoal : assignment });
 }
 
@@ -1131,6 +1170,7 @@ function openStore(cwd: string, teamId?: string, named?: { name: TeamName; assig
       let workspace: WorkspaceState;
       try {
         workspace = edit((board, ws) => {
+          if (named && options?.preparation) startDispatch(board, named.assignment, named.projectGoal);
           delete ws.provider;
           delete ws.cleanupProgress;
           delete ws.coordinatorMember;
@@ -1145,6 +1185,15 @@ function openStore(cwd: string, teamId?: string, named?: { name: TeamName; assig
             delete check.awaitingDefinition;
           }
           requireSynchronous(bind?.(board));
+          if (named && options?.preparation) {
+            const actual = teamNameOf(board)!;
+            if (actual !== ws.teamName) {
+              const other = retainedTeam(actual);
+              if (other && (other === 'ambiguous' || other.workspace.goalId !== ws.goalId)) {
+                throw new Error(`Coordinator ${actual} already names another workspace. Choose a different task name.`);
+              }
+            }
+          }
           return ws;
         }, 'claim', undefined, prepared);
       } catch (error) {
@@ -1158,12 +1207,15 @@ function openStore(cwd: string, teamId?: string, named?: { name: TeamName; assig
     function retainedTeam(name: string) {
       let match: { row: ControlGoal; workspace: WorkspaceState } | undefined;
       // Closed teams retain their name for history, but don't reserve it for new work.
-      const rows = db.query<ControlGoal, [string]>(`SELECT id,format,snapshot FROM goals
+      const rows = db.query<ControlGoal, [string, string]>(`SELECT id,format,snapshot FROM goals
         WHERE json_valid(snapshot) AND json_extract(snapshot,'$.board.closed')=0 AND
-          (json_extract(snapshot,'$.board.workspace.teamName')=? OR json_type(snapshot,'$.board.workspace.teamName') IS NULL)`);
-      for (const row of rows.iterate(name)) {
-        const names = recordedTeamNames(readControlBoard(row));
-        if (!names.includes(name)) continue;
+          (json_extract(snapshot,'$.board.workspace.teamName')=? OR json_type(snapshot,'$.board.workspace.teamName') IS NULL
+          OR coalesce(json_extract(snapshot,'$.board.workspace.coordinatorMember'),
+            json_extract(snapshot,'$.board.workspace.coordinatorLaunch.member')) LIKE ?)`);
+      for (const row of rows.iterate(name, `%${name}`)) {
+        const board = readControlBoard(row);
+        const names = recordedTeamNames(board);
+        if (board.workspace?.teamName !== name && !names.includes(name)) continue;
         if (match || names.length > 1) return 'ambiguous';
         const workspace = decode(row)?.workspace;
         if (workspace) match = { row, workspace };
@@ -1184,14 +1236,10 @@ function openStore(cwd: string, teamId?: string, named?: { name: TeamName; assig
       return workspace;
     }
 
-    // OMP allocates names per session, not per project. Check under the same writer lock as the insert.
+    // OMP allocates per session. Never give a generated job a different public name or reopen another Main's draft.
     function freshTeamName(candidate: string): string {
-      let name = roleName(candidate.replace(/Team-(\d+)$/, '$1Team'), 'Team');
-      const stem = name.slice(0, -4);
-      for (let n = 2; retainedTeam(name); n++) {
-        const number = String(n);
-        name = `${stem.slice(0, 28 - number.length)}${number}Team`;
-      }
+      const name = roleName(candidate, 'Team');
+      if (retainedTeam(name)) throw new Error(`Coordinator ${name} already names a retained workspace. Choose a different task name.`);
       return name;
     }
 

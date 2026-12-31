@@ -243,15 +243,15 @@ test('Main lands on an open team, switches to a retained team, cancels the picke
     overview.handleInput!('\r');
     await Promise.resolve();
     const detail = panels[2]!;
-    expect(screen(detail)).toContain('Review · Verify the results');
+    expect(screen(detail)).toContain('Review-29 · Verify the results');
     expect(screen(detail)).toContain('Mount could not open');
-    expect(screen(detail)).not.toMatch(/temporary-lease-marker|Review-29|Implement search/);
+    expect(screen(detail)).not.toMatch(/temporary-lease-marker|Implement search/);
     detail.handleInput!('t');
     await Promise.resolve();
     expect(screen(panels[3]!)).toContain('团队总览');
     panels[3]!.handleInput!('\x1b');
     await Promise.resolve();
-    expect(screen(panels[4]!)).toContain('Review · Verify the results');
+    expect(screen(panels[4]!)).toContain('Review-29 · Verify the results');
     panels[4]!.handleInput!('\x1b');
     await opened;
     const direct = handler('Build', ctx);
@@ -321,7 +321,7 @@ test('Main opens per-team rosters and sees contactability change without leaving
     detail.handleInput!('\r');
     expect(screen(detail)).toContain('角色：搜索架构师');
     expect(screen(detail)).toContain('当前目标：Implement search');
-    expect(screen(detail)).toContain('启动派工：协调索引交付');
+    expect(screen(detail)).toContain('本轮派工：协调索引交付');
     expect(screen(detail)).toContain('地址：agent://BuildLead\n');
     detail.handleInput!('\x1b');
     detail.handleInput!('\x1b[B\r');

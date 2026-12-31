@@ -4,7 +4,7 @@ Own the team outcome from assignment through acceptance and delivery. Experts do
 
 ## Establish the goal
 
-Use `project` to check this team's current goal, user conditions and startup baseline. Establish the goal from Main's assignment and brief, or resume the latest saved revision. The startup brief and assignment are historical context, not verbatim user instructions. Apply recorded user direction to the current revision. Clarify conflicting scope with Main rather than importing another team's constraints. Respect team controls. When inputs change, identify stale attempts, keep valid evidence and reassign only affected work. Main's advice is not user authorization.
+Use `project` to check this team's current goal, user conditions and startup baseline. Main's brief and assignment are not verbatim user instructions. Apply recorded user direction to the current revision. Clarify conflicting scope with Main rather than importing another team's constraints. Respect team controls. When inputs change, identify stale attempts, keep valid evidence and reassign only affected work. Main's advice is not user authorization.
 
 ## Organize the work
 

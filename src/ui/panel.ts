@@ -12,15 +12,17 @@ import { readExecutionReport } from '../storage/execution-reports.ts';
 import { controlLocation } from '../storage/control-db.ts';
 import { watchWorkspaceSignals } from '../storage/workspace-signals.ts';
 import type { DirectoryTeam } from '../tools/directory.ts';
-import { branchConflictScopes, teamOverview } from '../tools/plan-tools.ts';
+import { branchConflictScopes } from '../tools/plan-tools.ts';
 import { mainStartup } from '../tools/recovery.ts';
 import { createProjectPanelData, createSharedPanelData, readPanelInputs, sharedPanelTabs, type PanelInputs } from './panel-data.ts';
-import { teamByName, teamNameOf, type WorkspaceStore } from '../storage/workspace-store.ts';
+import { teamNameOf, type WorkspaceStore } from '../storage/workspace-store.ts';
+import { dispatchBoard, namedPanelTarget, panelTarget, panelTeams, type PanelTarget } from './panel-dispatch.ts';
 import type { PanelPage } from './types.ts';
 
 interface PanelViewAuthority {
   mainSid: string;
   teamId?: string;
+  runEpoch?: number;
   directoryTeam?(board: Board): DirectoryTeam;
   reportIssueAvailable?: boolean;
   mainStarting?(): boolean;
@@ -82,16 +84,21 @@ export function sharedPanelSource(store: Pick<WorkspaceStore, 'readRecovery' | '
           return unbound(board);
         }
         const ws = board.workspace!;
+        const currentEpoch = ws.coordinatorLaunch?.runEpoch ?? ws.runEpoch;
+        const epoch = authority?.runEpoch ?? currentEpoch;
+        const historical = epoch !== currentEpoch;
         // data_version excludes writes made on this connection, including plan-only changes.
         const { data_version, local_changes } = db.query<{ data_version: number; local_changes: number }, []>(
           'SELECT data_version, total_changes() AS local_changes FROM pragma_data_version').get()!;
-        const owner = preparationOwnerState(board);
+        const owner = historical ? 'none' : preparationOwnerState(board);
         const owned = !authority || board.hostMainSid === authority.mainSid;
         const stamp = `${ws.goalId}:${ws.runEpoch}:${data_version}:${local_changes}:${owner}:${owned}`;
         const coordinatorActive = owned && !board.closed && owner === 'active';
         const tasks = coordinatorActive ? observeTasks?.(board) : undefined;
-        const directory = directoryTeam?.(board);
+        const directory = historical ? undefined : directoryTeam?.(board);
         if (stamp === lastStamp && isDeepStrictEqual(lastTasks, tasks) && isDeepStrictEqual(lastDirectory, directory)) return;
+        const selected = dispatchBoard(board, epoch);
+        if (!selected) return unbound(board);
         if (inputGoal !== ws.goalId || ws.baselineId !== baselineId) {
           baselineId = ws.baselineId;
           startingCommit = undefined;
@@ -100,16 +107,21 @@ export function sharedPanelSource(store: Pick<WorkspaceStore, 'readRecovery' | '
             catch { /* The Git starting point is unavailable. */ }
           }
         }
-        const inputs = readPanelInputs(board, db, format, inputGoal === ws.goalId ? inputHistory : undefined);
-        const data = createSharedPanelData(board, db, startingCommit, tasks, !owned && owner === 'active' ? 'unknown' : owner, inputs,
-          readReport.bind(undefined, ws.goalId, ws.runEpoch), authority?.reportIssueAvailable, directory);
+        const inputs = historical ? undefined : readPanelInputs(board, db, format, inputGoal === ws.goalId ? inputHistory : undefined);
+        const data = createSharedPanelData(selected.board, db, startingCommit, tasks, !owned && owner === 'active' ? 'unknown' : owner, inputs,
+          readReport.bind(undefined, ws.goalId, ws.runEpoch), historical ? undefined : authority?.reportIssueAvailable, directory, selected.past);
         inputHistory = inputs;
         inputGoal = ws.goalId;
-        lastBoard = coordinatorActive || directoryTeam ? board : undefined;
+        lastBoard = !historical && (coordinatorActive || directoryTeam) ? board : undefined;
         lastCoordinatorActive = coordinatorActive;
         lastStamp = stamp;
         lastTasks = tasks;
         lastDirectory = directory;
+        if (selected.past) {
+          const goal = selected.board.goalPlan?.text ?? selected.past.teamTask;
+          return { data, members: [], goal: `${selected.past.teamName ?? ws.goalId} · ${goal}`, revision: selected.past.goalRevision,
+            state: { text: `历史派工 · 只读 · #${epoch}`, tone: 'muted' } as const };
+        }
         const members = coordinatorActive
           ? [...new Set([...(ws.coordinatorMember ? [ws.coordinatorMember] : []), ...executions(board).flatMap(({ active }) =>
             active?.sid && active.runEpoch === ws.runEpoch ? [active.member] : [])])]
@@ -154,7 +166,7 @@ function initialTeam(boards: Board[], mainSid: string) {
       rank = priority;
     }
   }
-  return pick?.workspace?.goalId;
+  return pick && panelTarget(pick);
 }
 
 /** Registered by Main only. A routed worker or a non-interactive session must never mount UI. */
@@ -206,15 +218,15 @@ export function registerSharedPanel(
           // Project-wide maintenance notifications have no run epoch.
           if (signal.type === 'board' && (!teamId || teamId === signal.goalId || signal.runEpoch === 0)) changed();
         });
-        const showTeam = (teamId: string) => {
+        const showTeam = ({ teamId, runEpoch }: PanelTarget) => {
           const store = getStore(ctx, teamId);
           return panel<'switch' | undefined>(open => ({ ...sharedPanelSource(store, tasks && (board => tasks(ctx, board)), {
-            mainSid, teamId, directoryTeam: options.directoryTeam, reportIssueAvailable: options.reportIssueAvailable?.() ?? false,
+            mainSid, teamId, runEpoch, directoryTeam: options.directoryTeam, reportIssueAvailable: options.reportIssueAvailable?.() ?? false,
             mainStarting: () => options.mainStarting?.(teamId) ?? false,
           }), switchTeam: () => open('switch') }), undefined, changed => watchProject(changed, teamId), true);
         };
         const boards = teams(ctx);
-        let current = selected ? teamByName(boards, selected).workspace!.goalId : initialTeam(boards, mainSid);
+        let current = selected ? namedPanelTarget(boards, selected) : initialTeam(boards, mainSid);
         while (!lifetime?.aborted) {
           if (current) {
             try {
@@ -225,7 +237,7 @@ export function registerSharedPanel(
             }
           }
           const projectStore = getStore(ctx);
-          const choice = await panel<string | undefined>(open => ({
+          const choice = await panel<PanelTarget | undefined>(open => ({
             tabs: ['团队总览'], backLabel: current ? '返回团队' : undefined,
             sample(nativeOnly) {
               if (nativeOnly) return;
@@ -233,8 +245,8 @@ export function registerSharedPanel(
               const conflicts = boards.length ? projectStore.readRecovery((_board, db) =>
                 branchConflictScopes(db, boards.map(board => board.workspace!.goalId))) : undefined;
               const byTeam = Map.groupBy(conflicts ?? [], conflict => conflict.teamId);
-              return createProjectPanelData(boards.map(board => teamOverview(board, mainSid, byTeam.get(board.workspace!.goalId) ?? [])),
-                id => open(id), options.mainStarting?.() ?? false, current);
+              return createProjectPanelData(boards.flatMap(board => panelTeams(board, mainSid, byTeam.get(board.workspace!.goalId) ?? [])),
+                open, options.mainStarting?.() ?? false, current);
             },
           }), current, watchProject);
           if (!choice) return;

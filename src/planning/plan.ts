@@ -1,6 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { ContributionError } from '../workspace/checkpoints.ts';
-import { attemptSuperseded } from './control.ts';
+import { attemptSuperseded, revokeChangedGoalInputs } from './control.ts';
 import { assertGroupDiscardable } from './group-checks.ts';
 import type { Assignment, Board, Execution, Report } from './model.ts';
 import { mainBranchId, rosterIncludes } from './names.ts';
@@ -63,6 +63,19 @@ export function goalSource(board: Board, revision = board.goalPlan?.revision): G
   }
   const plan = board.goalPlan;
   if (plan && revision === plan.revision) return { kind: 'legacy', text: plan.text };
+}
+
+export function goalHistory(board: Board): GoalVersion[] {
+  if (board.goalHistory) return board.goalHistory;
+  if (!board.goalPlan) return [];
+  return [{ goalPlan: board.goalPlan, source: goalSource(board)! }];
+}
+
+export function recordGoal(board: Board, goalPlan: GoalPlan, source: GoalSource, conditionChanges?: ConditionChange[]) {
+  const previousIntent = board.goalPlan?.intentRevision;
+  (board.goalHistory ??= goalHistory(board)).push({ goalPlan, source, conditionChanges });
+  board.goalPlan = goalPlan;
+  if (conditionChanges?.length || goalPlan.intentRevision !== previousIntent) revokeChangedGoalInputs(board, goalPlan.revision);
 }
 
 export function effectiveGoal(board: Board) {
@@ -164,6 +177,11 @@ const windowsDevice = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$/;
 
 export function teamMemberName(member: string): string {
   return member.slice(member.lastIndexOf('.') + 1);
+}
+
+export function executionMemberName(execution: Execution): string {
+  const attempt = execution.active ?? execution.history.at(-1);
+  return attempt ? teamMemberName(attempt.member) : execution.name;
 }
 
 export function assertTeamName(board: Board, name: string, except?: LogicalGroup): void {
@@ -327,10 +345,10 @@ function resumableExecution(board: Board, name: string, runEpoch: number) {
   return resumable;
 }
 
-function assignedGroup(board: Board, name: string) {
+function assignedGroup(board: Board, name: string, member: string) {
   let selected: LogicalGroup | undefined;
   for (const group of board.groups ?? []) {
-    if (group.state === 'discarded' || !group.memberNames || !rosterIncludes(group.memberNames, name)) continue;
+    if (group.state === 'discarded' || !group.memberNames || !rosterIncludes(group.memberNames, name, teamMemberName(member))) continue;
     if (selected) throw new PlanError(`Expert ${name} belongs to multiple groups. Assign it to exactly one before dispatch.`);
     selected = group;
   }
@@ -345,7 +363,7 @@ export function reserveNativeBranch(board: Board, input: NativeAttempt): SharedA
   const main = ensureMainBranch(board);
   const id = resumed?.id ?? crypto.randomUUID();
   const group = resumed ? logicalGroup(board, resumed.groupId) :
-    assignedGroup(board, input.name) ?? createPlanGroup(board, 'DefaultBranch', { memberNames: [] });
+    assignedGroup(board, input.name, member) ?? createPlanGroup(board, 'DefaultBranch', { memberNames: [] });
   if (group.state === 'paused' || group.state === 'discarded' || group.legacyDraft || group.kind === 'main') {
     throw new PlanError(`Group ${group.groupId} is unavailable. Check the group roster and branch status.`);
   }
@@ -358,7 +376,7 @@ export function reserveNativeBranch(board: Board, input: NativeAttempt): SharedA
   }
   const goal = board.goalPlan;
   const conditionRevisions = Object.fromEntries(goal?.conditions.flatMap<readonly [string, number]>(condition =>
-    !condition.memberNames || rosterIncludes(condition.memberNames, input.name) ? [[condition.id, condition.revision]] : []) ?? []);
+    !condition.memberNames || rosterIncludes(condition.memberNames, input.name, teamMemberName(member)) ? [[condition.id, condition.revision]] : []) ?? []);
   return { id, member, group: group.groupId, generation: group.mountGeneration, version: resumed?.version ?? 1,
     role: input.role, roleSource: { ...roleSource }, goalRevision: goal?.revision ?? 0, conditionRevisions,
     parentSid: input.parentSid, session: input.parentSid, phase: 'work', attemptId: crypto.randomUUID(),
@@ -384,7 +402,7 @@ export function beginNativeAttempt(board: Board, input: NativeAttempt, reservati
   if (attempt.state !== 'reserved' || attempt.member !== member || attempt.role !== role || attempt.parentSid !== spawn.parentSid ||
       attempt.runEpoch !== state.runEpoch || attempt.generation !== group.mountGeneration || attempt.authRev !== (resumed?.history.at(-1)?.authRev ?? 0) + 1 ||
       group.kind !== 'branch' || group.state !== 'active' || recorded !== resumed ||
-      (resumed ? resumed.groupId !== attempt.group : assignedGroup(board, name) !== group) ||
+      (resumed ? resumed.groupId !== attempt.group : assignedGroup(board, name, member) !== group) ||
       attemptSuperseded(board, { id: attempt.id, name }, attempt)) {
     throw new PlanError('The prepared branch no longer matches the original native task.');
   }

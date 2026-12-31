@@ -338,7 +338,18 @@ test('current project cards label feedback, scoped conditions and historical sta
   expect(card).toMatch(/条件 cases r2.*Alice.*Keep both cases/);
   expect(card).not.toMatch(/Investigate only|Assess risks/);
   const detail = plain(toolDisplay('project').renderResult(updated, expanded, theme).render(42));
-  expect(detail).toMatch(/启动派工[\s\S]*Investigate only[\s\S]*启动简报[\s\S]*Assess risks/);
+  expect(detail).toMatch(/本轮派工[\s\S]*Investigate only[\s\S]*本轮简报[\s\S]*Assess risks/);
+});
+
+test('expert project cards distinguish the native task and batch context from the coordinator dispatch', () => {
+  const view = response({ state: 'current', goal: 'Verify changes', teamTask: 'Review sources', projectGoal: 'Release brief',
+    expertName: 'Reader-4', expertTask: 'Inspect tests', expertContext: 'Use saved inputs' });
+  const card = plain(toolDisplay('project').renderResult(view, compact, theme).render(92));
+  expect(card).toMatch(/Reader-4[\s\S]*本人任务：Inspect tests[\s\S]*团队目标：Verify changes/);
+  const detail = plain(toolDisplay('project').renderResult(view, expanded, theme).render(92));
+  expect(detail).toMatch(/本批共享简报[\s\S]*Use saved inputs[\s\S]*协调者派工[\s\S]*Review sources[\s\S]*团队简报[\s\S]*Release brief/);
+  const same = response({ state: 'uncreated', goal: 'Review sources', teamTask: 'Review sources', projectGoal: 'Review sources' });
+  expect(plain(toolDisplay('project').renderResult(same, expanded, theme).render(92)).match(/Review sources/g)).toHaveLength(1);
 });
 
 test('a worktree handoff does not claim Git success, and a conflict remains a blocker', () => {

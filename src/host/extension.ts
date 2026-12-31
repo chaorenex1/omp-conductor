@@ -7,7 +7,7 @@ import { directoryIdentity } from '../baseline/baseline-git.ts';
 import { markFeedbackDelivered } from '../planning/control.ts';
 import type { Board } from '../planning/model.ts';
 import { mainBranchId, roleName } from '../planning/names.ts';
-import { closeAttempt, currentGoalContext } from '../planning/plan.ts';
+import { closeAttempt, currentGoalContext, executionMemberName, teamMemberName } from '../planning/plan.ts';
 import { worktreeCapabilities } from '../publication/worktree-capabilities.ts';
 import { prompt, rolePrompt } from '../resources/prompts.ts';
 import { processIdentity } from '../storage/process-identity.ts';
@@ -320,7 +320,7 @@ export default function registerSharedHost(pi: ExtensionAPI) {
             const cleanup = new WorkspaceOwner(store, projectRoot, { ...lease, session: progress.coordinatorSession }, task.member, main.member);
             const provider = owner.provider;
             cleanup.attachProvider(provider);
-            const name = ws.teamName!;
+            const name = teamMemberName(task.member);
             const wake = () => {
               const entry = pendingUnmounts.get(lease.goalId);
               if (lifetime.signal.aborted || entry?.owner !== cleanup) return;
@@ -362,7 +362,7 @@ export default function registerSharedHost(pi: ExtensionAPI) {
       signal.throwIfAborted();
       if (current(ctx) !== main) throw new Error('The Main session changed during workspace preparation.');
       store = openNamedTeam(projectRoot, task.generatedName ? { generated: task.name } : { requested: task.name }, task.assignment, task.context);
-      const { goalId, teamName } = store.view().workspace!;
+      const { goalId } = store.view().workspace!;
       launch.teamId = goalId;
       const controller = { pid: process.pid, identity: processIdentity(process.pid) };
       const lease = store.claimCoordinator(crypto.randomUUID(), board => {
@@ -422,7 +422,7 @@ export default function registerSharedHost(pi: ExtensionAPI) {
       return { route, revalidate: check, terminal(result: SingleResult | undefined, invoked: boolean, cleanupError?: unknown) {
         const failure = cleanupError ?? (!invoked ? 'The native coordinator never entered its directory.' :
           result && result.exitCode !== 0 ? result.stderr || `Native coordinator exited with code ${result.exitCode}.` : undefined);
-        void terminal(failure, cleanupError === undefined).catch(error => warnCleanup(teamName!, error));
+        void terminal(failure, cleanupError === undefined).catch(error => warnCleanup(teamMemberName(task.member), error));
       } };
     } catch (error) {
       await teardown([() => terminal(error)], [error]);
@@ -629,9 +629,9 @@ export default function registerSharedHost(pi: ExtensionAPI) {
         const expertTask = (task: NativeTask) => {
           const name = task.name;
           if (name.endsWith('Expert')) return task;
-          const prior = owner.store.view().executions?.find(row => row.name === name &&
-            (row.active || row.history.at(-1)?.state === 'interrupted'));
-          return prior ? task : { ...task, name: roleName(name, 'Expert') };
+          const prior = owner.store.view().executions?.find(row => (row.active || row.history.at(-1)?.state === 'interrupted') &&
+            (row.name === name || executionMemberName(row) === name));
+          return { ...task, name: prior?.name ?? roleName(name, 'Expert') };
         };
         unregisterParent = registerNativeParent(ctx, task => owner.prepareExpert(expertTask(task)),
           task => owner.requestExpert(expertTask(task)), (id, job) => owner.observeExpertJob(id, job));

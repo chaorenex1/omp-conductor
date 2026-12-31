@@ -274,7 +274,7 @@ function inspect(db: Database, root: string, row: ControlGoal, board: Board, nat
     });
   } catch (error) { blockers.push(`Cannot verify stored workspace evidence: ${String(error)}`); }
   include(immutable);
-  return { id, name: teamNameOf(board), goal: board.goal, updatedAt: ws.updatedAt,
+  return { id, name: teamNameOf(board), goal: board.goalPlan?.text ?? board.goal, updatedAt: ws.updatedAt,
     state: live ? 'active' : blockers.length ? 'protected' : board.closed ? 'closed' : 'stopped', blockers, losses, branches,
     stamp: hash.digest('hex'), checkpoints: immutable, inventory, row, board, privateBytes: 0, sharedBytes: 0,
     checkpointBytes: immutable.reduce((bytes, file) => bytes + file.size, 0), logicalBytes };

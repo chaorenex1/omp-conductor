@@ -492,8 +492,11 @@ function summarize(name: Tool, data: Fields, args: Fields, options: Options, err
     return { tone: ['initialization_required', 'baseline_unavailable'].includes(state) ? 'warning' : 'info',
       title: state === 'accepted' && args.action === 'update' ? '目标已更新' :
         state === 'accepted' && args.action === 'create' ? '目标已创建' : label(states, state) || (history.length ? '目标历史' : '已读取'),
-      meta: [revision(goal.revision), text(data.targetRef).replace(/^refs\/heads\//, ''), text(data.head).slice(0, 10)],
-      lines: [text(data.message ?? fields(data.baselineIssue).message), text(goal.text ?? data.goal),
+      meta: [text(data.expertName), revision(goal.revision), text(data.targetRef).replace(/^refs\/heads\//, ''), text(data.head).slice(0, 10)],
+      lines: [data.expertTask ? `本人任务：${text(data.expertTask)}` : '',
+        data.expertName && data.goal ? `团队目标：${text(data.goal)}` : text(goal.text ?? data.goal),
+        data.expertName && data.teamName ? `所属团队：${text(data.teamName)}` : '',
+        text(data.message ?? fields(data.baselineIssue).message),
         source.kind ? join('来源', text(source.kind), source.feedbackId === undefined ? '' : `#${text(source.feedbackId)}`) : '',
         ...preview(list(goal.conditions), condition => join(`条件 ${text(condition.id)} ${revision(condition.revision)}`,
           Array.isArray(condition.memberNames) ? condition.memberNames.map(text).join(', ') : '全体成员', text(condition.text))),
@@ -695,7 +698,8 @@ export function toolDisplay(name: Tool) {
       const details = expanded ? detailBlocks(name, request, data) : [];
       const hint = settled && !expanded && (data.reportDetail || data.restart || data.continuation || data.version ||
         data.plan || data.evidence || list(data.checks).length || fields(data.report).evidence || list(data.executions).length ||
-        data.state === 'directory' || data.state === 'project' || data.goalPlan || data.projectGoal !== data.teamTask || list(data.items).length);
+        data.state === 'directory' || data.state === 'project' || data.goalPlan || data.expertContext ||
+        data.projectGoal !== data.teamTask || list(data.items).length);
       if (expanded) {
         for (const [index, block] of result.content.entries()) {
           if (index === wireIndex || block.type !== 'text' || !block.text) continue;

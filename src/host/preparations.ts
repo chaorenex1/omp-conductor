@@ -1,6 +1,6 @@
 import type { AsyncJob } from '@oh-my-pi/pi-coding-agent/async/job-manager';
 import type { Board } from '../planning/model.ts';
-import type { SharedAssignment } from '../planning/plan.ts';
+import { teamMemberName, type SharedAssignment } from '../planning/plan.ts';
 import { processIdentity, processOwnerState } from '../storage/process-identity.ts';
 import type { WorkspaceLease, WorkspaceStore } from '../storage/workspace-store.ts';
 
@@ -107,7 +107,8 @@ export function projectPreparations(board: Board, owner: PreparationOwnerState, 
             'Wait for the remaining resources to drain.') :
         record.phase === 'admitted' ? 'Inspect the exact native job and execution for progress.' :
         record.native ? 'Inspect the original job or cancel it as its owner.' : 'Inspect the original task call; do not dispatch it again while its result is unknown.');
-    const item: PreparationView = { ...facts, waitMs: record.waitMs ?? null, needsVerification, cancelPending, blocker, lastFailure, next };
+    const item: PreparationView = { ...facts, name: teamMemberName(record.member), waitMs: record.waitMs ?? null,
+      needsVerification, cancelPending, blocker, lastFailure, next };
     if (include && !include(item)) continue;
     items.push(item);
     if (item.phase !== 'settled' && (item.blocker || needsVerification)) blockers.push(item);

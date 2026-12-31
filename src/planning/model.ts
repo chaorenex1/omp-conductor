@@ -42,6 +42,7 @@ export interface Assignment {
   member: string;
   role: string;
   task?: string;
+  context?: string;
   session: string;
   phase: 'work';
   group?: string;
@@ -104,6 +105,7 @@ export interface TicketRecord {
   recordStatus?: TicketRecordStatus;
   recordRev?: number;
   recordBy?: string;
+  recordEpoch?: number;
   reason?: string;
   migrationWarning?: string;
 }
@@ -164,6 +166,14 @@ export interface Board {
   groups?: LogicalGroup[];
   goalPlan?: GoalPlan;
   goalHistory?: GoalVersion[];
+  dispatchHistory?: {
+    runEpoch: number; teamName?: string; teamTask: string; projectGoal: string; goalRevision?: number;
+    snapshot?: {
+      updatedAt?: number; head?: string; realRev?: string; coordinator?: string; role?: string; failure?: string;
+      feedbackCount: number; tickets: TicketRecord[]; delivery?: Board['teamDelivery'];
+      groups?: Pick<LogicalGroup, 'groupId' | 'name' | 'head' | 'kind' | 'purpose'>[];
+    };
+  }[];
   planSeq?: number;
   control?: TeamControl;
   supervision?: SupervisionState;

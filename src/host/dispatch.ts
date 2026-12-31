@@ -771,6 +771,7 @@ export class WorkspaceOwner {
         throw new Error('The original workspace request or its verified mount changed.');
       }
       attempt.task = task.assignment;
+      if (task.context?.trim()) attempt.context = task.context;
       attempt.generation = view.generation;
       attempt.cwd = view.cwd;
       attempt.rootIdentity = view.rootIdentity;

@@ -374,9 +374,12 @@ export async function installedMultiteam(f: InstalledFixture, e: LiveEvidence) {
   assertFiles(f, 'first two retained deliveries', f.cwd, { [x]: a, [y]: b, [notes]: null, ...user });
 
   seen.length = 0;
+  const nextTask = 'Resume the request team and deliver the remaining notes.';
+  const nextAssignment = `P0Actor_${alpha}: ${nextTask}`;
+  const nextContext = 'Finish notes without changing the delivered request.';
   d = scripted(f, {
     async *Main() {
-      yield* native(nativeTasks([[alpha, 'Resume the request team and deliver the remaining notes.']], 'same-name-reopen'));
+      yield* native(nativeTasks([[alpha, nextTask]], 'same-name-reopen', nextContext));
       await arrived(d, 'alternative-conflict');
       const conflicts = yield* run(call('board_query', { action: 'conflicts', teamName: alpha,
         groupId: past!.groupId }, 'request-conflict-by-team'));
@@ -393,8 +396,14 @@ export async function installedMultiteam(f: InstalledFixture, e: LiveEvidence) {
       assert(Number(workspace(team(f, alpha)).runEpoch) > firstEpoch);
       const path = yield* mounted(f, alpha); seen.push(path);
       assertFiles(f, 'reopened mainline', path, { [x]: a, [notes]: log });
-      assertDevelopment(f, yield* run(project('view')), revisedPlan);
-      yield* developmentHistory('resumed-history');
+      const current = yield* run(project('view'));
+      assert.equal(current.teamId, firstId);
+      assert.equal(current.teamTask, nextAssignment);
+      assert.equal(current.projectGoal, nextContext);
+      assert.equal(current.goal, nextAssignment);
+      const history = yield* run(project('history', {}, 'resumed-history'));
+      assert.deepEqual(rows(history.history).map(entry => object(entry.goalPlan).text), [developmentPlan, revisedPlan, nextAssignment]);
+      assert.equal(rows(history.dispatchHistory)[0]!.projectGoal, developmentContext);
       yield* native(nativeTasks([[draft, 'Resume the same private alternative but do not merge it.']], 'same-name-expert-reopen'));
       await finished(d, draft);
       yield* native(wait('join-resumed-alternative'));
@@ -424,8 +433,8 @@ export async function installedMultiteam(f: InstalledFixture, e: LiveEvidence) {
   }, turn => {
     if (turn.index || turn.actor === 'Main') return;
     const prompt = turn.wire.instructions.join('\n');
-    assert(prompt.includes(revisedPlan), `${turn.actor} lost the latest team goal on resume`);
-    assert(!prompt.includes(developmentPlan) && !prompt.includes(researchContext) && !prompt.includes(researchPlan));
+    assert(prompt.includes(nextAssignment), `${turn.actor} lost the current dispatch on resume`);
+    assert(!prompt.includes(revisedPlan) && !prompt.includes(developmentPlan) && !prompt.includes(researchContext) && !prompt.includes(researchPlan));
   });
   try {
     await liveRpc(f, e, 'P0-fixture-command: resume Request by name and leave Response unchanged.', { deadline: 70_000 });

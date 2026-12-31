@@ -1,7 +1,7 @@
 import guidance from '../../prompts/guidance.json';
 import type { Assignment, Board, Execution } from './model.ts';
 import { rosterIncludes } from './names.ts';
-import { executions, PlanError } from './plan.ts';
+import { executions, PlanError, teamMemberName } from './plan.ts';
 
 interface FeedbackScope {
   conditionIds?: readonly string[];
@@ -170,7 +170,7 @@ function goalInputsChanged(board: Board, execution: { id: string; name?: string 
   for (const condition of goal?.conditions ?? []) {
     if (condition.memberNames) {
       name ??= executions(board).find(item => item.id === execution.id)?.name;
-      if (!name || !rosterIncludes(condition.memberNames, name)) continue;
+      if (!name || !rosterIncludes(condition.memberNames, name, teamMemberName(attempt.member))) continue;
     }
     if (!pinned || !Object.hasOwn(pinned, condition.id) || pinned[condition.id] !== condition.revision) return true;
     matched++;

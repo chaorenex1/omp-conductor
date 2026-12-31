@@ -15,7 +15,7 @@ import { preparePublication, savePublicationPlan, type PublicationPlan, type Sea
 import { ntfsProtection } from '../src/publication/worktree-capabilities.ts';
 import { persistExecutionReport } from '../src/storage/execution-reports.ts';
 import { appendRealInput } from '../src/storage/input-history.ts';
-import { openWorkspaceStore, type WorkspaceStore } from '../src/storage/workspace-store.ts';
+import { openNamedTeam, openWorkspaceStore, type WorkspaceStore } from '../src/storage/workspace-store.ts';
 import { publicOmpTasks, type NativeTaskRow } from '../src/supervision/reports.ts';
 import { archivedReport } from './archived-report.ts';
 import { createSharedPanelData } from '../src/ui/panel-data.ts';
@@ -58,6 +58,81 @@ function terminal(store: WorkspaceStore, jobs: () => AsyncJobSnapshot | null = (
   return { size, key: (raw: string) => view.handleInput!(raw), screen: () => view.render(size.columns).join('\n'),
     refresh: () => refresh(Date.now()), dispose: () => view.dispose!() };
 }
+
+test('dispatch selection pins the coordinator and resumed expert to their own evidence even with identical names', () => {
+  const root = mkdtempSync(join(tmpdir(), 'conductor-panel-epochs-'));
+  git(root, ['init', '-qb', 'fixture']).check();
+  writeFileSync(join(root, 'draft.txt'), 'original\n');
+  git(root, ['add', 'draft.txt']).check();
+  git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'start']).check();
+  const first = openNamedTeam(root, 'CraftTeam', 'Old assignment', 'Old team brief');
+  const bind = (board: Board) => {
+    const ws = board.workspace!;
+    ws.coordinatorMember = 'Main.CraftTeam';
+    ws.coordinatorLaunch = { id: 'lead', member: ws.coordinatorMember, parent: 'Main', runEpoch: ws.runEpoch,
+      callId: 'launch', itemIndex: 0, phase: 'settled' };
+  };
+  function work(board: Board, label: string) {
+    const ws = board.workspace!;
+    const claim = beginNativeAttempt(board, { name: 'Writer', member: 'Main.CraftTeam.Writer-8', role: 'task',
+      parentSid: ws.coordinator!.session, parentMember: ws.coordinatorMember!, callId: label, spawnKey: '0' });
+    const active = planExecution(board, claim.id).active!;
+    active.task = `${label} individual task`;
+    active.context = `${label} expert brief`;
+    const bound = bindAttempt(board, startAttempt(board, claim, ws.root, ws.rootIdentity), `${label}-writer`);
+    (board.todos ??= []).push({ ...todoOwner(board, { actorSid: bound.sid!, attempt: bound }), revision: 1,
+      updatedAt: 0, list: [{ phase: label, items: [{ itemId: '1', task: `${label} step`, status: 'completed' }] }] });
+    closeAttempt(board, bound, 'blocked', `${label} finding`, [`${label} proof`]);
+    receiveFeedback(board, { text: `${label} feedback` });
+    board.supervision ??= { history: [] };
+    board.supervision.current = { id: ws.runEpoch, epoch: ws.runEpoch, at: 0, revision: 1, coordinator: ws.coordinatorMember!,
+      reason: 'manual', summary: `${label} progress`, evidence: ['source'], next: 'read' };
+    return bound.id;
+  }
+  let second: WorkspaceStore | undefined;
+  try {
+    const lease = first.claimCoordinator('old', bind, { preparation: true });
+    first.setBaseline(prepareBaseline(root), lease);
+    const id = first.mutate(board => {
+      board.goalPlan = { text: 'Old goal', revision: 7, conditions: [] };
+      return work(board, 'Old');
+    }, lease);
+    const authority = { mainSid: 'viewer', teamId: lease.goalId, runEpoch: lease.runEpoch };
+    const pinned = sharedPanelSource(first, undefined, authority);
+    expect(pinned.sample()!.goal).toBe('CraftTeam · Old goal');
+    first.releaseCoordinator(lease);
+    second = openNamedTeam(root, 'CraftTeam', 'New assignment', 'New team brief');
+    const next = second.claimCoordinator('new', bind, { preparation: true });
+    expect(second.mutate(board => work(board, 'New'), next)).toBe(id);
+    const earlier = pinned.sample()!;
+    const later = sharedPanelSource(second, undefined, { ...authority, runEpoch: next.runEpoch }).sample()!;
+    expect(earlier.state.text).toContain('历史派工');
+    expect(earlier.members).toEqual([]);
+    expect(earlier).toMatchObject({ revision: 7 });
+    expect(later).toMatchObject({ revision: 8 });
+    for (const [sample, label, other] of [[earlier, 'Old', 'New'], [later, 'New', 'Old']] as const) {
+      expect(sample.data(0)!.rows.map(row => row.title)).toEqual(['CraftTeam', 'Writer-8']);
+      const expert = sample.data(0)!.rows[1]!.detail();
+      expect(expert).toContain(`本人任务：${label} individual task`);
+      expect(expert).toContain(`本批共享简报：${label} expert brief`);
+      expect(expert).toContain(`团队简报：${label} team brief`);
+      const all = [0, 1, 2, 3, 4].flatMap(tab => sample.data(tab)!.rows.flatMap(row => row.detail())).join('\n');
+      for (const suffix of ['assignment', 'team brief', 'individual task', 'expert brief', 'step', 'finding', 'proof', 'progress', 'feedback']) {
+        expect(all).toContain(`${label} ${suffix}`);
+        expect(all).not.toContain(`${other} ${suffix}`);
+      }
+    }
+    second.mutate(board => { delete board.dispatchHistory; }, next);
+    const legacy = sharedPanelSource(second, undefined, authority).sample()!;
+    expect(legacy.goal).toBe('CraftTeam · 旧版未记录本轮目标');
+    expect(legacy.data(0)!.rows[1]!.detail().join('\\n')).not.toMatch(/New assignment|New team brief/);
+    second.releaseCoordinator(next);
+  } finally {
+    second?.close();
+    first.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test('tickets link only to recorded references, and a ticket cannot claim native activity', () => fixture(({ writer, reader }) => {
   const attempt = writer.mutate(board => {
@@ -150,7 +225,7 @@ test('narrow Members show the real attempt plan and leave a same-name historical
     expect(past!.group).toContain('执行历史');
     expect(live!.preferred).toBe(true);
     expect(live!.subtitle).toBe('核对新结果');
-    expect(live!.detail()).toEqual(expect.arrayContaining(['任务：核对新结果', '角色：结果核验员', '地址：agent://TerminalLead.ResultExpert']));
+    expect(live!.detail()).toEqual(expect.arrayContaining(['本人任务：核对新结果', '角色：结果核验员', '地址：agent://TerminalLead.ResultExpert']));
     expect(fallback!.detail()).toEqual(expect.arrayContaining(['角色：备用评审员', '联系：未确认可联系']));
     expect(past!.detail().join('\n')).not.toMatch(/agent:\/\/|核对新结果/);
     expect(past!.preview?.()).toContainEqual(expect.objectContaining({ kind: 'completed', text: 'Only the earlier attempt' }));
@@ -251,8 +326,8 @@ test('a scoped goal revision distinguishes a stale named expert from an unaffect
   expect(goal?.preview?.()).toContainEqual(expect.objectContaining({ text: 'Alice：Review the new edge case' }));
   expect(goal?.detail()).toEqual(expect.arrayContaining(['目标来源：用户反馈 #2',
     '条件 cases r3 · Alice：Review the new edge case', '条件 source r1 · 全体成员：Read the fixture']));
-  expect(goal?.detail()).toContain('启动派工：Show collaboration as read-only evidence');
-  expect(goal?.detail()).toContain('启动简报：Check the project inputs');
+  expect(goal?.detail()).toContain('本轮派工：Show collaboration as read-only evidence');
+  expect(goal?.detail()).toContain('本轮简报：Check the project inputs');
   const actual = data(1)!.rows.filter(row => row.group === '实际执行');
   const alice = actual.find(row => row.title === 'Alice');
   const bob = actual.find(row => row.title === 'Bob');
@@ -406,10 +481,10 @@ test('selected team shows saved but unmerged branch revisions and their own conf
   const conflict = pages(2)!.rows.find(row => row.title === '分支冲突 · result.txt');
   expect(conflict?.detail()).toEqual(expect.arrayContaining(['Retained edits disagree', '涉及范围：保留的草稿']));
   expect(conflict?.links?.()).toContainEqual(expect.objectContaining({ key: branch?.key }));
-  const expert = pages(0)!.rows.find(row => row.title === 'RetryWork');
+  const expert = pages(0)!.rows.find(row => row.title === 'RetryWork-98');
   expect(expert?.preview?.()).toContainEqual(expect.objectContaining({ text: 'result.txt', kind: 'file', meta: '已保存（虚拟）' }));
   expect(expert?.links?.()).toContainEqual(expect.objectContaining({ key: branch?.key }));
-  expect(pages(0)!.rows.some(row => row.title === 'RetryWork-98')).toBe(false);
+  expect(pages(1)!.rows.find(row => row.title === 'RetryWork-98')?.detail()).toContain('负责人：RetryWork-98');
 }));
 
 test('historical virtual sharing and check evidence remain distinct from physical delivery', () => fixture(({ writer, reader }) => {

@@ -10,8 +10,8 @@ import { getBundledAgent } from '@oh-my-pi/pi-coding-agent/task/agents';
 import type { ExecutorOptions } from '@oh-my-pi/pi-coding-agent/task/executor';
 import type { SingleResult } from '@oh-my-pi/pi-coding-agent/task/task-details';
 import registerSharedHost from '../src/host/extension.ts';
-import { identifyNativeTask, prepareNativeTaskJob, routeSubprocess, stageNativeTaskItems } from '../src/host/route.ts';
-import { listTeams, openNamedTeam, openWorkspaceStore } from '../src/storage/workspace-store.ts';
+import { identifyNativeTask, nativeDispatchName, prepareNativeTaskJob, routeSubprocess, stageNativeTaskItems } from '../src/host/route.ts';
+import { listTeams, openNamedTeam, openWorkspaceStore, teamNameOf } from '../src/storage/workspace-store.ts';
 import { prepareBaseline } from '../src/baseline/baseline.ts';
 import { directoryIdentity } from '../src/baseline/baseline-git.ts';
 import { bindAttempt, startAttempt } from '../src/planning/plan.ts';
@@ -63,7 +63,7 @@ function dispatch(root: string, main: ExtensionContext, items: { task: string; n
   const sid = main.sessionManager.getSessionId();
   stageNativeTaskItems(sid, callId, items, items.map(() => ({ agent })), item => item.task!, undefined, undefined, context);
   return items.map((item, index) => {
-    const member = item.name ? `${main.agent.id}.${item.name}-${index}${nativeSuffix}` : 'Generated';
+    const member = `${main.agent.id}.${nativeDispatchName(sid, item.name ?? 'Generated')}${index === 0 ? nativeSuffix : ''}`;
     // Experts run synchronously here; registering an absent background job would cancel their preparation.
     if (main.agent.kind === 'main') prepareNativeTaskJob(item, member)?.(undefined);
     const options = { id: member, cwd: root, parentAgentId: main.agent.id, parentToolCallId: callId, index, agent,
@@ -249,11 +249,13 @@ test('unnamed launches never reopen a retained team even if the native member na
     const retained = openNamedTeam(root, 'GeneratedTeam', 'Original assignment', 'Original context');
     const original = retained.view();
     retained.close();
-    for (const task of ['First unnamed assignment', 'Second unnamed assignment']) {
-      const [run] = dispatch(root, main.ctx, [{ task }], never, { context: '  \n ' });
+    const duplicate = dispatch(root, main.ctx, [{ task: 'Unrelated launch' }], never)[0]!;
+    expect((await rejectedOperation(duplicate)).message).toMatch(/retained workspace/);
+    for (const [index, task] of ['First unnamed assignment', 'Second unnamed assignment'].entries()) {
+      const [run] = dispatch(root, main.ctx, [{ task }], never, { context: '  \n ', nativeSuffix: `-${index + 2}` });
       expect((await rejectedOperation(run!)).message).toMatch(/Git|baseline/i);
       const teamName = listTeams(root).find(team => team.goal === task)?.workspace?.teamName;
-      expect(teamName).toMatch(/^Generated[23]Team$/);
+      expect(teamName).toBe(`GeneratedTeam-${index + 2}`);
       expect((await main.execute('board', { teamName })).details).toMatchObject({ projectGoal: task, teamTask: task });
     }
     const teams = listTeams(root);
@@ -262,7 +264,7 @@ test('unnamed launches never reopen a retained team even if the native member na
   } finally { await main.event('session_shutdown'); }
 }));
 
-test('restoring a named team keeps its work and goal despite a different native member suffix', () => project(async root => {
+test('only a successful lease claim can change the visible team name and dispatch', () => project(async root => {
   const main = host(root, 'named-main', mainActor, ['task']);
   const neverEnter = async () => { throw new Error('A team without the initial Git baseline may not enter.'); };
   const task = { name: 'InvestigateTeam', task: 'Original team assignment' };
@@ -274,20 +276,21 @@ test('restoring a named team keeps its work and goal despite a different native 
     const existing = openWorkspaceStore(root, original.goalId);
     try {
       const retained = existing.claimCoordinator('live-elsewhere');
-      const duplicate = dispatch(root, main.ctx, [task], neverEnter, { nativeSuffix: '-duplicate' })[0]!;
+      const duplicate = dispatch(root, main.ctx, [{ ...task, task: 'Busy dispatch' }], neverEnter, { nativeSuffix: '-2' })[0]!;
       expect((await rejectedOperation(duplicate)).message).toMatch(/coordinator|owner|reconcile/i);
       expect(existing.view().workspace?.coordinator?.session).toBe(retained.session);
+      expect(existing.view()).toMatchObject({ goal: task.task, projectGoal: 'Original project' });
       expect(listTeams(root)).toHaveLength(1);
       existing.releaseCoordinator(retained);
     } finally { existing.close(); }
 
-    const resumed = dispatch(root, main.ctx, [{ ...task, task: 'Replacement text must not replace the original goal' }],
-      neverEnter, { nativeSuffix: '-resumed', context: 'Replacement context' })[0]!;
+    const resumed = dispatch(root, main.ctx, [{ ...task, task: 'Replacement assignment' }],
+      neverEnter, { nativeSuffix: '-3', context: 'Replacement context' })[0]!;
     expect((await rejectedOperation(resumed)).message).toMatch(/Git|baseline/i);
     const boards = listTeams(root);
     expect(boards).toHaveLength(1);
-    expect(boards[0]).toMatchObject({ goal: task.task, projectGoal: 'Original project', workspace: {
-      goalId: original.goalId, teamName: task.name, coordinatorLaunch: { member: 'Main.InvestigateTeam-0-resumed' },
+    expect(boards[0]).toMatchObject({ goal: 'Replacement assignment', projectGoal: 'Replacement context', workspace: {
+      goalId: original.goalId, coordinatorLaunch: { member: 'Main.InvestigateTeam-3' },
     } });
     expect(boards[0]!.workspace!.runEpoch).toBeGreaterThan(original.runEpoch);
     const other = dispatch(root, main.ctx, [{ name: 'InvestigateOtherTeam', task: 'A separate team' }], neverEnter)[0]!;
@@ -296,8 +299,15 @@ test('restoring a named team keeps its work and goal despite a different native 
     expect((await main.execute('board', { teamName: 'InvestigateOtherTeam' })).details).toMatchObject({
       teamName: 'InvestigateOtherTeam', goal: 'A separate team', projectGoal: 'A separate team',
     });
-    expect((await main.execute('board', { teamName: task.name })).details).toMatchObject({
-      teamId: original.goalId, goal: task.task, projectGoal: 'Original project',
+    await expect(main.execute('board', { teamName: task.name })).rejects.toThrow(/No team named/);
+    expect((await main.execute('board', { teamName: 'InvestigateTeam-3' })).details).toMatchObject({
+      teamId: original.goalId, goal: 'Replacement assignment', projectGoal: 'Replacement context',
+    });
+    const retry = dispatch(root, main.ctx, [{ name: 'InvestigateTeam-3', task: 'Retry with no brief' }],
+      neverEnter, { nativeSuffix: '-2', context: ' \n' })[0]!;
+    expect((await rejectedOperation(retry)).message).toMatch(/Git|baseline/i);
+    expect((await main.execute('board', { teamName: 'InvestigateTeam-3-2' })).details).toMatchObject({
+      teamId: original.goalId, goal: 'Retry with no brief', projectGoal: 'Retry with no brief',
     });
   } finally { await main.event('session_shutdown'); }
 }));
@@ -349,8 +359,9 @@ native('only the original Main can retry a busy terminal mount and resume the sa
     expect((await main.execute('reconcile', { teamName })).details).toMatchObject({ state: 'not_needed' });
     await dispatch(root, main.ctx, [task], async ctx => {
       expect(readFileSync(join(ctx.cwd, 'draft.txt'), 'utf8')).toBe('pending');
-    }, { nativeSuffix: '-resume' })[0]!;
-    expect(listTeams(root)).toMatchObject([{ workspace: { goalId: teamId, teamName: 'BusyLeadTeam' } }]);
+    }, { nativeSuffix: '-2' })[0]!;
+    expect(listTeams(root)).toMatchObject([{ workspace: { goalId: teamId } }]);
+    expect(listTeams(root).map(teamNameOf)).toEqual(['BusyLeadTeam-2']);
     expect(existsSync(join(root, 'draft.txt'))).toBeFalse();
   } finally {
     terminal.resolve();
@@ -421,19 +432,27 @@ native('same Main retries after git init, dispatches an expert and delivers with
       await dispatch(ctx.cwd, ctx, [{ name: 'Reader', task: 'Inspect the starting files' }], async (expert, _, tools) => {
         expect(expert.cwd).not.toBe(ctx.cwd);
         const [board] = listTeams(root);
-        expect(board!.workspace!.teamName).toBe('NifDiffTeam');
+        expect(teamNameOf(board!)).toBe('NifDiffTeam-2');
         expect(board!.groups!.map(group => group.groupId)).toEqual(['NifDiffMain', 'DefaultBranch']);
-        expect(board!.executions![0]!.name).toBe('ReaderExpert');
+        const teamName = 'NifDiffTeam-2';
+        const member = 'ReaderExpert-2';
+        expect((await main.execute('board', { action: 'directory', teamName })).details).toMatchObject({ teams: [{
+          teamName, coordinator: { member: teamName, role: 'coordinator' }, experts: [{ member, task: 'Inspect the starting files' }],
+        }] });
+        expect((await tools.execute('board', {})).details).toMatchObject({ teamName,
+          members: { coordinator: { member: teamName }, experts: [{ member, address: `agent://${expert.agent.id}` }] },
+          executions: [{ name: member, active: { member } }] });
+        expect((await main.execute('board', {})).details).toMatchObject({ teams: [{ teamName, executions: [{ name: member }] }] });
         expect(existsSync(join(expert.cwd, '.git'))).toBeFalse();
         expect((await tools.execute('handoff', { outcome: 'submit', kind: 'report', summary: 'Empty project', opKey: 'report' })).details)
           .toMatchObject({ state: 'succeeded', disposition: 'report' });
-      })[0]!;
+      }, { nativeSuffix: '-2' })[0]!;
       writeFileSync(join(ctx.cwd, 'result.txt'), 'first result');
       expect((await lead.execute('project', { action: 'save', opKey: 'save' })).details)
         .toMatchObject({ state: 'saved', paths: ['result.txt'] });
       expect((await lead.execute('project', { action: 'deliver', opKey: 'deliver' })).details)
         .toMatchObject({ state: 'delivered', written: ['result.txt'] });
-    }, { nativeSuffix: '-retry' })[0]!;
+    }, { nativeSuffix: '-2' })[0]!;
     expect(readFileSync(join(root, 'result.txt'), 'utf8')).toBe('first result');
     expect(execFileSync('git', ['-C', root, 'for-each-ref'], { encoding: 'utf8' })).toBe('');
     expect(existsSync(join(root, '.git', 'index'))).toBeFalse();
@@ -454,6 +473,10 @@ native('one Main admits concurrent teams and a busy name fails only its own item
     expect((await child.execute('project', { action: 'view' })).details).toMatchObject({
       teamName: name, projectGoal: context, teamTask: task, goal: task,
     });
+    if (index === 0) {
+      await child.execute('project', { action: 'create', source: 'startup', text: 'Initial library goal', constraints: ['Keep API'] }, 'initial');
+      expect((await child.execute('project', { action: 'complete', revision: 1 }, 'complete')).details).toMatchObject({ state: 'completed' });
+    }
     writeFileSync(join(ctx.cwd, 'draft.txt'), name);
     roots.push(ctx.cwd);
     if (roots.length === items.length) ready.resolve();
@@ -479,7 +502,7 @@ native('one Main admits concurrent teams and a busy name fails only its own item
       expect((await child.execute('project', { action: 'view' })).details).toMatchObject({
         teamName: 'DocsTeam', teamTask: 'Document the API', projectGoal: 'Publish documentation',
       });
-    }, { nativeSuffix: '-second', context: 'Publish documentation' });
+    }, { nativeSuffix: '-2', context: 'Publish documentation' });
     const [failure, success] = await Promise.all([rejectedOperation(busy!), independent!]);
     expect(failure.message).toMatch(/coordinator|owner|reconcile/i);
     expect(success.exitCode).toBe(0);
@@ -487,7 +510,7 @@ native('one Main admits concurrent teams and a busy name fails only its own item
     const overview = (await main.execute('board', {})).details;
     expect(overview).not.toHaveProperty('projectGoal');
     expect(overview).toMatchObject({ teams: expect.arrayContaining([
-      expect.objectContaining({ teamName: 'LibraryTeam', goal: items[0]!.task, controlMode: 'running' }),
+      expect.objectContaining({ teamName: 'LibraryTeam', goal: 'Initial library goal', controlMode: 'running' }),
       expect.objectContaining({ teamName: 'ClientTeam', goal: items[1]!.task, controlMode: 'paused' }),
       expect.objectContaining({ teamName: 'DocsTeam', goal: 'Document the API' }),
     ]) });
@@ -496,12 +519,25 @@ native('one Main admits concurrent teams and a busy name fails only its own item
     await Promise.all(runs);
     const library = active.find(team => team.workspace?.teamName === 'LibraryTeam')!;
     await dispatch(root, main.ctx, [{ name: 'LibraryTeam', task: 'Inspect the saved draft' }], async (ctx, _, child) => {
-      expect((await child.execute('project', { action: 'view' })).details).toMatchObject({
-        teamId: library.workspace!.goalId, teamTask: items[0]!.task, projectGoal: context,
+      const teamName = 'LibraryTeam-3';
+      const expected = { teamId: library.workspace!.goalId, teamName, teamTask: 'Inspect the saved draft', projectGoal: 'Review the draft',
+        goal: 'Inspect the saved draft', goalPlan: { revision: 2, text: 'Inspect the saved draft', constraints: ['Keep API'] } };
+      for (const view of [await child.execute('project', { action: 'view' }), await main.execute('board', { teamName })]) {
+        expect(view.details).toMatchObject(expected);
+        expect(view.details).not.toMatchObject({ completion: expect.anything() });
+      }
+      expect((await child.execute('project', { action: 'history' })).details).toMatchObject({
+        dispatchHistory: [{ teamName: 'LibraryTeam', teamTask: items[0]!.task, projectGoal: context }],
+        history: [{ goalPlan: { revision: 1 }, completion: { revision: 1 } }, { goalPlan: { revision: 2 } }],
       });
+      await dispatch(ctx.cwd, ctx, [{ name: 'ReviewExpert', task: 'Read the draft' }], async (_, _index, tools) => {
+        expect((await tools.execute('project', { action: 'view' })).details).toMatchObject({
+          ...expected, expertName: 'ReviewExpert-5', expertTask: 'Read the draft', expertContext: 'Check the saved API',
+        });
+      }, { nativeSuffix: '-5', context: 'Check the saved API' })[0]!;
       expect(readFileSync(join(ctx.cwd, 'draft.txt'), 'utf8')).toBe('LibraryTeam');
-    }, { nativeSuffix: '-resume', context: 'Inspect without replacing the previous shared brief' })[0]!;
-    expect(listTeams(root).find(team => team.workspace?.teamName === 'LibraryTeam')?.supervision).toBeUndefined();
+    }, { nativeSuffix: '-3', context: 'Review the draft' })[0]!;
+    expect(listTeams(root).find(team => teamNameOf(team) === 'LibraryTeam-3')?.supervision).toBeUndefined();
     expect(existsSync(join(root, 'draft.txt'))).toBeFalse();
   } finally {
     release.resolve();

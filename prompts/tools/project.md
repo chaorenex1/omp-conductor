@@ -1,6 +1,6 @@
 Read `view` for this team's effective `goal` and `goalPlan.revision`. Check constraints, exclusions and conditions applying to everyone or to your exact member name. Read `history` for earlier revisions and sources.
 
-`teamTask` is Main's original `tasks[].task` for this coordinator. `projectGoal` is Main's startup `task.context` or, without a nonblank brief, that same assignment. Neither field is a transcript of the user's request. Resuming keeps both fields and the latest goal; a new dispatch brief does not replace the saved revision.
+`teamTask` is Main's `tasks[].task` for this dispatch. `projectGoal` is the shared `task.context` or, without a nonblank brief, that same assignment. Neither field is a transcript of the user's request. `history` includes prior dispatches and goal revisions.
 {% if role == "coordinator" %}
 
 `baseline` reads fixed startup Git facts and the absolute `repository` path. Page exclusions with `nextDetailOffset` as `detailOffset`. It does not initialize Git or recapture a later checkout.

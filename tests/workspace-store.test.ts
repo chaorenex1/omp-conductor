@@ -277,7 +277,7 @@ test('team selectors never create or silently select another team', () => {
   expect(() => connect(root, 'missing')).toThrow(/team not found/);
 });
 
-test('one Main can prepare separate teams and resume only the selected team’s latest goal', () => {
+test('a new dispatch advances only the selected team’s goal and preserves its prior brief and revisions', () => {
   const root = temporaryRoot();
   const open = (name: string, assignment: string, context?: string) => {
     const store = openNamedTeam(root, name, assignment, context);
@@ -296,10 +296,13 @@ test('one Main can prepare separate teams and resume only the selected team’s 
   research.releaseCoordinator(first);
   const later = open('Later', 'Later task', 'New project');
   const third = later.claimCoordinator('later', bind, { preparation: true });
-  const resumed = open('Research', 'Do not replace the goal', 'Do not replace the context');
+  const resumed = open('Research', 'Resolve risks', '  New brief\n');
   const next = resumed.claimCoordinator('resumed', bind, { preparation: true });
   expect(next).toMatchObject({ goalId: first.goalId, runEpoch: first.runEpoch + 1 });
-  expect(resumed.view()).toMatchObject({ goal: '  Report only  ', projectGoal: '  Research brief\n', goalPlan: plan, goalHistory: history });
+  expect(resumed.view()).toMatchObject({ goal: 'Resolve risks', projectGoal: '  New brief\n',
+    goalPlan: { revision: 3, text: 'Resolve risks' },
+    goalHistory: [...history, { goalPlan: { revision: 3 }, source: { kind: 'startup', text: 'Resolve risks' } }],
+    dispatchHistory: [{ runEpoch: first.runEpoch, teamTask: '  Report only  ', projectGoal: '  Research brief\n', goalRevision: 2 }] });
   expect(coding.view()).toMatchObject({ goal: '  Implement changes  ', projectGoal: '  Implement changes  ' });
   expect(coding.view().goalHistory).toBeUndefined();
   expect(later.view()).toMatchObject({ goal: 'Later task', projectGoal: 'New project' });
@@ -313,13 +316,13 @@ test('generated coordinator names never resume retained work, even when OMP adds
   const retained = openNamedTeam(root, 'SwiftFalcon', 'Report only');
   handles.add(retained);
   const before = retained.view();
-  for (const generated of ['SwiftFalcon', 'SwiftFalcon', 'SwiftFalcon-2', 'FreeName']) {
+  for (const generated of ['SwiftFalconTeam', 'SwiftFalconTeam-2', 'SwiftFalconTeam-3', 'FreeNameTeam']) {
     const fresh = openNamedTeam(root, { generated }, 'Write code');
     handles.add(fresh);
     const board = fresh.view();
     const name = teamNameOf(board)!;
-    expect(name).toMatch(/^[A-Z][A-Za-z0-9]{0,27}Team$/);
-    if (generated === 'FreeName') expect(name).toBe('FreeNameTeam');
+    expect(name).toBe(generated);
+    expect(() => openNamedTeam(root, { generated }, 'Do not reuse')).toThrow(/retained workspace/);
     expect(board).toMatchObject({ goal: 'Write code', projectGoal: 'Write code' });
     expect(teamByName(listTeams(root), name).workspace?.goalId).toBe(board.workspace!.goalId);
   }
@@ -327,7 +330,7 @@ test('generated coordinator names never resume retained work, even when OMP adds
   expect(retained.view()).toEqual(before);
 });
 
-test('a requested coordinator name resumes its exact team and never uses a runtime suffix', () => {
+test('a requested coordinator selects the draft while the current native name identifies its owner', () => {
   const root = temporaryRoot();
   const open = (name: string, task: string) => {
     const store = openNamedTeam(root, name, task, 'Overall project goal');
@@ -341,7 +344,9 @@ test('a requested coordinator name resumes its exact team and never uses a runti
   expect(same.view()).toMatchObject({ goal: 'Original exact assignment', projectGoal: 'Overall project goal',
     workspace: { goalId: lease.goalId, teamName: 'Investigate' } });
   expect(() => same.claimCoordinator('duplicate')).toThrow(/already has a coordinator/);
-  expect(listTeams(root).map(teamNameOf)).toEqual(['investigate', 'Investigate']);
+  expect(listTeams(root).map(teamNameOf)).toEqual(['investigate', 'Investigate-2']);
+  expect(teamByName(listTeams(root), 'Investigate-2').workspace?.goalId).toBe(lease.goalId);
+  expect(() => teamByName(listTeams(root), 'Investigate')).toThrow(/No team named/);
   expect(differentCase.view().workspace!.goalId).not.toBe(lease.goalId);
   original.releaseCoordinator(lease);
   const resumed = same.claimCoordinator('resumed');

@@ -24,7 +24,7 @@ test('system prompts assign decisions to the right role without embedding tool m
   expect(coordinator.split(dispatch)).toHaveLength(2);
   expect(expert).not.toContain(dispatch);
   expect(main).toMatch(/independent coordinators.*batch or separate calls/);
-  expect(main).toMatch(/omit `tasks\[\]\.name`.*exact original name.*latest goal/);
+  expect(main).toContain('omit `tasks[].name`');
   expect(main).toMatch(/resumed assignment, refresh the brief/);
   expect(main).toMatch(/verify .*Git commit independently/i);
   expect(main).not.toMatch(/team_todo|mounted branch|`project`|`handoff`/);
@@ -32,7 +32,6 @@ test('system prompts assign decisions to the right role without embedding tool m
     expect(text).toContain('team_todo');
     expect(text).not.toContain('`reconcile`');
   }
-  expect(coordinator).toMatch(/resume the latest saved revision/);
   expect(coordinator).toContain('not verbatim user instructions');
   expect(expert).toContain('your team\'s current goal');
   expect(coordinator).toMatch(/dispatch through native `task` even for one expert/i);
