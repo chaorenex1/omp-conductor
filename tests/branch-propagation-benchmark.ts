@@ -6,7 +6,8 @@ import { open, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WorkspaceOwner } from '../src/host/dispatch.ts';
-import { beginNativeAttempt, bindAttempt, closeAttempt, ensureMainBranch, logicalGroup, reserveNativeBranch, startAttempt,
+import { mainBranchId } from '../src/planning/names.ts';
+import { beginNativeAttempt, bindAttempt, closeAttempt, createPlanGroup, ensureMainBranch, logicalGroup, reserveNativeBranch, startAttempt,
   type SharedAssignment } from '../src/planning/plan.ts';
 import { deliverTeam } from '../src/publication/team-delivery.ts';
 import { withContentReader } from '../src/storage/content-objects.ts';
@@ -144,7 +145,10 @@ async function run(sample: Sample) {
     const input = (name: string, callId: string, parentSid = lease.session) =>
       ({ name, role: 'developer', parentSid, parentMember: member, callId, spawnKey: name });
     const reserve = (name: string, tag: string) => measure('fork', team, name, async () =>
-      store.mutate(board => reserveNativeBranch(board, input(name, tag)), lease));
+      store.mutate(board => {
+        createPlanGroup(board, `${name}Branch`, { memberNames: [name] });
+        return reserveNativeBranch(board, input(name, tag));
+      }, lease));
     const cold: Array<{ id: string; view: View }> = [];
     for (let i = 0; i < sample.branches; i++) {
       const { group: id } = await reserve(`Reader${i + 1}`, 'logical-only');
@@ -171,6 +175,7 @@ async function run(sample: Sample) {
 
   async function exercise(state: Team) {
     const { team, member, store, lease, provider, main, initial, actors, cold } = state;
+    const mainId = mainBranchId(store.view());
     const first = actors[0]!;
     const second = actors[1];
     const path = mainline(team);
@@ -231,12 +236,12 @@ async function run(sample: Sample) {
       const heldAt = performance.now();
       const fd = await open(join(main.cwd, path), 'r+');
       try {
-        assert((await provider.status()).views.main!.writableHandles > 0);
+        assert((await provider.status()).views[mainId]!.writableHandles > 0);
         await assert.rejects(push(first, 'held-writer'), { code: 'WRITERS_PENDING' });
         assert.equal(merged(), initial);
         assert.equal(text(main.cwd, path), startLine);
       } finally { await fd.close(); }
-      await waitForReleasedWriters(provider, 'main');
+      await waitForReleasedWriters(provider, mainId);
       receipts.push({ team, kind: 'last_writer_released', elapsedMs: performance.now() - heldAt });
     }
 
@@ -278,7 +283,7 @@ async function run(sample: Sample) {
       for (const entry of actor.changes) installed.set(...entry);
     }
     const nativeEvidence = native.evidence();
-    assert(nativeEvidence.attempts.every(event => event.group === 'main'), 'Push broadcast a view installation to expert branches');
+    assert(nativeEvidence.attempts.every(event => event.group === mainId), 'Push broadcast a view installation to group branches');
     assert.equal(nativeEvidence.attempts.filter(event => event.returnedAt !== undefined).length,
       pushes.filter(result => result.state === 'merged').length + Number(sample.workload === 'contention'));
     verifyRevision(store, merged(), base, installed);

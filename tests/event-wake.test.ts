@@ -7,7 +7,6 @@ import { prepareBaseline } from '../src/baseline/baseline.ts';
 import { git } from '../src/baseline/baseline-git.ts';
 import { WorkspaceOwner } from '../src/host/dispatch.ts';
 import { markFeedbackDelivered, type FeedbackRecord } from '../src/planning/control.ts';
-import type { Board } from '../src/planning/model.ts';
 import { processStopped } from '../src/storage/process-identity.ts';
 import { openWorkspaceStore } from '../src/storage/workspace-store.ts';
 import { submitUserFeedback } from '../src/tools/feedback.ts';
@@ -51,7 +50,6 @@ live('owner wakes on committed feedback and final writer release without syncing
   const draft = 'private coordinator draft\n';
   const files = new Set<number>();
   const feedback = new Map<string, FeedbackRecord>();
-  const snapshots: Board[] = [];
   let owner: WorkspaceOwner | undefined;
   try {
     const head = git(root, ['rev-parse', 'HEAD']).text();
@@ -72,8 +70,7 @@ live('owner wakes on committed feedback and final writer release without syncing
       expect(feedback.has(record.text)).toBe(false);
       feedback.set(record.text, record);
       if (record.text === first) submitUserFeedback(store, main, reentrant, 'direction');
-    }, board => snapshots.push(board));
-    await until('initial projection', () => snapshots[0]);
+    });
     const request = submitUserFeedback(store, main, first, 'direction');
     expect((await until('same-connection feedback', () => feedback.get(first))).feedbackId).toBe(request.feedbackId);
     expect((await until('reentrant committed feedback', () => feedback.get(reentrant))).feedbackId).toBe(request.feedbackId + 1);
@@ -89,14 +86,18 @@ live('owner wakes on committed feedback and final writer release without syncing
     expect((await provider.status()).views.main?.writableHandles).toBe(2);
     writeFileSync(join(root, tracked), external);
     const stop = submitUserFeedback(store, main, 'Stop without altering the real worktree.', 'stop');
-    await until('stopping with live writers', () => snapshots.find(board => board.control?.mode === 'stopping'));
+    await until('stopping with live writers', () => feedback.get(stop.text));
+    expect(store.view().control?.mode).toBe('stopping');
     expect(readFileSync(file, 'utf8')).toBe(draft);
     closeSync(writer); files.delete(writer);
     expect((await provider.status()).views.main?.writableHandles).toBe(1);
     expect(store.view().control?.mode).toBe('stopping');
     closeSync(lastWriter); files.delete(lastWriter);
     // Do not drive provider status or a tool call after the final release.
-    const stopped = await until('verified stopped control', () => snapshots.find(board => board.control?.mode === 'stopped'));
+    const stopped = await until('verified stopped control', () => {
+      const board = store.view();
+      return board.control?.mode === 'stopped' ? board : undefined;
+    });
     expect(stopped.control?.feedback.find(record => record.feedbackId === stop.feedbackId)?.appliedRevision).toBeDefined();
     store.mutate(board => {
       for (const { feedbackId } of feedback.values()) markFeedbackDelivered(board, feedbackId);
@@ -113,12 +114,10 @@ live('owner wakes on committed feedback and final writer release without syncing
     owner = new WorkspaceOwner(store, root, nextLease, member, 'Main');
     const nextMount = await owner.prepareCoordinator();
     expect(readFileSync(join(nextMount.cwd, tracked), 'utf8')).toBe(draft);
-    const oldCount = snapshots.length;
     const caughtUp: number[] = [];
     owner.observe(ctx, record => { caughtUp.push(record.feedbackId); });
     await until('durable feedback after restart', () => caughtUp.includes(missed) ? true : undefined);
     expect(caughtUp).toEqual([missed]);
-    expect(snapshots).toHaveLength(oldCount);
     await owner.drain(ctx);
     owner = undefined;
     expect(readFileSync(join(root, tracked), 'utf8')).toBe(external);

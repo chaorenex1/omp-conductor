@@ -147,7 +147,7 @@ test('compact board exposes unresolved required checks and exact historical chec
   });
 });
 
-live('ticket and planning group cancellation do not lose either expert’s private draft', async () => {
+live('ticket cancellation cannot discard a shared mounted draft after both experts leave', async () => {
   await fixture(async ({ root, store, lease, call }) => {
     const [a, b] = store.mutate(board => ['Author', 'Editor'].map(name => beginNativeAttempt(board, {
       callId: 'native-call', spawnKey: `spawn-${name}`, name, role: 'task', parentMember, parentSid: lease.session,
@@ -165,7 +165,9 @@ live('ticket and planning group cancellation do not lose either expert’s priva
       const authorSid = `${author!.member}-sid`;
       await call('team_todo', 'initialize-author', { op: 'init', list: [{ phase: 'Edit', items: ['Revise the first line'] }] }, authorSid);
       writeFileSync(authorPath, aDraft);
-      const bDraft = original.replace('last', 'last improved');
+      expect(editorPath).toBe(authorPath);
+      expect(readFileSync(editorPath, 'utf8')).toBe(aDraft);
+      const bDraft = aDraft.replace('last', 'last improved');
       writeFileSync(editorPath, bDraft);
       const { ticket } = ticketResult.parse(await call('ticket', 'record-a', { action: 'create', spec: {
         name: 'Page', title: 'Revise the page', brief: 'Amend first line', executionIds: [author!.id], groupId,
@@ -184,9 +186,10 @@ live('ticket and planning group cancellation do not lose either expert’s priva
         closeAttempt(board, editor!, 'interrupt', 'Stop before submitting.');
       }, lease);
       const planRev = store.view().groups!.find(group => group.groupId === groupId)!.planRev;
-      await call('group', 'discard', { action: 'discard', groupId, planRev, reason: 'Planning record is no longer needed' });
-      expect(store.view().groups!.find(group => group.groupId === groupId)?.state).toBe('discarded');
-      expect(readFileSync(authorPath, 'utf8')).toBe(aDraft);
+      expect(await call('group', 'discard', { action: 'discard', groupId, planRev, reason: 'Planning record is no longer needed' }))
+        .toMatchObject({ state: 'blocked' });
+      expect(store.view().groups!.find(group => group.groupId === groupId)?.state).toBe('active');
+      expect(readFileSync(authorPath, 'utf8')).toBe(bDraft);
       expect(readFileSync(editorPath, 'utf8')).toBe(bDraft);
       expect(readFileSync(join(root, 'page.txt'), 'utf8')).toBe(original);
     } finally {

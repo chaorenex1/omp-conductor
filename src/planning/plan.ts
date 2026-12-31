@@ -3,6 +3,7 @@ import { ContributionError } from '../workspace/checkpoints.ts';
 import { attemptSuperseded } from './control.ts';
 import { assertGroupDiscardable } from './group-checks.ts';
 import type { Assignment, Board, Execution, Report } from './model.ts';
+import { mainBranchId, rosterIncludes } from './names.ts';
 
 // Retained for reading legacy plans and receipts, not for controlling execution.
 export interface MilestoneRef { ticketId: string; output?: string; generation?: number }
@@ -72,7 +73,7 @@ export function effectiveGoal(board: Board) {
 
 export function currentGoalContext(board: Board): string {
   const goal = board.goalPlan;
-  if (goal === undefined) return `Current team goal (startup; no registered revision):\n${board.goal}`;
+  if (goal === undefined) return `Current team goal (Main's startup assignment; no registered revision):\n${board.goal}`;
   const unavailable = (field: string) => `Current team goal unavailable: invalid or missing ${field} in the saved goal plan. ` +
     'Run /reconcile status and clarify the saved goal record before starting or resuming team work.';
   if (!goal || typeof goal.text !== 'string' || !/\S/.test(goal.text) || !Number.isSafeInteger(goal.revision) || goal.revision <= 0) {
@@ -82,7 +83,7 @@ export function currentGoalContext(board: Board): string {
   const context = [`Current team goal (revision ${goal.revision}):\n${goal.text}`];
   const source = goalSource(board);
   if (source) context.push(`Goal revision source: ${source.kind === 'feedback' ? `user feedback #${source.feedbackId}`
-    : source.kind === 'startup' ? 'original user request' : 'legacy goal record'}.`);
+    : source.kind === 'startup' ? 'Main\'s startup assignment' : 'legacy goal record'}.`);
   for (const [field, label] of [['constraints', 'User constraint'], ['exclusions', 'User exclusion']] as const) {
     const rules = goal[field];
     if (rules === undefined) continue;
@@ -174,7 +175,7 @@ export function assertTeamName(board: Board, name: string, except?: LogicalGroup
   const coordinator = board.workspace?.coordinatorMember ?? board.coordinator?.member;
   if ((coordinator && teamMemberName(coordinator).toLowerCase() === lower) ||
       board.workspace?.coordinatorNames?.some(name => teamMemberName(name).toLowerCase() === lower) ||
-      board.groups?.some(group => group !== except && !group.kind && (group.name.toLowerCase() === lower || group.groupId.toLowerCase() === lower))) {
+      board.groups?.some(group => group !== except && (group.name.toLowerCase() === lower || group.groupId.toLowerCase() === lower))) {
     throw new PlanError(`Team name is already occupied: ${name}.`);
   }
 }
@@ -205,7 +206,7 @@ function editableGroup(board: Board, id: string, expectedRev: number | undefined
   if (workspace(board).recovery) throw new PlanError('Workspace recovery must finish before changing groups.');
   const group = logicalGroup(board, id);
   if (expectedRev !== group.planRev) throw new PlanError(`Stale group ${id}; expected planRev ${group.planRev}.`);
-  if (group.kind) throw new PlanError(`Branch ${id} is not a planning group.`);
+  if (group.kind === 'main' || group.legacyDraft) throw new PlanError(`Branch ${id} is not a working group.`);
   if (group.state === 'discarded') throw new PlanError(`Group ${id} was discarded.`);
   return group;
 }
@@ -221,14 +222,15 @@ export function createPlanGroup(board: Board, name: string, definition: GroupDef
   const state = workspace(board);
   if (state.recovery) throw new PlanError('Workspace recovery must finish before changing groups.');
   assertTeamName(board, name);
-  return addGroup(board, name, state.head!, definition);
+  return addGroup(board, name, state.head!, definition, name, definition.memberNames ? 'branch' : undefined);
 }
 
 function addGroup(board: Board, name: string, head: string, definition: GroupDefinition,
   groupId = name, kind?: LogicalGroup['kind']): LogicalGroup {
   const group: LogicalGroup = {
     ...definition, memberNames: memberNames(definition.memberNames), groupId, name, kind, charterRev: 1, planRev: 1,
-    source: { branch: 'main', head }, syncedRev: head, head,
+    ...(kind === 'branch' && { fork: head }),
+    source: { branch: mainBranchId(board), head }, syncedRev: head, head,
     mountGeneration: 1, workRev: 0, state: kind ? 'active' : 'planning', members: [],
   };
   (board.groups ??= []).push(group);
@@ -237,11 +239,20 @@ function addGroup(board: Board, name: string, head: string, definition: GroupDef
 
 export function revisePlanGroup(board: Board, id: string, expectedRev: number | undefined, patch: GroupDefinition, name?: string) {
   const group = editableGroup(board, id, expectedRev);
-  if (name !== undefined) assertTeamName(board, name, group);
+  if (name !== undefined && name !== group.name) {
+    assertTeamName(board, name, group);
+    if (group.kind && (group.view || group.members.length || group.checkpointId || group.head !== group.fork ||
+        board.preparations?.some(row => row.group === id) || board.tickets.some(ticket => ticket.groupId === id))) {
+      throw new PlanError('A referenced branch cannot be renamed. Create a new group instead.');
+    }
+  }
   const members = memberNames(patch.memberNames);
   if (members !== undefined) group.memberNames = members;
   if (patch.purpose !== undefined) group.purpose = patch.purpose;
-  if (name !== undefined) group.name = name;
+  if (name !== undefined) {
+    group.name = name;
+    if (group.kind) group.groupId = name;
+  }
   group.planRev++;
   group.charterRev++;
   return group;
@@ -273,9 +284,10 @@ export function discardPlanGroup(board: Board, id: string, expectedRev: number |
 
 export function ensureMainBranch(board: Board): LogicalGroup {
   const state = workspace(board);
-  const main = board.groups?.find(group => group.groupId === 'main');
-  if (main && main.kind !== 'main') throw new PlanError('The legacy branch named main must be reconciled before mounting the team mainline.');
-  return main ?? addGroup(board, 'main', state.head!, {}, 'main', 'main');
+  const id = mainBranchId(board);
+  const main = board.groups?.find(group => group.groupId === id);
+  if (main && main.kind !== 'main') throw new PlanError(`Reconcile the existing group ${id} before mounting the team mainline.`);
+  return main ?? addGroup(board, id, state.head!, {}, id, 'main');
 }
 
 type NativeAttempt = { name: string; member?: string; parentSid: string; parentMember: string; role: string;
@@ -308,11 +320,21 @@ function resumableExecution(board: Board, name: string, runEpoch: number) {
     const last = execution.history.at(-1);
     if (last?.state !== 'interrupted' || last.runEpoch === undefined || last.runEpoch > runEpoch) continue;
     const group = board.groups?.find(group => group.groupId === execution.groupId);
-    if (group?.kind !== 'branch' || group.state !== 'active') continue;
+    if (group?.kind !== 'branch' || group.state === 'discarded') continue;
     if (resumable) throw new PlanError(`Expert ${name} has multiple interrupted executions; recovery is ambiguous.`);
     resumable = execution;
   }
   return resumable;
+}
+
+function assignedGroup(board: Board, name: string) {
+  let selected: LogicalGroup | undefined;
+  for (const group of board.groups ?? []) {
+    if (group.state === 'discarded' || !group.memberNames || !rosterIncludes(group.memberNames, name)) continue;
+    if (selected) throw new PlanError(`Expert ${name} belongs to multiple groups. Assign it to exactly one before dispatch.`);
+    selected = group;
+  }
+  return selected ?? board.groups?.find(group => group.groupId === 'DefaultBranch');
 }
 
 /** Pin the branch before mount I/O; only actual child entry creates an active execution. */
@@ -322,11 +344,21 @@ export function reserveNativeBranch(board: Board, input: NativeAttempt): SharedA
   const resumed = resumableExecution(board, input.name, state.runEpoch);
   const main = ensureMainBranch(board);
   const id = resumed?.id ?? crypto.randomUUID();
-  const group = resumed ? logicalGroup(board, resumed.groupId) : addGroup(board, input.name, main.head, {}, `x-${id}`, 'branch');
-  if (!resumed) group.fork = main.head;
+  const group = resumed ? logicalGroup(board, resumed.groupId) :
+    assignedGroup(board, input.name) ?? createPlanGroup(board, 'DefaultBranch', { memberNames: [] });
+  if (group.state === 'paused' || group.state === 'discarded' || group.legacyDraft || group.kind === 'main') {
+    throw new PlanError(`Group ${group.groupId} is unavailable. Check the group roster and branch status.`);
+  }
+  if (!group.kind) {
+    if (group.view || group.members.length || group.checkpointId) throw new PlanError(`Reconcile the legacy group ${group.groupId} first.`);
+    group.kind = 'branch';
+    group.state = 'active';
+    group.head = group.syncedRev = group.fork = main.head;
+    group.source = { branch: main.groupId, head: main.head };
+  }
   const goal = board.goalPlan;
   const conditionRevisions = Object.fromEntries(goal?.conditions.flatMap<readonly [string, number]>(condition =>
-    !condition.memberNames || condition.memberNames.includes(input.name) ? [[condition.id, condition.revision]] : []) ?? []);
+    !condition.memberNames || rosterIncludes(condition.memberNames, input.name) ? [[condition.id, condition.revision]] : []) ?? []);
   return { id, member, group: group.groupId, generation: group.mountGeneration, version: resumed?.version ?? 1,
     role: input.role, roleSource: { ...roleSource }, goalRevision: goal?.revision ?? 0, conditionRevisions,
     parentSid: input.parentSid, session: input.parentSid, phase: 'work', attemptId: crypto.randomUUID(),
@@ -351,8 +383,9 @@ export function beginNativeAttempt(board: Board, input: NativeAttempt, reservati
   const recorded = board.executions?.find(execution => execution.id === attempt.id);
   if (attempt.state !== 'reserved' || attempt.member !== member || attempt.role !== role || attempt.parentSid !== spawn.parentSid ||
       attempt.runEpoch !== state.runEpoch || attempt.generation !== group.mountGeneration || attempt.authRev !== (resumed?.history.at(-1)?.authRev ?? 0) + 1 ||
-      group.kind !== 'branch' || group.state !== 'active' || recorded !== resumed || (resumed ? resumed.groupId !== attempt.group :
-        attempt.group !== `x-${attempt.id}`) || attemptSuperseded(board, { id: attempt.id, name }, attempt)) {
+      group.kind !== 'branch' || group.state !== 'active' || recorded !== resumed ||
+      (resumed ? resumed.groupId !== attempt.group : assignedGroup(board, name) !== group) ||
+      attemptSuperseded(board, { id: attempt.id, name }, attempt)) {
     throw new PlanError('The prepared branch no longer matches the original native task.');
   }
   if (resumed) {
@@ -361,9 +394,8 @@ export function beginNativeAttempt(board: Board, input: NativeAttempt, reservati
     resumed.status = 'running';
     delete resumed.reason;
   } else {
-    const planning = board.groups?.filter(group => !group.kind && group.state !== 'discarded' && group.memberNames?.includes(name));
     (board.executions ??= []).push({ id: attempt.id, name, groupId: group.groupId,
-      planningGroupId: planning?.length === 1 ? planning[0]!.groupId : undefined, version: attempt.version, status: 'running',
+      planningGroupId: group.groupId, version: attempt.version, status: 'running',
       active: attempt, history: [], spawn });
   }
   board.planSeq = (board.planSeq ?? 0) + 1;

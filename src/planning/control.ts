@@ -1,5 +1,6 @@
 import guidance from '../../prompts/guidance.json';
 import type { Assignment, Board, Execution } from './model.ts';
+import { rosterIncludes } from './names.ts';
 import { executions, PlanError } from './plan.ts';
 
 interface FeedbackScope {
@@ -49,7 +50,6 @@ export interface TeamControl {
   supersededAttempts: { ticketId: string; revision: number; reason: string }[];
 }
 
-type Progress = { feedbackIds: readonly number[]; text: string };
 type FeedbackEffect = { decisionRevision: number; executed: boolean; disposition?: Disposition };
 
 function openControl(board: Board): TeamControl {
@@ -139,42 +139,13 @@ function feedbackEffect(row: FeedbackRecord, replacement: FeedbackRecord | undef
   return { executed, decisionRevision: decision?.revision ?? row.receivedRevision, disposition: decision?.disposition };
 }
 
-export function feedbackProgressSnapshot(board: Board, request: Progress): ReadonlyMap<number, FeedbackEffect> {
-  if (!request.text.trim()) throw new PlanError('Feedback progress reply is required.');
-  const rows = board.control?.feedback ?? [];
-  const snapshot = new Map<number, FeedbackEffect>();
-  if (!request.feedbackIds.length) throw new PlanError(guidance.feedbackIds);
-  for (const id of request.feedbackIds) {
-    if (snapshot.has(id)) throw new PlanError(guidance.feedbackIds);
-    snapshot.set(id, feedbackEffect(feedbackById(rows, id), rows.find(row => row.supersedes === id)));
-  }
-  return snapshot;
-}
-
-/** Record replies only after observing native delivery, and never credit progress before an effect occurred. */
-export function reportFeedback(board: Board, request: Progress, sent: ReadonlyMap<number, FeedbackEffect>) {
-  const now = feedbackProgressSnapshot(board, request);
-  const rows = board.control!.feedback;
-  for (const [id, current] of now) {
-    const atSend = sent.get(id);
-    if (!atSend) continue;
-    const reply = { text: request.text, decisionRevision: atSend.decisionRevision,
-      executed: atSend.decisionRevision === current.decisionRevision && atSend.executed && current.executed };
-    const row = feedbackById(rows, id);
-    if (!row.replies.some(prior => prior.text === reply.text && prior.decisionRevision === reply.decisionRevision && prior.executed === reply.executed)) {
-      row.replies.push(reply);
-    }
-  }
-}
-
 export function feedbackStatus(board: Board) {
   const rows = board.control?.feedback ?? [];
   const replacements = new Map<number, FeedbackRecord>();
   for (const row of rows) if (row.supersedes !== undefined) replacements.set(row.supersedes, row);
   return rows.map(row => {
     const effect = feedbackEffect(row, replacements.get(row.feedbackId));
-    const replied = effect.executed && row.replies.some(reply => reply.decisionRevision === effect.decisionRevision && reply.executed);
-    return { ...row, disposition: effect.disposition, executed: effect.executed, replied };
+    return { ...row, disposition: effect.disposition, executed: effect.executed };
   });
 }
 
@@ -199,7 +170,7 @@ function goalInputsChanged(board: Board, execution: { id: string; name?: string 
   for (const condition of goal?.conditions ?? []) {
     if (condition.memberNames) {
       name ??= executions(board).find(item => item.id === execution.id)?.name;
-      if (!name || !condition.memberNames.includes(name)) continue;
+      if (!name || !rosterIncludes(condition.memberNames, name)) continue;
     }
     if (!pinned || !Object.hasOwn(pinned, condition.id) || pinned[condition.id] !== condition.revision) return true;
     matched++;

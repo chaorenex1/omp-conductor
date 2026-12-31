@@ -9,7 +9,6 @@
   "discardTail": "Discard this unverified branch tail only?",
   "exportDirectory": "Use an absolute path to an independent, empty directory without links.",
   "exportUsage": "Usage: /export-team [--goal=ID] ABSOLUTE_EMPTY_DIRECTORY",
-  "feedbackIds": "Provide distinct feedback IDs.",
   "feedbackUsage": "Usage: /feedback <team-name> [direction|pause|stop|resume] [--supersedes=N] [text]",
   "historyUsage": "Usage: /team-history [BEFORE_ID] or /team-history legacy [ID [CURSOR [OFFSET]]]",
   "inspectScope": "Main can use reconcile({teamName}) without a decision to get the current recovery scope. In the terminal, use /reconcile status <team-name> for discard or /reconcile <team-name> for an abort proposal.",

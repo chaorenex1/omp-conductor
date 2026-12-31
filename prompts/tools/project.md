@@ -1,4 +1,6 @@
-Read `view` for the overall `projectGoal`, native assignment `teamTask`, effective `goal` and `goalPlan.revision`. Check constraints, exclusions and conditions applying to everyone or to your exact member name. Read `history` for the sources of earlier revisions. Earlier plans do not override current user direction.
+Read `view` for this team's effective `goal` and `goalPlan.revision`. Check constraints, exclusions and conditions applying to everyone or to your exact member name. Read `history` for earlier revisions and sources.
+
+`teamTask` is Main's original `tasks[].task` for this coordinator. `projectGoal` is Main's startup `task.context` or, without a nonblank brief, that same assignment. Neither field is a transcript of the user's request. Resuming keeps both fields and the latest goal; a new dispatch brief does not replace the saved revision.
 {% if role == "coordinator" %}
 
 `baseline` reads fixed startup Git facts and the absolute `repository` path. Page exclusions with `nextDetailOffset` as `detailOffset`. It does not initialize Git or recapture a later checkout.
@@ -7,7 +9,7 @@ Read `view` for the overall `projectGoal`, native assignment `teamTask`, effecti
 
 Add only explicit user `constraints`, `exclusions` or `conditions:[{id,text,memberNames?}]`. A condition ID replaces the same ID. `memberNames` uses exact native task names, not role names or IRC addresses; omit it for everyone. For a member-only change keep `goalPlan.text` unchanged. Omitted rules remain; use `removeConstraints`, `removeExclusions` or `removeConditions` for explicit removals. Check affected attempts for stale evidence.
 {% if messaging and "write" in tools %}
-For recorded user feedback, send progress and evidence to the assigned Main address with `?progress` appended, using `Feedback progress #1,#2: ...` for the affected IDs.
+Use `write` to `members.main.address` from `board` to explain what changed in response to recorded direction and what you verified. A message does not change the goal or control state.
 {% endif %}
 
 `save` records selected net changes on the virtual mainline only. `deliver` applies selected saved changes to the real worktree, excluding drafts and unmerged commits. Check the returned revision and per-path results, not just batch status. Inspect the original batch with `board_query`. After reconciliation retry the same key and selection to continue the original revision.

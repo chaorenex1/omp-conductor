@@ -12,7 +12,7 @@ import { controlGoal, controlLocation, type ControlGoal } from '../src/storage/c
 import { epochRecoveryStatus } from '../src/storage/epoch-recovery.ts';
 import { previewWorkspaceCleanup, removeWorkspaces } from '../src/storage/workspace-management.ts';
 import { openNamedTeam, openWorkspaceStore, type WorkspaceStore } from '../src/storage/workspace-store.ts';
-import { issueReport } from '../src/supervision/reports.ts';
+import { archivedReport } from './archived-report.ts';
 import { reconcileWorkspace, registerRecoveryCommands } from '../src/tools/recovery.ts';
 import { initial } from './p2-interrupt.ts';
 
@@ -160,7 +160,7 @@ test('selecting a migrated goal reads the original reports, retired receipts and
     legacy.freeze = { id: 'old-candidate', state: 'blocked', commit: false };
     legacy.goalPlan = { revision: 1, text: legacy.goal, conditions: [], constraints: ['Keep the audit log'] };
     legacy.workspace!.coordinatorMember = 'OldLead';
-    issueReport(legacy, 'manual', { summary: 'Original audit recovered', evidence: ['Old audit log'], next: 'Keep the log' });
+    archivedReport(legacy, 'manual', { summary: 'Original audit recovered', evidence: ['Old audit log'], next: 'Keep the log' });
     const receipt = { goalId: id, runEpoch: 0, actorSid: 'old-lead', attemptId: 'coordinator', kind: 'plan',
       opKey: 'old-plan', state: 'succeeded', expectedRevision: 0, result: { summary: 'Private legacy plan' }, publishedRevision: 1 };
     db.exec(`CREATE TABLE workspace_legacy_receipts (
@@ -202,9 +202,9 @@ test('team history distinguishes no report from a coordinator reporting no Git c
       store.start(goal);
       const lease = store.claimCoordinator('owner');
       store.mutate(board => { board.workspace!.coordinatorMember = 'Coordinator'; }, lease);
-      if (gitNote) store.updateSupervision(lease, board => issueReport(board, 'manual', {
+      if (gitNote) store.mutate(board => archivedReport(board, 'manual', {
         summary: 'No Git commit requested', evidence: ['User asked not to commit'], next: 'Archive', git: gitNote,
-      }));
+      }), lease);
       store.mutate(board => { board.closed = true; }, lease);
       store.releaseCoordinator(lease);
     }
@@ -237,9 +237,9 @@ test('selecting a removed legacy delivery exports committed blobs; another teamâ
     const tree = git(root, ['rev-parse', 'HEAD^{tree}']).text();
     const reporting = current.claimCoordinator('reporter');
     current.mutate(board => { board.workspace!.coordinatorMember = 'Current'; }, reporting);
-    current.updateSupervision(reporting, board => issueReport(board, 'manual', { summary: 'Git result', evidence: [commit], next: 'Archive',
-      git: { state: 'committed', commit } }));
-    current.updateSupervision(reporting, board => issueReport(board, 'interval', { summary: 'Later progress', evidence: ['Goal complete'], next: 'Archive' }));
+    current.mutate(board => archivedReport(board, 'manual', { summary: 'Git result', evidence: [commit], next: 'Archive',
+      git: { state: 'committed', commit } }), reporting);
+    current.mutate(board => archivedReport(board, 'interval', { summary: 'Later progress', evidence: ['Goal complete'], next: 'Archive' }), reporting);
     current.mutate(board => { board.closed = true; }, reporting);
     current.releaseCoordinator(reporting);
     await expect(exportDelivery(root, output)).rejects.toThrow(/No verified delivery/);

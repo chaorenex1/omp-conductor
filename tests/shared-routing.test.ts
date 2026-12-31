@@ -72,6 +72,46 @@ if (!Bun.isMainThread) {
     } catch (error) { self.postMessage({ error: String(error) }); }
   };
 } else {
+  test('Main binds the original context and assignment to each final and streamed item across overlapping calls', async () => {
+    const main = parent('Main', 0, 'main-dir', 'multi-main');
+    const prepared: NativeTask[] = [];
+    const registered: string[] = [];
+    const stop = registerNativeParent(main, task => {
+      prepared.push(task);
+      task.onPrepared?.(task.member);
+      return { route: coordinator(main, task) };
+    }, task => task.member, id => { registered.push(id); });
+    const first = options(main, 'Main.Report', 'reused', 0);
+    const second = options(main, 'Main.Build', 'reused', 1, getBundledAgent('scout')!);
+    const stream = options(main, 'Main.Auto', 'reused', 1);
+    const flat = options(main, 'Main.Other', 'flat', 0);
+    const items = [{ name: 'Report', task: '  Report only  ' }, { name: 'Build', task: 'Build', agent: 'scout' }];
+    const early = { task: '  Write code  ' };
+    const direct = { name: 'Other', task: 'Direct request' };
+    const context = '  Shared brief\n';
+    const run = async (actual: ExecutorOptions) => ({ id: actual.id } as SingleResult);
+    try {
+      stageNativeTaskItems('multi-main', 'reused', [early], [stream], () => 'formatted', undefined, 1, 'Other batch');
+      const adopted = {};
+      carryNativeTaskItem(early, adopted);
+      stageNativeTaskItems('multi-main', 'reused', items, [first, second], () => 'formatted', undefined, undefined, context);
+      stageNativeTaskItems('multi-main', 'flat', [direct], [flat], () => 'formatted');
+      prepareNativeTaskJob(items[1]!, second.id)?.(undefined);
+      prepareNativeTaskJob(items[1]!, stream.id, adopted)?.({
+        ownerId: 'Main', agentId: stream.id, toolCallId: 'reused',
+      } as AsyncJob);
+      identify(main, first, items[0]!);
+      identify(main, second, items[1]!);
+      identify(main, stream, early);
+      identify(main, flat, direct);
+      await Promise.all([second, stream, first, flat].map(opts => routeSubprocess(run, opts)));
+      expect(prepared.map(task => [task.itemIndex, task.name, task.generatedName, task.assignment, task.context, task.roleSource?.kind]))
+        .toEqual([[1, 'Build', false, 'Build', context, 'agent'], [1, 'Auto', true, '  Write code  ', 'Other batch', 'task'],
+          [0, 'Report', false, '  Report only  ', context, 'task'], [0, 'Other', false, 'Direct request', undefined, 'task']]);
+      expect(registered).toEqual(['Main.Build', 'Main.Auto']);
+    } finally { stop(); }
+  });
+
   test('a cancelled expert preparation cannot admit a late result or consume another native item', async () => {
     const main = parent('Lead', 1, 'team-mainline', 'parallel');
     const firstStarted = Promise.withResolvers<void>();
@@ -84,7 +124,7 @@ if (!Bun.isMainThread) {
       prepared.push(task);
       if (task.itemIndex === 0) { firstStarted.resolve(); await finishFirst.promise; }
       return { route: expert(main, task), terminal: (_result, invoked) => { disposed.push([task.member, invoked]); } };
-    }, undefined, task => {
+    }, task => {
       requested.push(task);
       return `request:${task.member}`;
     }, (id, job) => { registered.push([id, job?.generation]); });
@@ -273,7 +313,7 @@ if (!Bun.isMainThread) {
           TEST_NATIVE_LSP: lsp, GOPROXY: 'off', GOSUMDB: 'off', GOTOOLCHAIN: 'local', GOWORK: 'off' },
       });
       expect(result.exitCode, result.stderr.toString() || result.stdout.toString()).toBe(0);
-      expect(result.stdout.toString()).toContain('Native task used five assigned directories');
+      expect(result.stdout.toString()).toContain('Native task routed four coordinators and four experts');
       expect(result.stdout.toString()).toContain('Native coordinator released its retained eval while Main kept its own.');
       if (lsp) expect(result.stdout.toString()).toContain('Native gopls applied the branch rename to both Go files without changing Main.');
       else console.warn('Native LSP rename probe skipped: Go and gopls are required.');

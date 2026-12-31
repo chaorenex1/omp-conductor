@@ -7,7 +7,8 @@ import { git } from '../src/baseline/baseline-git.ts';
 import { readContent } from '../src/storage/content-objects.ts';
 import { revisionChanges, revisionTree } from '../src/storage/version-store.ts';
 import { openWorkspaceStore } from '../src/storage/workspace-store.ts';
-import { issueReport, latestGitReport } from '../src/supervision/reports.ts';
+import { latestGitReport } from '../src/supervision/reports.ts';
+import { archivedReport } from './archived-report.ts';
 import { prepareStartupBaseline } from '../src/tools/project.ts';
 import { reconcileWorkspace } from '../src/tools/recovery.ts';
 
@@ -141,8 +142,8 @@ test('recording an externally committed scoped result does not repeat it during 
 
     expect(store.view().delivery).toBeUndefined();
     expect(latestGitReport(store.view())).toBeUndefined();
-    store.updateSupervision(lease, board => issueReport(board, 'manual', { summary: 'Checked scoped commit',
-      evidence: [head], next: 'Keep the goal open for follow-up', git: { state: 'committed', commit: head } }));
+    store.mutate(board => archivedReport(board, 'manual', { summary: 'Checked scoped commit',
+      evidence: [head], next: 'Keep the goal open for follow-up', git: { state: 'committed', commit: head } }), lease);
     expect(store.view().closed).toBeFalse();
     expect(store.view().goalCompletions).toBeUndefined();
     store.releaseCoordinator(lease);
@@ -182,8 +183,8 @@ test.each(['blocked', 'no_change', 'not_committed'] as const)('reporting %s does
     const before = readFileSync(base.repository.indexPath);
     const bytes = readFileSync(source);
     const summary = { blocked: 'Git rejected the commit', no_change: 'No net change', not_committed: 'No commit authorized' }[state];
-    store.updateSupervision(lease, board => issueReport(board, 'manual', { summary,
-      evidence: ['Compared worktree and parent'], next: 'Report the outcome', git: { state } }));
+    store.mutate(board => archivedReport(board, 'manual', { summary,
+      evidence: ['Compared worktree and parent'], next: 'Report the outcome', git: { state } }), lease);
     store.releaseCoordinator(lease);
     await reconcileWorkspace(store);
     expect(base.head).toBe(git(root, ['rev-parse', 'HEAD']).text());

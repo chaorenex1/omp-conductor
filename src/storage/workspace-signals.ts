@@ -5,7 +5,7 @@ import { basename, dirname } from 'node:path';
 export interface WorkspaceSignal {
   readonly goalId: string;
   readonly runEpoch: number;
-  readonly type: 'board' | 'report' | 'sync-target' | 'branch-available' | 'branch-terminal' | 'authority';
+  readonly type: 'board' | 'sync-target' | 'branch-available' | 'branch-terminal' | 'authority';
   readonly seq: number;
   readonly groupId?: string;
 }

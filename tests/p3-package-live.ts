@@ -76,7 +76,7 @@ function install(staging: string, evidence: string): Install {
     'prompts/main.md', 'prompts/coordinator.md', 'prompts/expert.md', 'prompts/coordinator/role.md',
     ...['communication', 'dispatch', 'planning', 'principles', 'workspace'].map(name => `prompts/collaboration/${name}.md`),
     'prompts/role.md', 'prompts/events/board-detail-instructions.md',
-    ...['board', 'board-query', 'supervise', 'team-broadcast', 'file-selection'].map(name => `prompts/tools/${name}.md`),
+    ...['board', 'board-query', 'file-selection'].map(name => `prompts/tools/${name}.md`),
     'prompts/actions.json', 'prompts/guidance.json',
     'prompts/tools/handoff.md', 'prompts/tools/project.md', `${dist}/manifest.json`, `${dist}/${filename}`,
     'runtime/win32-x64/omp-conductor.exe', 'runtime/linux-x64/omp-conductor', 'assets/pelican.ico']) {

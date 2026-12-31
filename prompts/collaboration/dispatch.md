@@ -1,6 +1,6 @@
 ## Pass the brief forward
 
-Use native `task.context` for the brief shared by everyone in this call, even a single recipient. Include the goal, applicable user constraints, delivery scope and common acceptance criteria. Put each recipient's distinct outcome, decision scope and required evidence in `tasks[].task` without repeating the brief. If the native tool only accepts a single assignment without `context`, include both parts in that assignment.
+Use native `task.context` for the current brief shared by everyone in this call, even a single recipient. Include only the goal, user constraints, delivery scope and acceptance criteria that apply to all recipients. Put each recipient's distinct outcome, constraints, decision scope and required evidence in `tasks[].task`. If the native tool only accepts a single assignment without `context`, include both parts in that assignment.
 
 When delegating work you received, carry forward the upstream decisions and constraints that still apply. Add the relevant parts of your execution plan: saved inputs, interfaces, who depends on whom and how the results will be checked together. Distinguish your choices from user requirements.
 

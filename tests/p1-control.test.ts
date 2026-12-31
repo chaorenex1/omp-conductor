@@ -3,12 +3,12 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { currentExpertAttempt } from '../src/host/peer.ts';
-import { applyGoalDirection, confirmControlStopped, feedbackProgressSnapshot, feedbackStatus, receiveFeedback,
-  reportFeedback, revokeChangedGoalInputs } from '../src/planning/control.ts';
+import { applyGoalDirection, confirmControlStopped, feedbackStatus, receiveFeedback,
+  revokeChangedGoalInputs } from '../src/planning/control.ts';
 import type { Board } from '../src/planning/model.ts';
 import { beginNativeAttempt, bindAttempt, closeAttempt, executionStatus, planExecution, requireActiveAttempt, startAttempt } from '../src/planning/plan.ts';
 import { openNamedTeam, openWorkspaceStore } from '../src/storage/workspace-store.ts';
-import { deliverFeedbackProgress, feedbackArguments, submitUserFeedback } from '../src/tools/feedback.ts';
+import { feedbackArguments, submitUserFeedback } from '../src/tools/feedback.ts';
 
 const coordinator = 'coordinator';
 
@@ -30,7 +30,7 @@ test('a changed direction is retained verbatim and does not impose a retired dec
   board.control!.alternatives.push({ id: 'retired', groups: [producer.group, 'other'], head: 'base', criteria: ['Compare'],
     choice: { groupId: 'other', reason: 'Historical choice', evidence: ['review'] } });
   expect(requireActiveAttempt(board, producer, 'sid-Writer', true).attemptId).toBe(producer.attemptId);
-  expect(feedbackStatus(board)[0]).toMatchObject({ text, executed: false, replied: false });
+  expect(feedbackStatus(board)[0]).toMatchObject({ text, executed: false });
 });
 
 test('scoped revocation rejects a stale handoff without affecting other attempts or restoring old authority', () => {
@@ -136,7 +136,7 @@ test('a direction stranded by an earlier out-of-order application can still be r
   expect(feedbackStatus(board).map(row => row.executed)).toEqual([true, true]);
 });
 
-test('a paused team and its delayed feedback reply do not affect another live team', async () => {
+test('pausing a team does not affect another live team with the same feedback ID', () => {
   const root = mkdtempSync(join(tmpdir(), 'conductor-control-teams-'));
   const first = openNamedTeam(root, 'Pages', 'Fix pagination');
   const second = openNamedTeam(root, 'Search', 'Fix search');
@@ -149,12 +149,6 @@ test('a paused team and its delayed feedback reply do not affect another live te
     expect(direction.feedbackId).toBe(pause.feedbackId);
     expect(first.view().control?.mode).toBe('paused');
     expect(second.view().control?.mode).toBe('running');
-
-    await expect(deliverFeedbackProgress(first, firstLease, second.view(), 'Main',
-      { feedbackIds: [direction.feedbackId], text: 'Acknowledged' }, async () => {
-        throw new Error('The stale reply reached native delivery.');
-      })).rejects.toThrow(/different team or run/);
-    expect(first.view().control?.feedback[0]?.replies).toEqual([]);
 
     first.releaseCoordinator(firstLease);
     const stop = submitUserFeedback(first, 'Main', 'Remain stopped', 'stop');
@@ -176,20 +170,4 @@ test('a paused team and its delayed feedback reply do not affect another live te
     first.close();
     rmSync(root, { recursive: true, force: true });
   }
-});
-
-test('progress sent while stopping cannot be retroactively credited as a reply to a drained stop', () => {
-  const { board } = fixture();
-  const stop = receiveFeedback(board, { intent: 'stop', text: 'Stop' });
-  const draining = { feedbackIds: [stop.feedbackId], text: 'Still draining' };
-  const early = feedbackProgressSnapshot(board, draining);
-  confirmControlStopped(board);
-  reportFeedback(board, draining, early);
-  expect(feedbackStatus(board)[0]).toMatchObject({ executed: true, replied: false });
-  const finished = { feedbackIds: [stop.feedbackId], text: 'Native work drained' };
-  const sent = feedbackProgressSnapshot(board, finished);
-  reportFeedback(board, finished, sent);
-  reportFeedback(board, finished, sent);
-  expect(feedbackStatus(board)[0]).toMatchObject({ executed: true, replied: true,
-    replies: [{ text: draining.text, executed: false }, { text: finished.text, executed: true }] });
 });

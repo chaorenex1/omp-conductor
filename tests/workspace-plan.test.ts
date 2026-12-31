@@ -15,21 +15,26 @@ function fixture(): Board {
       coordinator: { session: lead, pid: process.pid }, coordinatorMember: parentMember, baselineId: head, head } };
 }
 
-test('planned experts never share a branch, and only later forks see the newly committed mainline', () => {
+test('one group shares its fork and mount; only a new group sees a later mainline save', () => {
   const board = fixture();
-  const planning = createPlanGroup(board, 'Backend', { memberNames: ['Author', 'Runner'] });
+  board.workspace!.teamName = 'NifDiffTeam';
+  const planning = createPlanGroup(board, 'BackendBranch', { memberNames: ['Author', 'Runner'] });
   const main = ensureMainBranch(board);
   const author = beginNativeAttempt(board, input('Author'));
   const runner = beginNativeAttempt(board, input('Runner'));
   const first = bindAttempt(board, startAttempt(board, author, 'author-root', 'author-device'), 'author-sid');
-  const second = bindAttempt(board, startAttempt(board, runner, 'runner-root', 'runner-device'), 'runner-sid');
-  expect(first.group).not.toBe(second.group);
+  expect(() => startAttempt(board, runner, 'runner-root', 'runner-device')).toThrow(/different workspace root/);
+  const second = bindAttempt(board, startAttempt(board, runner, 'author-root', 'author-device'), 'runner-sid');
+  expect(first.group).toBe('BackendBranch');
+  expect(second.group).toBe(first.group);
+  expect(first.id).not.toBe(second.id);
+  expect(first.attemptId).not.toBe(second.attemptId);
   for (const attempt of [first, second]) {
     expect(logicalGroup(board, attempt.group)).toMatchObject({ kind: 'branch', fork: head, head });
     expect(planExecution(board, attempt.id).planningGroupId).toBe(planning.groupId);
   }
-  expect(main.groupId).toBe('main');
-  expect(planning.view).toBeUndefined();
+  expect(main.groupId).toBe('NifDiffMain');
+  expect(planning.view?.cwd).toBe(first.cwd);
   expect(() => requireActiveAttempt(board, first, second.sid!, true)).toThrow(/bound session/);
 
   main.head = board.workspace!.head = next;
@@ -74,7 +79,7 @@ test('the same expert name reopens its committed head and original fork in the n
   expect(executions(board)).toHaveLength(1);
 });
 
-test('named expert recovery rejects concurrent or ambiguous work and forks afresh after a completed result', () => {
+test('named expert recovery rejects concurrent or ambiguous work and starts a new execution on the same branch after completion', () => {
   const board = fixture();
   createPlanGroup(board, 'Backend2');
   const claim = beginNativeAttempt(board, input('Author2'));
@@ -83,12 +88,41 @@ test('named expert recovery rejects concurrent or ambiguous work and forks afres
   closeAttempt(board, first, 'submit', 'Completed the named expert task');
   const next = beginNativeAttempt(board, input('Author2', 'new-work'));
   expect(next.id).not.toBe(first.id);
-  expect(next.group).not.toBe(first.group);
+  expect(next.group).toBe('DefaultBranch');
+  expect(next.group).toBe(first.group);
   closeAttempt(board, next, 'interrupt');
   const legacy = beginNativeAttempt(board, input('Legacy'));
   closeAttempt(board, legacy, 'interrupt');
   planExecution(board, legacy.id).name = 'Author2'; // A board saved before names were unique.
   expect(() => reserveNativeBranch(board, input('Author2', 'ambiguous'))).toThrow(/recovery is ambiguous/);
+});
+
+test('an in-flight reservation cannot cross a roster change or impersonate another group', () => {
+  const board = fixture();
+  const render = createPlanGroup(board, 'RenderBranch', { memberNames: ['Writer', 'Reader'] });
+  const check = createPlanGroup(board, 'TestBranch', { memberNames: ['Checker'] });
+  const request = input('Writer');
+  const reserved = reserveNativeBranch(board, request);
+  expect(() => beginNativeAttempt(board, request, { ...reserved, group: check.groupId })).toThrow(/prepared branch/);
+  revisePlanGroup(board, render.groupId, render.planRev, { memberNames: ['Reader'] });
+  expect(() => beginNativeAttempt(board, request, reserved)).toThrow(/prepared branch/);
+  expect(executions(board)).toEqual([]);
+});
+
+test('an interrupted legacy branch keeps its checkpoint even when a group now exists', () => {
+  const board = fixture();
+  const attempt = beginNativeAttempt(board, input('Writer'));
+  const execution = closeAttempt(board, attempt, 'interrupt');
+  const branch = logicalGroup(board, attempt.group);
+  branch.groupId = execution.groupId = execution.history[0]!.group = `x-${attempt.id}`;
+  branch.name = 'Writer';
+  delete branch.memberNames;
+  branch.checkpointId = 'draft';
+  createPlanGroup(board, 'RenderBranch', { memberNames: ['Writer'] });
+  board.workspace!.runEpoch++;
+  const resumed = beginNativeAttempt(board, input('Writer', 'resume'));
+  expect(resumed.group).toBe(branch.groupId);
+  expect(logicalGroup(board, resumed.group).checkpointId).toBe('draft');
 });
 
 test('untrusted parents, duplicate child entry and late old-epoch routes cannot replace an attempt', () => {
@@ -109,7 +143,7 @@ test('untrusted parents, duplicate child entry and late old-epoch routes cannot 
   expect(() => requireActiveAttempt(board, bound, 'reader-sid')).toThrow(/stale/);
 });
 
-test('planning group pause, roster edits and ticket edits do not change a live branch or gate a new expert', () => {
+test('roster edits do not move active experts and paused groups reject new admissions', () => {
   const board = fixture();
   const planning = createPlanGroup(board, 'Backend', { memberNames: ['Writer', 'NewWorker'] });
   const ticket: TicketRecord = { id: 'T1', name: 'Writer', title: 'Ticket only', brief: '', depends: ['missing'],
@@ -120,12 +154,26 @@ test('planning group pause, roster edits and ticket edits do not change a live b
   revisePlanGroup(board, planning.groupId, planning.planRev, { memberNames: ['NewWorker'] });
   pausePlanGroup(board, planning.groupId, planning.planRev, true);
   ticket.recordStatus = 'cancelled';
+  expect(() => beginNativeAttempt(board, input('NewWorker'))).toThrow(/unavailable/);
+  pausePlanGroup(board, planning.groupId, planning.planRev, false);
   const newWorker = beginNativeAttempt(board, input('NewWorker'));
-  expect(newWorker.group).not.toBe(active.group);
+  expect(newWorker.group).toBe(active.group);
   expect(requireActiveAttempt(board, active, 'writer-sid', true)).toEqual(active);
   closeAttempt(board, active, 'submit', 'Verified the backend result');
   expect(planExecution(board, active.id).history).toMatchObject([{ state: 'sealed', group: active.group,
     report: { outcome: 'submit', evidence: [] } }]);
+});
+
+test('goal context attributes startup to Main and only carries the effective outcome into a revised plan', () => {
+  const board = fixture();
+  expect(currentGoalContext(board)).toContain(`Main's startup assignment; no registered revision):\n${board.goal}`);
+  board.goalPlan = { text: 'Verify cursor navigation', revision: 1, conditions: [] };
+  board.goalHistory = [{ goalPlan: board.goalPlan, source: { kind: 'startup', text: board.goal } }];
+  const context = currentGoalContext(board);
+  expect(context).toContain(board.goalPlan.text);
+  expect(context).toContain('Goal revision source: Main\'s startup assignment.');
+  expect(context).not.toContain(board.goal);
+  expect(context).not.toContain(board.projectGoal!);
 });
 
 test('goal context preserves scoped constraints and refuses malformed saved instructions', () => {

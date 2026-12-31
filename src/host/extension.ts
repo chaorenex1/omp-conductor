@@ -6,22 +6,20 @@ import type { SingleResult } from '@oh-my-pi/pi-coding-agent/task/task-details';
 import { directoryIdentity } from '../baseline/baseline-git.ts';
 import { markFeedbackDelivered } from '../planning/control.ts';
 import type { Board } from '../planning/model.ts';
+import { mainBranchId, roleName } from '../planning/names.ts';
 import { closeAttempt, currentGoalContext } from '../planning/plan.ts';
 import { worktreeCapabilities } from '../publication/worktree-capabilities.ts';
 import { prompt, rolePrompt } from '../resources/prompts.ts';
 import { processIdentity } from '../storage/process-identity.ts';
 import { assertWorkspaceProtocol, listTeams, openNamedTeam, openWorkspaceStore, teamByName,
   type WorkspaceLease, type WorkspaceStore } from '../storage/workspace-store.ts';
-import { coordinatorMonitor } from '../supervision/monitor.ts';
-import { publicOmpTasks, type ProgressReport } from '../supervision/reports.ts';
-import { registerBroadcast } from '../tools/broadcast.ts';
+import { publicOmpTasks } from '../supervision/reports.ts';
 import { directoryTeam } from '../tools/directory.ts';
 import { registerHandoff, SharedExpert } from '../tools/expert.ts';
 import { feedbackArguments, submitUserFeedback } from '../tools/feedback.ts';
 import { registerPlanTools } from '../tools/plan-tools.ts';
 import { prepareStartupBaseline, registerProjectTool } from '../tools/project.ts';
 import { registerRecoveryCommands } from '../tools/recovery.ts';
-import { registerSupervision } from '../tools/supervise.ts';
 import { registerSharedPanel } from '../ui/panel.ts';
 import { ContributionError } from '../workspace/contribution-error.ts';
 import { assertHealthyView, connectCoordinatorProvider, connectProvider, serveCoordinatorProvider, type ProviderRelay } from '../workspace/provider.ts';
@@ -73,8 +71,8 @@ interface Startup {
   done?: Promise<void>;
 }
 const common = ['board', 'board_query'];
-const mainTools = [...common, 'supervise', 'reconcile'];
-const coordinatorTools = [...common, 'supervise', 'project', 'group', 'ticket', 'team_todo'];
+const mainTools = [...common, 'reconcile'];
+const coordinatorTools = [...common, 'project', 'group', 'ticket', 'team_todo'];
 const expertTools = [...common, 'project', 'team_todo', 'handoff'];
 
 function mountedView(status: WorkspaceStatus, epoch: number, group: string,
@@ -117,7 +115,6 @@ export default function registerSharedHost(pi: ExtensionAPI) {
   let stopExpertNotices: (() => void) | undefined;
   let unregisterPeer: (() => Promise<void>) | undefined;
   let detachCoordinator: (() => void) | undefined;
-  let projectGoal: string | undefined;
   const teams = new Map<string, { store: WorkspaceStore; epoch: number }>();
   const launches = new Map<string, Startup>();
   const pendingUnmounts = new Map<string, {
@@ -272,30 +269,6 @@ export default function registerSharedHost(pi: ExtensionAPI) {
     let owner: WorkspaceOwner | undefined;
     let relay: ProviderRelay | undefined;
     let detach: (() => void) | undefined;
-    let prepared = false;
-    let lastReport = 0;
-
-    function forwardReports(board: Board) {
-      const ws = board.workspace;
-      const state = board.supervision;
-      if (session?.kind !== 'main' || session.sid !== main.sid || ctx.sessionManager.getSessionId() !== main.sid ||
-          board.hostMainSid !== main.sid || ws?.coordinatorLaunch?.id !== id || !state?.current || state.current.id <= lastReport) return;
-      // Signals coalesce. Include every report committed since the previous wake, including the final one before exit.
-      const send = (report: ProgressReport) => {
-        if (report.epoch !== ws.runEpoch || report.id <= lastReport) return;
-        const { summary, evidence, next, git } = report;
-        pi.sendMessage({ customType: 'conductor-report', display: false, content: prompt('events/main-report', {
-          teamName: task.name, id: String(report.id), reason: report.reason, coordinator: report.coordinator,
-          statement: JSON.stringify({ summary, evidence, next, git }),
-        }) }, { triggerTurn: true, deliverAs: 'aside' });
-        lastReport = report.id;
-      };
-      if (state.current.id > lastReport + 1) {
-        const start = state.history.findLastIndex(report => report.id <= lastReport) + 1;
-        for (let i = start; i < state.history.length; i++) send(state.history[i]!);
-      }
-      send(state.current);
-    }
 
     function terminal(failure?: unknown, cleanupVerified = true) {
       detach?.();
@@ -307,7 +280,6 @@ export default function registerSharedHost(pi: ExtensionAPI) {
           const ws = board.workspace;
           if (ws?.runEpoch !== lease.runEpoch || ws.coordinatorLaunch?.id !== id) return;
           await teardown([
-            () => { if (prepared) forwardReports(board); },
             async () => {
               // After transfer, only the bound owner can stop its workers and release the lease.
               if (ws.coordinator?.session === lease.session) {
@@ -352,10 +324,8 @@ export default function registerSharedHost(pi: ExtensionAPI) {
       await assertWorkspaceAvailable();
       signal.throwIfAborted();
       if (current(ctx) !== main) throw new Error('The Main session changed during workspace preparation.');
-      store = openNamedTeam(projectRoot, task.name, task.assignment, projectGoal, main.sid);
-      const before = store.view();
-      lastReport = before.supervision?.current?.id ?? before.supervision?.history.at(-1)?.id ?? 0;
-      launch.teamId = before.workspace!.goalId;
+      store = openNamedTeam(projectRoot, task.generatedName ? { generated: task.name } : { requested: task.name }, task.assignment, task.context);
+      launch.teamId = store.view().workspace!.goalId;
       const controller = { pid: process.pid, identity: processIdentity(process.pid) };
       const lease = store.claimCoordinator(crypto.randomUUID(), board => {
         const ws = board.workspace!;
@@ -363,7 +333,6 @@ export default function registerSharedHost(pi: ExtensionAPI) {
         board.hostMainSid = main.sid;
         ws.coordinatorLaunch = { id, runEpoch: ws.runEpoch, parent: main.member, member: task.member, role: task.role,
           callId: task.callId, itemIndex: task.itemIndex, controller, job: launch.job, phase: 'preparing' };
-        if (board.supervision) delete board.supervision.final;
       }, { preparation: true });
       const team = store;
       if (task.onPrepared) launch.updateJob = job => team.mutate(board => {
@@ -383,10 +352,7 @@ export default function registerSharedHost(pi: ExtensionAPI) {
       };
       detach = team.watchSignals(event => {
         if (event.goalId !== lease.goalId || event.runEpoch !== lease.runEpoch) return;
-        if (event.type === 'report') forwardReports(team.view());
-        if (!prepared) {
-          try { check(); } catch (error) { stopped.abort(error); }
-        }
+        try { check(); } catch (error) { stopped.abort(error); }
       });
       await prepareStartupBaseline(owner, { signal: preparationSignal });
       check();
@@ -394,7 +360,7 @@ export default function registerSharedHost(pi: ExtensionAPI) {
       check();
       const status = await owner.provider!.status();
       check();
-      mountedView(status, lease.runEpoch, 'main', view);
+      mountedView(status, lease.runEpoch, mainBranchId(team.view()), view);
       if (!providerMatches(team.view(), status)) throw new Error('The prepared mainline provider no longer matches its registration.');
       const diskIdentity = directoryIdentity(view.cwd);
       relay = serveCoordinatorProvider(owner.provider!, () => {
@@ -412,7 +378,8 @@ export default function registerSharedHost(pi: ExtensionAPI) {
       const route: CoordinatorRoute = { kind: 'coordinator', member: task.member, parent: main.member, parentSid: main.sid,
         parentCwd: main.cwd, role: task.role, callId: task.callId, itemIndex: task.itemIndex,
         goalId: lease.goalId, lease, provider: relay.capability, diskIdentity, ...view };
-      prepared = true;
+      detach();
+      detach = undefined;
       launch.ready = true;
       return { route, revalidate: check, terminal(result: SingleResult | undefined, invoked: boolean, cleanupError?: unknown) {
         const failure = cleanupError ?? (!invoked ? 'The native coordinator never entered its directory.' :
@@ -441,7 +408,7 @@ export default function registerSharedHost(pi: ExtensionAPI) {
   }
 
   function registerMainParent(ctx: ExtensionContext) {
-    return registerNativeParent(ctx, task => prepareCoordinator(task, ctx), captureProjectGoal,
+    return registerNativeParent(ctx, task => prepareCoordinator(task, ctx),
       requestCoordinator, (id, job) => {
         const launch = launches.get(id);
         if (launch && job?.type === 'task' && job.ownerId === ctx.agent.id && job.agentId === launch.member) {
@@ -469,7 +436,6 @@ export default function registerSharedHost(pi: ExtensionAPI) {
       unregisterApproval = stopApproval;
       // In-flight cleanup must still settle under the original Main SID.
       session = { ...previous, sid };
-      projectGoal = undefined;
     }
     ctx.ui.setStatus('conductor', 'Conductor · Main');
   }
@@ -520,7 +486,7 @@ export default function registerSharedHost(pi: ExtensionAPI) {
         disconnectCoordinator = remote.disconnect;
         const status = await remote.status();
         lifetime.signal.throwIfAborted();
-        mountedView(status, route.lease.runEpoch, 'main', route);
+        mountedView(status, route.lease.runEpoch, mainBranchId(team.view()), route);
         if (!providerMatches(team.view(), status) || directoryIdentity(cwd) !== route.diskIdentity) {
           throw new Error('The coordinator mount changed before admission.');
         }
@@ -583,16 +549,6 @@ export default function registerSharedHost(pi: ExtensionAPI) {
           if (item.kind !== 'expert') throw new Error('Handoff requires an admitted expert.');
           return item.expert;
         });
-        else registerSupervision(pi, role, (context, _action, teamName) => {
-          const item = current(context);
-          if (item.kind === 'main') {
-            if (!teamName) throw new Error('Select a team by teamName.');
-            const team = teamByName(listTeams(projectRoot), teamName);
-            return { store: mainStore(context, team.workspace!.goalId), sid: item.sid };
-          }
-          if (item.kind !== 'coordinator') throw new Error('Supervision is private to Main and the coordinator.');
-          return { store: item.store, sid: item.sid, lease: item.owner.lease };
-        }, planAuthority.nativeTasks);
         if (role !== 'main') {
           registerTodo();
           registerProjectTool(pi, () => {
@@ -604,12 +560,7 @@ export default function registerSharedHost(pi: ExtensionAPI) {
             return { root: projectRoot, store: owner.store, lease: owner.lease, workspace: owner.provider!, runTool: owner.runTool.bind(owner) };
           }, role, messaging);
         }
-        const active = new Set([...native, ...project]);
-        if (role !== 'expert' && native.includes('write') && messaging) {
-          registerBroadcast(pi, role, directory);
-          active.add('team_broadcast');
-        }
-        await pi.setActiveTools([...active]);
+        await pi.setActiveTools([...new Set([...native, ...project])]);
       }
       lifetime.signal.throwIfAborted();
       if (admitted.kind === 'main') {
@@ -636,21 +587,22 @@ export default function registerSharedHost(pi: ExtensionAPI) {
           recordFeedback(args, context);
         } });
       } else if (admitted.kind === 'coordinator') {
-        const coordinator = admitted;
-        const { owner } = coordinator;
-        unregisterParent = registerNativeParent(ctx, task => owner.prepareExpert(task), undefined,
-          task => owner.requestExpert(task), (id, job) => owner.observeExpertJob(id, job));
+        const { owner } = admitted;
+        const expertTask = (task: NativeTask) => {
+          const name = task.name;
+          if (name.endsWith('Expert')) return task;
+          const prior = owner.store.view().executions?.find(row => row.name === name &&
+            (row.active || row.history.at(-1)?.state === 'interrupted'));
+          return prior ? task : { ...task, name: roleName(name, 'Expert') };
+        };
+        unregisterParent = registerNativeParent(ctx, task => owner.prepareExpert(expertTask(task)),
+          task => owner.requestExpert(expertTask(task)), (id, job) => owner.observeExpertJob(id, job));
         const notice = (text: string, customType = 'conductor-notice') => {
-          if (session !== coordinator) return false;
+          if (session !== admitted) return false;
           owner.store.assertLease(owner.lease);
           pi.sendMessage({ customType, display: false, content: text }, { triggerTurn: true, deliverAs: 'aside' });
           return true;
         };
-        const seconds = Number(process.env.OMP_CONDUCTOR_REPORT_SECONDS);
-        const monitor = coordinatorMonitor(owner.store, owner.lease,
-          id => { notice(prompt('events/supervision-notice', { id: String(id) }), 'conductor-supervision'); },
-          Date.now(), Number.isSafeInteger(seconds) && seconds > 0 ? seconds * 1000 : undefined,
-          () => coordinator.jobs?.manager.getAllJobs({ ownerId: member }));
         owner.store.mutate(board => {
           const row = board.workspace!.coordinatorLaunch!;
           if (row.phase !== 'ready' || board.closed || board.control?.mode === 'stopping' || board.control?.mode === 'stopped') {
@@ -662,7 +614,7 @@ export default function registerSharedHost(pi: ExtensionAPI) {
           if (notice(prompt('events/user-feedback', { id: String(feedback.feedbackId), text: feedback.text }), 'conductor-feedback')) {
             owner.store.mutate(board => markFeedbackDelivered(board, feedback.feedbackId), owner.lease);
           }
-        }, monitor, text => { notice(text); });
+        }, text => { notice(text); });
       } else if (route?.kind === 'expert' && admitted.kind === 'expert') {
         unregisterParent = registerNativeDelegate(ctx, route, sid);
         stopExpertNotices = watchExpert(admitted);
@@ -700,10 +652,6 @@ export default function registerSharedHost(pi: ExtensionAPI) {
     }
   });
 
-  function captureProjectGoal(text: string) {
-    if (projectGoal === undefined && text.trim() && !text.trimStart().startsWith('/')) projectGoal = text;
-  }
-
   function recordFeedback(args: string, ctx: ExtensionContext) {
     const main = current(ctx);
     if (main.kind !== 'main') throw new Error('Only Main can receive user feedback.');
@@ -724,7 +672,6 @@ export default function registerSharedHost(pi: ExtensionAPI) {
       recordFeedback(event.text.slice(feedback[0].length), ctx);
       return { handled: true };
     }
-    captureProjectGoal(event.text);
   });
   pi.on('before_agent_start', (event, ctx) => {
     if (!session || session.kind === 'delegated') return;

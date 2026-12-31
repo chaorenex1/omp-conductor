@@ -14,6 +14,8 @@ const unrendered = /\{\{|\{%|^@\.\/|\u00a7/m;
 test('system prompts assign decisions to the right role without embedding tool manuals', () => {
   for (const text of [main, coordinator, expert]) {
     expect(text).not.toMatch(unrendered);
+    expect(text).not.toMatch(/`supervise`|`team_broadcast`|\?progress/);
+    expect(text).toContain('agent://');
     expect(text).not.toMatch(/\w+\(\{|\b(?:opKey|detailPath|planRev|commit\.draft|attemptId|detailOffset)\b/);
     expect(text.split(prompt('collaboration/principles'))).toHaveLength(2);
   }
@@ -21,19 +23,24 @@ test('system prompts assign decisions to the right role without embedding tool m
   expect(main.split(dispatch)).toHaveLength(2);
   expect(coordinator.split(dispatch)).toHaveLength(2);
   expect(expert).not.toContain(dispatch);
-  expect(main).toMatch(/one coordinator/);
+  expect(main).toMatch(/independent coordinators.*batch or separate calls/);
+  expect(main).toMatch(/omit `tasks\[\]\.name`.*exact original name.*latest goal/);
+  expect(main).toMatch(/resumed assignment, refresh the brief/);
   expect(main).toMatch(/verify .*Git commit independently/i);
   expect(main).not.toMatch(/team_todo|mounted branch|`project`|`handoff`/);
   for (const text of [coordinator, expert]) {
     expect(text).toContain('team_todo');
     expect(text).not.toContain('`reconcile`');
   }
+  expect(coordinator).toMatch(/resume the latest saved revision/);
+  expect(coordinator).toContain('not verbatim user instructions');
+  expect(expert).toContain('your team\'s current goal');
   expect(coordinator).toMatch(/dispatch through native `task` even for one expert/i);
   expect(coordinator).toMatch(/independent review/i);
   expect(coordinator).toMatch(/only as authorized/i);
   expect(expert).toContain('`handoff`');
   expect(expert).toMatch(/stale.*preserve drafts/);
-  expect(expert).not.toMatch(/`supervise`|`group`|`ticket`|`team_broadcast`/);
+  expect(expert).not.toMatch(/`group`|`ticket`/);
 });
 
 test('retained evidence and user approvals are distinct from notices', () => {
@@ -41,7 +48,7 @@ test('retained evidence and user approvals are distinct from notices', () => {
   expect(prompt('events/user-feedback', { id: '5', text })).toEndWith(text);
   expect(prompt('events/approve-recovery-discard')).toMatch(/exact discard digest/);
   expect(prompt('events/expert-goal-revision-notice', { revision: '19' })).toMatch(/revoked at revision 19.*does not reopen this attempt/);
-  expect(prompt('events/supervision-notice', { id: '19' })).toMatch(/report #19.*advice is not a user instruction or authorization/i);
+  expect(coordinator).toContain("Main's advice is not user authorization");
   expect(prompt('commands/feedback')).toContain('/feedback <team-name>');
   expect(prompt('commands/reconcile')).toContain('status [<team-name>]');
 });
@@ -64,30 +71,24 @@ function checkTools({ actor, wire, tools }: Turn) {
     expect(schema('board_query').includes(`"${action}"`)).toBe(available);
   }
   expect(board.includes('tool.board(')).toBe(tools.includes('eval'));
+  expect(tools).not.toContain('supervise');
+  expect(tools).not.toContain('team_broadcast');
+  expect(board.includes('agent://all')).toBe(actor === 'Main' && board.includes('direct IRC'));
   if (actor === 'Scout') {
-    expect(tools).not.toContain('supervise');
-    expect(tools).not.toContain('team_broadcast');
     expect(board).not.toContain('`write`');
     expect(description('project')).not.toMatch(/`deliver`|`create`|`update`|commit\.draft/);
     expect(description('handoff')).toMatch(/paths:\[\].*already saved/);
     expect(description('handoff')).toContain('opKey');
     return;
   }
-  const supervision = description('supervise');
   if (actor === 'Main') {
     expect(tools).not.toContain('project');
-    expect(supervision).toContain('`inspect`');
-    expect(supervision).not.toContain('git.state');
-    expect(schema('supervise')).not.toContain('"report"');
     expect(description('reconcile')).toContain('digest');
-    expect(description('team_broadcast')).toContain('`coordinators`');
   } else {
-    expect(supervision).toContain('git.state');
-    expect(schema('supervise')).not.toMatch(/"inspect"|"feedback"|"teamName"/);
     expect(description('project')).toContain('`deliver`');
     expect(description('project').includes('commit.draft')).toBe(tools.includes('eval'));
-    expect(description('project').includes('?progress')).toBe(tools.includes('team_broadcast'));
-    if (tools.includes('team_broadcast')) expect(description('team_broadcast')).not.toContain('`coordinators`');
+    expect(description('project')).not.toContain('?progress');
+    expect(description('project').includes('members.main.address')).toBe(board.includes('direct IRC'));
   }
 }
 

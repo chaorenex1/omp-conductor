@@ -12,6 +12,7 @@ import type { ToolSession } from '@oh-my-pi/pi-coding-agent/tools/registry';
 import { checkRegistry } from '../collaboration/check-registry.ts';
 import type { Assignment } from '../planning/model.ts';
 import type { SharedAssignment } from '../planning/plan.ts';
+import { roleName } from '../planning/names.ts';
 import { prompt, rolePrompt } from '../resources/prompts.ts';
 import type { WorkspaceLease } from '../storage/workspace-store.ts';
 import { nativeApprovalRelay, type NativeApprovalRelay } from './approval.ts';
@@ -37,10 +38,12 @@ interface BaseRoute {
 export interface NativeTask {
   member: string;
   name: string;
+  generatedName?: boolean;
   role: string;
   callId: string;
   itemIndex: number;
   assignment: string;
+  context?: string;
   roleSource?: Assignment['roleSource'];
   outerCallId?: string;
   signal?: AbortSignal;
@@ -102,7 +105,6 @@ interface NativeParent {
   cwd: string;
   depth: number;
   prepare: (task: NativeTask) => Grant | Promise<Grant>;
-  captureInput?: (text: string, source: 'direct' | 'skill') => void;
   request?: (task: NativeTask) => string;
   registered?: (requestId: string, job: AsyncJob | undefined) => void;
   delegatedPeers?: DelegatedPeers;
@@ -120,6 +122,7 @@ interface NativeItem {
   itemIndex: number;
   name: string | undefined;
   assignment: string;
+  context?: string;
   reportPreparation?: NativeTask['reportPreparation'];
   requestedAgent: boolean;
   roleSource: NonNullable<Assignment['roleSource']>;
@@ -192,11 +195,11 @@ async function deliver<T>(route: Route, run: () => Promise<T>, peerMessaging: bo
   finally { starting.delete(route.member); }
 }
 
-export function registerNativeParent(ctx: NativeRouteContext, prepare: NativeParent['prepare'], captureInput?: NativeParent['captureInput'],
+export function registerNativeParent(ctx: NativeRouteContext, prepare: NativeParent['prepare'],
   request?: NativeParent['request'], registered?: NativeParent['registered']) {
   const sid = ctx.sessionManager.getSessionId();
   if (parents.has(sid)) throw new Error('This native parent session is already bound.');
-  const parent = { member: ctx.agent.id, cwd: ctx.cwd, depth: ctx.agent.depth, prepare, captureInput, request, registered };
+  const parent = { member: ctx.agent.id, cwd: ctx.cwd, depth: ctx.agent.depth, prepare, request, registered };
   parents.set(sid, parent);
   return () => {
     if (parents.get(sid) !== parent) return;
@@ -320,14 +323,6 @@ export async function discoverNativeRoles(sid: string) {
     .map(agent => ({ name: agent.name, source: agent.source }));
 }
 
-// Attached to an in-memory skill draft, never to a persisted transcript.
-export const nativeSkillInput = Symbol('conductor-native-skill-input');
-
-export function captureNativeInput(sid: string, text: string, source: 'direct' | 'skill' = 'direct') {
-  if (!text.trim() || source === 'direct' && text.trimStart().startsWith('/')) return;
-  parents.get(sid)?.captureInput?.(text, source);
-}
-
 function roleSource(agent: AgentDefinition, requested: boolean): NativeItem['roleSource'] {
   return { kind: requested ? 'agent' : 'task', name: agent.name, source: agent.source };
 }
@@ -336,20 +331,17 @@ function roleSource(agent: AgentDefinition, requested: boolean): NativeItem['rol
 // Weak keys follow the parsed item and spawn parameters, not a reused call ID.
 export function stageNativeTaskItems(sid: string | undefined, callId: string, items: readonly TaskItem[],
   policies: readonly Pick<EffectiveSubagentPolicy, 'agent'>[], assignment: (item: TaskItem) => string,
-  reportPreparation?: NativeTask['reportPreparation'], streamedIndex?: number) {
+  reportPreparation?: NativeTask['reportPreparation'], streamedIndex?: number, context?: string): undefined {
   if (!sid) return;
   const parent = parents.get(sid);
   if (!parent) {
     if (managedNativeTask(sid)) throw new Error('The workspace task parent is not active.');
     return;
   }
-  if (parent.depth === 0 && (items.length > 1 || (streamedIndex ?? 0) > 0)) {
-    return 'Main can start only one coordinator. Send the whole goal in one task; the coordinator organizes teams with group and dispatches experts.';
-  }
   for (const [index, item] of items.entries()) {
     const requestedAgent = !!item.agent?.trim();
     nativeItems.set(item, { parent, sid, callId, itemIndex: streamedIndex ?? index, name: item.name, assignment: item.task ?? assignment(item),
-      requestedAgent, roleSource: roleSource(policies[index]!.agent, requestedAgent), reportPreparation,
+      context, requestedAgent, roleSource: roleSource(policies[index]!.agent, requestedAgent), reportPreparation,
       speculative: streamedIndex === undefined ? undefined : {} });
   }
 }
@@ -359,13 +351,19 @@ export function carryNativeTaskItem(source: object, target: object) {
   if (item) nativeItems.set(target, item);
 }
 
+export function nativeDispatchName(sid: string | undefined, name: string): string {
+  const parent = sid && parents.get(sid);
+  if (!parent || parent.depth > 1) return name;
+  return roleName(name, parent.depth === 0 ? 'Team' : 'Expert');
+}
+
 function taskName(parent: NativeParent, id: string, name?: string) {
   return name?.trim() || (id.startsWith(`${parent.member}.`) ? id.slice(parent.member.length + 1) : id);
 }
 
 function itemTask(item: NativeItem, member: string, source = item.roleSource): NativeTask {
-  return { member, name: taskName(item.parent, member, item.name), role: source.name, roleSource: source,
-    callId: item.callId, itemIndex: item.itemIndex, assignment: item.assignment, reportPreparation: item.reportPreparation };
+  return { member, name: taskName(item.parent, member, item.name), generatedName: !item.name?.trim(), role: source.name, roleSource: source,
+    callId: item.callId, itemIndex: item.itemIndex, assignment: item.assignment, context: item.context, reportPreparation: item.reportPreparation };
 }
 
 export function prepareNativeTaskJob(params: object, member: string, adoptedRun?: object) {

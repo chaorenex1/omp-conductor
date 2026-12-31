@@ -5,20 +5,19 @@ import { safeText } from './text.ts';
 const proseFields: Readonly<Record<string, string>> = {
   summary: '摘要', evidence: '证据', evidencePreview: '证据摘要', task: '步骤', constraints: '全局约束',
   exclusions: '排除项', reason: '原因', text: '正文', nextStep: '下一步',
+  goal: '当前目标', teamTask: '启动派工', projectGoal: '启动简报',
 };
 const detailNames: Readonly<Record<string, string>> = {
   ...proseFields,
   teams: '团队', executions: '实际执行', history: '历史', report: '原报告',
   groups: '分组', tickets: '工单', active: '当前尝试', handoffs: '交件', plans: '个人计划', plan: '个人计划', list: '阶段',
-  tools: '声明工具', roles: '角色定义', goal: '当前目标', goalPlan: '目标计划', conditions: '成员条件', goalSource: '目标来源',
+  tools: '声明工具', roles: '角色定义', goalPlan: '目标计划', conditions: '成员条件', goalSource: '目标来源',
   userConditions: '用户条件', requiredChecks: '必需检查', paths: '路径', jobActivity: '原生作业', jobs: '原生作业',
   ompTasks: '工具活动', members: '团队成员', items: '条目', commitments: '旧版承诺', receipt: '操作回执', result: '结果',
   operations: '分支操作', operation: '分支操作', conflicts: '冲突', collaboration: '文件协作', draft: '草稿', delivery: '工作树交付',
   checks: '检查记录', workspace: '团队工作区', source: '来源', completion: '完成记录', blockers: '阻塞',
   restorationBlockers: '恢复阻塞', branches: '分支',
 };
-const goalSources: Readonly<Record<string, string>> = { startup: '启动要求', feedback: '用户反馈', legacy: '历史记录' };
-const reportReasons: Readonly<Record<string, string>> = { interval: '定时汇报', blocker: '报告阻塞', milestone: '里程碑', manual: '手动汇报' };
 const checkOutcomes: Readonly<Record<string, string>> = { passed: '通过', failed: '失败', skipped: '未运行', blocked: '受阻', cancelled: '取消' };
 const handoffOutcomes: Readonly<Record<string, string>> = { ready: '中间交件', submit: '最终交件', blocked: '阻塞报告' };
 const baselineExclusions: Readonly<Record<string, string>> = {
@@ -41,11 +40,6 @@ function shortVersion(value: unknown) {
 
 function section(blocks: CardBlock[], title: string, content: CardBlock[]) {
   if (content.length) blocks.push(heading(title), ...content);
-}
-
-function goalSource(value: unknown) {
-  const source = fields(value);
-  return [translated(goalSources, source.kind), source.feedbackId !== undefined ? `#${text(source.feedbackId)}` : ''].filter(Boolean).join(' ');
 }
 
 function pagePath(raw: unknown) {
@@ -318,7 +312,11 @@ function recoveryDetails(data: Fields, blocks: CardBlock[]) {
 function resultDetails(name: string, args: Fields, data: Fields, blocks: CardBlock[]) {
   const action = args.action;
   if (name !== 'handoff') blocks.push(...evidenceBlocks('补充证据', data.evidence, true));
-  if (name === 'board' || name === 'board_query' || name === 'supervise') {
+  if (data.teamTask) {
+    if (data.teamTask !== data.goal) blocks.push(...evidenceBlocks('启动派工', data.teamTask, true));
+    if (data.projectGoal !== data.teamTask) blocks.push(...evidenceBlocks('启动简报', data.projectGoal, true));
+  }
+  if (name === 'board' || name === 'board_query') {
     executionHistory(data, blocks);
     handoffHistory(data, blocks);
     checkBlocks(data.requiredChecks, blocks, true);
@@ -375,19 +373,6 @@ function resultDetails(name: string, args: Fields, data: Fields, blocks: CardBlo
     }
     section(blocks, '历史目标要求', history);
   }
-  if (name === 'supervise') {
-    const report = fields(data.report);
-    section(blocks, '报告记录', facts([['报告类型', translated(reportReasons, report.reason)], ['记录时间', dateText(report.at)],
-      ['运行轮次', text(report.epoch)], ['报告依据的目标', revision(report.goalRevision)], ['该目标的来源', goalSource(data.reportGoalSource)],
-      ['报告时的虚拟主线', shortVersion(report.mainRev ?? report.head)]]));
-    const conditions = list(data.goalConditions).flatMap(value => {
-      const condition = fields(value), requirement = text(condition.text);
-      if (!requirement) return [];
-      const members = Array.isArray(condition.memberNames) ? condition.memberNames.map(text).filter(Boolean).join('、') : '全体成员';
-      return facts([[[members, revision(condition.revision)].filter(Boolean).join(' · '), requirement]]);
-    });
-    section(blocks, '检查时记录的用户条件', conditions);
-  }
   if (name === 'board_query' && (action === 'recovery' || data.state === 'local_diagnostics')) recoveryDetails(data, blocks);
   if (name === 'board_query' && action === 'history') {
     for (const value of list(data.commitments)) {
@@ -402,7 +387,6 @@ function resultDetails(name: string, args: Fields, data: Fields, blocks: CardBlo
 
 export function detailBlocks(name: string, args: Fields, data: Fields): CardBlock[] {
   const blocks: CardBlock[] = [];
-  if (name === 'team_broadcast') return blocks;
   pageBlocks(data, args, blocks);
   if (name === 'board_query' && ('value' in data || data.format === 'json')) {
     const path = list(args.detailPath);

@@ -7,6 +7,7 @@ import { contributionObjects, coversPath, diffSpans, inheritBaselineIdentitiesFr
   treeDeltas, type ContributionObjects, type FileDelta, type Tree, type TreeEntry } from '../collaboration/contribution-replay.ts';
 import { mergeBranchTrees, type MergeConflict, type MergeResult } from '../collaboration/merge.ts';
 import type { Board } from '../planning/model.ts';
+import { mainBranchId } from '../planning/names.ts';
 import type { LogicalGroup } from '../planning/plan.ts';
 import { withContentReader } from '../storage/content-objects.ts';
 import { controlLocation } from '../storage/control-db.ts';
@@ -57,7 +58,6 @@ type Root = NativeRoot;
 type Kind = 'save' | 'push';
 type ImageContext = { db: Database; baseline: BaselineBinding; goalId: string };
 type Source = { groupId: string; head: string; base: string; fork: string; conflict?: BranchConflictInput; directoryIds?: DirectoryIds };
-const mainId = 'main';
 const noSignal = new AbortController().signal;
 const stale = (message: string) => new ContributionError('STALE_WORKSPACE', message);
 const parent = (path: string) => path.slice(0, Math.max(0, path.lastIndexOf('/')));
@@ -71,7 +71,7 @@ function current(board: Board, db: Database, groupId: string): LedgerTransaction
 
 function assertBranch(group: LogicalGroup) {
   if (!group.kind || group.legacyDraft || group.state === 'discarded' ||
-      (group.groupId === mainId ? group.kind !== 'main' : group.kind !== 'branch' || !group.fork)) {
+      (group.kind !== 'main' && (group.kind !== 'branch' || !group.fork))) {
     throw stale(`${group.groupId} is not a current virtual branch.`);
   }
 }
@@ -210,7 +210,7 @@ function stage<T>(root: string, prepared: PreparedRevision, signal: AbortSignal 
 }
 
 function advance(tx: LedgerTransaction, head: string, point: WorkspaceCheckpoint) {
-  if (tx.group.groupId === mainId && head !== tx.group.head) {
+  if (tx.group.kind === 'main' && head !== tx.group.head) {
     const refs = readVersionRefs(tx.db, tx.board);
     if (refs.shared.revision !== tx.group.head) throw stale('The mounted mainline and team reference differ.');
     advanceVersionRefs(tx.db, tx.board, refs, { shared: head });
@@ -533,6 +533,7 @@ export async function pushBranch(store: WorkspaceStore, workspace: Workspace, le
 
 async function integrate(store: WorkspaceStore, workspace: Workspace, lease: WorkspaceLease, groupId: string,
   opKey: string, signal?: AbortSignal, authorize?: Authorize): Promise<BranchPushResult> {
+  const mainId = store.read(mainBranchId, lease);
   const mutate = <T>(apply: (tx: LedgerTransaction) => T) => store.mutate((board, db) => apply(ledgerTransaction(board, db, mainId)), lease);
   for (;;) {
     signal?.throwIfAborted();
@@ -638,7 +639,7 @@ async function integrate(store: WorkspaceStore, workspace: Workspace, lease: Wor
 
 function abandonInstall(store: WorkspaceStore, lease: WorkspaceLease, intent: BranchInstall, root: string) {
   const abandoned = store.mutate((board, db) => {
-    const tx = ledgerTransaction(board, db, mainId);
+    const tx = ledgerTransaction(board, db, mainBranchId(board));
     if (tx.state.branchInstall?.token !== intent.token) return false;
     delete tx.state.branchInstall;
     writeState(tx);

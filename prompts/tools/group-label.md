@@ -1,1 +1,1 @@
-Organize work in a planning group
+Manage a shared group branch

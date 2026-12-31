@@ -47,6 +47,10 @@ function detailAt(projection: Record<string, unknown>, path: readonly (string | 
   return value;
 }
 
+function previewText(value: unknown, limit: number) {
+  if (typeof value === 'string') return value.length > limit ? `${value.slice(0, limit).toWellFormed()}…` : value;
+}
+
 function outlineRow(row: unknown, fields: readonly string[]) {
   if (!row || typeof row !== 'object') return undefined;
   const headline: Record<string, unknown> = {};
@@ -257,17 +261,15 @@ export function boardResponse(projection: Record<string, unknown>, query: BoardD
   }
   for (const key of ['teamId', 'teamName', 'workspace', 'paused', 'closed', 'goalRevision', 'controlMode', 'archiveId', 'format', 'total',
     'nextCursor', 'state', 'id', 'opKey', 'revision', 'reason', 'starting', 'owned', 'liveJobEvidence']) add(key, projection[key]);
-  for (const key of ['projectGoal', 'teamTask']) {
-    const value = projection[key];
-    if (typeof value === 'string') add(key, value.slice(0, 500).toWellFormed());
-  }
+  for (const key of ['goal', 'projectGoal', 'teamTask']) add(key, previewText(projection[key], 500));
   if (Array.isArray(projection.teams)) {
     const teams = projection.teams.slice(0, previewRows).map(team => selectors?.action === 'directory' ? {
-      ...outlineRow(team, ['teamId', 'teamName', 'status']),
+      ...outlineRow(team, ['teamId', 'teamName', 'status']), goal: previewText(team.goal, 240),
       coordinator: outlineRow(team.coordinator, ['member', 'status', 'address']),
       experts: outlineRows(team.experts, ['member', 'role', 'status', 'address']),
     } : {
-      ...outlineRow(team, ['teamId', 'teamName', 'coordinator', 'runEpoch', 'controlMode', 'closed', 'updatedAt', 'totalExecutions']),
+      ...outlineRow(team, ['teamId', 'teamName', 'coordinator', 'runEpoch', 'controlMode', 'closed', 'owned', 'recovery', 'updatedAt', 'totalExecutions']),
+      goal: previewText(team.goal, 240),
       coordinatorLaunch: team.coordinatorLaunch && { phase: team.coordinatorLaunch.phase,
         failure: typeof team.coordinatorLaunch.failure === 'string' ? team.coordinatorLaunch.failure.slice(0, 240).toWellFormed() : undefined },
       progress: outlineRow(team.progress, ['reportId', 'at']),
@@ -276,7 +278,12 @@ export function boardResponse(projection: Record<string, unknown>, query: BoardD
       delivery: outlineRow(team.delivery, ['id', 'state', 'written', 'accepted', 'remaining', 'conflicts']),
       reportedGit: outlineRow(team.reportedGit, ['state', 'commit', 'reportId', 'source']),
     });
-    for (const count of [teams.length, 20, 5]) if (add('teams', teams.slice(0, count))) break;
+    if (!add('teams', teams)) {
+      for (const count of [20, 5]) if (teams.length > count && add('teams', teams.slice(0, count))) break;
+      if (!summary.teams) add('teams', teams.slice(0, 5).map(team => ({
+        ...outlineRow(team, ['teamId', 'teamName', 'status', 'controlMode', 'closed', 'owned', 'recovery']), goal: team.goal,
+      })));
+    }
   }
   add('delivery', outlineRow(projection.delivery, ['id', 'opKey', 'state', 'written', 'accepted', 'remaining', 'conflicts']));
   add('deliveryPending', outlineRow(projection.deliveryPending, ['id', 'runEpoch', 'state']));
@@ -287,7 +294,6 @@ export function boardResponse(projection: Record<string, unknown>, query: BoardD
   }
   add('reportedGit', outlineRow(projection.reportedGit, ['state', 'commit', 'reportId', 'at', 'coordinator', 'goalRevision', 'source']));
   add('requiredChecks', outlineRows(projection.requiredChecks, ['name', 'scope', 'status', 'definitionDigest']));
-  add('goal', projection.goal);
   add('goalPlan', outlineRow(projection.goalPlan, ['revision', 'text']));
   add('goalSource', outlineRow(projection.goalSource, ['kind', 'feedbackId']));
   // A role preview must not turn a declared tool set into apparent OMP defaults.
@@ -298,6 +304,7 @@ export function boardResponse(projection: Record<string, unknown>, query: BoardD
     'checkpointId', 'pushedHead', 'pendingMerge']));
   if (projection.members && typeof projection.members === 'object') {
     add('members', {
+      main: outlineRow(Reflect.get(projection.members, 'main'), ['member', 'address']),
       coordinator: outlineRow(Reflect.get(projection.members, 'coordinator'), ['member', 'address']),
       experts: outlineRows(Reflect.get(projection.members, 'experts'), ['member', 'address', 'executionId', 'attemptId', 'groupId']),
     });

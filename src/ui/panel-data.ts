@@ -54,7 +54,7 @@ const deliveryStates = { delivered: '已交付', no_change: '无新增交付', c
 
 export function createProjectPanelData(teams: TeamOverview[], open: (teamId: string) => void, starting: boolean, previous?: string) {
   const rows = teams.map(team => {
-    const { teamId, teamName, teamTask, goal, updatedAt, runEpoch, closed, controlMode, coordinatorLaunch, executions,
+    const { teamId, teamName, goal, updatedAt, runEpoch, closed, controlMode, coordinatorLaunch, executions,
       totalExecutions, progress, branchConflicts, mainRev, delivery, reportedGit, recovery } = team;
     const label = teamName ?? teamId;
     const status = closed ? '已归档' : controlMode === 'paused' ? '已暂停' : controlMode === 'stopping' ? '正在停止'
@@ -64,8 +64,8 @@ export function createProjectPanelData(teams: TeamOverview[], open: (teamId: str
     const conflictText = branchConflicts.length ? `分支冲突：${branchConflicts.length} 项` : undefined;
     const recoveryCommand = `/reconcile status ${teamName ?? ''}`.trimEnd();
     return {
-      ...row(teamId, label, teamTask, () => [
-        `团队任务：${teamTask}`, ...(goal !== teamTask ? [`当前目标：${goal}`] : []),
+      ...row(teamId, label, goal, () => [
+        `当前目标：${goal}`,
         `工作区 ID：${teamId} · 轮次 ${runEpoch}`, `最近活动：${updatedAt === undefined ? '未记录' : new Date(updatedAt).toISOString()}`,
         `状态：${status}`, ...(!team.owned ? ['只读记录；当前会话未核实此团队的实时作业。'] : []),
         ...(coordinatorLaunch ? [`协调者启动状态：${launchStates[coordinatorLaunch.phase]}`] : []),
@@ -78,12 +78,12 @@ export function createProjectPanelData(teams: TeamOverview[], open: (teamId: str
         ...(delivery ? [`${deliveryStates[delivery.state]} · 实际写入 ${delivery.written} 路径 · 未完成 ${delivery.remaining} 路径`] : []),
         ...(reportedGit ? [`协调者报告 Git ${gitStates[reportedGit.state]}${reportedGit.state === 'committed' ? ` · ${reportedGit.commit}` : ''}（未独立核验）`] : []),
         ...(recovery ? ['有未结恢复或落盘记录。'] : []),
-        `核对恢复：${recoveryCommand}`, ...(teamName ? [`确认旧作业停止后，用原任务名 ${teamName} 恢复；不同名字创建新团队。`] : []),
+        `核对恢复：${recoveryCommand}`, ...(teamName ? [`确认可恢复后，用原名 ${teamName} 继续；省略名称或使用新名称另建团队。`] : []),
         '列出或预览清理：/workspace；退出不会删除工作区。',
       ], undefined, {
         status, preferred: teamId === previous,
         tone: blocked.length || branchConflicts.length || coordinatorLaunch?.failure || recovery ? 'warning' : 'muted',
-        preview: () => [line(teamTask), ...(progress ? [line(`报告 #${progress.reportId}：${progress.summary}`)] : []),
+        preview: () => [line(goal), ...(progress ? [line(`报告 #${progress.reportId}：${progress.summary}`)] : []),
           ...(coordinatorLaunch?.failure ? [line(coordinatorLaunch.failure, 'warning')] : []),
           ...(blockedText ? [line(blockedText, 'warning')] : []), ...(conflictText ? [line(conflictText, 'warning')] : []),
           ...(recovery ? [line(`需核对：${recoveryCommand}`, 'warning')] : [])],
@@ -92,7 +92,7 @@ export function createProjectPanelData(teams: TeamOverview[], open: (teamId: str
     };
   });
   const page: PanelPage = { rows, empty: starting ? '正在准备团队工作区。' : '暂无团队。运行 /workspace 管理工作区。' };
-  return { data: () => page, members: [], goal: teams[0]?.projectGoal ?? '',
+  return { data: () => page, members: [], goal: '',
     state: { text: rows.length ? `${rows.length} 个团队` : starting ? '启动中' : '暂无团队', tone: 'muted' as const } };
 }
 const stateNames = {
@@ -221,7 +221,7 @@ function goalPin(revision?: number) {
 }
 
 const superseded = '此记录不适用于当前目标条件。';
-const goalSources = { startup: '启动目标', feedback: '用户反馈', legacy: '旧版记录' } as const;
+const goalSources = { startup: 'Main 启动派工', feedback: '用户反馈', legacy: '旧版记录' } as const;
 const roleSources: Readonly<Partial<Record<string, string>>> = { user: '用户配置', project: '项目配置', builtin: '内置', bundled: '内置' };
 
 function attemptDetails(attempt: Assignment, stale: boolean) {
@@ -580,13 +580,16 @@ export function createSharedPanelData(board: Board, db?: Database, startingCommi
     effectiveText,
     `目标状态：${goalStatus}`, ...(completion ? [`完成时间：${new Date(completion.completedAt).toISOString()}`] : []),
     ...(source ? [`目标来源：${goalSources[source.kind]}${source.feedbackId === undefined ? '' : ` #${source.feedbackId}`}`,
-      ...(source.text !== effectiveText ? [`来源原文：${source.text}`] : [])] : []),
+      ...(source.kind !== 'startup' && source.text !== effectiveText ? [`来源原文：${source.text}`] : [])] : []),
     `用户限制：${list(userConditions.constraints)}`, `不包含：${list(userConditions.exclusions)}`,
     ...(userConditions.conditions?.map(condition => `条件 ${condition.id} r${condition.revision} · ${list(condition.memberNames, '全体成员')}：${condition.text}`) ?? []),
     `工单 ${records.length} 项 · 实际执行 ${actual.length} 项`, `Git：${delivery.state}`,
-    ...(goal && goal.text !== board.goal ? [`历史启动目标：${board.goal}`] : []),
-    ...goalVersions.toReversed().filter(version => version.goalPlan.revision !== goal?.revision).map(({ goalPlan, source }) =>
-      `历史目标 r${goalPlan.revision} · ${goalSources[source.kind]}${source.feedbackId === undefined ? '' : ` #${source.feedbackId}`}：${source.text}`),
+    ...(board.goal !== effectiveText ? [`启动派工：${board.goal}`] : []),
+    ...(board.projectGoal && board.projectGoal !== board.goal ? [`启动简报：${board.projectGoal}`] : []),
+    ...goalVersions.toReversed().filter(version => version.goalPlan.revision !== goal?.revision).flatMap(({ goalPlan, source }) => [
+      `历史目标 r${goalPlan.revision} · ${goalSources[source.kind]}${source.feedbackId === undefined ? '' : ` #${source.feedbackId}`}：${goalPlan.text}`,
+      ...(source.kind === 'feedback' && source.text !== goalPlan.text ? [`反馈原文：${source.text}`] : []),
+    ]),
   ], () => [gitLink, ...(source?.feedbackId !== undefined && feedback.some(item => item.feedbackId === source.feedbackId)
     ? [link(views.record, id('feedback', source.feedbackId), `反馈 #${source.feedbackId}`)] : [])], {
     group: '目标与条件', status: goalStatus, ref: goal && `r${goal.revision}`, tone: completion ? 'success' : 'muted',
@@ -641,7 +644,7 @@ export function createSharedPanelData(board: Board, db?: Database, startingCommi
     const author = lead?.member ?? teamName ?? (ws.coordinatorMember ? teamMemberName(ws.coordinatorMember) : '协调者');
     const latest = currentReport?.epoch === ws.runEpoch && currentReport.coordinator === ws.coordinatorMember ? currentReport : undefined;
     const recent = latest ?? board.supervision?.history.findLast(report => report.coordinator === ws.coordinatorMember);
-    const task = lead?.task ?? effectiveText;
+    const assignment = lead?.task;
     const step = currentPlanStep(current);
     const role = `角色：${roleName(lead?.role ?? launch?.role ?? 'coordinator')}`;
     const context = `${teamName ? `团队：${teamName} · ` : ''}目标 ${goalPin(goal?.revision ?? 0)}`;
@@ -650,8 +653,9 @@ export function createSharedPanelData(board: Board, db?: Database, startingCommi
       : lead ? directoryState(lead.status, true) : coordinatorActive ? '协调中' : launch ? launchStates[launch.phase] : '未确认在线';
     const reportHeading = recent === latest && coordinatorActive ? '最近汇报' : '最近记录的汇报';
     for (const plan of current) planLinks.set(plan.ownerKey, link(views.member, key, `协调者计划 · ${author}`));
-    add(views.member, row(key, author, titleLine(task), () => [
-      `任务：${task}`, role, `状态：${status}`, context, contact(address),
+    add(views.member, row(key, author, titleLine(effectiveText), () => [
+      `当前目标：${effectiveText}`, role, `状态：${status}`, context, contact(address),
+      ...(assignment && assignment !== effectiveText ? [`启动派工：${assignment}`] : []),
       ...(step ? [`当前工作：${step.task}`, ...(step.reason ? [step.reason] : [])] : []),
       ...(launch ? [`启动状态：${launchStates[launch.phase]}`, ...(launch.failure ? [`启动失败：${launch.failure}`] : [])] : []),
       ...(current.length ? ['以下为协调者计划，不是用户要求。'] : []), ...planDetails(current),
@@ -659,7 +663,7 @@ export function createSharedPanelData(board: Board, db?: Database, startingCommi
     ], () => [goalLink, ...(recent ? [reportLink(recent.id)] : [])], {
       group: '协调者', status, tone: launch?.failure ? 'warning' : status === '协调中' ? 'accent' : 'muted',
       preview: () => [
-        line(task), line(`${role} · ${context}`, 'muted'), line(contact(address), 'muted'),
+        line(effectiveText), line(`${role} · ${context}`, 'muted'), line(contact(address), 'muted'),
         ...(step ? [line(`当前工作：${step.task}${step.reason ? ` · ${step.reason}` : ''}`, stateTone(step.status))] : []),
         ...(launch?.failure ? [line(launch.failure, 'warning')] : []),
         ...planPreview(current), ...(recent ? [section(reportHeading), line(`报告 #${recent.id}：${recent.summary}`)] : []),
@@ -686,6 +690,7 @@ export function createSharedPanelData(board: Board, db?: Database, startingCommi
     const executionRecords = recordsByExecution.get(execution.id) ?? [];
     const branch = groupName(execution.groupId);
     const planningGroup = groupName(execution.planningGroupId ?? executionRecords[0]?.groupId);
+    const separatePlan = execution.planningGroupId !== execution.groupId ? execution.planningGroupId : undefined;
     const group = planningGroup ?? branch ?? '专家';
     const memberDirectory = directoryExperts.get(execution.name);
     let latestPlans: readonly PublicTeamPlan[] = [];
@@ -765,7 +770,7 @@ export function createSharedPanelData(board: Board, db?: Database, startingCommi
       };
       const memberRow = row(key, memberName, taskTitle, memberDetail, () => {
         const saved = evidenceBranch && branchFiles.get(evidenceBranch);
-        return [target, ...toGroup(execution.groupId), ...toGroup(execution.planningGroupId),
+        return [target, ...toGroup(execution.groupId), ...toGroup(separatePlan),
           ...citations.map(item => ticketLink(item.id, item.title)),
           ...(handoffTarget ? [handoffTarget] : []), ...(batchTarget ? [batchTarget] : []),
           ...(memberFiles.get(fileKey)?.filter(item => item.target.key !== batchTarget?.key).map(item => item.target) ?? []),
@@ -828,7 +833,7 @@ export function createSharedPanelData(board: Board, db?: Database, startingCommi
     const status = unverified ? '待核实' : stateName(state);
     const citations = latest?.attemptId ? unique([...(recordsByAttempt.get(latest.attemptId) ?? []), ...executionRecords]) : executionRecords;
     const title = citations[0]?.title ?? titleLine(latest?.task) ?? group;
-    const groupContext = planningGroup ? `小组：${planningGroup}${branch ? ` · 工作分支：${branch}` : ''}`
+    const groupContext = planningGroup ? `小组：${planningGroup}${branch && branch !== planningGroup ? ` · 工作分支：${branch}` : ''}`
       : branch ? `工作分支：${branch}` : '未记录所属小组。';
     const latestReport = latest !== execution.active ? (latest as RecordEntry | undefined)?.report : undefined;
     const step = active ? currentPlanStep(latestPlans) : undefined;
@@ -844,7 +849,7 @@ export function createSharedPanelData(board: Board, db?: Database, startingCommi
       ...(latestReport ? ['最近交件报告', latestReport.summary] : []),
       ...execution.history.map(attempt => `${teamMemberName(attempt.member)} · ${stateName(attempt.report?.outcome ?? attempt.state)}`),
       `执行编号：${execution.id}`,
-    ], () => [...toGroup(execution.groupId), ...toGroup(execution.planningGroupId), ...attemptLinks.values(),
+    ], () => [...toGroup(execution.groupId), ...toGroup(separatePlan), ...attemptLinks.values(),
       ...citations.map(record => ticketLink(record.id, record.title))], {
       group: '实际执行', status, ref: citations[0]?.name, tone: unverified ? 'warning' : stateTone(state),
       preview: () => [
@@ -859,7 +864,7 @@ export function createSharedPanelData(board: Board, db?: Database, startingCommi
       ],
     }));
     forGroup(execution.groupId, target);
-    if (execution.planningGroupId && execution.planningGroupId !== execution.groupId) forGroup(execution.planningGroupId, target);
+    if (separatePlan) forGroup(separatePlan, target);
   }
   for (const record of records) {
     const linkedAttempts = (record.attemptIds ?? []).flatMap(key => memberLinks.get(key) ?? []);
@@ -940,11 +945,11 @@ export function createSharedPanelData(board: Board, db?: Database, startingCommi
       const pendingMerge = !main && !!group.fork && group.head !== (group.pushedHead ?? group.fork);
       const conflict = ledger?.state.branchConflict;
       const access = `团队编号 ${ws.goalId} · 小组编号 ${group.groupId}`;
-      const status = group.state === 'discarded' ? '已弃用' : conflict ? '分支冲突' : group.legacyDraft ? '旧草稿待恢复'
+      const status = group.state === 'discarded' ? '已弃用' : group.state === 'paused' ? '已暂停' : conflict ? '分支冲突' : group.legacyDraft ? '旧草稿待恢复'
         : main ? group.head ? '已保存主线' : '主线未建立' : pendingMerge ? '已保存 · 未合入' : group.pushedHead ? '已合入主线' : '分支起点';
       const tone = conflict || group.legacyDraft || ledger?.state.fence || ledger?.state.issue ? 'warning' : 'muted';
       const head = group.head || unknown;
-      const branch = link(views.change, id('branch', group.groupId), `${main ? '虚拟主线' : '专家分支'} · ${group.name}`);
+      const branch = link(views.change, id('branch', group.groupId), `${main ? '虚拟主线' : '虚拟分支'} · ${group.name}`);
       const receipt = group.head && (main || group.head !== group.fork) && savedPaths?.get(ws.goalId, group.groupId, group.head);
       const saved = receipt ? JSON.parse(receipt.paths) as string[] : undefined;
       const fileStatus = '已保存（虚拟）';
@@ -960,7 +965,7 @@ export function createSharedPanelData(board: Board, db?: Database, startingCommi
         return draft = '工作区草稿：本次挂载没有可核实的原生日志。';
       };
       const detail = () => [
-        `小组：${group.name} · ${status}`, ...(group.purpose ? [group.purpose] : []),
+        `小组：${group.name} · ${status}`, ...(!main ? [`配置成员：${list(group.memberNames)}`] : []), ...(group.purpose ? [group.purpose] : []),
         `已保存${main ? '主线' : '分支'}版本：${head}`,
         ...(!main ? [`分支起点：${group.fork ?? unknown}`, `已合入主线的分支版本：${group.pushedHead ?? unknown}`] : []),
         `当前已保存主线：${ws.head ?? unknown}`,
@@ -1318,7 +1323,7 @@ export function createSharedPanelData(board: Board, db?: Database, startingCommi
     const status = superseded ? '已被替代' : item.executed ? '已记录效果' : '效果待确认';
     add(views.record, row(id('feedback', item.feedbackId), `${actor} #${item.feedbackId}`, item.text, () => [
       item.text, `类别：${actor} · 送达协调者：${item.delivered ? '已有记录' : '未确认'}`,
-      `处理状态：${status} · 已记录回复 ${item.replies.length} 条`, `有无确认效果的回复：${item.replied ? '有' : '无'}`,
+      `处理状态：${status}`, ...(item.replies.length ? [`历史回复 ${item.replies.length} 条`] : []),
     ], source?.feedbackId === item.feedbackId ? () => [goalLink] : undefined, {
       group: '用户要求', status, tone: item.executed && !superseded ? 'success' : 'muted',
       preview: () => [line(item.text), line(item.delivered ? '已记录送达协调者。' : '未确认已送达协调者。', 'muted')],

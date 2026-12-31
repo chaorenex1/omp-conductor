@@ -221,17 +221,13 @@ export async function observeModelTeam(f: InstalledFixture, e: LiveEvidence, rou
   });
   const after: Json = f.gitState('after real-model workload');
   for (const field of ['ref', 'staged', 'untracked'] as const) assert.deepEqual(after[field], before[field]);
-  const reports = teams.map(team => object(rows(object(team.supervision).history).filter(report => report.git).at(-1)).git).map(object);
   if (collaborate) {
-    assert.equal(reports[0]?.state, 'committed');
-    const commit = string(reports[0]?.commit);
-    assert.equal(after.head, commit);
+    assert.notEqual(after.head, before.head);
     assert.equal(f.git('rev-parse', 'HEAD^').trim(), before.head);
     assert.equal(f.git('diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD').trim(), x);
     assert.equal(f.git('show', `HEAD:${x}`), 'request=model-request\nresponse=model-response\n');
   } else {
-    for (const report of reports) assert.deepEqual(report, { state: 'not_committed' });
     for (const field of ['head', 'refs', 'ancestry', 'index', 'indexBytes'] as const) assert.deepEqual(after[field], before[field]);
   }
-  e.note('model-worktree-and-git-observed', { teams: teams.length, experts: contributors.length, reports });
+  e.note('model-worktree-and-git-observed', { teams: teams.length, experts: contributors.length, head: after.head });
 }

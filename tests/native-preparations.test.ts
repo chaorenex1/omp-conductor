@@ -11,7 +11,7 @@ import { NativeJobAudit } from '../src/host/jobs.ts';
 import { preparationOwnerState, projectPreparations, type PreparationClock, type PreparationView } from '../src/host/preparations.ts';
 import type { NativeTask } from '../src/host/route.ts';
 import { receiveFeedback } from '../src/planning/control.ts';
-import { executions } from '../src/planning/plan.ts';
+import { createPlanGroup, executions } from '../src/planning/plan.ts';
 import { epochRecoveryStatus } from '../src/storage/epoch-recovery.ts';
 import { openWorkspaceStore, type WorkspaceLease, type WorkspaceStore } from '../src/storage/workspace-store.ts';
 import { workspaceBackend, type Workspace } from '../src/workspace/workspace.ts';
@@ -268,8 +268,12 @@ test('native preparation uses monotone inactivity, resets only on real progress,
   });
 });
 
-test('parallel private branch preparations cannot cancel or release one another’s native open', async () => {
+test('preparations in different groups cannot cancel or release one another’s native open', async () => {
   await withPreparation(async f => {
+    f.store.mutate(board => {
+      createPlanGroup(board, 'SourceBranch', { memberNames: ['First'] });
+      createPlanGroup(board, 'ReviewBranch', { memberNames: ['Second'] });
+    }, f.owner.lease);
     const first = task('First', 'shared-native-call');
     const second = task('Second', first.callId, 1);
     const firstId = f.owner.requestExpert(first);
@@ -353,11 +357,10 @@ test('cross-connection stop wakes and cancels the original native preparation wi
 
 test('an idle owner cannot keep scheduling after a different connection takes the next epoch', async () => {
   await withPreparation(async f => {
-    const initial = Promise.withResolvers<void>();
     const feedback: number[] = [];
     const ctx = { getAsyncJobSnapshot: () => null } as unknown as ExtensionContext;
-    f.owner.observe(ctx, record => { feedback.push(record.feedbackId); }, () => initial.resolve());
-    await initial.promise;
+    f.owner.observe(ctx, record => { feedback.push(record.feedbackId); });
+    await new Promise<void>(resolve => setImmediate(resolve));
     const successor = openWorkspaceStore(f.root, f.lease.goalId);
     const takenOver = Promise.withResolvers<void>();
     const unwatch = successor.watchSignals(signal => {

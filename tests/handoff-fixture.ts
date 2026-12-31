@@ -8,7 +8,7 @@ import * as zod from '@oh-my-pi/omptype/zod';
 import { directoryIdentity, git } from '../src/baseline/baseline-git.ts';
 import { prepareBaseline } from '../src/baseline/baseline.ts';
 import { WorkspaceOwner } from '../src/host/dispatch.ts';
-import { bindAttempt, beginNativeAttempt, closeAttempt, ensureMainBranch, logicalGroup, reserveNativeBranch, startAttempt,
+import { bindAttempt, beginNativeAttempt, closeAttempt, createPlanGroup, ensureMainBranch, logicalGroup, reserveNativeBranch, startAttempt,
   type SharedAssignment } from '../src/planning/plan.ts';
 import { openWorkspaceStore, type WorkspaceLease, type WorkspaceStore } from '../src/storage/workspace-store.ts';
 import { registerHandoff, SharedExpert } from '../src/tools/expert.ts';
@@ -57,7 +57,11 @@ export async function withHandoffFixture(files: Record<string, string>, run: (fi
     const start = async (name: string) => {
       const spawn = { name, parentSid: lease.session, parentMember: lead, role: 'task',
         callId: crypto.randomUUID(), spawnKey: '0' };
-      const claim = store.mutate(board => reserveNativeBranch(board, spawn), lease);
+      const claim = store.mutate(board => {
+        const branch = `${name}Branch`;
+        if (!board.groups?.some(group => group.groupId === branch)) createPlanGroup(board, branch, { memberNames: [name] });
+        return reserveNativeBranch(board, spawn);
+      }, lease);
       const view = await recoverGroup(store, workspace!, claim.group);
       const attempt = store.mutate(board => {
         const generation = logicalGroup(board, claim.group).mountGeneration;

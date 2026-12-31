@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { git } from '../src/baseline/baseline-git.ts';
 import { bindPreparedExpert, WorkspaceOwner } from '../src/host/dispatch.ts';
-import { logicalGroup, type SharedAssignment } from '../src/planning/plan.ts';
+import { mainBranchId } from '../src/planning/names.ts';
+import { createPlanGroup, logicalGroup, type SharedAssignment } from '../src/planning/plan.ts';
 import { withContentReader } from '../src/storage/content-objects.ts';
 import { reconcileEpoch } from '../src/storage/epoch-recovery.ts';
 import { listTeams, openNamedTeam, type WorkspaceStore } from '../src/storage/workspace-store.ts';
@@ -179,12 +180,16 @@ live('two named teams remount independent mainlines, private saves and drafts wi
     expect(owner.store.baseline()).toMatchObject({ head: repo.original.head, targetRef: repo.original.ref, root: repo.root });
     checkFiles(main.cwd, diskBytes);
     const head = owner.store.view().workspace!.head!;
-    expect(await saveBranch(owner.store, owner.provider!, owner.lease, 'main', owner.member, undefined, 'initial-net-diff'))
+    expect(await saveBranch(owner.store, owner.provider!, owner.lease, mainBranchId(owner.store.view()), owner.member, undefined, 'initial-net-diff'))
       .toEqual({ state: 'no_change', head, paths: [] });
     await writeFile(join(main.cwd, path), mainDrafts[i]!);
     return head;
   }));
   const names = ['Indexer', 'Verifier'];
+  for (const { owner } of teams) owner.store.mutate(board => {
+    createPlanGroup(board, 'IndexBranch', { memberNames: ['Indexer'] });
+    createPlanGroup(board, 'ReviewBranch', { memberNames: ['Verifier'] });
+  }, owner.lease);
   const [aExperts, bExperts] = await Promise.all([
     Promise.all(names.map((name, i) => admit(a, name, i))),
     Promise.all(names.map((name, i) => admit(b, name, i))),

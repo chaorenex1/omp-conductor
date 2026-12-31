@@ -30,7 +30,7 @@ async function admit(owner: WorkspaceOwner, name: string, itemIndex: number) {
   return { grant, attempt, file: join(grant.route.cwd, tracked) };
 }
 
-live('team mainlines and expert branches keep independent content through commit, shutdown and resume', async () => {
+live('group peers share a single mount and recover its draft, isolated from other groups and teams', async () => {
   const root = mkdtempSync(join(tmpdir(), 'omp-branch-admission-'));
   initialize(root);
   const firstStore = openWorkspaceStore(root);
@@ -47,24 +47,30 @@ live('team mainlines and expert branches keep independent content through commit
     expect(main.rootIdentity).not.toBe(other.rootIdentity);
     expect(readFileSync(join(main.cwd, tracked), 'utf8')).toBe(originalText);
     expect(readFileSync(join(other.cwd, tracked), 'utf8')).toBe(originalText);
-    firstStore.mutate(board => { createPlanGroup(board, 'Backend', { memberNames: ['Writer', 'Reader'] }); }, first.lease);
+    firstStore.mutate(board => { createPlanGroup(board, 'BackendBranch', { memberNames: ['Writer', 'Reader'] }); }, first.lease);
 
     writeFileSync(join(main.cwd, tracked), 'coordinator draft\n');
     const [writer, reader] = await Promise.all([admit(first, 'Writer', 0), admit(first, 'Reader', 1)]);
     expect(writer.grant.route.parentCwd).toBe(main.cwd);
-    expect(writer.attempt.group).not.toBe(reader.attempt.group);
-    expect(writer.file).not.toBe(reader.file);
+    expect(writer.attempt.group).toBe('BackendBranch');
+    expect(writer.attempt.group).toBe(reader.attempt.group);
+    expect(writer.file).toBe(reader.file);
+    expect(writer.attempt.rootIdentity).toBe(reader.attempt.rootIdentity);
     expect(readFileSync(writer.file, 'utf8')).toBe(originalText);
     expect(readFileSync(reader.file, 'utf8')).toBe(originalText);
     writeFileSync(writer.file, 'writer draft\n');
+    expect(readFileSync(reader.file, 'utf8')).toBe('writer draft\n');
     writeFileSync(reader.file, 'reader draft\n');
+    expect(readFileSync(writer.file, 'utf8')).toBe('reader draft\n');
     const before = firstStore.view().workspace!.head;
     await saveBranch(firstStore, first.provider!, first.lease, 'main', first.member, undefined, 'main-save');
     const saved = firstStore.view().workspace!.head;
     expect(saved).not.toBe(before);
     const late = await admit(first, 'Later', 2);
+    expect(late.attempt.group).toBe('DefaultBranch');
+    expect(late.file).not.toBe(writer.file);
     expect(readFileSync(late.file, 'utf8')).toBe('coordinator draft\n');
-    expect(readFileSync(writer.file, 'utf8')).toBe('writer draft\n');
+    expect(readFileSync(writer.file, 'utf8')).toBe('reader draft\n');
     expect(readFileSync(reader.file, 'utf8')).toBe('reader draft\n');
     writeFileSync(join(other.cwd, tracked), 'another team\n');
     for (const child of [writer, reader, late]) child.grant.terminal(undefined, true);
@@ -76,12 +82,15 @@ live('team mainlines and expert branches keep independent content through commit
     owners.add(resumed);
     const recovered = await resumed.prepareCoordinator();
     expect(readFileSync(join(recovered.cwd, tracked), 'utf8')).toBe('coordinator draft\n');
-    const retry = await admit(resumed, 'Writer', 0);
+    const [retry, peer] = await Promise.all([admit(resumed, 'Writer', 0), admit(resumed, 'Reader', 1)]);
+    expect(retry.file).toBe(peer.file);
+    expect(peer.attempt.id).toBe(reader.attempt.id);
+    peer.grant.terminal(undefined, true);
     expect(retry.attempt.id).toBe(writer.attempt.id);
     expect(retry.attempt.group).toBe(writer.attempt.group);
     expect(retry.attempt.attemptId).not.toBe(writer.attempt.attemptId);
     expect(retry.attempt.generation).toBeGreaterThan(writer.attempt.generation!);
-    expect(readFileSync(retry.file, 'utf8')).toBe('writer draft\n');
+    expect(readFileSync(retry.file, 'utf8')).toBe('reader draft\n');
     expect(logicalGroup(firstStore.view(), retry.attempt.group).fork).toBe(before);
     expect(readFileSync(join(root, tracked), 'utf8')).toBe(originalText);
     retry.grant.terminal(undefined, true);

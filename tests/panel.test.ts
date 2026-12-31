@@ -198,11 +198,12 @@ test('a committed signal refreshes the open panel and session abort stops later 
 test('Main lands on an open team, switches to a retained team, cancels the picker and can open by name', async () => {
   const root = mkdtempSync(join(tmpdir(), 'conductor-panel-project-'));
   const alpha = openNamedTeam(root, 'Build', 'Implement search', 'Make browsing faster');
-  const beta = openNamedTeam(root, 'Review', 'Verify the results', 'Make browsing faster');
+  const beta = openNamedTeam(root, 'Review', 'Verify the results', 'Report only');
   const project = openWorkspaceStore(root);
   try {
     const { goalId: alphaId } = alpha.view().workspace!;
     const { goalId: betaId, runEpoch } = beta.view().workspace!;
+    alpha.mutate(board => { board.goalPlan = { revision: 2, text: 'Fix search ordering', conditions: [] }; });
     beta.mutate(board => {
       board.closed = true;
       board.workspace!.coordinatorLaunch = { id: 'temporary-lease-marker', runEpoch, parent: 'Main', member: 'Review-29',
@@ -227,14 +228,17 @@ test('Main lands on an open team, switches to a retained team, cancels the picke
     const opened = handler('', ctx);
     const screen = (view: ExtensionRows) => view.render(104).join('\n');
     const first = panels[0]!;
-    expect(screen(first)).toContain('Build · Implement search');
+    expect(screen(first)).toContain('Build · Fix search ordering');
     expect(screen(first)).toMatch(/成员.*任务.*变更.*交付.*记录.*切换团队/);
     first.handleInput!('t');
     await Promise.resolve();
     const overview = panels[1]!;
-    expect(screen(overview)).toContain('Make browsing faster');
-    expect(screen(overview)).toContain('Implement search');
-    expect(screen(overview)).toContain('Verify the results');
+    for (const width of [54, 104]) {
+      const picker = overview.render(width).join('\n');
+      expect(picker).not.toMatch(/Make browsing faster|Report only|Implement search/);
+      expect(picker).toContain('Fix search ordering');
+      expect(picker).toContain('Verify the results');
+    }
     overview.handleInput!('/Review\r');
     overview.handleInput!('\r');
     await Promise.resolve();
@@ -251,7 +255,7 @@ test('Main lands on an open team, switches to a retained team, cancels the picke
     panels[4]!.handleInput!('\x1b');
     await opened;
     const direct = handler('Build', ctx);
-    expect(screen(panels[5]!)).toContain('Build · Implement search');
+    expect(screen(panels[5]!)).toContain('Build · Fix search ordering');
     panels[5]!.handleInput!('\x1b');
     await direct;
   } finally {
@@ -316,7 +320,8 @@ test('Main opens per-team rosters and sees contactability change without leaving
     expect(screen(detail)).toMatch(/BuildLead[\s\S]*Backend[\s\S]*Data/);
     detail.handleInput!('\r');
     expect(screen(detail)).toContain('角色：搜索架构师');
-    expect(screen(detail)).toContain('任务：协调索引交付');
+    expect(screen(detail)).toContain('当前目标：Implement search');
+    expect(screen(detail)).toContain('启动派工：协调索引交付');
     expect(screen(detail)).toContain('地址：agent://BuildLead\n');
     detail.handleInput!('\x1b');
     detail.handleInput!('\x1b[B\r');

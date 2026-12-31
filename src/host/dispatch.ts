@@ -5,6 +5,7 @@ import { AgentLifecycleManager } from '@oh-my-pi/pi-coding-agent/registry/agent-
 import { AgentRegistry } from '@oh-my-pi/pi-coding-agent/registry/agent-registry';
 import { attemptSuperseded, canConfirmControlStopped, confirmControlStopped, type FeedbackRecord } from '../planning/control.ts';
 import type { Assignment, Board, Execution } from '../planning/model.ts';
+import { mainBranchId } from '../planning/names.ts';
 import { assertWorkNotCancelled, beginNativeAttempt, bindAttempt, closeAttempt, currentGoalContext, ensureMainBranch, executions,
   logicalGroup, planExecution, requireActiveAttempt, reserveNativeBranch, startAttempt } from '../planning/plan.ts';
 import { prompt } from '../resources/prompts.ts';
@@ -40,8 +41,7 @@ declare module '../storage/workspace-store.ts' {
 // Report a durable blocked result before OMP abandons its shutdown handler.
 const shutdownBudgetMs = 1_500;
 const cleanupTimedOut = Symbol('cleanup timed out');
-type SupervisionMonitor = ((board: Board) => void) & { nextDueAt?: (board: Board) => number | undefined };
-type Wake = { authority?: true; board?: true; stop?: true; children: Set<string> };
+type Wake = { authority?: true; stop?: true; children: Set<string> };
 
 interface Child {
   route: ExpertRoute;
@@ -144,15 +144,13 @@ export class WorkspaceOwner {
   private readonly preparations = new Set<Promise<unknown>>();
   private readonly toolCalls = new Set<Promise<unknown>>();
   private readonly stop = new AbortController();
-  private watch?: { ctx: ExtensionContext; feedback?: (record: FeedbackRecord) => void; monitor?: SupervisionMonitor;
+  private watch?: { ctx: ExtensionContext; feedback?: (record: FeedbackRecord) => void;
     notice?: (text: string) => void | Promise<void> };
   private detachWatch?: () => void;
   private detachWriters?: () => void;
   private queuedWake?: Wake;
   private pulse?: Promise<void>;
   private reconciling?: Promise<void>;
-  private reportTimer?: ReturnType<typeof setTimeout>;
-  private reportDue?: number;
   private feedbackCursor = 0;
   private goalRevision?: number;
   private diagnosticIssue?: string;
@@ -283,7 +281,16 @@ export class WorkspaceOwner {
     let issued = false;
     let token: string | undefined;
     const abort = new AbortController();
-    const withdraw = () => { if (!issued) abort.abort(waiting.reason ?? this.stop.signal.reason); };
+    const withdraw = () => {
+      if (issued) return;
+      // recoverGroup coalesces simultaneous opens. A departing member cannot cancel a peer's mount.
+      if (pending && !this.stop.signal.aborted) {
+        for (const other of this.dispatches.values()) {
+          if (other !== pending && other.row.group === groupId && !other.abort.signal.aborted) return;
+        }
+      }
+      abort.abort(waiting.reason ?? this.stop.signal.reason);
+    };
     waiting.addEventListener('abort', withdraw, { once: true });
     this.stop.signal.addEventListener('abort', withdraw, { once: true });
     if (pending) this.dispatches.advance(pending, row => { addHold(row, 'group-restore'); row.stage = 'restore:checking-provider'; });
@@ -325,8 +332,8 @@ export class WorkspaceOwner {
     this.assertRunning();
     signal.throwIfAborted();
     if (!this.mainMount) {
-      this.store.mutate(ensureMainBranch, this.lease);
-      this.mainMount = this.trackPreparation(this.ensureProvider().then(provider => this.beginView(provider, 'main', signal)))
+      const main = this.store.mutate(ensureMainBranch, this.lease);
+      this.mainMount = this.trackPreparation(this.ensureProvider().then(provider => this.beginView(provider, main.groupId, signal)))
         .catch(error => { this.mainMount = undefined; throw error; });
     }
     const view = await wait(this.mainMount, signal);
@@ -334,10 +341,10 @@ export class WorkspaceOwner {
     return { cwd: view.cwd, rootIdentity: view.rootIdentity, generation: view.generation };
   }
 
-  observe(ctx: ExtensionContext, feedback?: (record: FeedbackRecord) => void, monitor?: SupervisionMonitor,
+  observe(ctx: ExtensionContext, feedback?: (record: FeedbackRecord) => void,
     notice?: (text: string) => void | Promise<void>) {
     if (this.watch || this.closing || this.lost) return;
-    this.watch = { ctx, feedback, monitor, notice };
+    this.watch = { ctx, feedback, notice };
     const signals = this.store.watchSignals(signal => this.workspaceChanged(signal));
     const jobs = this.jobs?.onChange(fact => {
       this.wake(wake => {
@@ -355,7 +362,6 @@ export class WorkspaceOwner {
   private workspaceChanged(signal: WorkspaceSignal) {
     if (signal.goalId !== this.lease.goalId || signal.runEpoch < this.lease.runEpoch) return;
     if (signal.runEpoch > this.lease.runEpoch || signal.type === 'authority') this.wake(wake => { wake.authority = true; });
-    else if (this.watch?.monitor && signal.type === 'board') this.wake(wake => { wake.board = true; });
   }
 
   private wakeChild(member: string) {
@@ -387,9 +393,6 @@ export class WorkspaceOwner {
   private stopWatching() {
     this.watch = undefined;
     this.queuedWake = undefined;
-    clearTimeout(this.reportTimer);
-    this.reportTimer = undefined;
-    this.reportDue = undefined;
     const watch = this.detachWatch;
     const writers = this.detachWriters;
     this.detachWatch = this.detachWriters = undefined;
@@ -408,7 +411,7 @@ export class WorkspaceOwner {
   }
 
   private async service(wake: Wake) {
-    if (!wake.authority && !wake.board && !wake.stop && !wake.children.size) return;
+    if (!wake.authority && !wake.stop && !wake.children.size) return;
     const board = this.store.view();
     if (!this.currentOwner(board)) {
       this.lost = true;
@@ -438,26 +441,6 @@ export class WorkspaceOwner {
     if (wake.authority || wake.children.size) await this.reconcileCurrent(wake.authority ? undefined : wake.children);
     if (this.closing || this.lost) return;
     if (this.stopping && (wake.authority || wake.stop || wake.children.size)) await this.confirmStopped();
-    const monitor = this.watch?.monitor;
-    if (monitor && !this.closing) {
-      const latest = wake.authority || wake.stop || wake.children.size ? this.store.view() : board;
-      monitor(latest);
-      this.scheduleReport(monitor.nextDueAt?.(latest));
-    }
-  }
-
-  private scheduleReport(at?: number) {
-    if (at === this.reportDue) return;
-    clearTimeout(this.reportTimer);
-    this.reportDue = at;
-    this.reportTimer = undefined;
-    if (at === undefined || this.closing || this.lost) return;
-    this.reportTimer = setTimeout(() => {
-      this.reportTimer = undefined;
-      this.reportDue = undefined;
-      this.wake(wake => { wake.board = true; });
-    }, Math.min(2_147_483_647, Math.max(1, at - Date.now())));
-    this.reportTimer.unref();
   }
 
   private revokePreparations(board: Board) {
@@ -782,7 +765,7 @@ export class WorkspaceOwner {
       const view = await wait(this.beginView(provider, group, waiting, pending), waiting);
       this.assertPreparation(pending);
       const board = this.store.view();
-      const main = logicalGroup(board, 'main').view;
+      const main = logicalGroup(board, mainBranchId(board)).view;
       if (this.children.has(member) || main?.epoch !== this.lease.runEpoch || !matchesMount(board, group, view) || board.paused ||
           board.control?.mode === 'stopping' || attemptSuperseded(board, { id: attempt.id, name }, attempt)) {
         throw new Error('The original workspace request or its verified mount changed.');

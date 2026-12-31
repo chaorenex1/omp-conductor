@@ -5,7 +5,11 @@ import type { Board } from './model.ts';
 import { executions, PlanError, type LogicalGroup, type PlanBlocker } from './plan.ts';
 
 function workspaceBlocker(board: Board, group: LogicalGroup, db?: Database): PlanBlocker | undefined {
-  // Only legacy mounted groups can have a shared draft. Planning group membership is not branch authority.
+  if (group.kind === 'branch' && (group.view || group.checkpointId || group.head !== (group.pushedHead ?? group.fork) ||
+      board.preparations?.some(row => row.group === group.groupId))) {
+    return { reason: 'The branch has a mount, checkpoint, pending launch or unmerged work.', blockedBy: group.groupId,
+      owner: group.groupId, nextAction: 'Retain the branch until verified workspace cleanup.', wakeOn: 'workspace cleanup' };
+  }
   if (!group.members.length && !group.view && !group.checkpointId && !group.legacyDraft) return;
   const attempt = executions(board).find(execution => execution.groupId === group.groupId && execution.active)?.active;
   let reason: string;

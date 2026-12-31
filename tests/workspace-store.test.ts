@@ -24,7 +24,7 @@ import { externalInputs } from '../src/storage/input-history.ts';
 import { assertWorkspaceProtocol, listTeams, openNamedTeam, openWorkspaceStore, teamByName, teamNameOf } from '../src/storage/workspace-store.ts';
 import type { WorkspaceActor, WorkspaceIntent, WorkspaceLease, WorkspaceReceipt, WorkspaceStore } from '../src/storage/workspace-store.ts';
 import { reconcileWorkspace, registerRecoveryCommands } from '../src/tools/recovery.ts';
-import { issueReport, recordFeedback } from '../src/supervision/reports.ts';
+import { archivedReport } from './archived-report.ts';
 import { saveLegacyRevision } from '../src/storage/version-legacy.ts';
 import { readVersionRefs } from '../src/storage/version-refs.ts';
 import { revisionTree } from '../src/workspace/branch-state.ts';
@@ -277,6 +277,56 @@ test('team selectors never create or silently select another team', () => {
   expect(() => connect(root, 'missing')).toThrow(/team not found/);
 });
 
+test('one Main can prepare separate teams and resume only the selected team’s latest goal', () => {
+  const root = temporaryRoot();
+  const open = (name: string, assignment: string, context?: string) => {
+    const store = openNamedTeam(root, name, assignment, context);
+    handles.add(store);
+    return store;
+  };
+  const bind = (board: Board) => { board.hostMainSid = 'same-main'; };
+  const research = open('Research', '  Report only  ', '  Research brief\n');
+  const first = research.claimCoordinator('research', bind, { preparation: true });
+  const coding = open('Coding', '  Implement changes  ', ' \n ');
+  const second = coding.claimCoordinator('coding', bind, { preparation: true });
+  expect(second.goalId).not.toBe(first.goalId);
+  const plan = { text: 'Report risks', revision: 2, conditions: [] };
+  const history = [{ goalPlan: plan, source: { kind: 'feedback' as const, feedbackId: 1, text: 'Include risks' } }];
+  research.mutate(board => { board.goalPlan = plan; board.goalHistory = history; }, first);
+  research.releaseCoordinator(first);
+  const later = open('Later', 'Later task', 'New project');
+  const third = later.claimCoordinator('later', bind, { preparation: true });
+  const resumed = open('Research', 'Do not replace the goal', 'Do not replace the context');
+  const next = resumed.claimCoordinator('resumed', bind, { preparation: true });
+  expect(next).toMatchObject({ goalId: first.goalId, runEpoch: first.runEpoch + 1 });
+  expect(resumed.view()).toMatchObject({ goal: '  Report only  ', projectGoal: '  Research brief\n', goalPlan: plan, goalHistory: history });
+  expect(coding.view()).toMatchObject({ goal: '  Implement changes  ', projectGoal: '  Implement changes  ' });
+  expect(coding.view().goalHistory).toBeUndefined();
+  expect(later.view()).toMatchObject({ goal: 'Later task', projectGoal: 'New project' });
+  coding.assertLease(second);
+  later.assertLease(third);
+  expect(() => open('Coding', 'Duplicate').claimCoordinator('duplicate', bind, { preparation: true })).toThrow(/already has a coordinator/);
+});
+
+test('generated coordinator names never resume retained work, even when OMP adds a native suffix', () => {
+  const root = temporaryRoot();
+  const retained = openNamedTeam(root, 'SwiftFalcon', 'Report only');
+  handles.add(retained);
+  const before = retained.view();
+  for (const generated of ['SwiftFalcon', 'SwiftFalcon', 'SwiftFalcon-2', 'FreeName']) {
+    const fresh = openNamedTeam(root, { generated }, 'Write code');
+    handles.add(fresh);
+    const board = fresh.view();
+    const name = teamNameOf(board)!;
+    expect(name).toMatch(/^[A-Z][A-Za-z0-9]{0,27}Team$/);
+    if (generated === 'FreeName') expect(name).toBe('FreeNameTeam');
+    expect(board).toMatchObject({ goal: 'Write code', projectGoal: 'Write code' });
+    expect(teamByName(listTeams(root), name).workspace?.goalId).toBe(board.workspace!.goalId);
+  }
+  expect(new Set(listTeams(root).map(teamNameOf)).size).toBe(5);
+  expect(retained.view()).toEqual(before);
+});
+
 test('a requested coordinator name resumes its exact team and never uses a runtime suffix', () => {
   const root = temporaryRoot();
   const open = (name: string, task: string) => {
@@ -348,32 +398,6 @@ test('simultaneous named starts publish only one resumable team', async () => {
     for (const child of children) if (child.exitCode === null) child.kill();
     await Promise.all(children.map(child => child.exited));
   }
-});
-
-test('identical supervision sequence numbers and feedback stay in their own teams', () => {
-  const { root, store: first } = workspace();
-  const second = connect(root);
-  second.start('Second team');
-  const teams = [first, second];
-  const reports = teams.map((team, i) => {
-    const lease = team.claimCoordinator('coordinator', board => {
-      board.hostMainSid = 'main';
-      board.workspace!.coordinatorMember = 'Coordinator';
-    });
-    return team.updateSupervision(lease, board => issueReport(board, 'manual', {
-      summary: `Team ${i} finding`, next: 'Continue', evidence: [],
-    }));
-  });
-  const [alpha, beta] = reports;
-  expect(alpha!.id).toBe(beta!.id);
-  expect(alpha!.epoch).toBe(beta!.epoch);
-  const reference = { teamId: first.view().workspace!.goalId, reportId: alpha!.id };
-  const feedback = { decision: 'adjust' as const, summary: 'Only Alpha should adjust', evidence: [] };
-  expect(() => second.updateSupervision('main', board => recordFeedback(board, reference, feedback))).toThrow(/different team/);
-  first.updateSupervision('main', board => recordFeedback(board, reference, feedback));
-  expect(first.view().supervision?.current?.feedback).toMatchObject([{ summary: 'Only Alpha should adjust' }]);
-  expect(second.view().supervision?.current).toMatchObject({ summary: 'Team 1 finding' });
-  expect(second.view().supervision?.current?.feedback).toBeUndefined();
 });
 
 test('legacy ready receipts and shared drafts remain readable without becoming new branch commits', () => {
@@ -885,7 +909,7 @@ test('format 6 atomically fills goal condition and host role provenance without 
       { goalPlan: first, source: { kind: 'startup', text: board.goal } },
       { goalPlan: board.goalPlan, source: { kind: 'feedback', text: feedback.text, feedbackId: feedback.feedbackId } },
     ];
-    issueReport(board, 'manual', { summary: 'Saved Git status', next: 'Finish later', evidence: ['original finding'],
+    archivedReport(board, 'manual', { summary: 'Saved Git status', next: 'Finish later', evidence: ['original finding'],
       git: { state: 'not_committed' } }, 42);
     board.executions![0].history[0].role = 'WorkspaceReviewer';
     const report = board.executions![0].history[0];
@@ -983,7 +1007,7 @@ test.each([6, 7] as const)('a closed format-%d Git report is historical, not a v
   const lease = store.claimCoordinator('prior');
   store.mutate(board => {
     board.workspace!.coordinatorMember = 'PriorLead';
-    issueReport(board, 'manual', { summary: 'Reported Git result', next: 'Done', evidence: [],
+    archivedReport(board, 'manual', { summary: 'Reported Git result', next: 'Done', evidence: [],
       git: { state: 'committed', commit: 'a'.repeat(40) } });
     board.closed = true;
   }, lease);
@@ -1686,31 +1710,6 @@ test.each([true, false])('format-4 publication preserves real input without inve
   } finally {
     checkRegistry.current = beforeChecks;
   }
-});
-
-test('supervision writes from separate sessions leave the production revision and user state untouched', () => {
-  const { root, store } = workspace();
-  const lease = store.claimCoordinator('coordinator');
-  store.mutate(board => {
-    board.hostMainSid = 'main';
-    board.workspace!.coordinatorMember = 'Lead';
-  }, lease);
-  const main = connect(root);
-  const statement = { summary: 'Verified checkpoint', evidence: [], next: 'Review retained work' };
-  const first = store.updateSupervision(lease, board => issueReport(board, 'manual', statement, 10));
-  const reference = { teamId: lease.goalId, reportId: first.id };
-  store.mutate(board => { receiveFeedback(board, { text: 'Preserve my staged work' }); }, lease);
-  const before = store.view();
-  const second = store.updateSupervision(lease, board => issueReport(board, 'milestone', statement, 11));
-  main.updateSupervision('main', board => recordFeedback(board, reference, { decision: 'adjust', summary: 'Suggestion', evidence: [] }));
-  const actual = store.view();
-  expect(actual.control).toEqual(before.control);
-  expect(actual.workspace?.goalRev).toBe(before.workspace?.goalRev);
-  expect(actual.supervision?.current).toEqual(second);
-  expect(actual.supervision?.history[0].feedback).toMatchObject([{ source: 'main', summary: 'Suggestion' }]);
-  store.releaseCoordinator(lease);
-  expect(() => main.updateSupervision('main', board =>
-    recordFeedback(board, reference, { decision: 'confirm', summary: 'Late', evidence: [] }))).toThrow(/current open coordinator run/);
 });
 
 test('a released format-2 goal without any plan can resume without generating plans', () => {

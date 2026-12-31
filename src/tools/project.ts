@@ -4,6 +4,7 @@ import { captureProject, type CaptureOptions, type InitializationSummary } from 
 import type { InitializationPlan } from '../baseline/baseline-legacy.ts';
 import { applyGoalDirection, revokeChangedGoalInputs } from '../planning/control.ts';
 import type { Assignment, Board } from '../planning/model.ts';
+import { mainBranchId } from '../planning/names.ts';
 import { effectiveGoal, goalSource, PlanError, requireActiveAttempt, type ConditionChange, type GoalConditionDefinition,
   type GoalPlan, type GoalSource, type GoalVersion } from '../planning/plan.ts';
 import { deliverTeam } from '../publication/team-delivery.ts';
@@ -203,9 +204,9 @@ export function registerProjectTool(pi: ExtensionAPI, authority: () => ProjectAu
             if (!member) throw new PlanError('The active coordinator has no contribution identity.');
             return member;
           };
-          const contributor = store.read(authorize, current.lease);
+          const { contributor, main } = store.read(board => ({ contributor: authorize(board), main: mainBranchId(board) }), current.lease);
           const opKey = input.opKey ?? call;
-          const result = await current.runTool(shutdown => saveBranch(store, workspace, current.lease, 'main', contributor, input.paths, opKey,
+          const result = await current.runTool(shutdown => saveBranch(store, workspace, current.lease, main, contributor, input.paths, opKey,
             signal ? AbortSignal.any([signal, shutdown]) : shutdown, authorize));
           return response({ teamId: goalId, opKey, ...result });
         }

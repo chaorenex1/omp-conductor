@@ -7,7 +7,7 @@ import { liveRpc, type UserCommand } from './autonomous-team-rpc.ts';
 import { call, json, original, read, shell, write, x, y, type Driver, type Json } from './p0-driver.ts';
 import { arrived, assertFiles, board, finished, group, marked, native, object, project, rows, run, scripted, string, wait } from './p1-live-driver.ts';
 
-const alpha = 'Request', beta = 'Response', author = 'RequestWriter', draft = 'Alternative', verifier = 'ResponseWriter';
+const alpha = 'RequestTeam', beta = 'ResponseTeam', author = 'RequestWriterExpert', draft = 'AlternativeExpert', verifier = 'ResponseWriterExpert';
 const tasks = { [alpha]: 'Supervise both corrections and publish verification notes.', [beta]: 'Check the delivered response without edits.' };
 const a = 'request=corrected\nresponse=old\n';
 // Replace all original bytes in the request value so this overlaps the other
@@ -18,10 +18,17 @@ const notes = 'src/verification.txt';
 const log = 'Checks verified in the team mainline.\n';
 const user = { 'user.txt': 'user-unstaged\n', 'untracked.txt': 'user-untracked\n' };
 const goal = 'P0-fixture-command: Correct the request and response independently and deliver verified changes in separate batches. Do not commit.';
+const researchContext = 'Initial survey: report only, no file changes.';
+const researchPlan = 'Report the original request bytes without editing.';
+const developmentContext = 'Implement both corrections and deliver without committing.';
+const developmentPlan = 'Correct the request and response on separate branches.';
+const revisedPlan = 'Verify both corrections and deliver the request before the response.';
+const assignment = `P0Actor_${alpha}: ${tasks[alpha]}`;
 export const expectedFixtureFailure = 'Acceptance fault after actual coordinator mount admission.';
 
-export function nativeTasks(items: readonly (readonly [name: string, text: string])[], label: string) {
-  return call('task', { context: 'Use the disposable project and preserve work outside this assignment.',
+export function nativeTasks(items: readonly (readonly [name: string, text: string])[], label: string,
+  context = 'Use the disposable project and preserve work outside this assignment.') {
+  return call('task', { context,
     tasks: items.map(([name, text]) => ({ name, task: `P0Actor_${name}: ${text}`,
     solutionSpace: 'Use the native tools in the admitted directory; preserve unrelated changes.' })) }, label);
 }
@@ -61,12 +68,12 @@ export function* cwd(f: InstalledFixture, label: string) {
   return path;
 }
 
-function viewPath(f: InstalledFixture, name: string, groupId = 'main') {
+function viewPath(f: InstalledFixture, name: string, groupId = name.replace(/Team$/, 'Main')) {
   return string(object(object(rows(team(f, name).groups).find(group => group.groupId === groupId)).view).cwd);
 }
 function* mounted(f: InstalledFixture, name: string, expert?: string) {
   const path = yield* cwd(f, `${name}-${expert ?? 'mainline'}-cwd`);
-  const group = expert ? string(attempt(f, name, expert).groupId) : 'main';
+  const group = expert ? string(attempt(f, name, expert).groupId) : name.replace(/Team$/, 'Main');
   assert.equal(relative(viewPath(f, name, group), path), '', 'Native cwd did not match its branch');
   assert.notEqual(relative(f.cwd, path), '', 'A child entered the real project');
   if (process.platform === 'win32') {
@@ -75,13 +82,25 @@ function* mounted(f: InstalledFixture, name: string, expert?: string) {
   return path;
 }
 
-function* create(f: InstalledFixture, name: keyof typeof tasks) {
-  const plan = yield* run(project('create', { text: `Plan ${name}'s part.`, source: 'startup' }, `plan-${name}`));
-  const assignment = `P0Actor_${name}: ${tasks[name]}`;
-  assert.equal(plan.teamTask, assignment);
-  assert.deepEqual(plan.source, { kind: 'startup', text: assignment });
-  assert.equal(plan.projectGoal, goal);
-  assert.equal(plan.teamId, id(f, name));
+function assertDevelopment(f: InstalledFixture, view: Json, effective: string) {
+  assert.equal(view.teamId, id(f, alpha));
+  assert.equal(view.teamTask, assignment);
+  assert.equal(view.projectGoal, developmentContext);
+  assert.equal(view.goal, effective);
+}
+
+function* developmentHistory(label: string) {
+  const source = yield* run(project('history', {}, label));
+  assert.equal(source.teamTask, assignment);
+  assert.equal(source.projectGoal, developmentContext);
+  assert.deepEqual(rows(source.history).map(entry => [object(entry.goalPlan).text, entry.source]), [
+    [developmentPlan, { kind: 'startup', text: assignment }],
+    [revisedPlan, { kind: 'feedback', feedbackId: 1, text: revisedPlan }],
+  ]);
+}
+
+function overviewTeam(overview: Json, name: string) {
+  return object(rows(overview.teams).find(item => item.teamName === name));
 }
 
 function checkDelivery(result: Json, key: string, paths: string[]) {
@@ -127,10 +146,22 @@ function release(f: InstalledFixture, label: string, names: string[], paths: str
   for (const path of paths) assert.equal(existsSync(path), false, `Released branch remains accessible: ${path}`);
 }
 
-function* broadcast(scope: string, expected: string[], label: string) {
-  const receipt = yield* run(call('team_broadcast', { scope, message: `Notice: ${label}` }, label));
-  assert.equal(receipt.state, 'sent', JSON.stringify(receipt));
-  assert.deepEqual(rows(receipt.recipients).map(row => row.address).sort(), expected.map(id => `agent://${id}`).sort());
+function* direct(address: unknown, message: string, label: string) {
+  const recipient = string(address);
+  assert.match(recipient, /^agent:\/\//);
+  const receipt = yield* native(marked(write(recipient, message), label));
+  assert(receipt.includes(`Delivered to ${recipient.slice('agent://'.length)}.`), receipt);
+}
+
+function* notifyMain(message: string, label: string) {
+  const { members } = yield* run(board(`${label}-contacts`));
+  yield* direct(object(object(members).main).address, message, label);
+}
+
+function* announce(expected: string[], label: string) {
+  const receipt = yield* native(marked(write('agent://all', `Notice: ${label}`), label));
+  assert(receipt.includes(`Broadcast delivered to ${expected.length} of ${expected.length}`), receipt);
+  for (const id of expected) assert(receipt.includes(`- ${id}: `), receipt);
 }
 
 export async function installedMultiteam(f: InstalledFixture, e: LiveEvidence) {
@@ -141,43 +172,96 @@ export async function installedMultiteam(f: InstalledFixture, e: LiveEvidence) {
   let d: Driver = scripted(f, {
     async *Main() {
       assert.equal(relative(f.cwd, yield* cwd(f, 'main-before-parallel-task')), '');
-      const launched = yield* native(nativeTasks([[alpha, tasks[alpha]]], 'one-coordinator'));
+      yield* native(nativeTasks([['SurveyTeam', 'Inspect the request without editing.'], ['InventoryTeam', 'Identify the response input.']],
+        'parallel-research', researchContext));
+      await Promise.all([arrived(d, 'survey-plan'), arrived(d, 'inventory-view')]);
+      const research = yield* run(board('research-overview'));
+      assert(!Object.hasOwn(research, 'projectGoal'));
+      for (const name of ['SurveyTeam', 'InventoryTeam']) {
+        const row = overviewTeam(research, name);
+        assert.equal(row.owned, true);
+        assert.equal(object(row.coordinatorLaunch).phase, 'admitted');
+      }
+      assert.equal(overviewTeam(research, 'SurveyTeam').goal, researchPlan);
+      assert.equal(overviewTeam(research, 'InventoryTeam').goal, 'P0Actor_InventoryTeam: Identify the response input.');
+      yield* announce(['SurveyTeam', 'InventoryTeam'], 'research-announcement');
+      await Promise.all([finished(d, 'SurveyTeam'), finished(d, 'InventoryTeam')]);
+      yield* native(wait('join-research'));
+      const launched = yield* native(nativeTasks([[alpha, tasks[alpha]]], 'start-development', developmentContext));
       assert.match(launched, /Request/);
+      await arrived(d, 'development-plan');
+      await command(`/feedback ${alpha} direction ${revisedPlan}`);
+      yield* run(board('direction-recorded'));
       await arrived(d, 'expert-directory');
       assert.equal(f.git('worktree', 'list', '--porcelain').split(/\r?\n/).filter(line => line.startsWith('worktree ')).length, 1,
         'Coordinator admission must not create native Git worktrees');
       const overview = yield* run(board('two-logical-groups'));
-      assert.equal(overview.projectGoal, goal);
-      assert.deepEqual(rows(overview.teams).map(item => item.teamName), [alpha]);
+      assert(!Object.hasOwn(overview, 'projectGoal'));
+      assert.deepEqual(rows(overview.teams).map(item => item.teamName).sort(), ['InventoryTeam', alpha, 'SurveyTeam']);
+      assert.equal(overviewTeam(overview, 'SurveyTeam').goal, researchPlan);
+      assert.equal(overviewTeam(overview, alpha).goal, revisedPlan);
       const detail = yield* run(call('board', { teamName: alpha }, 'main-board'));
-      assert.equal(detail.teamId, id(f, alpha));
+      assertDevelopment(f, detail, revisedPlan);
       assert.equal(detail.teamName, alpha);
-      assert.equal(attempt(f, alpha, author).planningGroupId, 'RequestWork');
-      assert.equal(attempt(f, alpha, verifier).planningGroupId, 'ResponseWork');
-      yield* broadcast('coordinators', [alpha], 'main-leads');
-      yield* broadcast('all', [alpha, `${alpha}.${author}`, `${alpha}.${draft}`, `${alpha}.${verifier}`], 'main-everyone');
+      for (const expert of [author, verifier]) {
+        const execution = attempt(f, alpha, expert);
+        assert.equal(execution.groupId, 'RequestWorkBranch');
+        assert.equal(execution.planningGroupId, execution.groupId);
+      }
+      assert.equal(attempt(f, alpha, draft).groupId, 'AlternativeBranch');
+      assert.deepEqual(rows(team(f, alpha).groups).map(group => [group.groupId, group.name]), [
+        ['RequestMain', 'RequestMain'], ['RequestWorkBranch', 'RequestWorkBranch'], ['AlternativeBranch', 'AlternativeBranch'],
+      ]);
+      const lead = object(object(detail.members).coordinator).address;
+      yield* direct(lead, 'Verify the first batch separately.', 'main-leads');
+      yield* announce([alpha, ...[author, draft, verifier].map(name => `${alpha}.${name}`)], 'main-everyone');
       await arrived(d, 'alpha-first');
       await command(`/feedback ${alpha} pause Pause between batches.`);
-      assert.equal(rows((yield* run(board('paused'))).teams)[0]!.controlMode, 'paused');
+      assert.equal(overviewTeam(yield* run(board('paused')), alpha).controlMode, 'paused');
       await command(`/feedback ${alpha} resume Continue with the remaining batch.`);
-      assert.equal(rows((yield* run(board('resumed'))).teams)[0]!.controlMode, 'running');
+      assert.equal(overviewTeam(yield* run(board('resumed')), alpha).controlMode, 'running');
       await arrived(d, 'response-report');
-      const report = object(rows((yield* run(board('main-inspects-report'))).teams)[0]!.progress);
-      const inspection = yield* run(call('supervise', { action: 'inspect', teamName: alpha, reportId: report.reportId }, 'report-inspection'));
-      assert.equal(object(inspection.report).id, report.reportId);
+      const batch = yield* run(board('main-inspects-delivery', { action: 'delivery', teamName: alpha, key: 'response-batch' }));
+      checkDelivery(batch, 'response-batch', [y]);
+      yield* direct(lead, 'I verified the batch. Leave the remaining notes for the next assignment.', 'main-feedback');
       await finished(d, alpha);
       yield* native(wait('join-coordinator'));
     },
-    async *Request() {
+    async *SurveyTeam() {
+      const plan = yield* run(project('create', { text: researchPlan, source: 'startup', constraints: [researchContext] }, 'survey-plan'));
+      assert.equal(plan.projectGoal, researchContext);
+      assert.equal(plan.teamTask, 'P0Actor_SurveyTeam: Inspect the request without editing.');
+      await arrived(d, 'research-announcement');
+      assert((yield* native(marked(read(x), 'survey-request'))).includes('request=old'));
+      assert.equal((yield* run(project('complete', { revision: 1 }, 'survey-complete'))).state, 'completed');
+    },
+    async *InventoryTeam() {
+      const initial = yield* run(project('view', {}, 'inventory-view'));
+      assert.equal(initial.projectGoal, researchContext);
+      assert.equal(initial.teamTask, 'P0Actor_InventoryTeam: Identify the response input.');
+      await arrived(d, 'research-announcement');
+      assert((yield* native(marked(read(y), 'inventory-response'))).includes('other'));
+    },
+    async *RequestTeam() {
       const main = yield* mounted(f, alpha); seen.push(main);
-      yield* create(f, alpha);
+      assertDevelopment(f, yield* run(project('view', {}, 'new-development')), assignment);
+      assertDevelopment(f, yield* run(project('create', { text: developmentPlan, source: 'startup' }, 'development-plan')), developmentPlan);
+      await arrived(d, 'direction-recorded');
+      assertDevelopment(f, yield* run(project('update', { revision: 1, source: 'feedback:1', text: revisedPlan }, 'apply-direction')), revisedPlan);
       aStart = head(f, alpha);
-      yield* run(group('RequestWork', { memberNames: [author, draft] }));
-      yield* run(group('ResponseWork', { memberNames: [verifier] }));
+      yield* run(group('RequestWorkBranch', { memberNames: [author, verifier] }));
+      yield* run(group('AlternativeBranch', { memberNames: [draft] }));
       yield* native(nativeTasks([[author, 'Correct the request.'], [draft, 'Try a different request correction.'],
         [verifier, 'Correct only the response.']], 'parallel-experts'));
       await arrived(d, 'main-everyone');
-      yield* broadcast('experts', [`${alpha}.${author}`, `${alpha}.${draft}`, `${alpha}.${verifier}`], 'my-experts');
+      const contacts = yield* run(call('board', { action: 'directory', teamName: alpha }, 'team-contacts'));
+      const teams = rows(contacts.teams);
+      assert.deepEqual(teams.map(team => team.teamName), [alpha]);
+      const experts = rows(teams[0]!.experts);
+      assert.deepEqual(experts.map(row => row.member).sort(), [author, draft, verifier].sort());
+      for (const [index, expert] of experts.entries()) {
+        yield* direct(expert.address, 'Keep edits on the assigned branch.', index === experts.length - 1 ? 'my-experts' : `expert-${index}`);
+      }
       await Promise.all([finished(d, author), finished(d, draft), finished(d, verifier)]);
       yield* native(wait('join-experts'));
       assertFiles(f, 'two groups integrated on one mainline', main, { [x]: a, [y]: b, ...user });
@@ -191,11 +275,15 @@ export async function installedMultiteam(f: InstalledFixture, e: LiveEvidence) {
       await arrived(d, 'resumed');
       assertFiles(f, 'only first batch visible', f.cwd, { [x]: a, [y]: 'other\n', [notes]: null, ...user });
       yield* deliver('response-batch', [y]);
-      yield* run(call('supervise', { action: 'report', summary: 'Response delivered; Git unchanged.', evidence: ['Independent repository inspection.'],
-        next: 'Collect the remaining request notes.', git: { state: 'not_committed' } }, 'response-report'));
+      yield* notifyMain('Response delivered in response-batch; Git unchanged.', 'response-report');
+      await arrived(d, 'main-feedback');
+      yield* native(marked(read(notes), 'verify-deferred-notes'));
+      yield* notifyMain('Notes verified on the mainline and deferred as requested.', 'deferred-notes');
     },
-    async *RequestWriter() {
+    async *RequestWriterExpert() {
       const branch = yield* mounted(f, alpha, author); seen.push(branch);
+      assertDevelopment(f, yield* run(project('view', {}, 'writer-goal')), revisedPlan);
+      yield* developmentHistory('writer-history');
       await Promise.all([arrived(d, `${alpha}-${draft}-cwd`), arrived(d, `${alpha}-${verifier}-cwd`)]);
       const directory = yield* run(call('board', { action: 'directory' }, 'expert-directory'));
       const current = object(rows(directory.teams).find(row => row.teamName === alpha));
@@ -208,15 +296,15 @@ export async function installedMultiteam(f: InstalledFixture, e: LiveEvidence) {
       yield* native(marked(write(string(peer.address), 'Is the response change isolated to the response file?'), 'direct-question'));
       yield* native(marked(read(x), 'author-baseline'));
       yield* native(marked(write(x, a), 'author-edit'));
-      await arrived(d, 'alternative-edit');
-      assertFiles(f, 'same-file writes stay independent', branch, { [x]: a });
-      assertFiles(f, 'mainline before push', viewPath(f, alpha), { [x]: original });
+      await Promise.all([arrived(d, 'alternative-edit'), arrived(d, 'response-shared-edit')]);
+      assertFiles(f, 'peer draft visible, alternative isolated', branch, { [x]: a, [y]: b });
+      assertFiles(f, 'mainline before push', viewPath(f, alpha), { [x]: original, [y]: 'other\n' });
       assert.equal(head(f, alpha), aStart);
-      assertSubmit(yield* run(fileHandoff('author-submit', 'submit')), 'merged', [x]);
+      assertSubmit(yield* run(fileHandoff('author-submit', 'submit', [x])), 'merged', [x]);
       assertFiles(f, 'mainline after push', viewPath(f, alpha), { [x]: a });
       assertFiles(f, 'file submit leaves real bytes alone', f.cwd, { [x]: original });
     },
-    async *Alternative() {
+    async *AlternativeExpert() {
       const branch = yield* mounted(f, alpha, draft); seen.push(branch);
       assertFiles(f, 'alternative fork', branch, { [x]: original });
       yield* native(marked(write(x, competing), 'alternative-edit'));
@@ -224,28 +312,41 @@ export async function installedMultiteam(f: InstalledFixture, e: LiveEvidence) {
       assertFiles(f, 'existing branch after peer push', branch, { [x]: competing });
       assertSubmit(yield* run(fileHandoff('keep-alternative', 'ready', [x])), 'saved', [x]);
     },
-    async *ResponseWriter() {
+    async *ResponseWriterExpert() {
       const branch = yield* mounted(f, alpha, verifier); seen.push(branch);
-      await arrived(d, 'direct-question');
-      assertFiles(f, 'response starts at own baseline', branch, { [x]: original });
-      yield* native(marked(write(y, b), 'response-private-edit'));
+      await arrived(d, 'author-edit');
+      assert.equal(branch, viewPath(f, alpha, 'RequestWorkBranch'));
+      assertFiles(f, 'peer sees unsubmitted request edit', branch, { [x]: a });
+      yield* native(marked(write(y, b), 'response-shared-edit'));
       await arrived(d, 'author-submit');
-      assertSubmit(yield* run(fileHandoff('response-submit', 'submit')), 'merged', [y]);
+      assertFiles(f, 'first submission excludes peer draft', viewPath(f, alpha), { [x]: a, [y]: 'other\n' });
+      assertSubmit(yield* run(fileHandoff('response-submit', 'submit', [y])), 'merged', [y]);
     },
   }, turn => {
-    if ([author, draft, verifier].includes(turn.actor)) {
-      assert(!turn.tools.includes('team_broadcast'), 'Experts must not have the broadcast tool');
+    if (!turn.index && turn.actor !== 'Main') {
+      const prompt = turn.wire.instructions.join('\n');
+      if (turn.actor === 'SurveyTeam' || turn.actor === 'InventoryTeam') {
+        assert(prompt.includes(researchContext));
+      } else {
+        assert(!prompt.includes(researchContext) && !prompt.includes(researchPlan), `${turn.actor} inherited the report-only survey`);
+        assert(prompt.includes(turn.actor === alpha ? assignment : revisedPlan), `${turn.actor} did not receive its effective goal`);
+      }
     }
+    assert(!turn.tools.includes('team_broadcast') && !turn.tools.includes('supervise'));
   });
   try {
-    await liveRpc(f, e, goal, { deadline: 70_000, onStart: (_steer, send) => { command = send; } });
+    await liveRpc(f, e, `P0-fixture-command: ${researchContext} After the survey, implement and deliver both corrections without committing.`,
+      { deadline: 70_000, onStart: (_steer, send) => { command = send; } });
     if (d.failure) throw d.failure;
     assert(d.completed.has('Main'));
   } finally { d.stop(); }
-  assert.equal(new Set(seen).size, 4, 'One coordinator and three expert roots must be distinct');
+  const controls = rows(object(team(f, alpha).control).feedback);
+  assert.deepEqual(controls.map(row => [row.intent, row.delivered]), [['direction', true], ['pause', true], ['resume', true]]);
+  assert.equal(team(f, alpha).supervision, undefined);
+  assert.equal(new Set(seen).size, 3, 'Expected one coordinator root and two isolated group roots');
   assert.equal(f.git('worktree', 'list', '--porcelain').split(/\r?\n/).filter(line => line.startsWith('worktree ')).length, 1);
   assert.notEqual(head(f, alpha), aStart!);
-  release(f, 'after first exit', [alpha], seen);
+  release(f, 'after first exit', ['SurveyTeam', 'InventoryTeam', alpha], seen);
   seen.length = 0;
   d = scripted(f, {
     async *Main() {
@@ -253,7 +354,7 @@ export async function installedMultiteam(f: InstalledFixture, e: LiveEvidence) {
       await finished(d, beta);
       yield* native(wait('join-independent-check'));
     },
-    async *Response() {
+    async *ResponseTeam() {
       const path = yield* mounted(f, beta); seen.push(path);
       assertFiles(f, 'independent session sees both delivered batches', path, { [x]: a, [y]: b, ...user });
     },
@@ -287,24 +388,22 @@ export async function installedMultiteam(f: InstalledFixture, e: LiveEvidence) {
       const detail = yield* run(call('board_query', { action: 'delivery', teamName: alpha, key: 'alpha-final' }, 'inspect-final-delivery'));
       checkDelivery(detail, 'alpha-final', [notes]);
     },
-    async *Request() {
+    async *RequestTeam() {
       assert.equal(id(f, alpha), firstId);
       assert(Number(workspace(team(f, alpha)).runEpoch) > firstEpoch);
       const path = yield* mounted(f, alpha); seen.push(path);
       assertFiles(f, 'reopened mainline', path, { [x]: a, [notes]: log });
-      const source = yield* run(project('view'));
-      assert.equal(source.teamTask, `P0Actor_${alpha}: ${tasks[alpha]}`);
-      assert.equal(source.projectGoal, goal);
+      assertDevelopment(f, yield* run(project('view')), revisedPlan);
+      yield* developmentHistory('resumed-history');
       yield* native(nativeTasks([[draft, 'Resume the same private alternative but do not merge it.']], 'same-name-expert-reopen'));
       await finished(d, draft);
       yield* native(wait('join-resumed-alternative'));
       const replay = yield* run(project('deliver', { paths: [x], opKey: 'alpha-first' }, 'replay-first-batch'));
       assert.deepEqual(replay, delivered!);
       yield* deliver('alpha-final', [notes]);
-      yield* run(call('supervise', { action: 'report', summary: 'Request and notes delivered.', evidence: ['Only requested files were written.'],
-        next: 'Retain Git; discard the unused alternative only upon explicit confirmation.', git: { state: 'not_committed' } }, 'alpha-report'));
+      yield* notifyMain('Request and notes delivered. Git unchanged; the unused alternative remains private.', 'alpha-report');
     },
-    async *Alternative() {
+    async *AlternativeExpert() {
       const path = yield* mounted(f, alpha, draft); seen.push(path);
       const execution = attempt(f, alpha, draft);
       assert.equal(execution.id, past!.id);
@@ -322,6 +421,11 @@ export async function installedMultiteam(f: InstalledFixture, e: LiveEvidence) {
       assert.deepEqual(report.paths, []);
       assertFiles(f, 'report does not mutate mainline', viewPath(f, alpha), { [x]: a, [notes]: log });
     },
+  }, turn => {
+    if (turn.index || turn.actor === 'Main') return;
+    const prompt = turn.wire.instructions.join('\n');
+    assert(prompt.includes(revisedPlan), `${turn.actor} lost the latest team goal on resume`);
+    assert(!prompt.includes(developmentPlan) && !prompt.includes(researchContext) && !prompt.includes(researchPlan));
   });
   try {
     await liveRpc(f, e, 'P0-fixture-command: resume Request by name and leave Response unchanged.', { deadline: 70_000 });
@@ -376,7 +480,7 @@ export async function installedMultiteam(f: InstalledFixture, e: LiveEvidence) {
       await finished(d, beta);
       yield* native(wait('join-retained-team'));
     },
-    async *Response() {
+    async *ResponseTeam() {
       assert.equal(id(f, beta), secondId);
       assert(Number(workspace(team(f, beta)).runEpoch) > Number(workspace(betaSnapshot).runEpoch));
       const mountedResponse = yield* mounted(f, beta); seen.push(mountedResponse);
@@ -400,7 +504,7 @@ export async function installedFailedFixture(f: InstalledFixture) {
       yield* native(nativeTasks([[alpha, 'Open a mounted branch for a controlled driver failure.']], 'failure-after-mount'));
       await finished(d, alpha);
     },
-    async *Request() {
+    async *RequestTeam() {
       yield* mounted(f, alpha);
       throw Error(expectedFixtureFailure);
     },
@@ -470,7 +574,7 @@ export async function installedExternalWrite(f: InstalledFixture) {
       await finished(d, alpha);
       yield* native(wait('join-external-coordinator'));
     },
-    async *Request() {
+    async *RequestTeam() {
       yield* native(marked(write(x, a), 'external-team-edit'));
       assert.equal((yield* run(project('save', { paths: [x], opKey: 'external-save' }, 'external-save'))).state, 'saved');
       await arrived(d, 'real-edit-available');
@@ -507,7 +611,7 @@ export async function installedLateWriter(f: InstalledFixture) {
       await finished(d, alpha);
       yield* native(wait('join-after-cancel'));
     },
-    async *Request() {
+    async *RequestTeam() {
       yield* native(nativeTasks([[draft, 'Keep this private draft open until cancelled.']], 'start-late-writer'));
       await arrived(d, 'late-writer-first-read');
       const row = object(rows(team(f, alpha).preparations).find(p => p.name === draft));
@@ -542,7 +646,7 @@ export async function installedLateWriter(f: InstalledFixture) {
       assertFiles(f, 'late writer has no real effect', f.cwd, { [x]: original, ...user });
       assertFiles(f, 'late writer has no mainline effect', viewPath(f, alpha), { [x]: original });
     },
-    async *Alternative() {
+    async *AlternativeExpert() {
       yield* native(marked(read(x), 'late-writer-first-read'));
       await gate.promise;
     },
@@ -574,7 +678,7 @@ export async function installedNativeCommit(f: InstalledFixture) {
       await finished(d, alpha);
       yield* native(wait('join-commit-coordinator'));
     },
-    async *Request() {
+    async *RequestTeam() {
       coordinatorCwd = viewPath(f, alpha);
       yield* native(marked(write(x, a), 'commit-mainline-edit'));
       assert.equal((yield* run(project('save', { paths: [x], opKey: 'commit-save' }, 'commit-save'))).state, 'saved');
@@ -594,8 +698,7 @@ print('T24_COMMIT ' + JSON.stringify({ sha: result.sha, paths: result.paths, par
       sha = string(reply.sha);
       assert.equal(reply.parent, before.head);
       assert.deepEqual(reply.paths, [x]);
-      yield* run(call('supervise', { action: 'report', summary: 'Committed only delivered request changes.',
-        evidence: [`Selected ${x} in the real repository.`], next: 'No remote actions.', git: { state: 'committed', commit: sha } }, 'actual-git-report'));
+      yield* notifyMain(`Committed only ${x} in the real repository: ${sha}.`, 'actual-git-report');
     },
   });
   try {

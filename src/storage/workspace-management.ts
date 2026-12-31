@@ -6,6 +6,7 @@ import type { Baseline } from '../baseline/baseline.ts';
 import { digest, directoryIdentity, identity, stat } from '../baseline/baseline-git.ts';
 import { readStable } from '../baseline/baseline-files.ts';
 import type { Board, Ticket } from '../planning/model.ts';
+import { mainBranchId } from '../planning/names.ts';
 import { executions } from '../planning/plan.ts';
 import { teamDeliveryOutstanding } from '../publication/team-delivery.ts';
 import { recordedBranchDraft } from '../workspace/branch-engine.ts';
@@ -210,7 +211,9 @@ function inspect(db: Database, root: string, row: ControlGoal, board: Board, nat
   const branches: WorkspaceEntry['branches'] = (board.groups ?? [])
     .filter(group => legacy || group.kind || group.checkpointId || group.view)
     .map(group => ({ id: group.groupId, revision: group.head, checkpoint: group.checkpointId }));
-  if (ws.head && !branches.some(branch => branch.id === 'main')) branches.unshift({ id: 'main', revision: ws.head });
+  if (ws.head && !board.groups?.some(group => group.kind === 'main' || group.groupId === 'main')) {
+    branches.unshift({ id: mainBranchId(board), revision: ws.head });
+  }
   let logicalBytes = Buffer.byteLength(row.snapshot);
   const immutable = native?.files ?? [];
   if (ws.root !== root || directoryIdentity(root) !== ws.rootIdentity) blockers.push('The workspace root identity changed.');

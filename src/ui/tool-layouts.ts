@@ -1,4 +1,4 @@
-import { type CardBlock, type Cell, type Fields, type Join, fields, heading, line, list, pathText, revision, text } from './tool-card.ts';
+import { type CardBlock, type Cell, type Fields, fields, heading, line, list, pathText, revision, text } from './tool-card.ts';
 import { safeText } from './text.ts';
 
 export const recordStates = { pending: '待办', in_progress: '执行中', blocked: '阻塞', completed: '完成', cancelled: '取消' };
@@ -318,34 +318,4 @@ export function evidenceBlocks(label: string, raw: unknown, expanded: boolean): 
   }
   if (omitted) blocks.push(line(`另有 ${omitted} 条证据`, 2));
   return blocks;
-}
-
-export function reportBlocks(data: Fields, report: Fields, join: Join, expanded: boolean): CardBlock[] {
-  const rows: CardBlock[] = [];
-  const current = Array.isArray(data.ompTasks);
-  const tasks = list(current ? data.ompTasks : report.ompTasks), omitted = (current ? data.ompTasksOmitted : report.ompTasksOmitted);
-  if (tasks.length) {
-    rows.push(heading(current ? '当前工具活动' : '报告时的工具活动'));
-    const columns: [string, number][] = [['成员', 10], ['状态', 8], ['当前工具', 8]];
-    if (expanded && tasks.some(task => typeof fields(task).toolCount === 'number')) columns.push(['记录调用数', 10]);
-    rows.push({ kind: 'table', columns, rows: tasks.slice(0, expanded ? undefined : 4).map(value => {
-      const task = fields(value), status = text(task.status);
-      return [{ text: text(task.member), style: 'strong' },
-        statusCell(task.stale ? 'stale' : status, task.stale ? '历史作业' : knownLabel(executionStates, status, '状态未识别')),
-        !task.stale && status === 'running' ? text(task.currentTool) : '', text(task.toolCount)];
-    }) });
-  }
-  const missing = (typeof omitted === 'number' ? omitted : 0) + (expanded ? 0 : Math.max(0, tasks.length - 4));
-  if (missing) rows.push(line({ text: `另有 ${missing} 条工具活动`, style: 'dim' }));
-  if (data.changedSinceReport) rows.push(line({ text: join('报告不是当前快照', revision(report.revision)), style: 'dim' }));
-  if (expanded) {
-    rows.push(...evidenceBlocks('报告证据（协调者陈述）', report.evidence, true));
-    const feedback = Array.isArray(report.feedback) ? report.feedback : [report.feedback];
-    for (let i = feedback.length - 1; i >= 0; i--) {
-      const item = fields(feedback[i]);
-      const decision = item.decision === 'adjust' ? '主会话建议依据' : item.decision === 'confirm' ? '主会话确认依据' : '主会话意见依据';
-      rows.push(...evidenceBlocks(feedback.length > 1 ? `${decision}（第 ${i + 1} 条意见）` : decision, item.evidence, true));
-    }
-  }
-  return rows;
 }

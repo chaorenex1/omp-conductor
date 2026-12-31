@@ -107,7 +107,6 @@ async function measure(strategy: 'owner-observe' | 'controlled-150ms') {
       journal: sql.query('PRAGMA journal_mode').get(),
       pageSize: sql.query('PRAGMA page_size').get(),
     }), lease);
-    const initial = Promise.withResolvers<void>();
     let pollingCursor = 0;
     let ticks = 0;
     let pending: { text: string; resolve: (visible: { record: FeedbackRecord; at: number }) => void } | undefined;
@@ -116,8 +115,8 @@ async function measure(strategy: 'owner-observe' | 'controlled-150ms') {
     };
     const lifecycle = counters.start(readNativeCount);
     if (strategy === 'owner-observe') {
-      owner.observe(ctx, deliver, () => initial.resolve());
-      await waitFor(initial.promise, 'initial owner projection');
+      owner.observe(ctx, deliver);
+      await new Promise<void>(resolve => setImmediate(resolve));
     } else {
       // Poll the same authoritative board projection at 150 ms as a control.
       store.view();

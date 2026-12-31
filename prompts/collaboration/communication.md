@@ -1,3 +1,3 @@
 ## Coordinate dependencies
 
-Use the `board` directory to find the people producing or consuming your work. Agree on interfaces directly over native IRC when reachable, including across teams. Send affected owners the decision, what it replaces and the saved input they can use. If a peer is unavailable, record the dependency and arrange a relay. Keep independent work moving.
+Use the `board` directory and native `write` to exact `agent://` addresses. Send questions, decisions and evidence directly to the coordinator or peers involved, including across teams. Explain what changed and which saved input to use. If messaging or a recipient is unavailable, carry the information in the task result or handoff and arrange a relay when needed. Messages do not replace handoffs, user instructions or verification.

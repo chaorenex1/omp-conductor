@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import type { Board, LegacyTeamPlan } from '../src/planning/model.ts';
-import { bindAttempt, closeAttempt, logicalGroup, planExecution, startAttempt } from '../src/planning/plan.ts';
+import { bindAttempt, closeAttempt, createPlanGroup, logicalGroup, planExecution, startAttempt } from '../src/planning/plan.ts';
 import { applyTodo, migrateTodos, publicPlans, todoOwner, TodoRevisionError, viewTodos, type TodoWrite } from '../src/planning/team-todo.ts';
 import { beginExecution } from './execution-fixture.ts';
 
@@ -13,6 +13,7 @@ function fixture() {
     workspace: { goalId: 'pagination', root: 'project', rootIdentity: 'device:inode', protocol: 1, runEpoch: 1, goalRev: 7,
       coordinator: { session: leadSid, pid: process.pid }, coordinatorMember: 'Main.PageLead', baselineId: head, head } };
   function assign(id: string, groupId: string, name: string, sid = `expert-private-session-${id}`, member?: string) {
+    if (!board.groups?.some(group => group.groupId === groupId)) createPlanGroup(board, groupId, { memberNames: [name] });
     const claim = beginExecution(board, { name, member, parentSid: leadSid });
     const attempt = bindAttempt(board, startAttempt(board, claim, groupId, `view:${groupId}`), sid);
     return { group: logicalGroup(board, attempt.group), execution: planExecution(board, attempt.id), attempt, actor: { actorSid: sid, attempt } };
@@ -54,7 +55,7 @@ test('plans initialize independently, append in order, and preserve the identity
   expect(complete.list[0]!.items.map(item => item.status)).toEqual(['in_progress', 'completed', 'pending']);
   expect(complete.list[1]!.items[0]!.status).toBe('pending');
   expect(viewTodos(board, coordinator, {})).toEqual([{ ...overall, member: 'PageLead', historical: false }]);
-  expect(viewTodos(board, expert, { op: 'view' })).toEqual([{ ...complete, member: 'Reader', historical: false }]);
+  expect(viewTodos(board, expert, { op: 'view' })).toEqual([{ ...complete, member: 'Reader', planningGroupId: 'Docs', historical: false }]);
 });
 
 test('steps can run across phases and finish in any order without a prior start or an automatic next step', () => {
@@ -143,7 +144,7 @@ test('team reads use intersecting selectors, while changes cannot target another
   const theirs = applyTodo(board, other, init);
 
   expect(viewTodos(board, owner, { all: true }).map(plan => plan.ownerKey)).toEqual([overall.ownerKey, mine.ownerKey, theirs.ownerKey]);
-  const shown = { ...theirs, member: 'Reviewer', historical: false };
+  const shown = { ...theirs, member: 'Reviewer', planningGroupId: 'Review', historical: false };
   expect(viewTodos(board, owner, { member: 'Reviewer', groupId: reviewer.group.groupId, id: reviewer.execution.id })).toEqual([shown]);
   expect(viewTodos(board, owner, { member: other.member })).toEqual([shown]);
   expect(viewTodos(board, coordinator, { member: 'Reviewer', id: reader.execution.id })).toEqual([]);

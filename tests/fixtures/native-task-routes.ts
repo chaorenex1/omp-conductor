@@ -18,7 +18,7 @@ const real = join(root, 'real');
 const north = join(root, 'north');
 const south = join(root, 'south');
 const mountByTask = new Map([['North', north], ['South', south],
-  ...['Temporary', 'BuiltIn', 'Named'].map(name => [name, join(root, name)] as const)]);
+  ...['West', 'East', 'Central', 'Temporary', 'BuiltIn', 'Named'].map(name => [name, join(root, name)] as const)]);
 const views = new Map<string, { cwd: string; tools: string[] }>();
 const accepted: NativeTask[] = [];
 const completed = new Set<string>();
@@ -55,6 +55,9 @@ for (const name of mountByTask.keys()) {
   calls.set(name, [{ name: 'write', args: { path: 'native-cwd.txt', content: name } },
     { name: 'read', args: { path: 'native-cwd.txt' } }]);
 }
+const directBrief = 'Coordinate independent changes';
+const streamedBrief = 'Stream two independent reviews';
+calls.set('Main', [{ name: 'task', args: { context: streamedBrief, tasks: [taskItem('East'), taskItem('Central')] } }]);
 calls.get('North')!.push({ name: 'task', args: { context: 'Independent branches', tasks: [
   taskItem('South'), taskItem('Temporary'), taskItem('BuiltIn', 'scout'), taskItem('Named', 'named'), taskItem('Denied'),
 ] } });
@@ -71,7 +74,7 @@ if (lsp) calls.get('Temporary')!.push({ name: 'lsp', args: { action: 'rename', f
 calls.get('Named')!.push({ name: 'bash', args: { command: 'bun run service.ts', name: 'route-probe-service', pty: false,
   ready: { log: 'ROUTE_READY', timeout: 2 } } });
 const earlyChild = Promise.withResolvers<void>();
-let streamed = false;
+const earlyCoordinators = Promise.withResolvers<void>();
 const turns = new Map<string, number>();
 const initialPrompts = new Map<string, string>();
 const responses = new Map<string, string[]>();
@@ -89,6 +92,7 @@ const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: async request 
       if (actor === 'South') earlyChild.resolve();
       if (step === 0) {
         initialPrompts.set(actor, JSON.stringify(chat.messages.filter(m => m.role === 'system' || m.role === 'developer')));
+        if (initialPrompts.has('East') && initialPrompts.has('Central')) earlyCoordinators.resolve();
       }
       turns.set(actor, step + 1);
       responses.set(actor, chat.messages.filter(message => message.role === 'tool').map(message => JSON.stringify(message.content)));
@@ -99,17 +103,18 @@ const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: async request 
       object: 'chat.completion.chunk', created: 1, choices: [{ index: 0, delta, finish_reason }] })}\n\n`;
     const delta = call ? { tool_calls: [{ index: 0, id, type: 'function',
       function: { name: call.name, arguments: JSON.stringify(call.args) } }] } : { content: 'fixture finished' };
-    if (actor === 'North' && call?.name === 'task') {
+    if ((actor === 'Main' || actor === 'North') && call?.name === 'task') {
       const args = JSON.stringify(call.args);
-      const end = args.indexOf('},{') + 1;
+      // Withhold the closing array until both coordinator items (including index 1)
+      // actually reach the model. The nested batch still streams one expert first.
+      const end = actor === 'Main' ? args.lastIndexOf(']') : args.indexOf('},{') + 1;
       assert(end > 0);
       return new Response(new ReadableStream({
         async start(controller) {
           const encoder = new TextEncoder();
           controller.enqueue(encoder.encode(chunk({ role: 'assistant' }) + chunk({ tool_calls: [{ index: 0, id, type: 'function',
             function: { name: 'task', arguments: args.slice(0, end) } }] })));
-          await earlyChild.promise;
-          streamed = true;
+          await (actor === 'Main' ? earlyCoordinators.promise : earlyChild.promise);
           controller.enqueue(encoder.encode(chunk({ tool_calls: [{ index: 0, function: { arguments: args.slice(end) } }] }) +
             chunk({}, 'tool_calls') + 'data: [DONE]\n\n'));
           controller.close();
@@ -157,7 +162,7 @@ function bind(ctx: NativeRouteContext) {
 let coordinatorReleasedEval = false;
 const observe: ExtensionFactory = pi => {
   let stop: (() => void) | undefined;
-  pi.on('before_subagent_spawn', event => event.spawnKey?.endsWith('.Denied')
+  pi.on('before_subagent_spawn', event => event.spawnKey?.endsWith('.DeniedExpert')
     ? { block: true, reason: 'Native spawn hook refused this item' } : undefined);
   pi.on('session_start', (_event, ctx) => {
     if (ctx.agent.kind === 'main') return;
@@ -199,32 +204,44 @@ try {
   const mainKey = namespaceSessionId(defaultEvalSessionId({ cwd: real, getSessionFile: () => sessionManager.getSessionFile() ?? null }));
   const warmed = await mainEval.execute('main-eval', { language: 'js', code: 'print("retain Main kernel")' });
   assert(!warmed.isError && hasLiveVmContext(mainKey));
-  const refused = await task.execute('parallel-teams', { context: 'Separate team directories', tasks: [taskItem('North'), taskItem('South')] });
-  assert(refused.isError && JSON.stringify(refused.content).includes('only one coordinator'));
-  assert.equal(accepted.length, 0);
-  const { task: assignment, solutionSpace } = taskItem('North');
-  const launched = await task.execute('one-coordinator', { context: 'Supervise both teams', tasks: [{ task: assignment, solutionSpace }] });
-  assert(!launched.isError, JSON.stringify(launched.content));
   const deadline = Promise.withResolvers<void>();
   const timeout = setTimeout(() => deadline.reject(new Error(JSON.stringify({ accepted: accepted.map(item => item.name),
     views: [...views], turns: [...turns], responses: [...responses], failure: String(failure),
     jobs: session.asyncJobManager?.getAllJobs().map(job => [job.id, job.status, job.resultText]) }))), lsp ? 9_000 : 5_000);
-  try { await Promise.race([entered.promise, deadline.promise]); }
+  const batches = session.prompt('RouteFixture:Main').then(async () => {
+    const { task: assignment, solutionSpace } = taskItem('North');
+    const launched = await task.execute('parallel-teams', { context: directBrief,
+      tasks: [{ task: assignment, solutionSpace }, taskItem('West')] });
+    assert(!launched.isError, JSON.stringify(launched.content));
+  });
+  try { await Promise.race([Promise.all([batches, entered.promise]), deadline.promise]); }
   finally { clearTimeout(timeout); }
   if (failure) throw failure;
-  assert(streamed && accepted.filter(item => item.name === 'South').length === 1, 'Streamed child must be adopted once');
+  const briefs: Record<string, string> = { East: streamedBrief, Central: streamedBrief, North: directBrief, West: directBrief };
   for (const name of mountByTask.keys()) {
+    const matches = accepted.filter(item => item.assignment === `RouteFixture:${name}`);
+    assert.equal(matches.length, 1, `${name} must be admitted exactly once`);
     const instructions = initialPrompts.get(name)!;
-    const coordinator = name === 'North';
-    assert(instructions.includes(coordinator ? 'Supervise both teams' : 'Independent branches'), `${name} lost its batch brief`);
-    assert(!instructions.includes(coordinator ? 'Independent branches' : 'Supervise both teams'), `${name} received another batch's brief`);
-    if (coordinator) {
+    const brief = briefs[name] ?? 'Independent branches';
+    for (const context of [directBrief, streamedBrief, 'Independent branches']) {
+      assert.equal(instructions.includes(context), context === brief, `${name} received the wrong batch brief`);
+    }
+    if (briefs[name]) {
+      assert.equal(matches[0]!.context, brief);
       assert(!instructions.includes('Worker agent: delegated tasks.'), 'Coordinator was instructed to act as a worker');
       assert(instructions.includes('# Conductor · Coordinator'));
     } else {
       assert(instructions.includes('# Conductor · Expert'));
     }
   }
+  for (const [first, second] of [['East', 'Central'], ['North', 'West']]) {
+    const pair = [first, second].map(name => accepted.find(item => item.assignment === `RouteFixture:${name}`)!);
+    assert.deepEqual(pair.map(item => item.itemIndex), [0, 1]);
+    assert.equal(pair[0]!.callId, pair[1]!.callId);
+    assert.notEqual(pair[0]!.member, pair[1]!.member);
+  }
+  assert(responses.get('Main')?.some(reply => reply.includes('East') && reply.includes('Central')),
+    'Main must receive the native result for both streamed coordinators');
   assert(initialPrompts.get('Named')!.includes('Named fixture instructions.'));
   assert(initialPrompts.get('Temporary')!.includes('Worker agent: delegated tasks.'));
   assert(coordinatorReleasedEval);
@@ -250,7 +267,7 @@ try {
   const coordinator = accepted.find(item => item.assignment === 'RouteFixture:North')!;
   assert.match(coordinator.name, /^[A-Za-z][A-Za-z0-9]{0,31}$/);
   assert.equal(coordinator.member, coordinator.name);
-  assert.equal(accepted.find(item => item.name === 'Temporary')?.member, `${coordinator.member}.Temporary`);
+  assert.equal(accepted.find(item => item.name === 'Temporary')?.member, `${coordinator.member}.TemporaryExpert`);
   assert.equal(accepted.find(item => item.name === 'Named')?.assignment, 'RouteFixture:Named');
   assert(!accepted.some(item => item.name === 'Denied'));
   const scout = views.get('BuiltIn')!.tools;
@@ -262,7 +279,7 @@ try {
     assert.deepEqual([...tools].sort(), [...views.get('Temporary')!.tools].sort());
     assert(responses.get(name)?.some(reply => reply.includes(name)));
   }
-  console.log('Native task used five assigned directories; Main stayed in the real cwd and expert tools matched.');
+  console.log('Native task routed four coordinators and four experts; Main stayed in the real cwd and expert tools matched.');
 } catch (error) {
   console.error(error);
   throw error;

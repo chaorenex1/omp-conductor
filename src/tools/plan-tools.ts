@@ -7,6 +7,7 @@ import { historicalCommitments } from '../delivery/delivery-archive.ts';
 import { preparationOwnerState, projectPreparations } from '../host/preparations.ts';
 import { attemptSuperseded, feedbackStatus } from '../planning/control.ts';
 import type { Assignment, Board, RecordEntry, TicketRecord, TicketRecordStatus } from '../planning/model.ts';
+import { NamingError, roleName } from '../planning/names.ts';
 import { createPlanGroup, discardPlanGroup, effectiveGoal, executions, executionStatus, logicalGroup, pausePlanGroup, PlanError, requireActiveAttempt,
   revisePlanGroup, teamMemberName, type LogicalGroup, type SharedAssignment,
 } from '../planning/plan.ts';
@@ -138,8 +139,6 @@ function branchPage(board: Board, db: Database, view: 'changes' | 'inputs' | 'co
 export interface TeamOverview {
   teamId: string;
   teamName?: string;
-  projectGoal: string;
-  teamTask: string;
   goal: string;
   runEpoch: number;
   updatedAt?: number;
@@ -169,8 +168,7 @@ export function teamOverview(board: Board, actorSid: string, conflicts: readonly
   const recentExecutions = executionRows.slice(-12).map(execution => ({ executionId: execution.id, name: execution.name,
     groupId: execution.groupId, status: executionStatus(execution, board) }));
   return {
-    teamId: ws.goalId, teamName: teamNameOf(board),
-    projectGoal: board.projectGoal ?? board.goal, teamTask: board.goal, goal: board.goalPlan?.text ?? board.goal,
+    teamId: ws.goalId, teamName: teamNameOf(board), goal: board.goalPlan?.text ?? board.goal,
     runEpoch: ws.runEpoch, updatedAt: ws.updatedAt, closed: board.closed, owned: ownsTeam,
     controlMode: board.control?.mode ?? (board.paused ? 'paused' : 'running'), coordinator: ws.coordinatorMember ?? launch?.member,
     coordinatorLaunch: launch && { phase: launch.phase, failure: launch.failure },
@@ -306,11 +304,13 @@ export function registerPlanTools(pi: ExtensionAPI, options: PlanTools, role: 'm
             const { name, groupId, purpose, memberNames } = input;
             const id = groupId ?? name;
             if (!id) throw new PlanError('Supply a group name or groupId.');
-            if (name && name !== id) throw new PlanError('At creation the name must match the groupId.');
-            result = createPlanGroup(state, id, { ...(purpose !== undefined && { purpose }), ...(memberNames !== undefined && { memberNames }) });
+            const branch = roleName(id, 'Branch');
+            if (name && roleName(name, 'Branch') !== branch) throw new PlanError('At creation the name must match the groupId.');
+            result = createPlanGroup(state, branch, { purpose, memberNames: (memberNames ?? []).map(member => roleName(member, 'Expert')) });
           } else if (input.action === 'revise') {
             const { action: _action, groupId, planRev, name, ...definition } = input;
-            result = revisePlanGroup(state, groupId, planRev, definition, name);
+            if (definition.memberNames) definition.memberNames = definition.memberNames.map(member => roleName(member, 'Expert'));
+            result = revisePlanGroup(state, groupId, planRev, definition, name && roleName(name, 'Branch'));
           } else if (input.action === 'discard') {
             result = discardPlanGroup(state, input.groupId, input.planRev, input.reason, db);
           } else {
@@ -318,7 +318,7 @@ export function registerPlanTools(pi: ExtensionAPI, options: PlanTools, role: 'm
           }
           return { state: 'accepted', group: publicGroup(result, state, true), revision: state.workspace!.goalRev };
         }, (value, revision) => ({ ...value, revision })));
-      } catch (error) { return planToolBlocker(error); }
+      } catch (error) { return planToolBlocker(error instanceof NamingError ? new PlanError(error.message) : error); }
     },
   });
 
@@ -400,10 +400,7 @@ export function registerPlanTools(pi: ExtensionAPI, options: PlanTools, role: 'm
       const conflictRows = reader.readRecovery((_board, db) => branchConflictScopes(db, boards.map(state => state.workspace!.goalId))) ?? [];
       const byTeam = Map.groupBy(conflictRows, conflict => conflict.teamId);
       const teams = boards.map(state => teamOverview(state, actor.actorSid, byTeam.get(state.workspace!.goalId) ?? []));
-      const starting = options.mainStarting?.() ?? false;
-      const project = boards.find(state => state.hostMainSid === actor.actorSid) ?? boards[0];
-      return boardResponse({ state: 'project', projectGoal: project?.projectGoal ?? project?.goal,
-        starting, teams }, detail, input);
+      return boardResponse({ state: 'project', starting: options.mainStarting?.() ?? false, teams }, detail, input);
     }
     const teamId = isMain && teamName && options.teams ? teamByName(options.teams(ctx), teamName).workspace!.goalId : undefined;
     const assertTeam = (state: Board) => {
@@ -496,7 +493,7 @@ export function registerPlanTools(pi: ExtensionAPI, options: PlanTools, role: 'm
         const execution = executionId && executions(state).find(row => row.id === executionId);
         const entry = execution ? execution.history.find(entry => entry.attemptId === attemptId) : undefined;
         const report = 'batchId' in input ? batch && batchReport(batch, entry) :
-          visibleReport(entry, Boolean(execution && visible(execution.groupId)));
+          visibleReport(entry, !attempt || executionId === attempt.id);
         if (!report || !entry || !executionId || !db) {
           if (detailPath !== undefined || detailOffset !== undefined || detailVersion !== undefined) {
             throw new Error('No public board detail at that path.');
@@ -541,6 +538,9 @@ export function registerPlanTools(pi: ExtensionAPI, options: PlanTools, role: 'm
           row.history.some(entry => entry.attemptId && refs.attemptIds.has(entry.attemptId)))) : executionRows;
       const executionIds = jobs && filtered ? new Set(relevant.map(row => row.id)) : undefined;
       const coordinator = state.workspace?.coordinator && state.workspace.coordinatorMember;
+      const launch = state.workspace?.coordinatorLaunch;
+      const parent = role === 'coordinator' && launch?.phase === 'admitted' && launch.runEpoch === state.workspace?.runEpoch
+        ? launch.parent : undefined;
       const experts = executionRows.flatMap(row => {
         const active = row.active;
         return active?.state === 'active' && active.sid && active.runEpoch === state.workspace?.runEpoch &&
@@ -552,11 +552,12 @@ export function registerPlanTools(pi: ExtensionAPI, options: PlanTools, role: 'm
         return { executionId: row.id, name: row.name, groupId: row.groupId, planningGroupId: row.planningGroupId, status: executionStatus(row, state),
           active: row.active && publicAttempt(state, row, row.active, groupAccess),
           history: row.history.map(entry => {
-            const report = visibleReport(entry, groupAccess);
+            const ownReport = !attempt || row.id === attempt.id;
+            const report = visibleReport(entry, ownReport);
             if (entry.batchId && report?.outcome === 'submit') (handedOff ??= new Map()).set(entry.batchId, entry);
             const reportDetail = report && entry.attemptId && boardReportDetail(report,
               { action: 'report', ...selectedTeam, executionId: row.id, attemptId: entry.attemptId }, reportScope);
-            return { ...publicAttempt(state, row, entry, groupAccess), reason: groupAccess ? entry.reason : undefined,
+            return { ...publicAttempt(state, row, entry, groupAccess), reason: ownReport ? entry.reason : undefined,
               report, batchId: entry.batchId, ...(reportDetail && { reportDetail }) };
           }),
         };
@@ -594,7 +595,8 @@ export function registerPlanTools(pi: ExtensionAPI, options: PlanTools, role: 'm
         userConditions,
         completion: state.goalCompletions?.find(record => record.revision === state.goalPlan?.revision),
         paused: state.paused, closed: state.closed, workspace: publicWorkspace(state),
-        members: { coordinator: coordinator && { member: teamMemberName(coordinator), address: `agent://${coordinator}` }, experts },
+        members: { main: parent && { member: parent, address: `agent://${parent}` },
+          coordinator: coordinator && { member: teamMemberName(coordinator), address: `agent://${coordinator}` }, experts },
         supervision,
         requiredChecks: canSupervise ? publicRequiredChecks(state) : undefined,
         reportedGit: gitReport,

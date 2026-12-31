@@ -14,7 +14,7 @@ import { captureProject } from '../src/baseline/baseline-capture.ts';
 import { directoryMode, fileMode } from '../src/baseline/baseline-files.ts';
 import { git } from '../src/baseline/baseline-git.ts';
 import { WorkspaceOwner } from '../src/host/dispatch.ts';
-import { reserveNativeBranch } from '../src/planning/plan.ts';
+import { createPlanGroup, reserveNativeBranch } from '../src/planning/plan.ts';
 import { checkpointContentObjects, readContentAsync } from '../src/storage/content-objects.ts';
 import { contentWriterTable } from '../src/storage/workspace-object-maintenance.ts';
 import { openWorkspaceStore, type WorkspaceLease, type WorkspaceStore } from '../src/storage/workspace-store.ts';
@@ -171,8 +171,11 @@ function drainObjects(root: string) {
 function reserveReaders(store: WorkspaceStore, lease: WorkspaceLease, count: number) {
   return store.mutate(board => {
     const parentMember = board.workspace!.coordinatorMember = 'ObjectBenchmark';
-    return groups.slice(0, count).map(name => reserveNativeBranch(board, { name, role: 'developer', parentMember,
-      parentSid: lease.session, callId: 'mounted-readers', spawnKey: name }).group);
+    return groups.slice(0, count).map(name => {
+      createPlanGroup(board, `${name}Branch`, { memberNames: [name] });
+      return reserveNativeBranch(board, { name, role: 'developer', parentMember,
+        parentSid: lease.session, callId: 'mounted-readers', spawnKey: name }).group;
+    });
   }, lease);
 }
 

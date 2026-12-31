@@ -419,7 +419,7 @@ export class Driver {
     // both management roles; ordinary OMP still uses the fixture's input markers.
     const actor = tools.includes('handoff') ? owner ?? expertActor(payload) :
       tools.includes('project') ? owner ?? expertActor(payload) ?? 'Coordinator' :
-      tools.includes('board') && tools.includes('supervise') ? 'Main' :
+      tools.includes('board') && tools.includes('reconcile') ? 'Main' :
       owner ?? (first.includes('P0-fixture-command') ? 'Main' : expertActor(first));
     if (!actor) {
       if (tools.length) {

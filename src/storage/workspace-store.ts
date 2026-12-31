@@ -13,7 +13,8 @@ import { baselinePayloadPrefix, baselineSummary, gitBaselineStamp, initializatio
 import { submissionCheckDefinition } from '../collaboration/submission-check.ts';
 import { canConfirmControlStopped, confirmControlStopped, feedbackStatus, receiveFeedback, type FeedbackRecord } from '../planning/control.ts';
 import type { Board, Execution, TeamPlan, Ticket } from '../planning/model.ts';
-import { assertTeamName, assertWorkNotCancelled, executions, requireActiveAttempt, teamMemberName } from '../planning/plan.ts';
+import { roleName } from '../planning/names.ts';
+import { assertTeamName, assertWorkNotCancelled, executions, PlanError, requireActiveAttempt, teamMemberName } from '../planning/plan.ts';
 import { applyTodo, assertTodoWritable, type TodoOwner, type TodoWrite } from '../planning/team-todo.ts';
 import { ContributionError, fragmentHistory, readConfirmedSyncImage, readLedger, unfinished } from '../workspace/checkpoints.ts';
 import { mainlineSteps } from '../publication/external-input.ts';
@@ -150,7 +151,6 @@ export interface WorkspaceStore {
   pendingInitialization(actor: WorkspaceActor): WorkspaceReceipt | null;
   mutate<T>(change: (board: Board, db: Database) => T, lease?: WorkspaceLease, options?: Mutation): T;
   updateControl(sid: string, request: ControlFeedback): FeedbackRecord;
-  updateSupervision<T>(actor: string | WorkspaceLease, change: (board: Board) => T): T;
   applyTodo(actor: WorkspaceActor, callId: string, input: TodoWrite, authorize: (board: Board) => TodoOwner): TeamPlan;
   applyTicketRecord<T>(actor: WorkspaceActor, callId: string, input: unknown, change: (board: Board) => T): T;
   receipt(actor: WorkspaceActor, attemptId: string, key: string): WorkspaceReceipt | null;
@@ -531,12 +531,14 @@ export function openWorkspaceStore(cwd: string, teamId?: string): WorkspaceStore
   return openStore(cwd, teamId);
 }
 
-export function openNamedTeam(cwd: string, name: string, assignment: string, projectGoal?: string, mainSid?: string): WorkspaceStore {
-  assertTeamName(emptyBoard(), name);
-  return openStore(cwd, undefined, { name, assignment, projectGoal, mainSid });
+type TeamName = string | { generated: string } | { requested: string };
+
+export function openNamedTeam(cwd: string, name: TeamName, assignment: string, projectGoal?: string): WorkspaceStore {
+  if (typeof name === 'string') assertTeamName(emptyBoard(), name);
+  return openStore(cwd, undefined, { name, assignment, projectGoal: projectGoal?.trim() ? projectGoal : assignment });
 }
 
-function openStore(cwd: string, teamId?: string, named?: { name: string; assignment: string; projectGoal?: string; mainSid?: string }): WorkspaceStore {
+function openStore(cwd: string, teamId?: string, named?: { name: TeamName; assignment: string; projectGoal: string }): WorkspaceStore {
   const { root, directory } = controlLocation(cwd);
   const rootIdentity = directoryIdentity(root);
   const decode = (row: ControlGoal | null) => boardAt(row, root, rootIdentity);
@@ -588,7 +590,6 @@ function openStore(cwd: string, teamId?: string, named?: { name: string; assignm
     const saveField = (field: string) => db.query(`UPDATE goals SET snapshot = json_set(
       json_remove(snapshot, '$.board.workspace.mode'), '$.board.${field}', json(?), '$.board.workspace.updatedAt',
       MAX(COALESCE(json_extract(snapshot,'$.board.workspace.updatedAt'),0),?)) WHERE id = ?`);
-    const saveReports = saveField('supervision');
     const saveCleanup = saveField('workspace.cleanupProgress');
     const saveLaunch = saveField('workspace.coordinatorLaunch');
     const saveRealScan = saveField('workspace.realScanProgress');
@@ -1124,24 +1125,12 @@ function openStore(cwd: string, teamId?: string, named?: { name: string; assignm
       return prepareClaim(true);
     }
 
-    // Lookup and claim commit separately. Only a launch belonging to this Main can reserve its coordinator.
-    function assertMainCoordinator() {
-      if (!named?.mainSid) return;
-      const previous = db.query<{ name: string }, [string]>(`SELECT json_extract(snapshot,'$.board.workspace.teamName') AS name
-        FROM goals WHERE json_valid(snapshot) AND json_extract(snapshot,'$.board.hostMainSid')=? AND json_extract(snapshot,'$.board.closed')=0
-          AND json_type(snapshot,'$.board.workspace.teamName')='text' ORDER BY id DESC LIMIT 1`).get(named.mainSid);
-      if (previous && previous.name !== named.name) {
-        throw new Error(`Resume this Main session's coordinator with the exact name ${previous.name}. Use group for additional teams.`);
-      }
-    }
-
     function claim(session: string, bind?: (board: Board) => void, options?: { preparation: true }): WorkspaceLease {
       if (!session.trim()) throw new Error('A coordinator session is required.');
       const prepared = prepareClaim();
       let workspace: WorkspaceState;
       try {
         workspace = edit((board, ws) => {
-          if (options?.preparation) assertMainCoordinator();
           delete ws.provider;
           delete ws.cleanupProgress;
           delete ws.coordinatorMember;
@@ -1166,8 +1155,7 @@ function openStore(cwd: string, teamId?: string, named?: { name: string; assignm
       return { goalId: workspace.goalId, runEpoch: workspace.runEpoch, session };
     }
 
-    function namedTeam(name: string): WorkspaceState | undefined {
-      assertMainCoordinator();
+    function retainedTeam(name: string) {
       let match: { row: ControlGoal; workspace: WorkspaceState } | undefined;
       // Closed teams retain their name for history, but don't reserve it for new work.
       const rows = db.query<ControlGoal, [string]>(`SELECT id,format,snapshot FROM goals
@@ -1176,10 +1164,16 @@ function openStore(cwd: string, teamId?: string, named?: { name: string; assignm
       for (const row of rows.iterate(name)) {
         const names = recordedTeamNames(readControlBoard(row));
         if (!names.includes(name)) continue;
-        if (match || names.length > 1) throw new Error(`Ambiguous retained team name: ${name}. Inspect the matching teams with /workspace.`);
+        if (match || names.length > 1) return 'ambiguous';
         const workspace = decode(row)?.workspace;
         if (workspace) match = { row, workspace };
       }
+      return match;
+    }
+
+    function namedTeam(name: string): WorkspaceState | undefined {
+      const match = retainedTeam(name);
+      if (match === 'ambiguous') throw new Error(`Ambiguous retained team name: ${name}. Inspect the matching teams with /workspace.`);
       if (!match) return;
       const { row, workspace } = match;
       if (workspace.teamName === undefined) {
@@ -1190,10 +1184,26 @@ function openStore(cwd: string, teamId?: string, named?: { name: string; assignm
       return workspace;
     }
 
-    function start(goal: string, projectGoal?: string, name?: string): void {
+    // OMP allocates names per session, not per project. Check under the same writer lock as the insert.
+    function freshTeamName(candidate: string): string {
+      let name = roleName(candidate.replace(/Team-(\d+)$/, '$1Team'), 'Team');
+      const stem = name.slice(0, -4);
+      for (let n = 2; retainedTeam(name); n++) {
+        const number = String(n);
+        name = `${stem.slice(0, 28 - number.length)}${number}Team`;
+      }
+      return name;
+    }
+
+    function start(goal: string, projectGoal?: string, requested?: TeamName): void {
       if (!goal.trim()) throw new Error('A workspace goal is required.');
       if (projectGoal !== undefined && !projectGoal.trim()) throw new Error('A project goal is required.');
+      const explicit = typeof requested === 'object' && 'requested' in requested ? requested.requested : undefined;
+      const canonical = explicit !== undefined ? roleName(explicit, 'Team') : typeof requested === 'string' ? requested : undefined;
+      const retained = () => (explicit && explicit !== canonical ? namedTeam(explicit) : undefined) ??
+        (canonical ? namedTeam(canonical) : undefined);
       function publish(deferred: boolean) {
+        const name = typeof requested === 'object' && 'generated' in requested ? freshTeamName(requested.generated) : canonical;
         const goalId = crypto.randomUUID();
         const workspace: WorkspaceState = {
           goalId, nativeScope: goalId, ...(name !== undefined && { teamName: name }),
@@ -1213,7 +1223,7 @@ function openStore(cwd: string, teamId?: string, named?: { name: string; assignm
       }
       const preparation = commit(() => {
         assertIdentity();
-        const existing = name === undefined ? undefined : namedTeam(name);
+        const existing = retained();
         if (existing) return { workspace: existing };
         const row = latest.get();
         const pending = readObjectMaintenance(db);
@@ -1245,7 +1255,7 @@ function openStore(cwd: string, teamId?: string, named?: { name: string; assignm
               }
               db.run('DELETE FROM workspace_object_maintenance WHERE token=?', [preparation.token]);
             } else assertObjectMaintenanceClear(db);
-            return (name === undefined ? undefined : namedTeam(name)) ?? publish(false);
+            return retained() ?? publish(false);
           });
         } catch (error) {
           if (preparation.token) db.run(`UPDATE workspace_object_maintenance SET owner_pid=NULL,owner_identity=NULL
@@ -1335,35 +1345,6 @@ function openStore(cwd: string, teamId?: string, named?: { name: string; assignm
               !unresolved(board, workspace) && canConfirmControlStopped(board)) confirmControlStopped(board);
           return feedback;
         }, 'control');
-      },
-      // Only write the supervision subtree. Reporting cannot invalidate an in-flight
-      // publication's expectedRevision, or grant authority over production state.
-      updateSupervision<T>(actor: string | WorkspaceLease, change: (board: Board) => T) {
-        return commit(() => {
-          const { row, board, workspace } = current();
-          if (row.format !== currentGoalFormat || workspace.goalId !== bound?.goalId || workspace.runEpoch !== bound.runEpoch ||
-              !workspace.coordinator || !workspace.coordinatorMember || workspace.recovery || board.closed || board.delivery?.state === 'pending') {
-            throw new Error('Supervision requires the current open coordinator run.');
-          }
-          if (typeof actor === 'string') {
-            if (actor !== board.hostMainSid) throw new Error('Only the current Main session can give feedback.');
-            const { pid, identity } = workspace.coordinator;
-            if (processStopped(pid, identity!)) throw new Error('The coordinator has stopped.');
-          } else assertLeaseAccess(workspace, actor);
-          const previousReport = board.supervision?.current?.id;
-          const before = JSON.stringify(board.supervision);
-          const result = change(board);
-          requireSynchronous(result);
-          if (board.supervision) {
-            const after = JSON.stringify(board.supervision);
-            if (before !== after) {
-              saveReports.run(after, Date.now(), row.id);
-              noteWorkspaceSignal(db, workspace, 'board');
-              if (board.supervision.current?.id !== previousReport) noteWorkspaceSignal(db, workspace, 'report');
-            }
-          }
-          return result;
-        });
       },
       close() {
         for (const stop of subscriptions) stop();

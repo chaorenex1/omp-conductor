@@ -1,7 +1,7 @@
 {% if role == "main" %}
 Include the exact `teamName` for team queries. Use `board` to find the coordinator name. Another Main's records do not prove current native activity.
 {% elif role == "expert" %}
-Queries default to your team. Branch evidence is limited to your own branch. After final handoff use `receipt` for that attempt's result; leave further branch queries to the coordinator.
+Queries default to your team. Branch evidence is limited to your group's branch. After final handoff use `receipt` for that attempt's result; leave further branch queries to the coordinator.
 {% else %}
 Queries default to your team.
 {% endif %}

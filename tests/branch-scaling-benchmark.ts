@@ -209,9 +209,12 @@ async function run(sample: Case, launcher?: string, archive?: string) {
     const initialObjects = content.listContentObjects(root);
     store.mutate(planning.ensureMainBranch, lease);
     const create = phase('fork');
-    const ids = names.map(name => create.sync(() => store.mutate(board => planning.reserveNativeBranch(board, {
-      name, role: 'developer', parentSid: lease.session, parentMember: coordinator, callId: 'scaling', spawnKey: name,
-    }).group, lease)));
+    const ids = names.map(name => create.sync(() => store.mutate(board => {
+      planning.createPlanGroup(board, `${name}Branch`, { memberNames: [name] });
+      return planning.reserveNativeBranch(board, {
+        name, role: 'developer', parentSid: lease.session, parentMember: coordinator, callId: 'scaling', spawnKey: name,
+      }).group;
+    }, lease)));
     create.emit();
     const referenced = await evidence('references_created');
     assert.deepEqual(referenced.storage.objects, initial.storage.objects, 'Creating references added file bodies');

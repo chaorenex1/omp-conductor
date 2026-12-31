@@ -1,46 +1,38 @@
 import { expect, test } from 'bun:test';
-import * as zod from '@oh-my-pi/omptype/zod';
-import type { ExtensionAPI, ExtensionContext, ToolDefinition } from '@oh-my-pi/pi-coding-agent';
 import { IrcBus } from '@oh-my-pi/pi-coding-agent/irc/bus';
+import { executeSend } from '@oh-my-pi/pi-coding-agent/irc/messaging';
 import { AgentRegistry } from '@oh-my-pi/pi-coding-agent/registry/agent-registry';
-import { registerBroadcast } from '../src/tools/broadcast.ts';
-import type { DirectoryTeam } from '../src/tools/directory.ts';
 
-function sender(role: 'coordinator' | 'main', id: string, teams: DirectoryTeam[]) {
-  type Tool = ToolDefinition<zod.ZodLikeSchema<unknown>>;
-  const tools = new Map<string, Tool>();
-  const pi = { zod, registerTool(tool: Tool) { tools.set(tool.name, tool); } } as unknown as ExtensionAPI;
-  registerBroadcast(pi, role, () => teams);
-  const tool = tools.get('team_broadcast')!;
-  const ctx = { agent: { id } } as ExtensionContext;
-  return async (scope: string) => tool.execute('announce', { scope, message: 'Integration check moved' }, undefined, undefined, ctx);
-}
-
-test('broadcasts reject wider scopes and report empty or partial delivery without creating direct reply obligations', async () => {
-  const registry = AgentRegistry.global();
-  const bus = IrcBus.global();
-  const lead = `Lead${crypto.randomUUID()}`;
-  const member = (id: string) => ({ member: id, role: 'worker', address: `agent://${id}`, status: 'running' });
-  const first = `${lead}.First`;
-  const lost = `${lead}.Lost`;
-  const team: DirectoryTeam = { teamId: 'one', goal: 'test', status: 'running', coordinator: member(lead),
-    experts: [member(first), member(lost), { member: 'Retired', role: 'worker', status: 'done' }] };
-  const send = sender('coordinator', lead, [team]);
-  const main = sender('main', 'Main', [team]);
-  const delivered: string[] = [];
-  const ref = registry.register({ id: first, displayName: first, parentId: lead, kind: 'sub', session: null });
-  const detach = bus.attachReceiver(first, message => { delivered.push(message.body); });
+test('native IRC reaches both teams from Main, but a coordinator announces directly to its own experts', async () => {
+  const registry = new AgentRegistry();
+  const previous = IrcBus.existing();
+  const bus = new IrcBus(registry);
+  const main = `Main${crypto.randomUUID()}`;
+  const left = `${main}.SearchTeam`, right = `${main}.DocsTeam`;
+  const first = `${left}.AuthorExpert`, second = `${left}.ReviewerExpert`, other = `${right}.ReaderExpert`;
+  const delivered: [string, string][] = [];
+  const members = [main, left, right, first, second, other];
+  const detach = members.map(id => {
+    registry.register({ id, displayName: id, kind: id === main ? 'main' : 'sub', session: null,
+      parentId: id === main ? undefined : id.slice(0, id.lastIndexOf('.')) });
+    return bus.attachReceiver(id, message => { delivered.push([id, message.body]); });
+  });
+  const send = (senderId: string, to: string, message: string) => executeSend({ registry, senderId }, { to, message });
+  IrcBus.installGlobal(bus);
   try {
-    await expect(send('all')).rejects.toThrow();
-    await expect(main('experts')).rejects.toThrow();
-    await expect(send('coordinators')).rejects.toThrow();
-    expect((await sender('main', 'Main', [])('coordinators')).details)
-      .toEqual({ scope: 'coordinators', state: 'empty', delivered: 0, failed: 0, recipients: [] });
-    expect(await send('experts')).toMatchObject({ isError: true, details: { state: 'partial', delivered: 1, failed: 1,
-      recipients: [{ address: `agent://${first}`, outcome: 'injected' }, { address: `agent://${lost}`, outcome: 'failed' }] } });
-    expect(delivered).toEqual(['Integration check moved']);
-    expect(bus.unansweredSends(lead, 0)).toEqual([]);
-    delete team.coordinator!.address;
-    await expect(send('experts')).rejects.toThrow(/active project coordinator/);
-  } finally { detach(); registry.unregister(first, ref); }
+    expect((await send(left, 'all', 'Wrong audience')).isError).toBeTrue();
+    expect(delivered).toEqual([]);
+    await send(main, 'all', 'Preserve user edits');
+    expect(delivered.splice(0).sort()).toEqual(members.slice(1).map((id): [string, string] => [id, 'Preserve user edits']).sort());
+    for (const to of [first, second]) await send(left, to, 'Review the search branch');
+    expect(delivered.splice(0)).toEqual([[first, 'Review the search branch'], [second, 'Review the search branch']]);
+    await send(first, left, 'The empty input case failed');
+    await send(left, main, 'The empty input case failed');
+    await send(main, left, 'Keep the previous behavior');
+    expect(delivered).toEqual([[left, 'The empty input case failed'], [main, 'The empty input case failed'], [left, 'Keep the previous behavior']]);
+  } finally {
+    for (const stop of detach) stop();
+    if (previous) IrcBus.installGlobal(previous);
+    else IrcBus.resetGlobalForTests();
+  }
 });

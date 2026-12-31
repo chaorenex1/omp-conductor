@@ -16,7 +16,7 @@ export function clean(value: string): string {
 export function startupGuidance(stage: unknown) {
   switch (stage) {
     case 'awaiting_coordinator_binding': return '等待原协调者登记团队，请勿重复派工。';
-    case 'awaiting_goal_launch': return '在主会话中给协调者起一个简短的名字，启动团队。';
+    case 'awaiting_goal_launch': return '在主会话中启动新团队，协调者可自动命名或使用未占用的名称。';
     case 'awaiting_authorized_resume': return '先核实团队的恢复状态，不要接管正在运行的团队。确认可以恢复后，按原协调者名称继续。';
     default: return '';
   }

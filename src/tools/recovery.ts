@@ -42,7 +42,7 @@ export function mainStartup(board?: Board, starting = false, diagnostics = false
     }),
     nextStep: starting ? 'Wait for the original native coordinator task to claim this team; do not launch it again.'
       : retained ? 'Inspect recovery for this team before trying to resume it. Do not take over an active team.'
-      : !ws || board?.closed ? 'Use a meaningful short coordinator name in native task to start a team.'
+      : !ws || board?.closed ? 'Start a new team with native task. Omit the coordinator name or choose an unused name.'
       : teamName ? `If recovery status is clear and the user wants to resume, use coordinator name ${quoteScope(teamName)} in native task.`
       : 'This historical team has no verified coordinator short name. Inspect its original recovery evidence before attempting to resume.',
   };

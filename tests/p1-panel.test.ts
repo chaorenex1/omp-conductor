@@ -16,7 +16,8 @@ import { ntfsProtection } from '../src/publication/worktree-capabilities.ts';
 import { persistExecutionReport } from '../src/storage/execution-reports.ts';
 import { appendRealInput } from '../src/storage/input-history.ts';
 import { openWorkspaceStore, type WorkspaceStore } from '../src/storage/workspace-store.ts';
-import { issueReport, publicOmpTasks, recordFeedback, type NativeTaskRow } from '../src/supervision/reports.ts';
+import { publicOmpTasks, type NativeTaskRow } from '../src/supervision/reports.ts';
+import { archivedReport } from './archived-report.ts';
 import { createSharedPanelData } from '../src/ui/panel-data.ts';
 import { registerSharedPanel, sharedPanelSource } from '../src/ui/panel.ts';
 import { createPanelRenderer } from '../src/ui/renderer.ts';
@@ -225,6 +226,7 @@ test('a scoped goal revision distinguishes a stale named expert from an unaffect
   writer.mutate(board => {
     const ws = board.workspace!;
     ws.coordinatorMember = 'TerminalLead';
+    board.projectGoal = 'Check the project inputs';
     board.goalPlan = { text: 'Review both inputs', revision: 2, intentRevision: 2, conditions: [
       { id: 'source', text: 'Read the fixture', revision: 1 },
       { id: 'cases', text: 'Check both cases', revision: 2, memberNames: ['Alice'] },
@@ -249,7 +251,8 @@ test('a scoped goal revision distinguishes a stale named expert from an unaffect
   expect(goal?.preview?.()).toContainEqual(expect.objectContaining({ text: 'Alice：Review the new edge case' }));
   expect(goal?.detail()).toEqual(expect.arrayContaining(['目标来源：用户反馈 #2',
     '条件 cases r3 · Alice：Review the new edge case', '条件 source r1 · 全体成员：Read the fixture']));
-  expect(goal?.detail().join('\n')).toContain('历史启动目标：');
+  expect(goal?.detail()).toContain('启动派工：Show collaboration as read-only evidence');
+  expect(goal?.detail()).toContain('启动简报：Check the project inputs');
   const actual = data(1)!.rows.filter(row => row.group === '实际执行');
   const alice = actual.find(row => row.title === 'Alice');
   const bob = actual.find(row => row.title === 'Bob');
@@ -271,8 +274,8 @@ test('goal completion, pending disk work and a reported Git blocker can coexist 
   expect(read()(3)!.rows.find(row => row.title === 'Git 交付')?.status).toBe('未报告');
   writer.mutate((board, db) => {
     const ws = board.workspace!;
-    issueReport(board, 'manual', { summary: 'Native shell unavailable', evidence: ['Host did not enable bash'], next: 'Inform the user', git: { state: 'blocked' } }, 2);
-    issueReport(board, 'interval', { summary: 'No more expert jobs', evidence: [], next: 'Wait for user feedback' }, 3);
+    archivedReport(board, 'manual', { summary: 'Native shell unavailable', evidence: ['Host did not enable bash'], next: 'Inform the user', git: { state: 'blocked' } }, 2);
+    archivedReport(board, 'interval', { summary: 'No more expert jobs', evidence: [], next: 'Wait for user feedback' }, 3);
     const pending: PublicationPlan = { kind: 'handoff', id: 'in-flight', intent: { attemptId: 'a1', actorSid: 'worker', runEpoch: ws.runEpoch,
       goalId: ws.goalId, kind: 'contribution', opKey: 'in-flight', expectedRevision: ws.goalRev }, executor: { pid: 1, providerInstance: 'fixture' },
       sourceGroup: 'Backend', expectedMain: ws.head!, workRev: 1, checkpointId: 'last-known', durableSeq: 2, fenceToken: 'not-displayed',
@@ -395,7 +398,7 @@ test('selected team shows saved but unmerged branch revisions and their own conf
     ]);
   });
   const pages = sharedPanelSource(reader).sample()!.data;
-  const branch = pages(2)!.rows.find(row => row.title === '专家分支 · RetryWork');
+  const branch = pages(2)!.rows.find(row => row.title === '虚拟分支 · DefaultBranch');
   expect(branch?.detail()).toEqual(expect.arrayContaining([
     '已保存分支版本：saved-branch-tip', '已合入主线的分支版本：previously-merged-tip',
   ]));
@@ -484,10 +487,9 @@ test('a historical conflict is visible without implying a decision or completed 
 test('report history separates advice from user instructions and is read-only', () => fixture(({ writer, reader }) => {
   writer.mutate(board => {
     board.workspace!.coordinatorMember = 'TerminalLead';
-    const first = issueReport(board, 'manual', { summary: 'Earlier report', evidence: [], next: 'Continue work' }, 1);
-    issueReport(board, 'manual', { summary: 'Latest report', evidence: [], next: 'Verify output' }, 2);
-    const reference = { teamId: board.workspace!.goalId, reportId: first.id };
-    recordFeedback(board, reference, { decision: 'adjust', summary: 'Consider switching approaches', evidence: ['Advice context'] });
+    const first = archivedReport(board, 'manual', { summary: 'Earlier report', evidence: [], next: 'Continue work' }, 1);
+    archivedReport(board, 'manual', { summary: 'Latest report', evidence: [], next: 'Verify output' }, 2);
+    first.feedback = [{ source: 'main', at: 3, decision: 'adjust', summary: 'Consider switching approaches', evidence: ['Advice context'] }];
     receiveFeedback(board, { text: 'Do not edit the fixtures.' });
   });
   const before = reader.view();
