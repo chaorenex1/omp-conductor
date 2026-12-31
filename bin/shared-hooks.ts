@@ -243,10 +243,10 @@ plugin({
             }
             throw error;
           } finally {`],
-        // The warm reviver is backed by the original process and native ref.
-        // Do not let OMP persist an equivalent cold revival permission.
-        ['session.sessionManager.appendSessionInit({',
-          'if (!("conductorRoute" in options)) session.sessionManager.appendSessionInit({'],
+        // The focused view reads shared context from session_init. Like native
+        // worktrees, routed mounts cannot be reopened by a cold revival.
+        ['isolated: worktree !== undefined || undefined,',
+          'isolated: "conductorRoute" in options || worktree !== undefined || undefined,'],
       ], 'task executor');
       return { loader: 'ts', contents: `${source}
         import { bindRouteReviver, guardRouteStartup, routedPrompt, routeSubprocess, routeWorker } from 'conductor-shared-boundaries';

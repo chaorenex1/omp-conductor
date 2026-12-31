@@ -7,6 +7,7 @@ import { disposeAllVmContexts, hasLiveVmContext } from '@oh-my-pi/pi-coding-agen
 import { defaultEvalSessionId } from '@oh-my-pi/pi-coding-agent/eval/session-id';
 import { shutdownAll as shutdownLsp } from '@oh-my-pi/pi-coding-agent/lsp/client';
 import { Settings } from '@oh-my-pi/pi-coding-agent/config/settings';
+import { extractSessionInit } from '@oh-my-pi/pi-coding-agent/session/session-manager';
 import { completeRouteStartup, consumeRoute, nativeWorkspaceResourceDisposer, registerNativeParent,
   type NativeRouteContext, type NativeTask, type Route } from '../../src/host/route.ts';
 
@@ -19,7 +20,7 @@ const north = join(root, 'north');
 const south = join(root, 'south');
 const mountByTask = new Map([['North', north], ['South', south],
   ...['West', 'East', 'Central', 'Temporary', 'BuiltIn', 'Named'].map(name => [name, join(root, name)] as const)]);
-const views = new Map<string, { cwd: string; tools: string[] }>();
+const views = new Map<string, { cwd: string; tools: string[]; context?: string; isolated?: boolean }>();
 const accepted: NativeTask[] = [];
 const completed = new Set<string>();
 const entered = Promise.withResolvers<void>();
@@ -169,7 +170,8 @@ const observe: ExtensionFactory = pi => {
     const route = consumeRoute(ctx);
     const name = [...mountByTask].find(([, cwd]) => cwd === route.cwd)?.[0];
     assert(name);
-    views.set(name, { cwd: ctx.cwd, tools: pi.getActiveTools() });
+    const init = extractSessionInit(ctx.sessionManager.getEntries());
+    views.set(name, { cwd: ctx.cwd, tools: pi.getActiveTools(), context: init?.context, isolated: init?.isolated });
     if (route.kind === 'coordinator') stop = bind(ctx);
     completeRouteStartup(ctx);
   });
@@ -223,6 +225,8 @@ try {
     assert.equal(matches.length, 1, `${name} must be admitted exactly once`);
     const instructions = initialPrompts.get(name)!;
     const brief = briefs[name] ?? 'Independent branches';
+    assert.equal(views.get(name)?.context, brief, `${name} must show its batch brief above the assignment`);
+    assert.equal(views.get(name)?.isolated, true, `${name} must not be cold-revivable from the transcript`);
     for (const context of [directBrief, streamedBrief, 'Independent branches']) {
       assert.equal(instructions.includes(context), context === brief, `${name} received the wrong batch brief`);
     }
