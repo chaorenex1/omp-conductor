@@ -7,12 +7,12 @@ import { strict as assert } from 'node:assert';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
-  copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync,
+  copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { compatibility, refused } from './p3-package-cases.ts';
+import { compatibility, refusedLaunch } from './p3-package-cases.ts';
 import { runAcceptance } from './team-acceptance.ts';
 import { sha256 } from './team-acceptance-install.ts';
 import { teamAcceptanceCases } from './team-acceptance-plan.ts';
@@ -123,25 +123,36 @@ function install(staging: string, evidence: string): Install {
     }
   }
   const dependencies = JSON.parse(execFileSync(node, ['--input-type=module', '-e', `
-    console.log(JSON.stringify(['@oh-my-pi/pi-coding-agent/cli.js', '@oh-my-pi/pi-natives']
+    console.log(JSON.stringify(['@oh-my-pi/pi-coding-agent/cli.js', '@oh-my-pi/pi-natives', '@oh-my-pi/pi-utils']
       .map(name => [name, import.meta.resolve(name)])));
   `], { cwd: dirname(launcher), env: npmEnv, encoding: 'utf8', timeout: 10_000 })) as [string, string][];
+  const hostVersion = JSON.parse(readFileSync(join(modules, '@oh-my-pi/pi-coding-agent/package.json'), 'utf8')).version;
   for (const [name, url] of dependencies) {
     const dependency = realpathSync.native(fileURLToPath(url));
     assert(within(modules, dependency), `${name} resolves outside the installed dependency tree`);
-    const manifest = join(modules, name.startsWith('@oh-my-pi/pi-coding-agent') ? '@oh-my-pi/pi-coding-agent' : name, 'package.json');
-    assert.equal(JSON.parse(readFileSync(manifest, 'utf8')).version, '19.8.14');
+    const manifest = join(dirname(dependency), '..', 'package.json');
+    assert.equal(JSON.parse(readFileSync(manifest, 'utf8')).version, hostVersion);
   }
   const executable = join(pkg, dist, filename);
   const manifest = join(pkg, dist, 'manifest.json');
   const metadata = JSON.parse(readFileSync(manifest, 'utf8'));
-  const capability = `content-objects+collect-v2+discovery-fence-v${platform === 'darwin' ? 0 : 1}+mapping-attestation-v2+retained-sources-v1+directory-mount-v1+writer-release-v1+mount-idle-v1`;
-  assert.deepEqual(metadata, { platform, arch, backend, protocol: 12, capability,
+  const capability = `content-objects+collect-v3+discovery-fence-v${platform === 'darwin' ? 0 : 1}+mapping-attestation-v2+retained-sources-v1+directory-mount-v1` +
+    (windows ? '+mount-manager-v1' : '') +
+    '+writer-release-v1+mount-idle-v1+git-baseline-v1+ephemeral-ignore-v1+temporary-pool-v1+unified-budget-v1+live-checkpoint-status-v1+temporary-sharing-v1+content-delta-v1';
+  assert.deepEqual(metadata, { platform, arch, backend, protocol: 18, capability,
     sha256: sha256(readFileSync(executable)), enabled: true });
   if (!windows) assert(lstatSync(executable).mode & 0o111, 'npm stripped provider execute permission');
-  const probe = execFileSync(executable, ['--probe'], { cwd: consumer, encoding: 'utf8', timeout: 5_000 });
+  // The real probe checkpoint exceeds MAX_PATH under a routine nested TEMP.
+  const probeTempBase = join(staging, 'probe-temp-');
+  const probeTemp = windows ? probeTempBase + 'x'.repeat(Math.max(1, 100 - probeTempBase.length)) : undefined;
+  if (probeTemp) mkdirSync(probeTemp);
+  const probe = execFileSync(executable, ['--probe'], {
+    cwd: consumer, encoding: 'utf8', timeout: 5_000,
+    ...(probeTemp && { env: { ...process.env, TMP: probeTemp, TEMP: probeTemp } }),
+  });
+  if (probeTemp) assert.deepEqual(readdirSync(probeTemp), [], 'Workspace probe left temporary files');
   const reported = /^OMP-WORKSPACE (\d+) (\w+) [1-9]\d* ([\w+-]+)$/.exec(probe.trim());
-  assert.deepEqual(reported?.slice(1), ['12', backend, capability]);
+  assert.deepEqual(reported?.slice(1), ['18', backend, capability]);
   dump(join(evidence, 'installed.json'), { packageName, target, launcher, manifest: metadata, executable, dependencies });
   return { launcher, executable, manifest, archive: tarball };
 }
@@ -150,8 +161,11 @@ async function componentRefusals(root: string, staged: Install) {
   const { launcher, executable, manifest } = staged;
   const expected = readFileSync(manifest);
   const metadata = JSON.parse(expected.toString());
+  const previousCapability = windows ? metadata.capability.replace('+mount-manager-v1', '') :
+    metadata.capability.replace(/\+content-delta-v1$/, '').replace('+collect-v3+', '+collect-v2+');
+  assert.notEqual(previousCapability, metadata.capability);
   const program = readFileSync(executable);
-  const reject = (name: string, reason: RegExp) => refused(root, name, launcher, reason);
+  const reject = (name: string, reason: RegExp) => refusedLaunch(root, name, launcher, reason);
   for (const [name, path] of [['missing-provider', executable], ['missing-manifest', manifest]] as const) {
     const held = `${path}.acceptance-original`;
     renameSync(path, held);
@@ -171,8 +185,9 @@ async function componentRefusals(root: string, staged: Install) {
     const oldProvider = Buffer.from(program);
     const marker = Buffer.from(metadata.capability + '\0', 'ascii');
     assert(oldProvider.includes(marker), 'Missing the compiled probe capability');
+    const previousMarker = Buffer.from(previousCapability + '\0', 'ascii');
     for (let at = oldProvider.indexOf(marker); at >= 0; at = oldProvider.indexOf(marker, at + marker.length)) {
-      oldProvider[at + marker.length - 2] = 0x30;
+      previousMarker.copy(oldProvider, at);
     }
     writeFileSync(executable, oldProvider);
     dump(manifest, { ...metadata, sha256: sha256(oldProvider) });
@@ -181,9 +196,9 @@ async function componentRefusals(root: string, staged: Install) {
     writeFileSync(executable, program);
     writeFileSync(manifest, expected);
   }
-  for (const [field, value] of [['arch', arch === 'x64' ? 'arm64' : 'x64'], ['protocol', 11],
+  for (const [field, value] of [['arch', arch === 'x64' ? 'arm64' : 'x64'], ['protocol', 17],
     ['backend', backend === 'winfsp' ? 'fuse3' : 'winfsp'],
-    ['capability', metadata.capability.replace(/\+mount-idle-v1$/, '')], ['enabled', false]] as const) {
+    ['capability', previousCapability], ['enabled', false]] as const) {
     dump(manifest, { ...metadata, [field]: value });
     try { await reject(`wrong-manifest-${field}`, new RegExp(`Workspace component ${field} mismatch`, 'i')); }
     finally { writeFileSync(manifest, expected); }

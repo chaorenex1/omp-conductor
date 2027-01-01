@@ -188,7 +188,8 @@ test('private provider capabilities forward selected paths and cannot operate on
   const captures: [string, readonly string[] | undefined][] = [];
   let writerRelease: (event: { groupId: string; generation: number }) => void = () => {};
   let closed = false;
-  const view = { cwd: 'mounted', rootIdentity: 'file-id', generation: 1, seq: 5, writableHandles: 0 };
+  const view = { cwd: 'mounted', rootIdentity: 'file-id', generation: 1, seq: 5, writableHandles: 0,
+    checkpoint: { seq: 4, checkpointId: 'e'.repeat(64), dirty: true, uncertain: false } };
   const workspace: Workspace = {
     async openView(group) { return { cwd: group, rootIdentity: group }; },
     async status() { return { instance: 'test', backend: workspaceBackend!, epoch: 1, pid: process.pid, mountRoot: 'root', rootIdentity: 'root',
@@ -206,7 +207,9 @@ test('private provider capabilities forward selected paths and cannot operate on
   const expert = connectProvider(expertRelay.capability, 'author');
   try {
     expect(await coordinator.openView('main', 1)).toEqual({ cwd: 'main', rootIdentity: 'main' });
-    expect(Object.keys((await expert.status()).views)).toEqual(['author']);
+    const { views } = await expert.status();
+    expect(Object.keys(views)).toEqual(['author']);
+    expect(views.author?.checkpoint).toEqual(view.checkpoint);
     expect(() => expert.checkpoint('main', ['test.txt'])).toThrow(/not authorized/);
     await expert.checkpoint('author', ['test.txt']);
     expect(captures).toEqual([['author', ['test.txt']]]);

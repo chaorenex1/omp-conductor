@@ -12,12 +12,14 @@ import type { FileDelta, Fragment, TreeEntry } from '../collaboration/contributi
 import type { Assignment, Board } from '../planning/model.ts';
 import { executions, logicalGroup, type LogicalGroup } from '../planning/plan.ts';
 import { recoveredSourceSeed } from '../publication/publication-state.ts';
+import { acceptedDeliveryPaths } from '../publication/team-delivery-images.ts';
 import { assertStoppedWorkspaceCheckpoint, nativeCheckpointStamp, nativeWorkspaceGroup, stoppedWorkspaceTail, workspaceBackend, WorkspaceTransportError,
-  type Workspace, type WorkspaceCheckpoint, type WorkspaceMappingProof, type WorkspaceRestoreRelease, type WorkspaceStatus, type WorkspaceTail } from './workspace.ts';
-import { stageEvidence, verificationDirectory, verifyMount, type AttestedOpen, type ColdSeedReference, type MountVerification, type PreparedColdRestore,
-  type PreparedRestore, type RestoreReference, type RestoreScope,
-  type StoppedRestoreProof } from './mount-verification.ts';
-import { acquireVersionPin, releaseVersionPin } from '../storage/version-store.ts';
+  type Workspace, type WorkspaceCheckpoint, type WorkspaceEntry, type WorkspaceMappingProof, type WorkspaceRestoreRelease,
+  type WorkspaceStatus, type WorkspaceTail } from './workspace.ts';
+import { assertDeltaBindings, mergeDeltaBindings, type SealedDeltaImage } from './mount-mapping.ts';
+import { stageEvidence, verificationDirectory, verifyMount, type AttestedCheckpoint, type AttestedOpen, type AuthorizedRestoreProof, type ColdSeedReference,
+  type MountVerification, type PreparedColdRestore, type PreparedRestore, type RestoreReference, type RestoreScope, type StoppedRestoreProof } from './mount-verification.ts';
+import { acquireVersionPin, releaseVersionPin, savedVersionPaths, versionBaselineBinding, type BaselineBinding } from '../storage/version-store.ts';
 import type { WorkspaceLease, WorkspaceState, WorkspaceStore } from '../storage/workspace-store.ts';
 
 type CallPhase = 'running' | 'held' | 'terminal' | 'settled' | 'abandoned';
@@ -103,6 +105,7 @@ interface RestoreIntent {
   install?: { source: RestorePoint; seed: string };
   verified?: { checkpoint: WorkspaceCheckpoint; manifest: string } | { source: RestorePoint; checkpoint?: never; manifest: string } |
     { stage: StagedRestoreCheckpoint; checkpoint?: never };
+  verifiedDeltas?: readonly SealedDeltaImage[];
   /** Durable acceptance while native writer exclusion is still held. */
   authorized?: { stamp: string; proof?: Pick<WorkspaceMappingProof, 'mapping' | 'allocations'> };
 }
@@ -477,6 +480,29 @@ function registeredMount(provider: WorkspaceState['provider'], mount: RestoreInt
     provider.mountRoot === mount.mountRoot && provider.rootIdentity === mount.rootIdentity;
 }
 
+/** Notify only still-authorized mounts, after team delivery accepted the exact paths. */
+export async function protectDeliveredPaths(store: WorkspaceStore, workspace: Workspace, lease: WorkspaceLease,
+  paths: readonly string[]): Promise<void> {
+  if (!paths.length || !workspace.protectPaths) return;
+  const status = await workspace.status();
+  const targets = store.read((board, db) => {
+    if (status.epoch !== lease.runEpoch || !registeredMount(board.workspace!.provider, status)) {
+      throw new ContributionError('STALE_WORKSPACE', 'The delivery no longer owns this workspace mount.');
+    }
+    return Object.entries(status.views).filter(([id, view]) => {
+      const tx = readLedger(board, db, id);
+      if (!tx || tx.group.state === 'discarded') return false;
+      const { group, state, epoch } = tx;
+      if (group.view?.epoch === epoch && group.view.rootIdentity === view.rootIdentity &&
+          group.view.cwd === view.cwd && group.view.generation === view.generation && group.mountGeneration === view.generation) return true;
+      const { restoreIntent: intent, restoreProgress: progress } = state;
+      return !!intent && !!progress && view.reservation?.token === intent.token && progress.generation === view.generation &&
+        progress.native?.cwd === view.cwd && progress.native.rootIdentity === view.rootIdentity && restoreOwns(tx, intent, progress);
+    });
+  }, lease);
+  await Promise.all(targets.map(([id, view]) => workspace.protectPaths!(id, view.generation, view.rootIdentity, paths)));
+}
+
 function sameRestoreMount(status: RestoreIntent['mount'], mount: RestoreIntent['mount']) {
   return status.instance === mount.instance && status.pid === mount.pid &&
     status.mountRoot === mount.mountRoot && status.rootIdentity === mount.rootIdentity;
@@ -794,6 +820,31 @@ export function reservedRestore(tx: LedgerTransaction, ref: RestoreReference,
   } };
 }
 
+function authorizedRestoreBinding(intent: RestoreIntent, progress: RestoreProgress) {
+  const { authorized, verified } = intent;
+  if (!authorized || !verified || progress.phase !== 'releasing' || !progress.native || !progress.pending ||
+      !isDeepStrictEqual(progress.pending, pointIdentity(verifiedPoint(verified)))) {
+    throw new ContributionError('AUDIT_UNKNOWN', 'The accepted restore no longer has an exact native release binding.');
+  }
+  return { ...progress.pending, stamp: authorized.stamp, manifest: 'stage' in verified ? verified.stage.manifest : verified.manifest };
+}
+
+/** Reopen the exact receipt in the Worker; the owner only compares compact release bindings. */
+export function readAuthorizedRestore(tx: LedgerTransaction, ref: RestoreReference) {
+  const { intent, progress, source } = reservedRestore(tx, ref);
+  const binding = authorizedRestoreBinding(intent, progress);
+  const verified = intent.verified!;
+  const point = 'stage' in verified ? readStagedRestoreCheckpoint(tx, ref, verified.stage)
+    : 'source' in verified ? source : verified.checkpoint;
+  if (!point || point.id !== binding.id || point.seq !== binding.seq ||
+      ('stage' in verified ? !tx.db.query(promotedStageExists).get(...stageKey(tx.key, ref.token, verified.stage))
+        : digest(JSON.stringify([point.changes, point.revisions])) !== binding.manifest)) {
+    throw new ContributionError('AUDIT_UNKNOWN', 'The accepted restore checkpoint is missing or has changed.');
+  }
+  checkRestoreTail(ref, binding, tx.board.workspace!.nativeScope, binding.stamp);
+  return { binding, point, deltas: intent.verifiedDeltas };
+}
+
 export function stoppedRestoreRequest(tx: LedgerTransaction, tail: WorkspaceTail | null): Extract<MountVerification, { op: 'stopped' }> {
   const { restoreIntent: intent, restoreProgress: progress } = tx.state;
   if (!intent || !progress || !classifyStoppedRestore(tx, tail)) {
@@ -841,6 +892,7 @@ export function settleStoppedRestore(tx: LedgerTransaction, tail: WorkspaceTail 
         const verified = proof.native[i]!;
         return point.id !== verified.id || nativeCheckpointStamp(root, point.id) !== verified.stamp;
       })) return false;
+  assertDeltaBindings(root, proof.deltas);
   const { state } = tx;
   const progress = state.restoreProgress!;
   if (checked.disposition === 'unchanged') {
@@ -921,6 +973,45 @@ export function recoverGroup(store: WorkspaceStore, workspace: Workspace, groupI
   const pending = openGroup(store, workspace, groupId, discard, options).finally(() => current.delete(groupId));
   groups.set(groupId, { workspace, discard, pending });
   return pending;
+}
+
+/** Rebind saved move identities without confusing a historically protected name with a current save. */
+function restoredMoveOrigins(tx: LedgerTransaction, baseline: BaselineBinding, point?: WorkspaceCheckpoint): TreeEntry[] {
+  const { head } = tx.group;
+  if (!point?.changes.length || head === baseline.tree) return [];
+  const destinations = new Map<string, WorkspaceEntry>();
+  for (const entry of point.changes) if (entry.mode) destinations.set(entry.fileId, entry);
+  if (!destinations.size) return [];
+
+  const moves = new Map<string, TreeEntry>();
+  const savedDirectories = new Map<string, TreeEntry>();
+  for (const { after } of revisionChanges(tx.db, baseline, baseline.tree, head, tx.key.goalId, undefined, { explicitFileIds: true })) {
+    if (!after) continue;
+    if (after.mode === directoryMode) savedDirectories.set(after.path, after);
+    const destination = after.fileId && destinations.get(after.fileId);
+    // Same-path evidence matters only for IDs from the native baseline range:
+    // it distinguishes a saved rename from a pending baseline move on reopen.
+    if (destination && (destination.path !== after.path ||
+        (destination.fileId !== destination.baseFileId && Number(destination.fileId) < 2 ** 32))) moves.set(after.path, after);
+  }
+  if (!moves.size || !savedDirectories.size) return [...moves.values()];
+
+  // A saved private directory can be removed after its last child was moved out.
+  // Supply only absent ancestors needed to project the preserved source.
+  for (const entry of point.changes) if (entry.mode === directoryMode) savedDirectories.delete(entry.path);
+  for (const { path, fileId } of moves.values()) {
+    if (fileId && destinations.get(fileId)?.path === path) continue;
+    let ancestor = path;
+    for (let slash = ancestor.lastIndexOf('/'); slash >= 0; slash = ancestor.lastIndexOf('/')) {
+      ancestor = ancestor.slice(0, slash);
+      const directory = savedDirectories.get(ancestor);
+      if (directory) {
+        moves.set(ancestor, directory);
+        savedDirectories.delete(ancestor);
+      }
+    }
+  }
+  return [...moves.values()];
 }
 
 async function openGroup(store: WorkspaceStore, workspace: Workspace, groupId: string, discardRequested: boolean,
@@ -1065,16 +1156,42 @@ async function openGroup(store: WorkspaceStore, workspace: Workspace, groupId: s
       observe?.(stage);
     }
   }
+  let reverifyingRelease = false;
   async function finishAuthorizedRestore(observed?: WorkspaceStatus) {
-    const { root, pending, proof } = owned((tx, current, progress) => {
+    const { root, pending, proof, accepted, deltas } = owned((tx, current, progress) => {
       assertNoRestoreWriters(tx, generation);
       restoreInputs(tx, current);
-      if (!current.authorized || !current.verified || !progress.native || !progress.pending ||
-          !isDeepStrictEqual(progress.pending, pointIdentity(verifiedPoint(current.verified)))) {
-        throw new ContributionError('AUDIT_UNKNOWN', 'The accepted restore no longer has an exact native release binding.');
-      }
-      return { root: progress.native, pending: progress.pending, proof: current.authorized.proof };
+      const binding = authorizedRestoreBinding(current, progress);
+      checkRestoreTail(ref, binding, tx.board.workspace!.nativeScope, binding.stamp);
+      return { root: progress.native!, pending: pointIdentity(binding), proof: current.authorized!.proof,
+        deltas: current.verifiedDeltas, accepted: acceptedDeliveryPaths(tx.db, tx.key.goalId) };
     });
+    let checked: AuthorizedRestoreProof | undefined;
+    if (observed) {
+      releaseObserved(observed, ref, intent.mount, root, pending, proof);
+      reverifyingRelease = true;
+      checked = await verifyMount<AuthorizedRestoreProof>({ op: 'authorized', ref }, signal, observe && (tick => observe(tick.stage)));
+      reverifyingRelease = false;
+    }
+    // A delivery may have been accepted between opening this reservation and
+    // identifying the mounted directory to the other live views.
+    if (accepted.length) await workspace.protectPaths?.(groupId, generation, root.rootIdentity, accepted);
+    if (checked) {
+      const verifiedBinding = checked.binding;
+      observed = await workspace.status();
+      owned((tx, current, progress) => {
+        assertNoRestoreWriters(tx, generation);
+        restoreInputs(tx, current);
+        const binding = authorizedRestoreBinding(current, progress);
+        if (!isDeepStrictEqual(binding, verifiedBinding) || !isDeepStrictEqual(pointIdentity(binding), pending) ||
+            !isDeepStrictEqual(current.verifiedDeltas, deltas)) {
+          throw new ContributionError('STALE_WORKSPACE', 'The accepted restore changed during release verification.');
+        }
+        checkRestoreTail(ref, binding, tx.board.workspace!.nativeScope, binding.stamp);
+      });
+    }
+    const exactDeltas = mergeDeltaBindings(deltas, checked?.deltas);
+    if (checked || accepted.length) assertDeltaBindings(ref.root, exactDeltas);
     if (!observed || !releaseObserved(observed, ref, intent.mount, root, pending, proof)) {
       if (!workspace.releaseRestoreView) throw new ContributionError('STALE_WORKSPACE', 'The provider cannot release its restore reservation.');
       const binding: WorkspaceRestoreRelease = { instance: ref.instance, epoch, mountRoot: intent.mount.mountRoot,
@@ -1090,10 +1207,12 @@ async function openGroup(store: WorkspaceStore, workspace: Workspace, groupId: s
         throw lost ?? new ContributionError('AUDIT_UNKNOWN', 'The provider did not release the accepted workspace restore.');
       }
     }
+    assertDeltaBindings(ref.root, exactDeltas);
     return owned((tx, current, progress) => {
       assertNoRestoreWriters(tx, generation);
       const { authorized, verified } = current;
-      if (!authorized || !verified || !isDeepStrictEqual(pending, pointIdentity(verifiedPoint(verified)))) {
+      if (!authorized || !verified || !isDeepStrictEqual(pending, pointIdentity(verifiedPoint(verified))) ||
+          !isDeepStrictEqual(current.verifiedDeltas, deltas)) {
         throw new ContributionError('STALE_WORKSPACE', 'The accepted restore changed before readiness.');
       }
       checkRestoreTail(ref, pending, tx.board.workspace!.nativeScope, authorized.stamp);
@@ -1118,12 +1237,14 @@ async function openGroup(store: WorkspaceStore, workspace: Workspace, groupId: s
     }
     let prepared: PreparedRestore = { scope: emptyRestoreScope };
     let coldBaseline: string | undefined;
+    let baselineDeltas: PreparedColdRestore['baselineDeltas'];
     if (cold) {
       update('building_tree');
       coldSeed = borrowColdSeed(store, ref);
       const borrowed = await waitColdSeed(coldSeed.pending, signal);
       prepared = borrowed;
       coldBaseline = borrowed.baselineMapping;
+      baselineDeltas = borrowed.baselineDeltas;
     } else if (needsSeed || restore?.changes.length) {
       update('building_tree');
       if (needsSeed) directory = verificationDirectory();
@@ -1140,9 +1261,19 @@ async function openGroup(store: WorkspaceStore, workspace: Workspace, groupId: s
       }
       current.openIssued = true;
     });
+    const { protectedPaths, moveOrigins } = owned(tx => {
+      const { goalId } = tx.key;
+      const baseline = versionBaselineBinding(tx.db, goalId);
+      const { head } = tx.group;
+      const saved = savedVersionPaths(tx.db, baseline, goalId, head);
+      const accepted = acceptedDeliveryPaths(tx.db, goalId);
+      return { protectedPaths: accepted.length ? [...new Set([...saved, ...accepted])] : saved,
+        moveOrigins: restoredMoveOrigins(tx, baseline, restore) };
+    });
     signal?.throwIfAborted();
     issued = true;
-    const { cwd, rootIdentity, proof: openedProof } = await workspace.openView(groupId, generation, restore?.id, !!intent.discard, intent.token);
+    const { cwd, rootIdentity, proof: openedProof } = await workspace.openView(groupId, generation, restore?.id, !!intent.discard, intent.token,
+      protectedPaths, moveOrigins);
     const view = { cwd, rootIdentity };
     if (dirname(cwd) !== intent.mount.mountRoot || !rootIdentity.startsWith(`${intent.mount.instance}:`)) {
       throw new ContributionError('STALE_WORKSPACE', 'The opened root does not belong to the reserved native mount.');
@@ -1150,6 +1281,7 @@ async function openGroup(store: WorkspaceStore, workspace: Workspace, groupId: s
     const root = { ...view, generation, seq: restore?.seq ?? 0, writableHandles: 0, instance: intent.mount.instance };
     update('opening', { opened: view, native: { ...view, generation, seq: root.seq, source: restore && pointIdentity(restore) } });
     let stamp: string | undefined;
+    let deltas: readonly SealedDeltaImage[] | undefined;
     let sourceManifest: string | undefined;
     let restored: WorkspaceCheckpoint;
     const resolveOrigins = restoreBaseIds?.bind(workspace);
@@ -1157,8 +1289,9 @@ async function openGroup(store: WorkspaceStore, workspace: Workspace, groupId: s
       update('verifying_mapping');
       checkMappingProof(openedProof, ref, intent.mount, view, root.seq, restore?.id);
       const checked = await verifyMount<AttestedOpen>(
-        { op: 'attested_open', ref, proof: openedProof, coldBaseline }, signal, undefined, resolveOrigins);
+        { op: 'attested_open', ref, proof: openedProof, coldBaseline, baselineDeltas }, signal, undefined, resolveOrigins);
       stamp = checked.stamp;
+      deltas = checked.deltas;
       sourceManifest = restore && digest(JSON.stringify([restore.changes, restore.revisions]));
       if (checked.manifest !== sourceManifest) {
         throw new ContributionError('AUDIT_UNKNOWN', 'The ledger checkpoint changed during installed mapping verification.');
@@ -1177,6 +1310,8 @@ async function openGroup(store: WorkspaceStore, workspace: Workspace, groupId: s
     if (seed) {
       signal?.throwIfAborted();
       await verifyRestoreView(workspace, ref, intent.mount, view, root.seq, openedProof);
+      assertDeltaBindings(ref.root, deltas);
+      deltas = undefined;
       signal?.throwIfAborted();
       update('installing', undefined, (tx, current) => {
         assertNoRestoreWriters(tx, generation);
@@ -1190,8 +1325,10 @@ async function openGroup(store: WorkspaceStore, workspace: Workspace, groupId: s
         if (proof) {
           checkMappingProof(proof, ref, intent.mount, view, seq);
           update('verifying_mapping', { installed: { id: proof.checkpointId, seq } });
-          stagedCheckpoint = await verifyMount<StagedRestoreCheckpoint>(
-            { op: 'attested_checkpoint', ref, proof, coldBaseline }, signal, undefined, resolveOrigins);
+          const checked = await verifyMount<AttestedCheckpoint>(
+            { op: 'attested_checkpoint', ref, proof, coldBaseline, baselineDeltas }, signal, undefined, resolveOrigins);
+          stagedCheckpoint = checked.stage;
+          deltas = checked.deltas;
           if (stagedCheckpoint.id !== proof.checkpointId || stagedCheckpoint.seq !== seq) {
             throw new ContributionError('AUDIT_UNKNOWN', 'The staged checkpoint does not match the installed mapping proof.');
           }
@@ -1218,7 +1355,7 @@ async function openGroup(store: WorkspaceStore, workspace: Workspace, groupId: s
       update('verifying_content', { installed: seed && pending });
       const installed = seed && !stagedCheckpoint
         ? await stageEvidence(directory ??= verificationDirectory(), point.changes, entry => entry, signal) : undefined;
-      const counts = await verifyMount<{ files: number; bytes: number; objects: number; objectBytes: number }>({
+      const counts = await verifyMount<{ files: number; bytes: number; objects: number; objectBytes: number; deltas?: SealedDeltaImage[] }>({
         op: 'mounted', ref, cwd, rootIdentity, installed, staged: stagedCheckpoint, full: true,
       }, signal, tick => {
         if (tick.stage === 'verifying_objects') {
@@ -1227,6 +1364,7 @@ async function openGroup(store: WorkspaceStore, workspace: Workspace, groupId: s
           update('verifying_content', { verifiedPaths: tick.files, verifiedPathBytes: tick.bytes });
         }
       });
+      deltas = mergeDeltaBindings(deltas, counts.deltas);
       verified = { verifiedObjects: counts.objects, verifiedObjectBytes: counts.objectBytes,
         verifiedPaths: counts.files, verifiedPathBytes: counts.bytes };
     }
@@ -1239,6 +1377,7 @@ async function openGroup(store: WorkspaceStore, workspace: Workspace, groupId: s
         assertNoRestoreWriters(tx, generation);
         restoreInputs(tx, current);
         current.verified = receipt;
+        current.verifiedDeltas = deltas;
       });
     // Finish settlement once the evidence is kept, even if its waiter departs.
     if (needsCheckpoint) {
@@ -1249,10 +1388,12 @@ async function openGroup(store: WorkspaceStore, workspace: Workspace, groupId: s
       update('confirming', { installed: pending });
     }
     await verifyRestoreView(workspace, ref, intent.mount, view, pending.seq, proof);
+    assertDeltaBindings(ref.root, deltas);
     update('releasing', undefined, (tx, current, progress) => {
       assertNoRestoreWriters(tx, generation);
       restoreInputs(tx, current);
-      if (!isDeepStrictEqual(current.verified, receipt) || !isDeepStrictEqual(progress.pending, pending)) {
+      if (!isDeepStrictEqual(current.verified, receipt) || !isDeepStrictEqual(current.verifiedDeltas, deltas) ||
+          !isDeepStrictEqual(progress.pending, pending)) {
         throw new ContributionError('STALE_WORKSPACE', 'The verified checkpoint changed before confirmation.');
       }
       const accepted = checkRestoreTail(ref, pending, ws.nativeScope, stamp);
@@ -1281,8 +1422,11 @@ async function openGroup(store: WorkspaceStore, workspace: Workspace, groupId: s
     if (recorded?.failed) ledger(store, groupId, tx => {
       const { state } = tx;
       if (state.fence?.token !== intent.token || !state.restoreProgress) return;
-      state.restoreProgress.failure = { code, message, effect: issued ? 'unknown' : 'not_issued',
-        transport: error instanceof WorkspaceTransportError || undefined };
+      // A failed read-only retry has not resolved the preceding lost release reply.
+      const cancelled = signal?.aborted && Object.is(error, signal.reason);
+      const transport = error instanceof WorkspaceTransportError ||
+        reverifyingRelease && (code === 'PREIMAGE_UNAVAILABLE' || cancelled) && state.restoreProgress.failure?.transport;
+      state.restoreProgress.failure = { code, message, effect: issued ? 'unknown' : 'not_issued', transport: transport || undefined };
       if (!issued) {
         delete state.fence;
         delete state.restoreIntent;

@@ -23,7 +23,7 @@ async function fixture(run: (baseline: Baseline) => Promise<void>) {
     git(root, ['add', '.']).check();
     git(root, ['-c', 'user.name=Conductor Test', '-c', 'user.email=author@example.com', 'commit', '-m', 'base']).check();
     rmSync(join(root, 'empty/.keep'));
-    await run(prepareBaseline(root));
+    await run(prepareBaseline(root, { legacyCapture: true }));
   } finally { rmSync(root, { recursive: true, force: true }); }
 }
 
@@ -96,7 +96,7 @@ windows('revalidates the catalog BLOB before creating a protected worktree path'
   try {
     using catalog = new Database(join(root, '.omp/conductor/objects.db'), { readwrite: true, strict: true });
     const { object, size } = change.after!;
-    expect(catalog.run('UPDATE content_objects SET body=? WHERE digest=? AND kind=1', [Buffer.alloc(size, 0x78), object]).changes).toBe(1);
+    expect(catalog.run('UPDATE content_objects SET body=? WHERE digest=? AND full_kind=1', [Buffer.alloc(size, 0x78), object]).changes).toBe(1);
     await expect(disk.apply(0, undefined, () => { throw new Error('Unexpected permission to start the disk write'); }))
       .rejects.toMatchObject({ code: 'PROTECTION_LOST', message: expect.stringContaining(object!) });
     expect(lstatSync(path, { throwIfNoEntry: false })).toBeUndefined();
@@ -125,8 +125,8 @@ test.skipIf(!posixP2 && !(process.platform === 'win32' && process.arch === 'x64'
         confirmed.resolve();
         // Confirmation has succeeded, but apply cannot resume before this external SQL commit.
         const changed = damage === 'corrupt'
-          ? catalog.run('UPDATE content_objects SET body=? WHERE digest=? AND kind=1', [Buffer.alloc(size, 0x78), object]).changes
-          : catalog.run('DELETE FROM content_objects WHERE digest=? AND kind=1', [object]).changes;
+          ? catalog.run('UPDATE content_objects SET body=? WHERE digest=? AND full_kind=1', [Buffer.alloc(size, 0x78), object]).changes
+          : catalog.run('DELETE FROM content_objects WHERE digest=? AND full_kind=1', [object]).changes;
         expect(changed).toBe(1);
         await expect(apply).rejects.toMatchObject({ code: 'PROTECTION_LOST', message: expect.stringContaining(object!) });
         expect(writeStarts).toBe(0);
@@ -172,8 +172,9 @@ windows('a competing create is never clobbered and stops every later operation',
   try {
     const receipt = await disk.apply(0);
     expect(receipt.afterIdentity).toBe(baseline.diskIdentities!['a.txt']);
-    outside(root, `writeFileSync('new.txt', 'third value', { flag: 'wx' }); console.log('true');`);
-    await expect(disk.apply(1)).rejects.toThrow(/Exclusive NTFS create/);
+    await expect(disk.apply(1, undefined, () => {
+      outside(root, `writeFileSync('new.txt', 'third value', { flag: 'wx' }); console.log('true');`);
+    })).rejects.toThrow(/Exclusive NTFS create/);
     await expect(disk.apply(2)).rejects.toThrow(/no longer active/);
     expect(() => disk.verify()).toThrow(/no longer active/);
   } finally { await disk.close(); }
@@ -324,8 +325,9 @@ windows('competing destination aborts a move without clobbering the target or lo
   const disk = await protectDisk(baseline, [{ path: before.path, before, after: null }, { path: after.path, before: null, after }]);
   try {
     await disk.apply(0);
-    outside(root, `writeFileSync('destination.txt', 'third', { flag: 'wx' }); console.log('true');`);
-    await expect(disk.apply(1)).rejects.toThrow(/Rename protected original/);
+    await expect(disk.apply(1, undefined, () => {
+      outside(root, `writeFileSync('destination.txt', 'third', { flag: 'wx' }); console.log('true');`);
+    })).rejects.toThrow(/Rename protected original/);
     expect(() => disk.verify()).toThrow(/no longer active/);
   } finally { await disk.close(); }
   expect(readFileSync(join(root, after.path), 'utf8')).toBe('third');
@@ -342,14 +344,16 @@ test.skipIf(!posixP2 && !(process.platform === 'win32' && process.arch === 'x64'
       { createBeforeDelete: true });
     try {
       writeFileSync(join(root, destination), 'external', { flag: 'wx' });
-      await expect(disk.apply(0)).rejects.toThrow();
+      let issued = false;
+      await expect(disk.apply(0, undefined, () => { issued = true; })).rejects.toMatchObject({ code: 'PROTECTION_LOST' });
+      expect(issued).toBeFalse();
     } finally { await disk.close(); }
     expect(readFileSync(join(root, source), 'utf8')).toBe('before');
     expect(readFileSync(join(root, destination), 'utf8')).toBe('external');
   }));
 
 windows('serializes disjoint goals with different project roots on the same real worktree', () => fixture(async baseline => {
-  const nested = prepareBaseline(join(baseline.root, 'parent'));
+  const nested = prepareBaseline(join(baseline.root, 'parent'), { legacyCapture: true });
   const first = delta(baseline, 'a.txt', '');
   const other = delta(nested, 'b.txt', 'second');
   const disk = await protectDisk(baseline, [first]);
@@ -434,8 +438,8 @@ windows('protected inspection stores same-object external content and excludes e
     expect(inspection.entries.get(untracked)).toEqual({ identity: null, entry: null });
     expect(readContent(root, object, Buffer.byteLength(actual)).toString('utf8')).toBe(actual);
     using catalog = new Database(catalogPath, { readonly: true, strict: true });
-    expect(catalog.query('SELECT kind FROM content_objects WHERE digest=?').get(object)).toEqual({ kind: 1 });
-    expect(catalog.query('SELECT kind FROM content_objects WHERE digest=?').get(digest('unselected user bytes'))).toBeNull();
+    expect(catalog.query('SELECT full_kind AS kind FROM content_objects WHERE digest=?').get(object)).toEqual({ kind: 1 });
+    expect(catalog.query('SELECT full_kind AS kind FROM content_objects WHERE digest=?').get(digest('unselected user bytes'))).toBeNull();
     expect(outside(root, `
       const actions = [
         () => writeFileSync('parent/b.txt', 'cannot race'),

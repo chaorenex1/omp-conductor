@@ -93,7 +93,7 @@ export function tempReplay() {
   return { root, [Symbol.dispose]() { rmSync(root, { recursive: true, force: true }); } };
 }
 
-export function seedReplay(root: string, image: Image) {
+export function seedReplay(root: string, image: Image, capture?: { legacyCapture: true }) {
   for (const { path, bytes } of [...image.values()].sort(ordered)) {
     const name = join(root, path);
     if (bytes === null) mkdirSync(name, { recursive: true });
@@ -105,7 +105,7 @@ export function seedReplay(root: string, image: Image) {
   git(root, ['init', '-b', 'fixture', '--template=']).check();
   git(root, ['-c', 'core.autocrlf=false', 'add', '-f', '--', '.']).check();
   git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgSign=false', 'commit', '--allow-empty', '-qm', 'Replay fixture']).check();
-  const baseline = prepareBaseline(root);
+  const baseline = prepareBaseline(root, capture);
   const store = openWorkspaceStore(root);
   try {
     store.start('Version replay storage proof');

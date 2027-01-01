@@ -1,8 +1,9 @@
 import { expect, test } from 'bun:test';
 import { closeSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { saveBranch, settleStoppedBranch } from '../src/workspace/branch-state.ts';
-import { ledger, recoverGroup } from '../src/workspace/checkpoints.ts';
+import { saveBranch, settleStoppedBranch, stoppedBranchRequest } from '../src/workspace/branch-state.ts';
+import { ledger, readLedger, recoverGroup } from '../src/workspace/checkpoints.ts';
+import { verifyMount, type StoppedBranchProof } from '../src/workspace/mount-verification.ts';
 import { mountWorkspace, nativeWorkspaceGroup, stoppedWorkspaceTail, type Workspace } from '../src/workspace/workspace.ts';
 import { branchFixture } from './branch-fixture.ts';
 import { within } from './discovery-fixture.ts';
@@ -68,7 +69,9 @@ live('native writers stay in their own mounts; later forks and restarts use the 
     const scope = store.view().workspace!.nativeScope;
     for (const id of ['main', 'early', 'later']) {
       const tail = stoppedWorkspaceTail(root, baseline.tree, nativeWorkspaceGroup(id, scope));
-      expect(ledger(store, id, tx => settleStoppedBranch(tx, tail), lease)).toBe(true);
+      const request = store.read((board, db) => stoppedBranchRequest(readLedger(board, db, id)!, tail), lease);
+      const proof = await verifyMount<StoppedBranchProof>(request);
+      expect(ledger(store, id, tx => settleStoppedBranch(tx, tail, proof), lease)).toBe(true);
     }
     store.releaseCoordinator(lease);
     lease = store.claimCoordinator('Restart');

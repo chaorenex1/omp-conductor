@@ -71,8 +71,11 @@ export function branchFixture(mockMount = true) {
   const workspace: Workspace = {
     async status() {
       return { instance, epoch: lease.runEpoch, pid: process.pid, backend: workspaceBackend!, mountRoot: root, rootIdentity: instance,
-        views: Object.fromEntries([...roots].map(([groupId, view]) => [groupId,
-          { ...view, seq: points.get(groupId)!.seq, writableHandles: Number(writers.has(groupId)) }])) };
+        views: Object.fromEntries([...roots].map(([groupId, view]) => {
+          const point = points.get(groupId)!;
+          return [groupId, { ...view, seq: point.seq, writableHandles: Number(writers.has(groupId)),
+            checkpoint: { seq: point.seq, checkpointId: point.id, dirty: false, uncertain: false } }];
+        })) };
     },
     checkpoint, capture: checkpoint,
     async switchView(groupId, generation, seq, changes) {

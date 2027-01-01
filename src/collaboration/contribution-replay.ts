@@ -193,6 +193,7 @@ function ends(lines: readonly string[]) {
 const continuation = (byte: number | undefined) => byte !== undefined && (byte & 0xc0) === 0x80;
 
 const alignmentBudget = 240_000;
+export const textComparisonLimit = 2 * 1024 * 1024;
 type DiffFailure = 'binary' | 'budget' | 'ambiguous';
 
 // An edit path is allowed to skip a character only if doing so is optimal.
@@ -277,7 +278,7 @@ function characterSpans(a: Buffer, b: Buffer, from: Span, result: Span[], budget
 
 export function diffSpans(a: Buffer, b: Buffer): Span[] | DiffFailure {
   if (a.equals(b)) return [];
-  if (Math.max(a.length, b.length) > 2 * 1024 * 1024) return 'budget';
+  if (Math.max(a.length, b.length) > textComparisonLimit) return 'budget';
   const old = text(a), next = text(b);
   if (old === undefined || next === undefined) return 'binary';
   const A = lines(old), B = lines(next);
@@ -346,7 +347,7 @@ export function diffSpans(a: Buffer, b: Buffer): Span[] | DiffFailure {
 export function describeDelta(file: FileDelta, objects: ContributionObjects): FileDelta {
   const { before, after } = file;
   if (!before?.object || !after?.object || before.object === after.object || before.mode !== after.mode ||
-    before.fileId !== after.fileId || Math.max(before.size, after.size) > 2 * 1024 * 1024) return file;
+    before.fileId !== after.fileId || Math.max(before.size, after.size) > textComparisonLimit) return file;
   const root = objectRoots.get(objects);
   const spans = root === undefined ? diffSpans(objects.read(before), objects.read(after)) :
     withContentReader(root, reader => diffSpans(readObject(reader.read, before), readObject(reader.read, after)));
@@ -679,6 +680,7 @@ function apply(tree: Tree, edit: Step, objects: ContributionObjects): FileDelta[
       continue;
     }
     if (!current || !file.before || !file.after || !file.spans || current.mode !== file.before.mode ||
+      Math.max(current.size, file.before.size, file.after.size) > textComparisonLimit ||
       (current.fileId && file.before.fileId && current.fileId !== file.before.fileId)) {
       throw new Error(`REPLAY_MISMATCH: ${edit.fragment.id} at ${file.path}`);
     }

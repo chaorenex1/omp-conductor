@@ -5,6 +5,7 @@ import { readFileSync, realpathSync, statfsSync } from 'node:fs';
 import { cpus, release, totalmem } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { ompVersion } from '../bin/launch.mjs';
 import type * as ComponentModule from '../bin/workspace-component.mjs';
 import type * as ObjectModule from '../src/collaboration/contribution-replay.ts';
 import type * as DispatchModule from '../src/host/dispatch.ts';
@@ -58,7 +59,7 @@ const mounted = initialOnly ? undefined : await Promise.all([
 ]);
 const providerPath = component.providerPath();
 await mounted?.[3].assertWorkspaceAvailable();
-const packageDetails = JSON.parse(readFileSync(join(runtime, 'package.json'), 'utf8')) as { name: string; version: string; dependencies: Record<string, string> };
+const packageDetails = JSON.parse(readFileSync(join(runtime, 'package.json'), 'utf8')) as { name: string; version: string };
 const group = 'main';
 const heartbeatMs = 5;
 const samples = new Map<string, Array<{ totalMs: number; worstGapMs: number }>>();
@@ -69,7 +70,7 @@ type ScanSample = { type: 'sample'; round: number; phase: string; totalMs: numbe
 emit({ type: 'environment', package: packageDetails.name, version: packageDetails.version, launcher, initialOnly,
   suppliedTarballSha256: tarball && await hashFile(tarball), providerSha256: await hashFile(providerPath),
   platform: process.platform, architecture: process.arch, osRelease: release(), bun: Bun.version,
-  omp: packageDetails.dependencies['@oh-my-pi/pi-coding-agent'], backend: component.backend, protocol: component.protocol,
+  omp: ompVersion(dirname(launcher)), backend: component.backend, protocol: component.protocol,
   driver: component.driver, cpu: cpus()[0]?.model, cores: cpus().length, memoryBytes: totalmem(), heartbeatMs, physicalIo,
   scope: initialOnly ? 'production startup capture, no mount' : 'production startup + reconciliation + mounted restore, virtual filesystem' });
 

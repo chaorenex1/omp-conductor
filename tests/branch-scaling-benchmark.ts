@@ -5,6 +5,7 @@ import { closeSync, openSync, readFileSync, readSync, readdirSync, realpathSync,
 import { cpus, release, totalmem } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { ompVersion } from '../bin/launch.mjs';
 import type * as Component from '../bin/workspace-component.mjs';
 import type * as Owner from '../src/host/dispatch.ts';
 import type * as Branch from '../src/workspace/branch-state.ts';
@@ -131,7 +132,7 @@ async function run(sample: Case, launcher?: string, archive?: string) {
   const editsPerGroup = selected(0).length;
   const names = Array.from({ length: sample.groups },
     (_, i) => `${groupTopics[Math.floor(i / groupRoles.length)]!}${groupRoles[i % groupRoles.length]!}`);
-  const manifest = JSON.parse(readFileSync(join(runtime, 'package.json'), 'utf8')) as { name: string; version: string; dependencies: Record<string, string> };
+  const manifest = JSON.parse(readFileSync(join(runtime, 'package.json'), 'utf8')) as { name: string; version: string };
   const oracle = enumerate(root);
   const sizes: Record<number, number> = {};
   const unique = new Map<string, number>();
@@ -144,7 +145,7 @@ async function run(sample: Case, launcher?: string, archive?: string) {
   const uniqueBytes = [...unique.values()].reduce((sum, bytes) => sum + bytes, 0);
   emit({ type: 'fixture', case: sample, package: manifest.name, version: manifest.version, launcher: executable,
     suppliedArchiveSha256: archive && await hashFile(archive), providerSha256: await hashFile(component.providerPath()),
-    bun: Bun.version, omp: manifest.dependencies['@oh-my-pi/pi-coding-agent'], driver: component.driver,
+    bun: Bun.version, omp: ompVersion(dirname(executable)), driver: component.driver,
     backend: component.backend, protocol: component.protocol, platform: process.platform, arch: process.arch, release: release(),
     cpu: cpus()[0]?.model, cores: cpus().length, memoryBytes: totalmem(), filesystemType: statfsSync(root).type,
     filesBySize: sizes, logicalBytes, uniqueBytes, deduplicatedBytes: logicalBytes - uniqueBytes,

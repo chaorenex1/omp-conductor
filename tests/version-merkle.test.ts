@@ -8,7 +8,7 @@ import { encode } from '../src/storage/version-record.ts';
 import { acquireVersionPin, initializeVersionBaseline, prepareRevisionDelta, prepareVersionStart, releaseVersionPin } from '../src/storage/version-store.ts';
 import { confirmStagedRevision, insertRevision, revisionChanges, revisionChildren, revisionEntry, revisionTree,
   stageRevision } from '../src/workspace/branch-state.ts';
-import { versionRoot } from './scan-background-fixture.ts';
+import { pageStorage, versionRoot } from './scan-background-fixture.ts';
 import { dir, entry, file, sha256, tempReplay } from './version-replay-fixture.ts';
 
 const goalId = 'paged-history';
@@ -45,6 +45,68 @@ function image(entries: readonly TreeEntry[]): Tree {
 function insertFiles(entries: TreeEntry[]): FileDelta[] {
   return entries.map(after => ({ path: after.path, before: null, after }));
 }
+
+test('Git teams share paged paths across an added root rule, empty forks and one-path saves after reopen', () => {
+  using temp = tempReplay();
+  const location = join(temp.root, 'versions.db');
+  const entries = Array.from({ length: 640 }, (_, i) => entry(file(`f-${String(i).padStart(4, '0')}`, `committed ${i}`)));
+  const tree = sha256('fixed Git image');
+  const baseline = { tree, entries, workingTree: { tree }, rootIdentity: 'fixture-root', gitBaseline: { version: 1 as const } };
+  const rule = entry(file('.gitignore', 'dist/\r\n'));
+  const effective = sha256('effective Git image');
+  const changed = { ...baseline, tree: effective, workingTree: { tree: effective }, entries: [rule, ...entries],
+    gitBaseline: { version: 1 as const, overlay: rule } };
+  const original = entries[188]!, updated = { ...entry(file(original.path, 'edited')), fileId: 'team-1' };
+  {
+    using db = new Database(location, { create: true, strict: true });
+    initializeVersionBaseline(db, baseline, 'one');
+    const base = versionRoot(db, 'one', tree);
+    const first = pageStorage(db);
+    initializeVersionBaseline(db, baseline, 'two');
+    expect(versionRoot(db, 'two', tree).mapping).toBe(base.mapping);
+    expect(versionRoot(db, 'two', tree).rootSeal).not.toBe(base.rootSeal);
+    expect(pageStorage(db)).toEqual(first);
+    initializeVersionBaseline(db, changed, 'three');
+    const overlay = versionRoot(db, 'three', effective).mapping;
+    const farKey = liveKey(pathStem(entries.at(-1)!.path, merklePathRules));
+    expect(leafWithKey(db, overlay, farKey)).toBe(leafWithKey(db, base.mapping, farKey));
+    expect(pageStorage(db).pages - first.pages).toBeLessThan(first.pages / 2);
+    const beforeFork = pageStorage(db);
+    insertRevision(db, prepareRevisionDelta(db, baseline, 'fork', [],
+      { goalId: 'one', parent: tree, source: { kind: 'branch', id: 'one-fork' } }));
+    expect(versionRoot(db, 'one', 'fork').mapping).toBe(base.mapping);
+    expect(pageStorage(db)).toEqual(beforeFork);
+    expect(db.query('SELECT count(*) AS paths FROM workspace_version_entries').get()).toEqual({ paths: 0 });
+    expect(db.query('SELECT count(*) AS chunks FROM workspace_version_stage_chunks').get()).toEqual({ chunks: 0 });
+    insertRevision(db, prepareRevisionDelta(db, baseline, 'saved', [{ path: original.path, before: original, after: updated }],
+      { goalId: 'one', parent: 'fork', source: { kind: 'checkpoint', id: 'one-save' } }));
+    expect(db.query('SELECT goal_id,revision,path FROM workspace_version_entries').all())
+      .toEqual([{ goal_id: 'one', revision: 'saved', path: original.path }]);
+    expect(pageStorage(db).pages - beforeFork.pages).toBeLessThan(first.pages / 2);
+  }
+  using reader = new Database(location, { readonly: true, strict: true });
+  expect(revisionTree(reader, baseline, 'saved', 'one')).toEqual(image(entries).set(original.path, updated));
+  expect(revisionTree(reader, baseline, 'fork', 'one')).toEqual(image(entries));
+  expect(revisionTree(reader, baseline, tree, 'two')).toEqual(image(entries));
+  expect(revisionTree(reader, changed, effective, 'three')).toEqual(image(changed.entries));
+});
+
+test.each([80, 120])('a root insertion keeps the last live leaf separate from the first listing for %i children', count => {
+  using db = new Database(':memory:', { strict: true });
+  initializeMerklePages(db);
+  const pages = new MerklePages(db);
+  const children = Array.from({ length: count }, (_, i) =>
+    entry(file(`sources/mod-${String(i).padStart(3, '0')}-retained-source-file.txt`, 'shared body')));
+  const rows = [entry(dir('sources')), ...children].map(value => ({ path: value.path, entry: encode(value), origin: null }));
+  const root = pages.build(rows);
+  const rule = entry(file('.gitignore', 'generated/\n'));
+  const next = pages.edit(root, [{ path: rule.path, entry: encode(rule) }]);
+  const last = liveKey(pathStem(children.at(-1)!.path, merklePathRules));
+  expect(leafWithKey(db, next, last)).toBe(leafWithKey(db, root, last));
+  expect(pages.children(next, 'sources')).toEqual(children);
+  expect(pages.entry(next, rule.path)).toEqual(rule);
+  expect(pages.entry(root, rule.path)).toBeUndefined();
+});
 
 test('wide directories split and collapse without changing historical cursors or the comparison of different page layouts', () => {
   using temp = tempReplay();

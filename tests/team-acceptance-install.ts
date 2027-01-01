@@ -84,12 +84,13 @@ function hostComponents(launcher: string, modules: string) {
   const require = createRequire(launcher);
   const hostName = '@oh-my-pi/pi-coding-agent', nativesName = '@oh-my-pi/pi-natives';
   const dependencies: Record<string, HostComponent> = {};
-  for (const [name, entrypoint] of [[hostName, `${hostName}/cli.js`], [nativesName, nativesName]]) {
+  for (const name of [hostName, nativesName, '@oh-my-pi/pi-utils']) {
     const root = realpathSync.native(join(modules, name));
-    const entry = realpathSync.native(require.resolve(entrypoint));
+    const entry = realpathSync.native(Bun.resolveSync(name === hostName ? `${name}/cli.js` : name, dirname(launcher)));
     assert(inside(modules, root) && inside(root, entry), `Dependency ${name} resolves outside this installed dependency tree`);
     const { version } = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as { version: unknown };
-    assert(version === '19.8.14', `${name} must match the package's pinned OMP host`);
+    assert(typeof version === 'string');
+    if (name !== hostName) assert.equal(version, dependencies[hostName]!.version, `${name} must match the installed OMP host`);
     const digest = createHash('sha256');
     for (const path of installedFiles(root).sort()) addFile(digest, join(root, path), path);
     dependencies[name] = { version, contentSha256: digest.digest('hex') };

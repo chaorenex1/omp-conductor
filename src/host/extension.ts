@@ -1,4 +1,5 @@
 import guidance from '../../prompts/guidance.json';
+import { providerPath } from '../../bin/workspace-component.mjs';
 import type { ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent';
 import type { AsyncJob, AsyncJobManagerApi } from '@oh-my-pi/pi-coding-agent/async/job-manager';
 import { AgentRegistry } from '@oh-my-pi/pi-coding-agent/registry/agent-registry';
@@ -17,17 +18,19 @@ import { publicOmpTasks } from '../supervision/reports.ts';
 import { directoryTeam } from '../tools/directory.ts';
 import { registerHandoff, SharedExpert } from '../tools/expert.ts';
 import { feedbackArguments, submitUserFeedback } from '../tools/feedback.ts';
+import { registerMountedSearchHealth } from '../tools/mounted-search.ts';
 import { registerPlanTools } from '../tools/plan-tools.ts';
 import { prepareStartupBaseline, registerProjectTool } from '../tools/project.ts';
 import { registerRecoveryCommands } from '../tools/recovery.ts';
 import { registerSharedPanel } from '../ui/panel.ts';
 import { ContributionError } from '../workspace/contribution-error.ts';
 import { assertHealthyView, connectCoordinatorProvider, connectProvider, serveCoordinatorProvider, type ProviderRelay } from '../workspace/provider.ts';
-import { assertWorkspaceAvailable, workspaceBackend, type Workspace, type WorkspaceStatus } from '../workspace/workspace.ts';
+import { assertWorkspaceAvailable, WorkspaceError, workspaceBackend, type Workspace, type WorkspaceStatus } from '../workspace/workspace.ts';
 import { registerSharedApproval } from './approval.ts';
 import { takeNativeJobs } from './boundary.ts';
 import { bindPreparedExpert, WorkspaceOwner } from './dispatch.ts';
 import { NativeJobAudit } from './jobs.ts';
+import { retainMountedLanguageSession } from './mounted-lsp.ts';
 import { currentExpertAttempt, exactNativeRef } from './peer.ts';
 import { RuntimeAlerts, sendRuntimeAlert } from './runtime-alerts.ts';
 import { bindDelegatedPeer, completeRouteStartup, consumeRoute, discoverNativeRoles, failRouteStartup, nativeWorkspaceResourceDisposer,
@@ -68,6 +71,7 @@ interface Startup {
   job?: Pick<AsyncJob, 'id' | 'generation'>;
   updateJob?: (job: NonNullable<CoordinatorLaunch['job']>) => void;
   teamId?: string;
+  started?: true;
   ready?: true;
   done?: Promise<void>;
 }
@@ -76,11 +80,16 @@ const mainTools = [...common, 'reconcile'];
 const coordinatorTools = [...common, 'project', 'group', 'ticket', 'team_todo'];
 const expertTools = [...common, 'project', 'team_todo', 'handoff'];
 
-function mountedView(status: WorkspaceStatus, epoch: number, group: string,
-  expected: { cwd: string; rootIdentity: string; generation: number }) {
+type MountedViewIdentity = { cwd: string; rootIdentity: string; generation: number };
+
+function matchingMountedView(status: WorkspaceStatus, epoch: number, group: string, expected: MountedViewIdentity) {
   const view = status.views[group];
-  if (status.backend !== workspaceBackend || status.epoch !== epoch || !view || view.cwd !== expected.cwd ||
-      view.rootIdentity !== expected.rootIdentity || view.generation !== expected.generation) {
+  if (status.backend === workspaceBackend && status.epoch === epoch && view?.cwd === expected.cwd &&
+      view.rootIdentity === expected.rootIdentity && view.generation === expected.generation) return view;
+}
+
+function mountedView(status: WorkspaceStatus, epoch: number, group: string, expected: MountedViewIdentity) {
+  if (!matchingMountedView(status, epoch, group, expected)) {
     throw new Error('The native session did not enter the authorized mount generation.');
   }
   assertHealthyView(status, group);
@@ -105,8 +114,29 @@ async function expertMount(store: WorkspaceStore, remote: Pick<Workspace, 'statu
   return status.instance;
 }
 
+// Reload replaces the extension API, not the runner. In-flight task items still
+// refer to the original parent, so transfer the live host, not just its job IDs.
+type RebindMain = (api: ExtensionAPI, ctx: ExtensionContext) => Promise<void>;
+const reloadKey = Symbol.for('omp-conductor.shared.main-reload');
+const host = globalThis as typeof globalThis & { [reloadKey]?: WeakMap<ExtensionContext['sessionManager'], RebindMain> };
+const reloading = host[reloadKey] ??= new WeakMap();
+
 export default function registerSharedHost(pi: ExtensionAPI) {
   if (!process.env.OMP_CONDUCTOR_ROOT) throw new Error(guidance.launcher);
+  let started = false;
+  pi.on('session_start', async (_event, ctx) => {
+    if (started) throw new Error('This extension cannot admit another OMP session.');
+    started = true;
+    const rebind = ctx.agent.kind === 'main' && reloading.get(ctx.sessionManager);
+    if (rebind) {
+      providerPath();
+      return rebind(pi, ctx);
+    }
+    await startHost(pi, ctx);
+  });
+}
+
+function startHost(pi: ExtensionAPI, initial: ExtensionContext) {
   let projectRoot: string;
   let projectStore: WorkspaceStore | undefined;
   let session: Session | undefined;
@@ -114,6 +144,7 @@ export default function registerSharedHost(pi: ExtensionAPI) {
   let unregisterParent: (() => void) | undefined;
   let unregisterApproval: (() => void) | undefined;
   let stopExpertNotices: (() => void) | undefined;
+  let releaseMountedLanguage: (() => Promise<void>) | undefined;
   let unregisterPeer: (() => Promise<void>) | undefined;
   let detachCoordinator: (() => void) | undefined;
   const teams = new Map<string, { store: WorkspaceStore; epoch: number }>();
@@ -278,6 +309,7 @@ export default function registerSharedHost(pi: ExtensionAPI) {
     const launch = launches.get(id);
     if (!launch || launch.parentSid !== main.sid || launch.member !== task.member || launch.name !== task.name || launch.callId !== task.callId ||
         launch.itemIndex !== task.itemIndex) throw new Error('The native coordinator request is no longer registered.');
+    launch.started = true;
     const signal = task.signal ? AbortSignal.any([task.signal, lifetime.signal]) : lifetime.signal;
     let store: WorkspaceStore | undefined;
     let owner: WorkspaceOwner | undefined;
@@ -479,10 +511,18 @@ export default function registerSharedHost(pi: ExtensionAPI) {
     return registerNativeParent(ctx, task => prepareCoordinator(task, ctx),
       requestCoordinator, (id, job) => {
         const launch = launches.get(id);
-        if (launch && job?.type === 'task' && job.ownerId === ctx.agent.id && job.agentId === launch.member) {
-          launch.job = { id: job.id, generation: job.generation };
-          if (!launch.done) launch.updateJob?.(launch.job);
+        if (!launch) return;
+        // A rejected or queued spawn may never reach prepareCoordinator. Once
+        // preparation begins, only terminal() can release its resources.
+        const retireUnstarted = () => { if (!launch.started) launches.delete(id); };
+        if (!job) return retireUnstarted();
+        if (job.type !== 'task' || job.ownerId !== ctx.agent.id || job.agentId !== launch.member || job.toolCallId !== launch.callId) {
+          retireUnstarted();
+          throw new Error('The native job does not match the original coordinator request.');
         }
+        launch.job = { id: job.id, generation: job.generation };
+        if (!launch.started) void job.promise.then(retireUnstarted, retireUnstarted);
+        if (!launch.done) launch.updateJob?.(launch.job);
       });
   }
 
@@ -508,10 +548,37 @@ export default function registerSharedHost(pi: ExtensionAPI) {
     ctx.ui.setStatus('conductor', 'Conductor · Main');
   }
 
-  pi.on('session_switch', switchMain);
-  pi.on('session_branch', switchMain);
+  async function registerMainTools(jobs: AsyncJobManagerApi | undefined) {
+    const native = pi.getActiveTools();
+    registerPlanTools(pi, planAuthority, 'main', true);
+    const registerReconcile = registerRecoveryCommands(pi, mainStore,
+      (context, teamId) => retryUnmount(teamId, current(context).sid));
+    registerReconcile();
+    await pi.setActiveTools([...new Set([...native, ...mainTools])]);
+    registerSharedPanel(pi, mainStore, {
+      teams: planAuthority.teams,
+      directoryTeam: board => directoryTeam(board, current().sid),
+      tasks(context, board) {
+        const jobs = planAuthority.nativeTasks(context, board);
+        return jobs && publicOmpTasks(board, jobs);
+      },
+      watchJobs(refresh) {
+        const stopJobs = jobs?.onJobsChanged(refresh);
+        const stopMembers = AgentRegistry.global().onChange(event => {
+          if (event.type !== 'metadata_changed') refresh();
+        });
+        return () => { stopMembers(); stopJobs?.(); };
+      },
+      lifetime: lifetime.signal,
+      reportIssueAvailable: planAuthority.reportIssueAvailable,
+      mainStarting: planAuthority.mainStarting,
+    });
+    pi.registerCommand('feedback', { description: prompt('commands/feedback'), async handler(args, context) {
+      recordFeedback(args, context);
+    } });
+  }
 
-  pi.on('session_start', async (_event, ctx) => {
+  async function start(ctx: ExtensionContext) {
     const sid = ctx.sessionManager.getSessionId();
     const { cwd } = ctx;
     const member = ctx.agent.id;
@@ -524,12 +591,14 @@ export default function registerSharedHost(pi: ExtensionAPI) {
     let store: WorkspaceStore | undefined;
     let audit: NativeJobAudit | undefined;
     let boundExpert: ExpertRoute | undefined;
+    let diskIdentity: string | undefined;
     let verifyResume: (() => Promise<void>) | undefined;
     try {
-      if (session) throw new Error('This extension cannot admit another OMP session.');
       lifetime.signal.throwIfAborted();
       const route = ctx.agent.kind === 'sub' ? consumeRoute(ctx) : undefined;
       if (!route && (ctx.agent.kind !== 'main' || ctx.agent.depth !== 0)) throw new Error('Expected a main session.');
+      // Verify the installed binary before any database upgrade, including offline recovery without a mount.
+      providerPath();
       // ACP and restored sessions can open a different project from the launch directory.
       projectRoot = !route ? cwd : route.kind === 'coordinator' ? route.parentCwd :
         route.kind === 'expert' ? route.projectRoot : route.delegation.expert.projectRoot;
@@ -555,7 +624,8 @@ export default function registerSharedHost(pi: ExtensionAPI) {
         const status = await remote.status();
         lifetime.signal.throwIfAborted();
         mountedView(status, route.lease.runEpoch, mainBranchId(team.view()), route);
-        if (!providerMatches(team.view(), status) || directoryIdentity(cwd) !== route.diskIdentity) {
+        diskIdentity = directoryIdentity(cwd);
+        if (!providerMatches(team.view(), status) || diskIdentity !== route.diskIdentity) {
           throw new Error('The coordinator mount changed before admission.');
         }
         pending(team.view());
@@ -579,7 +649,7 @@ export default function registerSharedHost(pi: ExtensionAPI) {
         const remote = connectProvider(route.provider, route.attempt.group);
         workspace = remote;
         const instance = await expertMount(team, remote, route);
-        const diskIdentity = directoryIdentity(cwd);
+        const expertDiskIdentity = diskIdentity = directoryIdentity(cwd);
         lifetime.signal.throwIfAborted();
         const attempt = resumeSid ? currentExpertAttempt(team.view(), route.attempt, sid, route.parent) : team.mutate(board => {
           if (board.workspace?.coordinator?.session !== route.parentSid || board.workspace.coordinatorMember !== route.parent ||
@@ -592,68 +662,60 @@ export default function registerSharedHost(pi: ExtensionAPI) {
           const provider = connectProvider(route.provider, attempt.group);
           try {
             await expertMount(resumed, provider, route);
-            if (directoryIdentity(cwd) !== diskIdentity) throw new Error('The parked expert mount identity changed.');
+            if (directoryIdentity(cwd) !== expertDiskIdentity) throw new Error('The parked expert mount identity changed.');
             currentExpertAttempt(resumed.view(), attempt, sid, route.parent);
           } finally { try { await provider.close(); } finally { resumed.close(); } }
         };
-        admitted = { kind: 'expert', ...binding, store, expert: new SharedExpert(team, remote, attempt, ctx, diskIdentity, remote.departed) };
+        admitted = { kind: 'expert', ...binding, store, expert: new SharedExpert(team, remote, attempt, ctx, expertDiskIdentity, remote.departed) };
       }
       lifetime.signal.throwIfAborted();
       session = admitted;
+      if (route && admitted.kind !== 'main') {
+        const item = admitted;
+        const mountedRoute = route.kind === 'delegated' ? route.delegation.expert : route;
+        const mainline = mountedRoute.kind === 'coordinator';
+        const group = mainline ? mainBranchId(item.store.view()) : mountedRoute.attempt.group;
+        const epoch = mainline ? mountedRoute.lease.runEpoch : mountedRoute.attempt.runEpoch;
+        const expected = mainline ? mountedRoute : { cwd, rootIdentity: mountedRoute.attempt.rootIdentity!,
+          generation: mountedRoute.attempt.generation! };
+        const provider = item.kind === 'coordinator' ? item.owner.provider! :
+          item.kind === 'expert' ? item.expert.workspace : item.workspace;
+        releaseMountedLanguage = await retainMountedLanguageSession(sid, { ...expected, epoch, diskIdentity: diskIdentity ?? directoryIdentity(cwd) });
+        registerMountedSearchHealth(pi, async caller => {
+          if (session !== item || !sameHost(item, caller) || caller.sessionManager.getSessionId() !== sid) return;
+          // This read-only observation must not add a tool approval or veto.
+          const status = await provider.status(AbortSignal.timeout(5_000)).catch((error: unknown) => {
+            if (!(error instanceof WorkspaceError) && !(error instanceof DOMException && error.name === 'TimeoutError')) throw error;
+          });
+          if (session === item) return status ? matchingMountedView(status, epoch, group, expected) ?? null : null;
+        });
+      }
       unregisterApproval = registerSharedApproval(ctx, route, approval);
-      if (admitted.kind !== 'delegated') {
+      if (admitted.kind === 'main') await registerMainTools(jobs);
+      else if (admitted.kind !== 'delegated') {
         const native = pi.getActiveTools();
         const role = admitted.kind;
-        const project = role === 'main' ? mainTools : role === 'coordinator' ? coordinatorTools : expertTools;
-        const messaging = role === 'main' || peerMessaging;
-        const registerTodo = registerPlanTools(pi, planAuthority, role, messaging);
-        if (role === 'main') {
-          const registerReconcile = registerRecoveryCommands(pi, mainStore,
-            (context, teamId) => retryUnmount(teamId, current(context).sid));
-          registerReconcile();
-        }
+        const project = role === 'coordinator' ? coordinatorTools : expertTools;
+        const registerTodo = registerPlanTools(pi, planAuthority, role, peerMessaging);
         if (role === 'expert') registerHandoff(pi, () => {
           const item = current();
           if (item.kind !== 'expert') throw new Error('Handoff requires an admitted expert.');
           return item.expert;
         });
-        if (role !== 'main') {
-          registerTodo();
-          registerProjectTool(pi, () => {
-            const item = current();
-            if (item.kind === 'expert') return { store: item.store, attempt: item.expert.attempt, sid: item.sid };
-            if (item.kind !== 'coordinator') throw new Error('This session cannot access the project.');
-            const { owner } = item;
-            owner.store.assertLease(owner.lease);
-            return { root: projectRoot, store: owner.store, lease: owner.lease, workspace: owner.provider!, runTool: owner.runTool.bind(owner) };
-          }, role, messaging);
-        }
+        registerTodo();
+        registerProjectTool(pi, () => {
+          const item = current();
+          if (item.kind === 'expert') return { store: item.store, attempt: item.expert.attempt, sid: item.sid };
+          if (item.kind !== 'coordinator') throw new Error('This session cannot access the project.');
+          const { owner } = item;
+          owner.store.assertLease(owner.lease);
+          return { root: projectRoot, store: owner.store, lease: owner.lease, workspace: owner.provider!, runTool: owner.runTool.bind(owner) };
+        }, role, peerMessaging);
         await pi.setActiveTools([...new Set([...native, ...project])]);
       }
       lifetime.signal.throwIfAborted();
       if (admitted.kind === 'main') {
         unregisterParent = registerMainParent(ctx);
-        registerSharedPanel(pi, mainStore, {
-          teams: planAuthority.teams,
-          directoryTeam: board => directoryTeam(board, current().sid),
-          tasks(context, board) {
-            const jobs = planAuthority.nativeTasks(context, board);
-            return jobs && publicOmpTasks(board, jobs);
-          },
-          watchJobs(refresh) {
-            const stopJobs = jobs?.onJobsChanged(refresh);
-            const stopMembers = AgentRegistry.global().onChange(event => {
-              if (event.type !== 'metadata_changed') refresh();
-            });
-            return () => { stopMembers(); stopJobs?.(); };
-          },
-          lifetime: lifetime.signal,
-          reportIssueAvailable: planAuthority.reportIssueAvailable,
-          mainStarting: planAuthority.mainStarting,
-        });
-        pi.registerCommand('feedback', { description: prompt('commands/feedback'), async handler(args, context) {
-          recordFeedback(args, context);
-        } });
       } else if (admitted.kind === 'coordinator') {
         const { owner } = admitted;
         const expertTask = (task: NativeTask) => {
@@ -713,14 +775,14 @@ export default function registerSharedHost(pi: ExtensionAPI) {
         () => stopExpertNotices?.(),
         () => unregisterPeer?.(),
         () => boundExpert && store?.mutate(board => closeAttempt(board, boundExpert!.attempt, 'interrupt', 'Native session admission failed.')),
-        () => owner?.drain(ctx),
+        () => owner ? owner.drain(ctx, releaseMountedLanguage) : releaseMountedLanguage?.(),
         () => { if (!owner) audit?.close(); },
         () => disconnectCoordinator?.(),
         () => workspace?.close(),
         () => owner ? owner.closeStore() : store?.close(),
       ], [error]);
     }
-  });
+  }
 
   function recordFeedback(args: string, ctx: ExtensionContext) {
     const main = current(ctx);
@@ -734,26 +796,50 @@ export default function registerSharedHost(pi: ExtensionAPI) {
     ctx.ui.notify(`Team ${name} · feedback #${receipt.feedbackId} recorded.`, 'info');
   }
 
-  pi.on('input', (event, ctx) => {
-    if (session?.kind !== 'main' || event.source === 'extension' || !event.text.trim()) return;
-    current(ctx);
-    const feedback = /^\s*\/feedback(?:\s+|$)/.exec(event.text);
-    if (feedback) {
-      recordFeedback(event.text.slice(feedback[0].length), ctx);
-      return { handled: true };
-    }
-  });
-  pi.on('before_agent_start', (event, ctx) => {
-    if (!session || session.kind === 'delegated') return;
+  async function rebindMain(api: ExtensionAPI, ctx: ExtensionContext) {
     const item = current(ctx);
-    const instructions = item.kind === 'main' ? item.instructions : currentGoalContext(item.store.view());
-    return { systemPrompt: [...event.systemPrompt, instructions] };
-  });
-  pi.on('turn_end', async () => {
-    if (session?.kind === 'coordinator') await session.owner.reconcile();
-  });
-  pi.on('session_shutdown', async (_event, ctx) => {
-    if (lifetime.signal.aborted) return;
+    if (item.kind !== 'main') throw new Error('Only Main can reload the team host.');
+    reloading.delete(item.manager);
+    pi = api;
+    bindEvents();
+    item.instructions = rolePrompt('main');
+    await registerMainTools(item.jobs);
+    ctx.ui.setStatus('conductor', 'Conductor · Main');
+  }
+
+  function bindEvents() {
+    pi.on('session_switch', switchMain);
+    pi.on('session_branch', switchMain);
+    pi.on('input', (event, ctx) => {
+      if (session?.kind !== 'main' || event.source === 'extension' || !event.text.trim()) return;
+      current(ctx);
+      const feedback = /^\s*\/feedback(?:\s+|$)/.exec(event.text);
+      if (feedback) {
+        recordFeedback(event.text.slice(feedback[0].length), ctx);
+        return { handled: true };
+      }
+    });
+    pi.on('before_agent_start', (event, ctx) => {
+      if (!session || session.kind === 'delegated') return;
+      const item = current(ctx);
+      const instructions = item.kind === 'main' ? item.instructions : currentGoalContext(item.store.view());
+      return { systemPrompt: [...event.systemPrompt, instructions] };
+    });
+    pi.on('turn_end', async () => {
+      if (session?.kind === 'coordinator') await session.owner.reconcile();
+    });
+    pi.on('session_shutdown', (event, ctx) => {
+      if (lifetime.signal.aborted) return;
+      if (event.reason === 'reload' && session?.kind === 'main') {
+        current(ctx);
+        reloading.set(session.manager, rebindMain);
+        return;
+      }
+      return shutdown(ctx);
+    });
+  }
+
+  async function shutdown(ctx: ExtensionContext) {
     lifetime.abort();
     const item = session;
     const disposeNativeResources = item?.kind === 'coordinator' ? nativeWorkspaceResourceDisposer(ctx) : undefined;
@@ -764,7 +850,10 @@ export default function registerSharedHost(pi: ExtensionAPI) {
       () => stopExpertNotices?.(),
       () => unregisterPeer?.(),
       () => {
-        if (item?.kind === 'coordinator') return item.owner.drain(ctx, disposeNativeResources);
+        if (item?.kind === 'coordinator') return item.owner.drain(ctx, async () => {
+          await disposeNativeResources?.();
+          await releaseMountedLanguage?.();
+        });
         if (item?.kind === 'expert') return item.expert.shutdown();
         if (item?.kind === 'main' && item.jobs) for (const launch of launches.values()) {
           if (!launch.job) continue;
@@ -800,5 +889,8 @@ export default function registerSharedHost(pi: ExtensionAPI) {
         else if (item && item.kind !== 'main') item.store.close();
       },
     ]);
-  });
+  }
+
+  bindEvents();
+  return start(initial);
 }

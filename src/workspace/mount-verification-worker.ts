@@ -12,9 +12,12 @@ import { controlGoal, controlLocation, firstVersionGraphFormat, readControlBoard
 import { legacyRevisionTree } from '../storage/version-legacy.ts';
 import { assertVersionRoot, revisionEntries } from '../storage/version-store.ts';
 import { serveBackground, type BackgroundControl } from './background.ts';
-import { ContributionError, mountSeedEntries, readLedger, readStagedRestoreCheckpoint, reservedRestore, stageRestoreCheckpoint, stoppedRestoreBinding } from './checkpoints.ts';
-import { attestOpen, attestSeed, mountBaseline, verifyStoppedSeed, verifyUnattestedSeed } from './mount-mapping.ts';
-import { lookupOrigins, type AttestedOpen, type ImageEvidence, type MountVerification, type MountWorkerRequest,
+import { verifyStoppedBranch } from './branch-engine.ts';
+import { ContributionError, mountSeedEntries, readAuthorizedRestore, readLedger, readStagedRestoreCheckpoint, reservedRestore,
+  stageRestoreCheckpoint, stoppedRestoreBinding } from './checkpoints.ts';
+import { assertDeltaBindings, attestOpen, attestSeed, mergeDeltaBindings, mountBaseline, referencedBaselineDeltas, verifyReferencedDeltas,
+  verifyStoppedSeed, verifyUnattestedSeed, type SealedDeltaImage } from './mount-mapping.ts';
+import { lookupOrigins, type AttestedCheckpoint, type AttestedOpen, type AuthorizedRestoreProof, type ImageEvidence, type MountVerification, type MountWorkerRequest,
   type PreparedColdRestore, type PreparedRestore, type RestoreScope, type StoppedRestoreProof } from './mount-verification.ts';
 import { assertStoppedWorkspaceCheckpoint, encodeSwitchEntries, nativeCheckpointStamp, nativeWorkspaceGroup,
   stoppedWorkspaceTail, WorkspaceError } from './workspace.ts';
@@ -52,12 +55,20 @@ function checkObjects(root: string, entries: Iterable<BaseEntry>, control: Backg
   const counts = progress('verifying_objects', control);
   const options = { signal: control.signal, onBytes: counts.onBytes };
   const verified = new Map<string, number>();
+  let deltas: SealedDeltaImage[] | undefined;
   withContentReader(root, reader => {
-    for (const { path, object, size } of entries) {
+    const hasDeltas = reader.hasDeltas();
+    for (const entry of entries) {
+      const { path, object, size } = entry;
       control.signal.throwIfAborted();
       if (!object || verified.get(object) === size) continue;
-      try { reader.verify(object, size, options); }
-      catch {
+      try {
+        const seal = hasDeltas ? reader.deltaSeal(object, size) : undefined;
+        if (seal) {
+          reader.verifyDelta(object, size, seal, options);
+          (deltas ??= []).push({ ...entry, object, seal });
+        } else reader.verify(object, size, options);
+      } catch {
         control.signal.throwIfAborted();
         throw new ContributionError('PREIMAGE_UNAVAILABLE', `Cannot verify the durable preimage for ${path}.`, { path, object });
       }
@@ -65,7 +76,21 @@ function checkObjects(root: string, entries: Iterable<BaseEntry>, control: Backg
       counts.file();
     }
   });
-  return counts.finish();
+  return { ...counts.finish(), deltas };
+}
+
+async function checkDeltas(root: string, entries: Iterable<BaseEntry & { seal?: string }>, control: BackgroundControl, requireAvailable = false) {
+  const counts = progress('verifying_objects', control);
+  const deltas = await verifyReferencedDeltas(root, entries,
+    { signal: control.signal, onBytes: counts.onBytes, onObject: counts.file, requireAvailable });
+  counts.finish();
+  return deltas;
+}
+
+function* unshadowedBaseline<T extends BaseEntry>(baseline: readonly T[], overlay: readonly TreeEntry[]) {
+  if (!overlay.length) { yield* baseline; return; }
+  const shadowed = new Set(overlay.map(entry => entry.path));
+  for (const entry of baseline) if (!shadowed.has(entry.path)) yield entry;
 }
 
 function mountedIdentity(cwd: string) {
@@ -201,10 +226,13 @@ serveBackground<MountWorkerRequest, unknown>(async (request, control) => {
       throw new ContributionError('STALE_WORKSPACE', 'The shared mount seed no longer belongs to the current workspace.');
     }
     const disk = storedBaseline(db, ref, ref.baseline);
-    const baselineMapping = mountBaseline(disk, control.signal).digest;
+    const { digest: baselineMapping, entries } = mountBaseline(disk, control.signal);
+    // Selection is shared across cold mounts; byte verification uses these
+    // exact seals after each native open, without revisiting the whole baseline.
+    const baselineDeltas = referencedBaselineDeltas(ref.root, entries, control.signal);
     const seed = ref.head === ref.baseline ? undefined : mountSeedEntries(db, disk, ref.head, ref.goalId);
     assertProject(ref.root, ref.rootIdentity);
-    return { ...prepareRestoreInput([], seed, request.seedFile), baselineMapping } satisfies PreparedColdRestore;
+    return { ...prepareRestoreInput([], seed, request.seedFile), baselineMapping, baselineDeltas } satisfies PreparedColdRestore;
   }
   const { ref } = request;
   const nativeGroup = nativeWorkspaceGroup(ref.groupId, board?.workspace?.nativeScope);
@@ -232,6 +260,27 @@ serveBackground<MountWorkerRequest, unknown>(async (request, control) => {
     for (const path of removed) if (!aliases?.has(fold(path))) mounted.entry(path, null);
     assertProject(ref.root, ref.rootIdentity);
     return mounted.finish();
+  }
+
+  if (request.op === 'stopped_branch') {
+    const proof = await verifyStoppedBranch(tx, request, control.signal);
+    assertProject(ref.root, ref.rootIdentity);
+    return proof;
+  }
+
+  if (request.op === 'authorized') {
+    const { ref } = request;
+    const { binding, point, deltas: accepted } = readAuthorizedRestore(tx, ref);
+    const disk = storedBaseline(db, ref, ref.baseline);
+    function* expected() {
+      // Exact previously accepted seals take precedence over any fresh catalog lookup.
+      if (accepted) yield* accepted;
+      yield* point.changes;
+      yield* unshadowedBaseline(disk.entries, point.changes);
+    }
+    const deltas = await checkDeltas(ref.root, expected(), control, true);
+    assertProject(ref.root, ref.rootIdentity);
+    return { binding, deltas } satisfies AuthorizedRestoreProof;
   }
 
   const { ref: restore } = request;
@@ -270,9 +319,11 @@ serveBackground<MountWorkerRequest, unknown>(async (request, control) => {
         throw new ContributionError('RECOVERY_REQUIRED', `The stopped restore for ${ref.groupId} cannot be confirmed: ${String(error)}`);
       }
     }
+    let deltas: readonly SealedDeltaImage[] | undefined;
     if (checked.disposition === 'unchanged') {
-      checkObjects(disk.root, overlayTree(disk.entries, previous).values(), control);
-      if (seed?.length) checkObjects(disk.root, seed, control);
+      const original = checkObjects(disk.root, overlayTree(disk.entries, previous).values(), control);
+      const input = seed?.length ? checkObjects(disk.root, seed, control) : undefined;
+      deltas = mergeDeltaBindings(original.deltas, input?.deltas);
     } else {
       const installed = checked.point!;
       if ((seed && digest(JSON.stringify(seed))) !== reserved.intent.install?.seed ||
@@ -282,7 +333,10 @@ serveBackground<MountWorkerRequest, unknown>(async (request, control) => {
       if (seed && !checked.stage && !verifiedStoppedSeed) {
         throw new ContributionError('RECOVERY_REQUIRED', 'The stopped seed has no sealed native identity evidence.');
       }
-      checkObjects(disk.root, overlayTree(disk.entries, installed.changes).values(), control);
+      const accepted = reserved.intent.verifiedDeltas;
+      assertDeltaBindings(disk.root, accepted);
+      const confirmed = checkObjects(disk.root, overlayTree(disk.entries, installed.changes).values(), control);
+      deltas = mergeDeltaBindings(accepted, confirmed.deltas);
     }
     const tail = request.tail?.fingerprint ?? null;
     if ((stoppedWorkspaceTail(ref.root, restore.baseline, nativeGroup)?.fingerprint ?? null) !== tail ||
@@ -290,7 +344,7 @@ serveBackground<MountWorkerRequest, unknown>(async (request, control) => {
       throw new ContributionError('UNCONFIRMED_TAIL', `The stopped native evidence for ${ref.groupId} changed during verification.`);
     }
     assertProject(ref.root, ref.rootIdentity);
-    return { binding: checked.binding, native, tail } satisfies StoppedRestoreProof;
+    return { binding: checked.binding, native, tail, deltas } satisfies StoppedRestoreProof;
   }
 
   const { progress: state, intent } = reserved;
@@ -300,7 +354,7 @@ serveBackground<MountWorkerRequest, unknown>(async (request, control) => {
     throw new ContributionError('STALE_WORKSPACE', 'The native restore source changed.');
   }
   if (request.op === 'attested_open' || request.op === 'attested_checkpoint') {
-    const { proof, coldBaseline } = request;
+    const { ref, proof, coldBaseline } = request;
     if (!intent.openIssued || proof.instance !== ref.instance || proof.instance !== intent.mount.instance || proof.epoch !== ref.epoch ||
         proof.group !== ref.groupId || proof.generation !== ref.generation || proof.token !== ref.token ||
         proof.rootIdentity !== native.rootIdentity || proof.mountRoot !== intent.mount.mountRoot ||
@@ -330,8 +384,15 @@ serveBackground<MountWorkerRequest, unknown>(async (request, control) => {
       }
       if (coldBaseline !== undefined) assertVersionRoot(db, binding, restore.baseline, ref.goalId);
       const opened = await attestOpen(ref.root, baseline, reserved.source, proof, lookup, control.signal);
+      const deltas = 'entries' in baseline ? mergeDeltaBindings(
+        await checkDeltas(ref.root, previous, control, true),
+        await checkDeltas(ref.root, unshadowedBaseline(baseline.entries, previous), control),
+      ) : request.baselineDeltas && await checkDeltas(ref.root, request.baselineDeltas, control);
+      if (nativeCheckpointStamp(ref.root, proof.checkpointId) !== opened.stamp) {
+        throw new ContributionError('AUDIT_UNKNOWN', 'The opened restore checkpoint changed during content verification.');
+      }
       assertProject(ref.root, ref.rootIdentity);
-      return opened satisfies AttestedOpen;
+      return { ...opened, deltas } satisfies AttestedOpen;
     }
     const seed = reserved.seed();
     if (!seed || !intent.install || digest(JSON.stringify(seed)) !== intent.install.seed ||
@@ -340,6 +401,13 @@ serveBackground<MountWorkerRequest, unknown>(async (request, control) => {
       throw new ContributionError('AUDIT_UNKNOWN', 'The native seed proof does not belong to the reserved input.');
     }
     const { point, stamp } = await attestSeed(ref.root, baseline, restore.baseline, nativeGroup, seed, reserved.source, proof, lookup, control.signal);
+    const deltas = mergeDeltaBindings(
+      await checkDeltas(ref.root, point.changes, control, true),
+      await checkDeltas(ref.root, unshadowedBaseline('entries' in baseline ? baseline.entries : request.baselineDeltas ?? [], point.changes), control),
+    );
+    if (nativeCheckpointStamp(ref.root, point.id) !== stamp) {
+      throw new ContributionError('AUDIT_UNKNOWN', 'The installed restore checkpoint changed during content verification.');
+    }
     assertProject(ref.root, ref.rootIdentity);
     control.signal.throwIfAborted();
     using writable = new Database(controlLocation(ref.root).file, { strict: true });
@@ -348,7 +416,7 @@ serveBackground<MountWorkerRequest, unknown>(async (request, control) => {
       const row = controlGoal(writable, ref.goalId);
       const current = row && readLedger(readControlBoard(row), writable, ref.groupId);
       if (!current) throw new ContributionError('STALE_WORKSPACE', 'The reserved mount ledger is no longer present.');
-      return stageRestoreCheckpoint(current, restore, proof, point, stamp);
+      return { stage: stageRestoreCheckpoint(current, restore, proof, point, stamp), deltas } satisfies AttestedCheckpoint;
     }).immediate();
   }
 
@@ -398,5 +466,9 @@ serveBackground<MountWorkerRequest, unknown>(async (request, control) => {
     for (const { path, after } of files) if (after || !aliases?.has(fold(path))) mounted.entry(path, after);
   }
   assertProject(ref.root, ref.rootIdentity);
-  return { ...mounted.finish(), objects: durable.files, objectBytes: durable.bytes };
+  const deltas = durable.deltas?.filter(({ path, object, size }) => {
+    const visible = expected.get(path);
+    return visible?.object === object && visible.size === size;
+  });
+  return { ...mounted.finish(), objects: durable.files, objectBytes: durable.bytes, deltas };
 });

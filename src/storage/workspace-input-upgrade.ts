@@ -292,7 +292,7 @@ export function prepareInputUpgradeBackup(db: Database, directory: string, upgra
   };
   copyLog('initialization.json');
   using backup = new Database(file, { readonly: true, strict: true });
-  const source = backup.query<ControlGoal, [number]>('SELECT id,format,snapshot FROM goals WHERE id=?').get(upgrade.source.id);
+  const source = backup.query<ControlGoal, [number]>('SELECT id,goal_format AS format,snapshot FROM goals WHERE id=?').get(upgrade.source.id);
   const integrity = backup.query<{ quick_check: string }, []>('PRAGMA quick_check(1)').get();
   if (!source || source.format !== upgrade.source.format || digest(source.snapshot) !== upgrade.sourceDigest || integrity?.quick_check !== 'ok') {
     problem(upgrade.goalId, 'The retained control backup does not match the source.');
@@ -370,7 +370,7 @@ export function prepareInputUpgradeBackup(db: Database, directory: string, upgra
     problem(ws.goalId, 'The retained object catalogue failed its integrity check.');
   }
   const archivedObject = objectBackup?.query<{ size: number; kind: number; body: Uint8Array | null }, [string]>(
-    'SELECT size,kind,body FROM content_objects WHERE digest=?');
+    'SELECT size,full_kind AS kind,body FROM content_objects WHERE digest=?');
   function backupBlob(object: string, size: number, body?: Uint8Array | null): Buffer {
     if (!(body instanceof Uint8Array) || body.byteLength !== size) {
       return problem(ws.goalId, `The original BLOB object ${object} was not retained with its verified bytes.`);
@@ -403,6 +403,10 @@ export function prepareInputUpgradeBackup(db: Database, directory: string, upgra
             !verifyRetainedSource(objectBackup, object, size)) {
           problem(ws.goalId, `The original retained source of object ${object} was not retained with its verified bytes.`);
         }
+      } else if (location.kind === 'git') {
+        problem(ws.goalId, `The legacy input migration cannot use a Git-only source for object ${object}.`);
+      } else if (location.kind === 'delta') {
+        problem(ws.goalId, `The original full source of legacy object ${object} cannot be replaced by an incremental representation.`);
       } else if (archivedObject && (!archived || archived.size !== size || archived.kind !== Number(location.kind === 'blob'))) {
         problem(ws.goalId, `The original location of object ${object} was not retained by the catalogue backup.`);
       } else if (location.kind === 'blob') {

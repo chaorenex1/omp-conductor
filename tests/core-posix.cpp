@@ -314,13 +314,14 @@ static void boundedCleanCache() {
     check(engine.stats().cleanPeakBytes <= budget, "simultaneous readers allocated clean pages beyond the budget");
 
     auto writer = a->open("deps/large", true);
-    check(a->write(writer, 1, "!", 1) == 1 && engine.stats().dirtyBytes == blockSize,
+    check(a->write(writer, 1, "!", 1) == 1 && engine.stats().privateResidentBytes == blockSize,
           "one dirty block was charged to the clean cache");
     check(read(*a, writer, 0, 3) == "p!p" && read(*b, peer, 0, 3) == "ppp",
           "cache churn discarded private bytes or modified the peer");
     writer.releaseWriter();
     const auto saved = a->checkpoint();
-    check(engine.stats().dirtyBytes == 0 && engine.stats().dirtyPeakBytes == blockSize, "checkpoint did not persist one dirty block");
+    check(engine.stats().privateResidentBytes == 0 && engine.stats().privateResidentPeakBytes == blockSize,
+          "checkpoint did not persist one dirty block");
     const auto restored = engine.openView("budget-a", 2, saved.id);
     auto installed = restored->open("deps/large");
     check(read(*restored, installed, 0, 3) == "p!p", "checkpoint or eviction lost private data");

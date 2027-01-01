@@ -6,12 +6,12 @@ import { baselineIdentities, pathKey, relatedPaths, setBaselineIdentities, treeD
   type Tree, type TreeEntry } from '../collaboration/contribution-replay.ts';
 import type { ScanTiming } from '../publication/scan-timing.ts';
 import { ContributionError } from '../workspace/contribution-error.ts';
-import { controlLocation, firstVersionGraphFormat } from './control-db.ts';
+import { controlLocation, firstVersionGraphFormat, goalFormatColumn } from './control-db.ts';
 import { processIdentity, processOwnerState } from './process-identity.ts';
 import { assertObjectMaintenanceClear } from './workspace-object-maintenance.ts';
 import { storageRead } from './storage-read-cache.ts';
 import { initializeMerklePages, merklePageTable, MerklePages, visitMerklePages, type MerkleRow } from './merkle-pages.ts';
-import { auditedJson, canonicalOrder, checkTree, chunkEntries, encodeVersion, imageDigests, missing, originChanged, parseRow,
+import { auditedJson, canonicalOrder, checkTree, chunkEntries, encodeVersion, imageDigests, missing, originChanged, packChanges, parseRow,
   reused, rowSeal, scoped, type BaselineBinding, type ChangeRow, type MerkleRevisionRoot, type PackedChanges,
   type PreparedRevision, type RevisionReference, type VersionBinding, type VersionParent, type VersionSource } from './version-codec.ts';
 import { packPageDelta, samePacked } from './version-ordered.ts';
@@ -84,7 +84,7 @@ export function initializeVersionStore(db: Database): void {
   ) WITHOUT ROWID;`);
     if (db.query(`SELECT 1 FROM sqlite_schema WHERE type='table' AND name='goals'`).get()) {
       db.exec(`CREATE INDEX IF NOT EXISTS workspace_version_goal_format ON goals
-        (json_extract(snapshot,'$.board.workspace.goalId'),format)`);
+        (json_extract(snapshot,'$.board.workspace.goalId'),${goalFormatColumn(db)})`);
     }
     initializeMerklePages(db);
     db.exec(`CREATE TABLE IF NOT EXISTS workspace_version_stage_pages (
@@ -125,7 +125,7 @@ function rootsPresent(db: Database): boolean {
 }
 function goalFormat(db: Database, goalId: string): number | undefined {
   if (!db.query(`SELECT 1 FROM sqlite_schema WHERE type='table' AND name='goals'`).get()) return;
-  return db.query<{ format: number }, [string]>(`SELECT format FROM goals
+  return db.query<{ format: number }, [string]>(`SELECT goal_format AS format FROM goals
     WHERE coalesce(json_extract(snapshot,'$.board.workspace.goalId'),json_extract(snapshot,'$.board.workspaceRemoved.goalId'))=?`).get(goalId)?.format;
 }
 function write<T>(db: Database, fn: () => T): T {
@@ -229,7 +229,9 @@ export function assertVersionExists(db: Database, binding: VersionBinding, revis
 }
 
 type DensePreimage = { entries: ReadonlyMap<string, PackedEntry>; origins: ReadonlyMap<string, string> | undefined };
-type PreparedEvidence = { parent?: DensePreimage; parentRootSeal?: string; parentVersionSeal?: string; parentReceipt?: RevisionReference };
+type InitialBinding = BaselineBinding & Partial<Pick<Baseline, 'gitBaseline' | 'headTree'>>;
+type InitialImage = DensePreimage & { committedIgnore?: PackedEntry | null };
+type PreparedEvidence = { initial?: InitialImage; parent?: DensePreimage; parentRootSeal?: string; parentVersionSeal?: string; parentReceipt?: RevisionReference };
 const preparedBodies = new WeakMap<PreparedRevision, PreparedEvidence>();
 
 function sealPrepared(scope: Bound, revision: string, kind: RevisionReference['kind'], source: VersionSource,
@@ -244,25 +246,34 @@ function sealPrepared(scope: Bound, revision: string, kind: RevisionReference['k
   return prepared;
 }
 
-function prepare(baseline: BaselineBinding, revision: string, tree: Tree,
+function denseImage(tree: Tree, revision: string, signal?: AbortSignal): DensePreimage {
+  const entries = new Map<string, PackedEntry>();
+  for (const [path, entry] of tree) {
+    signal?.throwIfAborted();
+    if (entry.path !== path) throw corrupt(revision, 'prepared parent image differs');
+    entries.set(path, encode(entry)!);
+  }
+  const origins = baselineIdentities(tree);
+  return { entries, origins: origins && new Map(origins) };
+}
+
+function prepare(baseline: InitialBinding, revision: string, tree: Tree,
   goalId: string, source: VersionSource, kind: RevisionReference['kind'], parent: VersionParent | null, signal?: AbortSignal, legacy = false) {
   if (!goalId || !revision || !source.kind || !source.id || (revision === baseline.tree) !== (kind === 'baseline') || parent?.parent === revision) {
     throw reused(revision);
   }
-  const encoded = encodeVersion(tree, parent, signal, legacy);
-  let before: DensePreimage | undefined;
-  if (parent) {
-    const entries = new Map<string, PackedEntry>();
-    for (const [path, entry] of parent.before) {
-      signal?.throwIfAborted();
-      if (entry.path !== path) throw corrupt(revision, 'prepared parent image differs');
-      entries.set(path, encode(entry)!);
+  if (!legacy && !parent && baseline.gitBaseline?.version === 1) {
+    // An initial mapping has no change interval. Seal the image in the root, not a second per-goal path log.
+    checkTree(tree, signal);
+    const initial: InitialImage = denseImage(tree, revision, signal);
+    if (baseline.gitBaseline.overlay && initial.entries.has('.gitignore')) {
+      initial.committedIgnore = encode(baseline.headTree?.entries.find(entry => entry.path === '.gitignore'));
     }
-    const origins = baselineIdentities(parent.before);
-    before = { entries, origins: origins && new Map(origins) };
+    return sealPrepared(scoped(baseline, goalId), revision, kind, source, null, null, packChanges([]), { initial });
   }
+  const encoded = encodeVersion(tree, parent, signal, legacy);
   return sealPrepared(scoped(baseline, goalId), revision, kind, source, parent?.parent ?? null, encoded.result, encoded.body,
-    { parent: before, parentReceipt: parent?.parentReceipt });
+    { parent: parent ? denseImage(parent.before, revision, signal) : undefined, parentReceipt: parent?.parentReceipt });
 }
 
 export function prepareRevision(baseline: BaselineBinding, revision: string, tree: Tree, parent: VersionParent, signal?: AbortSignal): PreparedRevision {
@@ -326,14 +337,15 @@ export function prepareRevisionDeltas(db: Database, baseline: BaselineBinding, f
   return [result[0]!, result[1]!];
 }
 
-export function prepareVersionStart(baseline: BaselineBinding, revision: string, tree: Tree, goalId: string, source: VersionSource,
+export function prepareVersionStart(baseline: InitialBinding, revision: string, tree: Tree, goalId: string, source: VersionSource,
   signal?: AbortSignal): PreparedRevision {
   return prepare(baseline, revision, tree, goalId, source, 'start', null, signal);
 }
 
-type BaselineIndexInput = BaselineBinding & { entries: readonly TreeEntry[] };
+type BaselineIndexInput = InitialBinding & { entries: readonly TreeEntry[] };
 function baselineRevision(baseline: BaselineIndexInput, goalId: string, signal?: AbortSignal, legacy = false): PreparedRevision {
-  const tree = new Map(baseline.entries.map(entry => [entry.path, entry]));
+  const tree: Tree = new Map();
+  for (const entry of baseline.entries) tree.set(entry.path, entry);
   if (tree.size !== baseline.entries.length) throw corrupt(baseline.tree, 'duplicate baseline path');
   return prepare(baseline, baseline.tree, tree, goalId, { kind: 'baseline', id: baseline.tree }, 'baseline', null, signal, legacy);
 }
@@ -489,10 +501,29 @@ function pageTree(pages: MerklePages, root: string, signal?: AbortSignal): Tree 
   setBaselineIdentities(tree, origins);
   return tree;
 }
+function initialMapping(pages: MerklePages, { entries, origins, committedIgnore }: InitialImage): string {
+  // Inserting a local-only rule into the bulk sort would shift every subsequent leaf boundary.
+  // Pack the committed namespace first and path-copy just the overlay's lookup and listing pages.
+  function* rows(): IterableIterator<MerkleRow> {
+    for (const [path, value] of entries) {
+      const entry = path === '.gitignore' && committedIgnore !== undefined ? committedIgnore : value;
+      const origin = origins?.get(path) ?? null;
+      if (entry || origin !== null) yield { path, entry, origin };
+    }
+    for (const [path, origin] of origins ?? []) if (!entries.has(path)) yield { path, entry: null, origin };
+  }
+  const mapping = pages.build(rows());
+  return committedIgnore === undefined ? mapping : pages.edit(mapping, [{ path: '.gitignore', entry: entries.get('.gitignore')! }]);
+}
+
 function createRoot(db: Database, version: Version, parent: RootRow | undefined, signal?: AbortSignal,
-  onStoredPage?: (digest: string) => void): RootRow {
+  onStoredPage?: (digest: string) => void, initial?: InitialImage): RootRow {
   const pages = new MerklePages(db, { revision: version.revision, signal, onStoredPage });
   const rows = checkedChanges(db, version, version);
+  if (initial) {
+    for (const [path] of rows) throw corrupt(version.revision, `unexpected initial change at ${path}`);
+    return saveRoot(db, version, initialMapping(pages, initial), parent);
+  }
   function* buildRows(): IterableIterator<MerkleRow> {
     for (const [path, , entry, , origin] of rows) yield { path, entry, origin };
   }
@@ -547,17 +578,15 @@ function checkChunks(db: Database, ref: RevisionReference): void {
     throw corrupt(ref.revision, 'staged chunks are incomplete or differ from the prepared digest');
   }
 }
-function verifyDensePreimage(db: Database, revision: string, mapping: string, expected: DensePreimage, signal?: AbortSignal): void {
+function sameDenseImage(db: Database, revision: string, mapping: string, expected: DensePreimage, signal?: AbortSignal): boolean {
   let entries = 0, origins = 0;
   for (const { path, entry, origin } of new MerklePages(db, { revision, signal }).rows(mapping)) {
     signal?.throwIfAborted();
     if (entry) entries++;
     if (origin !== null) origins++;
-    if (!samePacked(entry, expected.entries.get(path) ?? null) || origin !== (expected.origins?.get(path) ?? null)) {
-      throw corrupt(revision, 'prepared parent image differs');
-    }
+    if (!samePacked(entry, expected.entries.get(path) ?? null) || origin !== (expected.origins?.get(path) ?? null)) return false;
   }
-  if (entries !== expected.entries.size || origins !== (expected.origins?.size ?? 0)) throw corrupt(revision, 'prepared parent image differs');
+  return entries === expected.entries.size && origins === (expected.origins?.size ?? 0);
 }
 
 function stage(db: Database, prepared: PreparedRevision, signal?: AbortSignal, batchComplete?: () => void,
@@ -573,7 +602,9 @@ function stage(db: Database, prepared: PreparedRevision, signal?: AbortSignal, b
     if (evidence.parentReceipt) assertReceipt(parent, evidence.parentReceipt, ref.parent!);
     if ((evidence.parentRootSeal && parent.root.seal !== evidence.parentRootSeal) ||
       (evidence.parentVersionSeal && parent.version.seal !== evidence.parentVersionSeal)) throw corrupt(ref.revision, 'prepared parent image differs');
-    if (evidence.parent) verifyDensePreimage(db, ref.revision, parent.root.mapping, evidence.parent, signal);
+    if (evidence.parent && !sameDenseImage(db, ref.revision, parent.root.mapping, evidence.parent, signal)) {
+      throw corrupt(ref.revision, 'prepared parent image differs');
+    }
     return { root: parent.root.seal, version: parent.version.seal };
   }) : undefined;
   let position = 0, nextChunk = 0, previous: string | undefined;
@@ -588,6 +619,7 @@ function stage(db: Database, prepared: PreparedRevision, signal?: AbortSignal, b
       if (refText(current) !== refText(ref)) throw reused(ref.revision);
       const { root } = openedRoot(db, ref, current);
       if (ref.proof && root?.parent_seal !== (verifiedParent?.root ?? null)) throw reused(ref.revision);
+      if (evidence.initial && !sameDenseImage(db, ref.revision, root!.mapping, evidence.initial, signal)) throw reused(ref.revision);
       return ref.proof ? sealedRef(ref, root!, current.pagesDigest!) : ref;
     }
     const old = stageRow(db, ref.goalId, ref.revision);
@@ -598,6 +630,7 @@ function stage(db: Database, prepared: PreparedRevision, signal?: AbortSignal, b
         if (!ref.proof) return ref;
         const { root } = committable(db, ref, ref.revision);
         if (root?.parent_seal !== (verifiedParent?.root ?? null)) throw reused(ref.revision);
+        if (evidence.initial && !sameDenseImage(db, ref.revision, root.mapping, evidence.initial, signal)) throw reused(ref.revision);
         verifyStagePages(db, ref, old.pageCount!);
         return sealedRef(ref, root!, old.receipt!.pagesDigest);
       }
@@ -669,7 +702,7 @@ function stage(db: Database, prepared: PreparedRevision, signal?: AbortSignal, b
         throw corrupt(ref.revision, 'prepared parent page root changed');
       }
       const produced = new Set<string>();
-      const root = createRoot(db, provisionalVersion(db, ref, parent?.version), parent?.root, signal, hash => { produced.add(hash); });
+      const root = createRoot(db, provisionalVersion(db, ref, parent?.version), parent?.root, signal, hash => { produced.add(hash); }, evidence.initial);
       const pages = [...produced].sort();
       const claim = db.query('INSERT INTO workspace_version_stage_pages VALUES (?,?,?)');
       for (const hash of pages) claim.run(ref.goalId, ref.revision, hash);
@@ -1121,6 +1154,24 @@ export function visitVersionSources(db: Database, baseline: ReadBaseline, goalId
   });
 }
 
+/** Exact non-baseline names previously saved on this lineage, including saved deletions. */
+export function savedVersionPaths(db: Database, baseline: BaselineBinding, goalId: string, head: string): string[] {
+  if (head === baseline.tree) return [];
+  return storageRead(db, () => {
+    const scope = scopeOf(db, baseline, head, goalId);
+    const names = new Map<string, string>();
+    for (const version of ancestry(db, scope, head)) {
+      if (version.kind === 'baseline') break;
+      for (const [path, before, after] of checkedChanges(db, scope, version)) {
+        if (!before && after) names.set(pathKey(path), path);
+      }
+    }
+    if (!names.size) return [];
+    for (const path of revisionEntries(db, baseline, baseline.tree, names.values(), goalId).keys()) names.delete(pathKey(path));
+    return [...names.values()];
+  });
+}
+
 export function versionChangesDisjoint(db: Database, binding: VersionBinding, from: string, to: string, expectedSteps: number | undefined,
   disjoint: (change: ChangeRow) => boolean, signal?: AbortSignal): boolean {
   return stable(db, () => {
@@ -1329,7 +1380,7 @@ export function discardVersionMigration(db: Database, goalId: string): void {
   if (!present(db)) return;
   const eligible = () => {
     assertObjectMaintenanceClear(db);
-    const goal = db.query<{ format: number }, [string]>('SELECT format FROM goals WHERE json_extract(snapshot,\'$.board.workspace.goalId\')=?').get(goalId);
+    const goal = db.query<{ format: number }, [string]>('SELECT goal_format AS format FROM goals WHERE json_extract(snapshot,\'$.board.workspace.goalId\')=?').get(goalId);
     if (!goal || goal.format >= firstVersionGraphFormat || db.query('SELECT 1 FROM workspace_version_pins WHERE goal_id=?').get(goalId)) {
       throw new Error(`Cannot discard registered version history for ${goalId}.`);
     }

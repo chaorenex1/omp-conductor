@@ -45,7 +45,7 @@ export function branchStorage(root: string) {
   });
   using db = new Database(objectFile, { readonly: true, strict: true });
   const kinds = db.query<{ kind: number; objects: number; bodyBytes: number }, []>(
-    'SELECT kind, count(*) AS objects, sum(size) AS bodyBytes FROM content_objects GROUP BY kind ORDER BY kind').all();
+    'SELECT full_kind AS kind, count(*) AS objects, sum(size) AS bodyBytes FROM content_objects GROUP BY full_kind ORDER BY full_kind').all();
   const objects = { kinds, looseFiles: filesAt(join(directory, 'objects')) };
   const checkpoints = join(directory, 'checkpoints');
   return { control, controlDisk, objectDisk, objects, native: { manifests: filesAt(checkpoints, '.checkpoint'),

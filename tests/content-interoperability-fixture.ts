@@ -24,7 +24,7 @@ export function contentCatalog(root: string) {
 
 export function contentRow(db: Database, digest: string) {
   return db.query<{ id: number; digest: string; size: number; kind: number; bodyType: string; bodySize: number | null }, [string]>(`
-    SELECT id, digest, size, kind, typeof(body) AS bodyType, length(body) AS bodySize FROM content_objects WHERE digest = ?`).get(digest);
+    SELECT id, digest, size, full_kind AS kind, typeof(body) AS bodyType, length(body) AS bodySize FROM content_objects WHERE digest = ?`).get(digest);
 }
 
 export function catalogCheckpoint(db: Database, mode: 'PASSIVE' | 'TRUNCATE') {
@@ -54,7 +54,7 @@ export function compareRange(fd: number, expected: Buffer, offset: number, lengt
   return count;
 }
 
-export function contentBaseline(root: string, files: ReadonlyMap<string, Buffer>) {
+export function contentBaseline(root: string, files: ReadonlyMap<string, Buffer>, source: 'legacy' | 'git' = 'legacy') {
   git(root, ['init', '-q', '--initial-branch=fixture', '--template=']).check();
   git(root, ['config', 'core.autocrlf', 'false']).check();
   for (const [name, bytes] of files) {
@@ -64,5 +64,5 @@ export function contentBaseline(root: string, files: ReadonlyMap<string, Buffer>
   }
   git(root, ['add', '--force', '.']).check();
   git(root, ['-c', 'user.name=Content Test', '-c', 'user.email=content@example.test', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'fixture']).check();
-  return prepareBaseline(root);
+  return prepareBaseline(root, source === 'legacy' ? { legacyCapture: true } : undefined);
 }

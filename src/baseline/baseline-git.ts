@@ -40,7 +40,7 @@ export function optionalFile(path: string) {
 
 export function gitEnv() {
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^GIT_/i.test(name)));
-  return { ...env, GIT_NO_LAZY_FETCH: '1', GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' };
+  return { ...env, GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: '', GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' };
 }
 
 export const gitBufferLimit = 96 * 1024 * 1024;
@@ -49,7 +49,8 @@ export function git(cwd: string, args: string[], options: {
   input?: string | Buffer; literal?: boolean; maxBuffer?: number; output?: number;
 } = {}) {
   const result = spawnSync('git', [
-    '--no-optional-locks', '--no-replace-objects', ...(options.literal ? ['--literal-pathspecs'] : []), ...args,
+    '--no-optional-locks', '--no-replace-objects', '-c', 'core.fsmonitor=false',
+    ...(options.literal ? ['--literal-pathspecs'] : []), ...args,
   ], {
     cwd, env: gitEnv(), input: options.input,
     ...(options.output === undefined ? {} : { stdio: ['pipe' as const, options.output, 'pipe' as const] }),
@@ -169,7 +170,9 @@ function gitIgnorePatterns(worktree: string, paths: string[]): Map<string, strin
   if (!paths.length) return patterns;
   const result = git(worktree, ['check-ignore', '--no-index', '--non-matching', '-v', '-z', '--stdin'], { input: nul(paths) });
   if (result.code !== 0 && result.code !== 1) result.check();
-  const fields = records(result.out);
+  if (result.detail) throw new Error(`Cannot verify Git ignore rules: ${result.detail}`);
+  // Git patterns are bytes; only the leading negation and the echoed path are used.
+  const fields = result.out.toString('utf8').slice(0, -1).split('\0');
   if (fields.length !== paths.length * 4) throw new Error('Git returned an incomplete ignore evaluation');
   for (let i = 0; i < fields.length; i += 4) {
     if (fields[i + 3] !== paths[i / 4]) throw new Error('Git returned an unexpected path in its ignore evaluation');
@@ -210,15 +213,40 @@ export function indexEntries(cwd: string, scope: string): GitEntry[] {
   }).sort(order);
 }
 
+function checkedOid(repository: GitRepository, oid: string) {
+  const length = repository.objectFormat === 'sha1' ? 40 : 64;
+  if (oid.length !== length || !/^[0-9a-f]+$/.test(oid)) throw new Error(`Invalid Git object ID: ${JSON.stringify(oid)}`);
+  return oid;
+}
+
+function repositoryArgs(repository: GitRepository) {
+  return [`--git-dir=${repository.gitDir}`, `--work-tree=${repository.worktree}`];
+}
+
+export function commitTree(repository: GitRepository, head: string | null) {
+  return head === null ? null : checkedOid(repository, git(repository.worktree, [
+    ...repositoryArgs(repository), 'rev-parse', '--verify', '--end-of-options', `${checkedOid(repository, head)}^{tree}`,
+  ]).text());
+}
+
 export function headEntries(repository: GitRepository, tree: string | null): GitEntry[] {
   if (tree === null) return [];
   const { worktree, scope } = repository;
   const constrained = !!scope && process.platform !== 'win32';
-  return records(git(worktree, ['ls-tree', '-r', '-z', tree, ...(constrained ? ['--', scope] : [])],
-    { literal: constrained }).check()).flatMap(line => {
+  const result = git(worktree, [...repositoryArgs(repository), 'ls-tree', '-r', '-z', '--full-tree',
+    checkedOid(repository, tree), ...(constrained ? ['--', scope] : [])], { literal: constrained });
+  let matchedScope: string | undefined;
+  return records(result.check()).flatMap(line => {
     const tab = line.indexOf('\t');
     const [mode, , oid] = line.slice(0, tab).split(' ');
-    const path = projectPath(repository.scope, line.slice(tab + 1));
-    return path === undefined || isWorktreeInternal(path) ? [] : [{ path, oid, mode: parseInt(mode, 8) }];
+    const name = line.slice(tab + 1);
+    const path = projectPath(scope, name);
+    if (path === undefined || isWorktreeInternal(path)) return [];
+    if (scope && !constrained) {
+      const prefix = name.slice(0, scope.length);
+      if (matchedScope !== undefined && prefix !== matchedScope) throw new Error(`Ambiguous Git project scope casing: ${scope}`);
+      matchedScope = prefix;
+    }
+    return [{ path, oid: checkedOid(repository, oid), mode: parseInt(mode, 8) }];
   }).sort(order);
 }

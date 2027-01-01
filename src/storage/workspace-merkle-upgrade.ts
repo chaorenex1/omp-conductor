@@ -150,7 +150,7 @@ export function archivedMerkleCutovers(db: Database): ReadonlySet<string> {
   if (!hasTable.get('workspace_input_upgrades') || !hasTable.get(rootsTable)) return fail();
   type Owner = { backup: string | null; owner_pid: number; owner_identity: string; state: string };
   for (const { goal_id } of ids) {
-    const matches = db.query<ControlGoal, [string]>(`SELECT id,format,snapshot FROM goals
+    const matches = db.query<ControlGoal, [string]>(`SELECT id,goal_format AS format,snapshot FROM goals
       WHERE coalesce(json_extract(snapshot,'$.board.workspace.goalId'),json_extract(snapshot,'$.board.workspaceRemoved.goalId'))=? LIMIT 2`).all(goal_id);
     const [row] = matches;
     if (matches.length !== 1 || row?.format !== firstVersionGraphFormat) return fail();

@@ -1,5 +1,6 @@
 import { gitBaselineStamp } from './baseline-capture.ts';
-import { digest, git, headEntries, identity, indexEntries, inspectRepository, optionalFile, order, worktreeBoundary,
+import { captureCommitBaseline } from './baseline-head.ts';
+import { commitTree, digest, headEntries, identity, indexEntries, inspectRepository, optionalFile, order, worktreeBoundary,
   type GitEntry, type GitRepository, type RepositoryState } from './baseline-git.ts';
 import { baselineTrackedModes, directoryMode, findBaselineExclusion, gitObjectInputs, gitObjectSources, scanWorkingTreeSources,
   type BaseEntry, type CaptureControl, type Exclusion } from './baseline-files.ts';
@@ -28,6 +29,7 @@ export type Baseline = {
   head: string | null;
   tree: string;
   entries: BaseEntry[];
+  gitBaseline?: { version: 1; overlay?: BaseEntry };
   repository: GitRepository;
   headTree: { tree: string | null; entries: SourceEntry[] };
   index: { fingerprint: string | null; entries: SourceEntry[] };
@@ -54,8 +56,16 @@ function requireWorktree(state: RepositoryState): asserts state is Worktree {
 const stabilityAttempts = 4;
 
 export async function captureWorkerBaseline(state: RepositoryState,
-  control: CaptureControl & { assertAuthority(): void }, operation: string) {
+  control: CaptureControl & { assertAuthority(): void }, operation: string): Promise<{
+    baseline: Baseline; gitStamp: string; catalogIdentity?: string; ignoreStamp?: string;
+  }> {
   requireWorktree(state);
+  if (control.legacyCapture || control.legacyLooseObjects) return captureLegacyWorkerBaseline(state, control, operation);
+  return captureCommitBaseline(state, ensureBaselineObjectCatalog, control, false, operation);
+}
+
+async function captureLegacyWorkerBaseline(state: Worktree,
+  control: CaptureControl & { assertAuthority(): void }, operation: string) {
   const { root } = state;
   const signal = control.signal;
   const facts = readBaselineInputs(state, signal);
@@ -138,13 +148,15 @@ export async function captureWorkerBaseline(state: RepositoryState,
   return { baseline: buildBaseline(state, facts, tree, objects, capabilities), gitStamp: facts.gitStamp, catalogIdentity: catalog?.id };
 }
 
-/** Capture the actual files of an existing Git worktree without changing its history or index. */
+/** Prepare the same HEAD and root .gitignore inputs as startup, without accepting a team baseline. */
 export function prepareBaseline(root: string, control?: CaptureControl): Baseline {
   control?.signal?.throwIfAborted();
   const state = inspectRepository(root);
   requireWorktree(state);
-  // Standalone capture has no control-store bootstrap (unlike the worker path).
-  if (!control) initializeContentObjects(state.root);
+  if (!control?.legacyCapture && !control?.legacyLooseObjects) {
+    return captureCommitBaseline(state, initializeContentObjects, control, true).baseline;
+  }
+  initializeContentObjects(state.root);
   return withContentWriter(state.root, (write, flush) => {
     const steps = captureBaselineSteps(state, control);
     try {
@@ -167,7 +179,7 @@ function readBaselineInputs(state: Worktree, signal?: AbortSignal): BaselineInpu
   signal?.throwIfAborted();
   const { repository, head } = state;
   const gitStamp = gitBaselineStamp(repository, state.targetRef);
-  const tree = head === null ? null : git(repository.worktree, ['rev-parse', `${head}^{tree}`]).text();
+  const tree = commitTree(repository, head);
   const indexBytes = optionalFile(repository.indexPath);
   const indexFingerprint = indexBytes ? digest(indexBytes) : null;
   const internal = worktreeBoundary(state.root, repository.gitDir, repository.commonDir, repository.indexPath);

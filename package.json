@@ -1,6 +1,6 @@
 {
   "name": "@chaorenex1/omp-conductor",
-  "version": "0.9.5",
+  "version": "0.10.0",
   "description": "OMP teams with native task dispatch, shared workspaces, verified worktree delivery, and local Git commits managed by Main.",
   "publishConfig": { "access": "public" },
   "files": ["bin", "src", "prompts", "assets", "runtime/*/omp-conductor", "runtime/*/omp-conductor.exe", "native/workspace/dist/*/manifest.json", "native/workspace/dist/*/omp-workspace", "native/workspace/dist/*/omp-workspace.exe"],
@@ -19,9 +19,9 @@
     "start:macos": "sh bin/omp-conductor.sh"
   },
   "dependencies": {
-    "@oh-my-pi/pi-coding-agent": "19.8.14",
-    "@oh-my-pi/pi-natives": "19.8.14",
-    "@oh-my-pi/pi-utils": "19.8.14"
+    "@oh-my-pi/pi-coding-agent": "latest",
+    "@oh-my-pi/pi-natives": "latest",
+    "@oh-my-pi/pi-utils": "latest"
   },
   "devDependencies": {
     "@types/bun": "1.4.0",

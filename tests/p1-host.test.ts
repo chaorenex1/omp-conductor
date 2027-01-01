@@ -13,28 +13,46 @@ import registerSharedHost from '../src/host/extension.ts';
 import { identifyNativeTask, nativeDispatchName, prepareNativeTaskJob, routeSubprocess, stageNativeTaskItems } from '../src/host/route.ts';
 import { listTeams, openNamedTeam, openWorkspaceStore, teamNameOf } from '../src/storage/workspace-store.ts';
 import { prepareBaseline } from '../src/baseline/baseline.ts';
-import { directoryIdentity } from '../src/baseline/baseline-git.ts';
+import { directoryIdentity, git } from '../src/baseline/baseline-git.ts';
 import { bindAttempt, startAttempt } from '../src/planning/plan.ts';
 import { registerHandoff, SharedExpert } from '../src/tools/expert.ts';
 import type { Workspace } from '../src/workspace/workspace.ts';
 import { beginExecution } from './execution-fixture.ts';
 import { rejectedOperation } from './p2-recovery-fixture.ts';
 
-function host(root: string, sid: string, agent: ExtensionContext['agent'], tools: string[]) {
-  const events = new Map<string, (event: never, ctx: ExtensionContext) => unknown>();
+function host(root: string, sid: string, agent: ExtensionContext['agent'], tools: string[], manager?: ExtensionContext['sessionManager']) {
+  type Handler = (event: never, ctx: ExtensionContext) => unknown;
+  const events = new Map<string, Handler[]>();
   const commands = new Map<string, { handler(args: string, ctx: ExtensionContext): Promise<void> }>();
   const registered = new Map<string, { name: string; execute(...args: unknown[]): Promise<{ details?: unknown }> }>();
   const pi = { zod, sendMessage() {}, getActiveTools: () => tools, setActiveTools: (active: string[]) => { tools = active; },
     registerTool: (tool: { name: string; execute(...args: unknown[]): Promise<{ details?: unknown }> }) => registered.set(tool.name, tool),
     registerCommand: (name: string, command: { handler(args: string, ctx: ExtensionContext): Promise<void> }) => commands.set(name, command),
-    on: (name: string, fn: (event: never, ctx: ExtensionContext) => unknown) => events.set(name, fn),
+    on(name: string, fn: Handler) {
+      const handlers = events.get(name);
+      if (handlers) handlers.push(fn);
+      else events.set(name, [fn]);
+    },
   } as unknown as ExtensionAPI;
-  const ctx = { cwd: root, agent, sessionManager: { getSessionId: () => sid },
+  const ctx = { cwd: root, agent, sessionManager: manager ?? { getSessionId: () => sid },
     ui: { setStatus() {}, notify() {} }, getAsyncJobSnapshot: () => null,
   } as unknown as ExtensionContext;
   registerSharedHost(pi);
   return { ctx, pi, active: () => tools, setSessionId: (next: string) => { sid = next; },
-    event: async (name: string, event: object = {}, context = ctx) => events.get(name)?.(event as never, context),
+    async event(name: string, event: object = {}, context = ctx) {
+      const handlers = events.get(name);
+      if (!handlers) return;
+      if (name === 'session_shutdown') {
+        await Promise.all(handlers.map(async handler => handler(event as never, context)));
+        return;
+      }
+      let result: unknown;
+      for (const handler of handlers) {
+        const value = await handler(event as never, context);
+        if (value !== undefined) result = value;
+      }
+      return result;
+    },
     execute: async (name: string, args: unknown, call = 'test-call') => registered.get(name)!.execute(call, args, undefined, undefined, ctx),
     command: (name: string, args: string) => commands.get(name)!.handler(args, ctx) };
 }
@@ -51,6 +69,14 @@ async function project(run: (root: string) => Promise<void>) {
   }
 }
 
+function commitInput(root: string, file: string, content: string) {
+  git(root, ['init', '-qb', 'main', '--template=']).check();
+  writeFileSync(join(root, file), content);
+  git(root, ['add', '--force', '--', file]).check();
+  git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false',
+    '-c', 'core.hooksPath=.git/empty-hooks', 'commit', '-qm', 'Initial']).check();
+}
+
 interface ChildTools {
   execute(name: string, args: unknown, call?: string): Promise<{ details?: unknown }>;
 }
@@ -64,8 +90,6 @@ function dispatch(root: string, main: ExtensionContext, items: { task: string; n
   stageNativeTaskItems(sid, callId, items, items.map(() => ({ agent })), item => item.task!, undefined, undefined, context);
   return items.map((item, index) => {
     const member = `${main.agent.id}.${nativeDispatchName(sid, item.name ?? 'Generated')}${index === 0 ? nativeSuffix : ''}`;
-    // Experts run synchronously here; registering an absent background job would cancel their preparation.
-    if (main.agent.kind === 'main') prepareNativeTaskJob(item, member)?.(undefined);
     const options = { id: member, cwd: root, parentAgentId: main.agent.id, parentToolCallId: callId, index, agent,
       taskDepth: main.agent.depth, task: item.task } as ExecutorOptions;
     identifyNativeTask(options, { session: { sessionManager: main.sessionManager }, invocationKind: 'task',
@@ -315,8 +339,7 @@ test('only a successful lease claim can change the visible team name and dispatc
 const native = test.skipIf(process.env.OMP_CONDUCTOR_LIVE !== '1');
 
 native('only the original Main can retry a busy terminal mount and resume the same saved team', () => project(async root => {
-  execFileSync('git', ['-C', root, 'init', '-qb', 'main']);
-  writeFileSync(join(root, 'source.txt'), 'unchanged');
+  commitInput(root, 'source.txt', 'unchanged');
   const main = host(root, 'original-main', mainActor, ['task']);
   const other = host(root, 'other-main', mainActor, ['task']);
   const task = { name: 'busy-lead', task: 'Preserve the draft across cleanup' };
@@ -372,8 +395,7 @@ native('only the original Main can retry a busy terminal mount and resume the sa
 }), 15_000);
 
 for (const mode of ['r', 'r+']) native(`last ${mode} handle release automatically unmounts without a command or Main exit`, () => project(async root => {
-  execFileSync('git', ['-C', root, 'init', '-qb', 'main']);
-  writeFileSync(join(root, 'reader.txt'), 'source');
+  commitInput(root, 'reader.txt', 'source');
   const main = host(root, 'idle-main', mainActor, ['task']);
   const task = { name: 'AutoReleaseTeam', task: 'Leave a recoverable draft' };
   const handles: number[] = [];
@@ -417,7 +439,7 @@ for (const mode of ['r', 'r+']) native(`last ${mode} handle release automaticall
 }), 15_000);
 
 native('same Main retries after git init, dispatches an expert and delivers without a first commit', () => project(async root => {
-  const main = host(root, 'new-project', mainActor, ['task']);
+  let main = host(root, 'new-project', mainActor, ['task']);
   const task = { name: 'nif-diff', task: 'Start a new project' };
   await main.event('session_start');
   try {
@@ -427,6 +449,9 @@ native('same Main retries after git init, dispatches an expert and delivers with
     execFileSync('git', ['-C', root, 'init', '-qb', 'main']);
     await dispatch(root, main.ctx, [task], async (ctx, _, lead) => {
       expect(listTeams(root)).toMatchObject([{ workspace: { goalId: teamId, coordinatorLaunch: { phase: 'admitted' } } }]);
+      await main.event('session_shutdown', { reason: 'reload' });
+      main = host(root, 'new-project', mainActor, ['task'], main.ctx.sessionManager);
+      await main.event('session_start');
       expect((await lead.execute('project', { action: 'baseline' })).details)
         .toMatchObject({ state: 'prepared', targetRef: 'refs/heads/main', head: null, headTree: null, index: null });
       await dispatch(ctx.cwd, ctx, [{ name: 'Reader', task: 'Inspect the starting files' }], async (expert, _, tools) => {
@@ -570,8 +595,8 @@ native('two Main sessions independently operate logical teams in the same projec
         expect(board?.workspace?.coordinatorLaunch?.phase).toBe('admitted');
         expect(board?.workspace?.provider?.state).toBe('mounted');
         expect(ctx.cwd).not.toBe(root);
-        expect(readFileSync(join(ctx.cwd, 'source.txt'), 'utf8')).toBe('actual input');
-        expect(readFileSync(join(ctx.cwd, 'untracked.txt'), 'utf8')).toBe('untracked input');
+        expect(readFileSync(join(ctx.cwd, 'source.txt'), 'utf8')).toBe('HEAD');
+        expect(existsSync(join(ctx.cwd, 'untracked.txt'))).toBeFalse();
         writeFileSync(join(ctx.cwd, 'source.txt'), `team ${index}`);
         cwds.push(ctx.cwd);
         if (cwds.length === 2) enter.resolve();
@@ -607,7 +632,7 @@ native('two Main sessions independently operate logical teams in the same projec
     await independent.event('session_start');
     try {
       await dispatch(root, independent.ctx, [{ name: 'Third', task: 'Read while both launches await cleanup' }], async ctx => {
-        expect(readFileSync(join(ctx.cwd, 'source.txt'), 'utf8')).toBe('actual input');
+        expect(readFileSync(join(ctx.cwd, 'source.txt'), 'utf8')).toBe('HEAD');
       })[0]!;
     } finally { await independent.event('session_shutdown'); }
     const turn = Promise.withResolvers<void>();
@@ -621,6 +646,7 @@ native('two Main sessions independently operate logical teams in the same projec
     expect(listTeams(root)).toHaveLength(3);
     for (const main of mains) expect(main.ctx.cwd).toBe(root);
     expect(readFileSync(join(root, 'source.txt'), 'utf8')).toBe('actual input');
+    expect(readFileSync(join(root, 'untracked.txt'), 'utf8')).toBe('untracked input');
     expect(git('show', ':source.txt')).toBe('index');
     expect(git('rev-parse', 'HEAD')).toBe(head);
   } finally {

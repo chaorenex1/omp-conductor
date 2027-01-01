@@ -14,6 +14,7 @@ import { posixProtection } from '../src/publication/posix-worktree.ts';
 import { diskFingerprint, type DiskItem, type DiskReceipt } from '../src/publication/protected-disk.ts';
 import type { PublicationPlan } from '../src/publication/publication-state.ts';
 import { listContentObjects, withContentReader } from '../src/storage/content-objects.ts';
+import { goalFormatColumn } from '../src/storage/control-db.ts';
 import { openWorkspaceStore, type WorkspaceIntent, type WorkspaceReceipt } from '../src/storage/workspace-store.ts';
 import { saveLegacyRevision } from '../src/storage/version-legacy.ts';
 import type * as PriorBaseline from '../src/baseline/baseline.ts';
@@ -134,8 +135,6 @@ export async function seedFormatTen(root: string, launcher: string, paths = 2) {
     const stage = versions.prepareRevision(baseline, staged, stagedTree, {
       goalId, parent: detached, before: detachedTree, source: { kind: 'scan-that-did-not-publish', id: staged },
     });
-    const signal = new AbortController().signal;
-    versions.stageRevision(db, stage, signal, () => {});
     const stagedChild = '01-staged-child-sorts-before-its-parent';
     const childTree = new Map(stagedTree);
     replay.setBaselineIdentities(childTree, origins);
@@ -143,8 +142,22 @@ export async function seedFormatTen(root: string, launcher: string, paths = 2) {
     const child = versions.prepareRevision(baseline, stagedChild, childTree, {
       goalId, parent: staged, before: stagedTree, source: { kind: 'staged-child', id: stagedChild },
     });
-    versions.stageRevision(db, child, signal, () => {});
-    const pin = versions.acquireVersionPin(db, baseline, goalId, detached, { purpose: 'format ten historical reader', range: [draft] });
+    // Authentic unfinished stages and the historical pin must outlive their owner, not bypass a live-owner check.
+    const versionsModule = installedPriorPackage(launcher, 10)('src/storage/version-store.ts');
+    const stagedByPredecessor = Bun.spawnSync([process.execPath, '-e', `
+      import { Database } from 'bun:sqlite';
+      const versions = await import(${JSON.stringify(versionsModule)});
+      const { stage, child, baseline, goalId, detached, draft } = JSON.parse(await Bun.stdin.text());
+      using db = new Database(${JSON.stringify(controlFile(root))}, { strict: true });
+      const signal = new AbortController().signal;
+      versions.stageRevision(db, stage, signal, () => {});
+      versions.stageRevision(db, child, signal, () => {});
+      console.log(JSON.stringify(versions.acquireVersionPin(db, baseline, goalId, detached,
+        { purpose: 'format ten historical reader', range: [draft] })));
+    `], { stdin: Buffer.from(JSON.stringify({ stage, child, baseline: { tree: baseline.tree, rootIdentity: baseline.rootIdentity },
+      goalId, detached, draft })) });
+    assert.equal(stagedByPredecessor.exitCode, 0, stagedByPredecessor.stderr.toString());
+    const pin: string = JSON.parse(stagedByPredecessor.stdout.toString());
     await closeWorkspaceSnapshots?.(root, baseline.rootIdentity);
     store.releaseCoordinator(lease);
     return { old, baseline, versions, replay, lease, receipt, receiptKey, shared, head, detached, staged, stage: stage.ref,
@@ -181,6 +194,9 @@ export function retainLooseFixtureObjects(root: string): void {
   const directory = join(root, '.omp', 'conductor');
   if (!existsSync(join(directory, 'objects.db'))) return;
   const rows = listContentObjects(root);
+  if (rows.some(row => row.kind !== 'blob' && row.kind !== 'loose' || row.gitSource)) {
+    throw new Error('Only materialized legacy CAS objects can be converted to loose fixture storage.');
+  }
   withContentReader(root, reader => {
     for (const row of rows) if (row.kind === 'blob') {
       writeFileSync(join(directory, 'objects', row.digest), reader.read(row.digest, row.size), { flag: 'wx' });
@@ -189,7 +205,8 @@ export function retainLooseFixtureObjects(root: string): void {
   for (const suffix of ['', '-wal', '-shm']) rmSync(join(directory, `objects.db${suffix}`), { force: true });
 }
 export function inputGoal(db: Database) {
-  return db.query<{ id: number; format: number; snapshot: string }, []>('SELECT id,format,snapshot FROM goals').get()!;
+  return db.query<{ id: number; format: number; snapshot: string }, []>(
+    `SELECT id,${goalFormatColumn(db)} AS format,snapshot FROM goals`).get()!;
 }
 
 export function prepareMigrationRepository(root: string) {
@@ -210,13 +227,13 @@ export function prepareMigrationRepository(root: string) {
 
 export function migrationBaseline(root: string) {
   prepareMigrationRepository(root);
-  return prepareBaseline(root);
+  return prepareBaseline(root, { legacyCapture: true });
 }
 
 // Synthetic but valid format-7 rows. Package acceptance separately seeds its own real history through the old launcher.
-export function seedInputUpgrade(root: string, fileCount = 2, mode: InputUpgradeFixture['board']['workspace']['mode'] = 'isolated'): InputUpgradeFixture {
+export function seedInputUpgrade(root: string, fileCount = 2, mode: InputUpgradeFixture['board']['workspace']['mode'] = 'isolated',
+  initializeControl = (root: string) => openWorkspaceStore(root).close()): InputUpgradeFixture {
   const baseline = migrationBaseline(root);
-  openWorkspaceStore(root).close(); // create shared control tables, not a current-format goal
   const objects = contributionObjects(root);
   const originalBytes = Buffer.from('first shared input\n');
   const object = objects.write(originalBytes);
@@ -297,6 +314,8 @@ export function seedInputUpgrade(root: string, fileCount = 2, mode: InputUpgrade
   const receipt: WorkspaceReceipt = { ...intent, state: 'aborted', payload, payloadDigest: digest(JSON.stringify(payload)),
     result: { disposition: 'aborted_partial', batchId: planId, mainRev: partial.revision, previousRev: plan.expectedMain,
       selectedIds: plan.selected.map(item => item.id), remaining: [], paths: [ownPath], worktreeApplied: true } };
+  retainLooseFixtureObjects(root);
+  initializeControl(root); // Create shared control tables using the intended reader's physical schema.
   using db = new Database(controlFile(root), { strict: true });
   const tree = overlayTree(baseline.entries, []);
   db.transaction(() => {
@@ -313,8 +332,7 @@ export function seedInputUpgrade(root: string, fileCount = 2, mode: InputUpgrade
     db.run('INSERT INTO workspace_publication_plans VALUES (?,?,?)', [intent.goalId, planId, JSON.stringify(plan)]);
     db.run('INSERT INTO workspace_receipts VALUES (?,?,?,?)', [intent.goalId, intent.attemptId, intent.opKey, JSON.stringify(receipt)]);
     db.run('INSERT INTO workspace_baselines (goal_id,payload) VALUES (?,?)', [board.workspace.goalId, JSON.stringify(baseline)]);
-    db.run('INSERT INTO goals (format,snapshot) VALUES (7,?)', [JSON.stringify({ board })]);
+    db.run(`INSERT INTO goals (${goalFormatColumn(db)},snapshot) VALUES (7,?)`, [JSON.stringify({ board })]);
   }).immediate();
-  retainLooseFixtureObjects(root);
   return { board, baseline, files, identities, realInputs, externalInputs, tree };
 }

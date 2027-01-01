@@ -14,7 +14,7 @@ if not defined WINFSP goto :sdk_missing
 if not exist "%WINFSP%\inc\winfsp\winfsp.h" goto :sdk_missing
 if not exist "%~dp0build\" mkdir "%~dp0build" || exit /b 1
 pushd "%~dp0build" || exit /b 1
-cl /nologo /std:c++17 /EHsc /W4 /O2 /MT /utf-8 /DNOMINMAX /I"%WINFSP%\inc" ..\main.cpp ..\winfsp.cpp ..\core.cpp /Fe:omp-workspace.exe /link advapi32.lib bcrypt.lib
+cl /nologo /std:c++17 /EHsc /W4 /O2 /MT /utf-8 /DNOMINMAX /I"%WINFSP%\inc" ..\main.cpp ..\winfsp.cpp ..\core.cpp /Fe:omp-workspace.exe /link advapi32.lib bcrypt.lib shell32.lib ole32.lib
 set "RESULT=%ERRORLEVEL%"
 popd
 exit /b %RESULT%

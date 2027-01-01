@@ -352,6 +352,22 @@ if (!Bun.isMainThread) {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   }, 16000);
 
+  test('native Main survives extension reload and retires only the failed or cancelled coordinator requests', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'conductor-native-reload-'));
+    try {
+      const agent = join(dir, 'agent');
+      mkdirSync(agent);
+      const preload = fileURLToPath(new URL('../bin/shared-hooks.ts', import.meta.url));
+      const fixture = fileURLToPath(new URL('./fixtures/native-reload.ts', import.meta.url));
+      const result = Bun.spawnSync([process.execPath, '--no-env-file', '--no-install', '--preload', preload, fixture], {
+        timeout: 20000,
+        env: { ...process.env, OMP_CONDUCTOR_ROOT: dir, PI_CODING_AGENT_DIR: agent, OMP_PROFILE: '', PI_PROFILE: '',
+          PI_OFFLINE: '1', OMP_AUTH_ENCRYPT: '0' },
+      });
+      expect(result.exitCode, result.stderr.toString() || result.stdout.toString()).toBe(0);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }, 21000);
+
   test('a real Worker retains native proc cancellation without targeting another owner or stale generation', () => {
     const preload = fileURLToPath(new URL('../bin/shared-hooks.ts', import.meta.url));
     const fixture = fileURLToPath(new URL('./native-proc-worker.ts', import.meta.url));

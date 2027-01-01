@@ -6,7 +6,7 @@ import { checkPath, directoryIdentity, fold, git, isControl, records, stat } fro
 import { visitGitBlobs } from '../baseline/baseline-files.ts';
 import { exportNative } from './legacy-export.ts';
 import { clean } from '../ui/text.ts';
-import { controlLocation, currentGoalFormat, firstFullWorkspaceFormat, firstWorkspaceFormat, isWorkspaceFormat, readControlBoard,
+import { controlLocation, currentGoalFormat, firstFullWorkspaceFormat, firstWorkspaceFormat, goalFormatColumn, isWorkspaceFormat, readControlBoard,
   type ControlGoal } from '../storage/control-db.ts';
 import type { ReportedGit } from '../supervision/reports.ts';
 
@@ -43,7 +43,8 @@ export function archivedGoals(cwd: string, before = Number.MAX_SAFE_INTEGER): Ar
           WHERE report.type = 'object' AND json_type(report.value, '$.git') = 'object' ORDER BY report.key DESC LIMIT 1)
       END
     END AS reportJson
-    FROM goals WHERE id < ? AND (format = 1 OR format BETWEEN ${firstWorkspaceFormat} AND ${currentGoalFormat})
+    FROM (SELECT id,${goalFormatColumn(db)} AS format,snapshot FROM goals)
+    WHERE id < ? AND (format = 1 OR format BETWEEN ${firstWorkspaceFormat} AND ${currentGoalFormat})
       AND json_extract(snapshot, '$.board.closed') = 1 ORDER BY id DESC LIMIT 20`).all(before);
   return rows.map<ArchivedGoal>(({ reportJson, ...row }) => {
     if (!reportJson) return row;
@@ -77,8 +78,9 @@ function workflowArchive(db: Database, id: number) {
   const migration = hasTable(db, 'workspace_goal_migrations') && db.query<ControlGoal, [number, number, number]>(`
     SELECT goal_row_id AS id, format, snapshot FROM workspace_goal_migrations
     WHERE goal_row_id=? AND format BETWEEN ? AND ?`).get(id, firstWorkspaceFormat, firstFullWorkspaceFormat - 1);
+  const column = goalFormatColumn(db);
   const row = cutover || migration || db.query<ControlGoal, [number, number, number]>(`
-    SELECT id, format, snapshot FROM goals WHERE id=? AND format BETWEEN ? AND ?
+    SELECT id, ${column} AS format, snapshot FROM goals WHERE id=? AND ${column} BETWEEN ? AND ?
       AND json_extract(snapshot, '$.board.closed')=1`).get(id, firstWorkspaceFormat, firstNativeDeliveryFormat - 1);
   if (!row) return;
   const archived = readControlBoard(row);
@@ -216,7 +218,7 @@ export async function exportDelivery(cwd: string, destination: string, archiveId
   const db = new Database(file, { readonly: true, strict: true });
   let row: ControlGoal | null;
   try {
-    row = db.query<ControlGoal, [number | null]>(`SELECT id, format, snapshot FROM goals
+    row = db.query<ControlGoal, [number | null]>(`SELECT id, ${goalFormatColumn(db)} AS format, snapshot FROM goals
       WHERE id = COALESCE(?, (SELECT max(id) FROM goals))`).get(archiveId ?? null);
   } finally { db.close(); }
   if (!row || (row.format !== 1 && !isWorkspaceFormat(row.format))) throw new Error('No supported archive at that ID.');

@@ -9,11 +9,14 @@ import { ensureMainBranch } from '../../src/planning/plan.ts';
 import { advanceVersionRefs, readVersionRefs } from '../../src/storage/version-refs.ts';
 import { insertRevision, prepareRevisionDelta, revisionEntry } from '../../src/storage/version-store.ts';
 import { openWorkspaceStore, type WorkspaceLease, type WorkspaceStore } from '../../src/storage/workspace-store.ts';
+import { prepareStartupBaseline } from '../../src/tools/project.ts';
 
 export function deliveryRepository(files: Record<string, string>, configure?: (root: string) => void) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'conductor-explicit-delivery-')));
   try {
-    git(root, ['init', '-b', 'fixture']).check();
+    git(root, ['init', '-b', 'fixture', '--template=']).check();
+    git(root, ['config', 'core.autocrlf', 'false']).check();
+    git(root, ['config', 'core.hooksPath', '.git/empty-hooks']).check();
     for (const [path, value] of Object.entries(files)) {
       mkdirSync(dirname(join(root, path)), { recursive: true });
       writeFileSync(join(root, path), value);
@@ -30,7 +33,7 @@ export function deliveryRepository(files: Record<string, string>, configure?: (r
 
 export type DeliveryTeam = { store: WorkspaceStore; lease: WorkspaceLease; baseline: Baseline };
 export function deliveryTeam(root: string, name: string): DeliveryTeam {
-  const baseline = prepareBaseline(root);
+  const baseline = prepareBaseline(root, { legacyCapture: true });
   const store = openWorkspaceStore(root);
   try {
     store.start(name, 'Integrate independent team work');
@@ -38,6 +41,18 @@ export function deliveryTeam(root: string, name: string): DeliveryTeam {
     store.setBaseline(baseline, lease);
     store.mutate(ensureMainBranch, lease);
     return { store, baseline, lease };
+  } catch (error) { store.close(); throw error; }
+}
+
+/** Use the production startup capture for tests of current-format delivery. */
+export async function gitDeliveryTeam(root: string, name: string): Promise<DeliveryTeam> {
+  const store = openWorkspaceStore(root);
+  try {
+    store.start(name, 'Integrate independent team work');
+    const lease = store.claimCoordinator(name);
+    await prepareStartupBaseline({ root, store, lease });
+    store.mutate(ensureMainBranch, lease);
+    return { store, baseline: store.baseline(), lease };
   } catch (error) { store.close(); throw error; }
 }
 

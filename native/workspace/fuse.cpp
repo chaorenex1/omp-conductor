@@ -1,4 +1,5 @@
 #include "fuse-platform.hpp"
+#include "core-budget.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -10,6 +11,11 @@
 #include <shared_mutex>
 #include <thread>
 #include <unordered_map>
+
+#ifndef __APPLE__
+#include <poll.h>
+#include <sys/eventfd.h>
+#endif
 
 namespace workspace::mount {
 
@@ -23,12 +29,13 @@ public:
         std::lock_guard lock(lock_);
         return last_;
     }
+    std::atomic_uint64_t readRefusals{0};
 private:
     mutable std::mutex lock_;
     IoFault last_;
 };
-
 IoFault Root::fault() const noexcept { return health ? health->fault() : IoFault{}; }
+uint64_t Root::readRefusals() const noexcept { return health ? health->readRefusals.load() : 0; }
 
 namespace {
 
@@ -58,11 +65,15 @@ int exceptionStatus() noexcept {
         case Code::stale:
         case Code::staleGeneration: return ESTALE;
         case Code::deletePending:
+        case Code::ephemeralConflict:
         case Code::writersPending: return EBUSY;
         case Code::readOnly: return EROFS;
-        case Code::resource: return ENOSPC;
+        case Code::resource: return ENOMEM;
+        case Code::noSpace: return ENOSPC;
+        case Code::cancelled: return ECANCELED;
         case Code::corrupt:
         case Code::unconfirmed:
+        case Code::temporaryWrite:
         case Code::io: return EIO;
         }
     } catch (...) {}
@@ -72,22 +83,112 @@ int exceptionStatus() noexcept {
 template<class F> decltype(auto) journal(BranchHealth& health, IoOperation op, uint64_t id, F run,
         uint64_t offset = 0, uint32_t length = 0, bool deferred = false) {
     try { return run(); }
-    catch (...) {
+    catch (const Error& error) {
+        if (op == IoOperation::flush && error.code == Code::writersPending) throw;
+        // Admission refusal is retriable; actual I/O faults and failed kernel
+        // writeback (which may never be replayed) remain latched.
+        if (op != IoOperation::write && (error.code == Code::resource || error.code == Code::cancelled)) {
+            if (op == IoOperation::read) ++health.readRefusals;
+            throw;
+        }
+        if (deferred || error.code == Code::io || error.code == Code::corrupt || error.code == Code::unconfirmed)
+            health.record(op, exceptionStatus(), id, offset, length);
+        throw;
+    } catch (...) {
         const auto error = exceptionStatus();
-        if (deferred || error == EIO || error == ENOMEM || error == ENOSPC)
+        if (deferred || error == EIO || error == ENOMEM)
             health.record(op, error, id, offset, length);
         throw;
     }
 }
 
+template<class F> decltype(auto) interruptible(fuse_req_t request, F run) {
+    std::atomic_bool cancelled{false};
+    struct Subscription {
+        fuse_req_t request;
+        ~Subscription() { fuse_req_interrupt_func(request, nullptr, nullptr); }
+    } subscription{request};
+    fuse_req_interrupt_func(request, [](fuse_req_t, void* context) {
+        static_cast<std::atomic_bool*>(context)->store(true, std::memory_order_relaxed);
+    }, &cancelled);
+    return run(&cancelled);
+}
+
+#ifndef __APPLE__
+constexpr int accessTimeFlags = FUSE_SET_ATTR_ATIME | FUSE_SET_ATTR_ATIME_NOW;
+constexpr int modifyTimeFlags = FUSE_SET_ATTR_MTIME | FUSE_SET_ATTR_MTIME_NOW;
+constexpr int fileTimeFlags = accessTimeFlags | modifyTimeFlags;
+
+timespec currentFileTime() noexcept {
+    const auto now = std::chrono::system_clock::now().time_since_epoch();
+    const auto seconds = std::chrono::floor<std::chrono::seconds>(now);
+    return {static_cast<time_t>(seconds.count()),
+        static_cast<long>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - seconds).count())};
+}
+#endif
+
 struct Epoch {
     uint64_t prefix;
     std::shared_ptr<View> view;
+
+    Epoch(uint64_t prefix, std::shared_ptr<View> view) : prefix(prefix), view(std::move(view)) {}
 
     fuse_ino_t inode(uint64_t fileId) const {
         require(fileId && fileId <= idMask, EOVERFLOW);
         return prefix | fileId;
     }
+
+#ifndef __APPLE__
+    // Live inode attributes: a linked file may outlast its cached FUSE lookup,
+    // while a detached inode may still be held open. Neither is version data.
+    struct FileTimes {
+        std::optional<timespec> access, modify;
+        timespec change;
+    };
+    mutable std::shared_mutex timesLock;
+    std::map<uint64_t, FileTimes> times;
+    std::atomic_bool hasTimes{false};
+
+    void applyTimes(uint64_t id, struct stat& attributes) const {
+        if (!hasTimes.load(std::memory_order_acquire)) return;
+        std::shared_lock lock(timesLock);
+        const auto found = times.find(id);
+        if (found == times.end()) return;
+        const auto& value = found->second;
+        if (value.access) attributes.st_atim = *value.access;
+        if (value.modify) attributes.st_mtim = *value.modify;
+        attributes.st_ctim = value.change;
+    }
+
+    void setTimes(uint64_t id, const struct stat& attributes, int set) {
+        std::unique_lock lock(timesLock);
+        auto& value = times[id];
+        const auto now = currentFileTime();
+        if (set & accessTimeFlags)
+            value.access = set & FUSE_SET_ATTR_ATIME_NOW ? now : attributes.st_atim;
+        if (set & modifyTimeFlags)
+            value.modify = set & FUSE_SET_ATTR_MTIME_NOW ? now : attributes.st_mtim;
+        value.change = now;
+        hasTimes.store(true, std::memory_order_release);
+    }
+
+    void changeTime(uint64_t id, bool dataChanged = false) {
+        if (!hasTimes.load(std::memory_order_acquire)) return;
+        std::unique_lock lock(timesLock);
+        const auto found = times.find(id);
+        if (found == times.end()) return;
+        auto& value = found->second;
+        value.change = currentFileTime();
+        if (dataChanged) value.modify = value.change;
+    }
+
+    void forgetTimes(uint64_t id) {
+        if (!hasTimes.load(std::memory_order_acquire)) return;
+        std::unique_lock lock(timesLock);
+        times.erase(id);
+        if (times.empty()) hasTimes.store(false, std::memory_order_release);
+    }
+#endif
 };
 
 struct Branch {
@@ -174,6 +275,12 @@ struct Mount::State {
     fuse_session* session = nullptr;
 #ifdef __APPLE__
     fuse_chan* channel = nullptr;
+#else
+    enum class DispatchStatus { running, stopping, failed };
+    posix::Fd dispatchWake{-1};
+    std::atomic<DispatchStatus> dispatchStatus{DispatchStatus::running};
+    std::mutex dispatchWait;
+    bool initReceived = false;
 #endif
     bool attached = false;
     bool cleanlyDetached = false;
@@ -196,38 +303,53 @@ struct Mount::State {
     std::function<void()> onIdle;
     std::unordered_map<uint64_t, std::unique_ptr<Open>> handles;
     size_t handlePeak = 0;
-    detail::MemoryCounter probeBuffers;
-    detail::MemoryCounter& buffers;
+    std::unique_ptr<detail::Budget> probeBudget;
+    detail::Budget& budget;
 
-    State(std::string id, bool caseSensitive, detail::MemoryCounter* buffers)
-        : instance(std::move(id)), caseSensitive(caseSensitive), buffers(buffers ? *buffers : probeBuffers) {}
+    State(std::string id, bool caseSensitive, detail::Budget* budget)
+        : instance(std::move(id)), caseSensitive(caseSensitive),
+          probeBudget(budget ? nullptr : std::make_unique<detail::Budget>(detail::defaultBudgetBytes)),
+          budget(budget ? *budget : *probeBudget) {}
     ~State() { stop(); point.remove(); }
     static const fuse_lowlevel_ops& operations();
     static State& get(fuse_req_t request) { return *static_cast<State*>(fuse_req_userdata(request)); }
 
     void start();
     void stop() noexcept;
+#ifndef __APPLE__
+    void dispatchLinux() noexcept;
+    bool receiveLinux(fuse_buf& buffer) noexcept;
+    void wakeLinux(DispatchStatus status = DispatchStatus::stopping) noexcept;
+#endif
     void operational() const {
-        if (!attached || stopped.load())
-            throw Failure("PROVIDER_LOST", "The FUSE dispatcher is not connected; workspace results are unconfirmed.");
+        if (!attached || stopped.load()
+#ifndef __APPLE__
+                || dispatchStatus != DispatchStatus::running
+#endif
+        ) throw Failure("PROVIDER_LOST", "The FUSE dispatcher is not connected; workspace results are unconfirmed.");
     }
 
     static void init(void* data, fuse_conn_info* conn) noexcept {
         auto& state = *static_cast<State*>(data);
         if (conn->capable & FUSE_CAP_ATOMIC_O_TRUNC) conn->want |= FUSE_CAP_ATOMIC_O_TRUNC;
-        std::lock_guard lock(state.readyLock);
 #ifdef __APPLE__
+        std::lock_guard lock(state.readyLock);
         if (!state.caseSensitive) {
             if (!(conn->capable & FUSE_CAP_CASE_INSENSITIVE)) state.incompatible = true;
             else conn->want |= FUSE_CAP_CASE_INSENSITIVE;
         }
         if (conn->capable & FUSE_CAP_RENAME_EXCL) conn->want |= FUSE_CAP_RENAME_EXCL;
+        state.initialized = true;
+        state.readySignal.notify_one();
 #else
         // Write-through I/O still allows mmap. Release (not flush) is the writer fence.
         conn->want &= ~FUSE_CAP_WRITEBACK_CACHE;
+#ifdef FUSE_CAP_OVER_IO_URING
+        // The wakeable dispatch receives requests from the FUSE device.
+        conn->want_ext &= ~FUSE_CAP_OVER_IO_URING;
 #endif
-        state.initialized = true;
-        state.readySignal.notify_one();
+        state.initReceived = true;
+#endif
     }
 
     Physical inspect(const char* name, fuse_ino_t inode = FUSE_ROOT_ID) const;
@@ -257,19 +379,28 @@ struct Mount::State {
         return found == branches.end() ? nullptr : found->second;
     }
 
-    void markUnlinked(fuse_ino_t inode) {
+    void markUnlinked(Epoch& epoch, uint64_t id) {
         std::lock_guard lock(nodesLock);
-        const auto existing = nodes.find(inode);
+        const auto existing = nodes.find(epoch.inode(id));
         if (existing != nodes.end()) existing->second->linked = false;
+#ifndef __APPLE__
+        // For an open inode the kernel sends FORGET only after RELEASE.
+        if (existing == nodes.end()) epoch.forgetTimes(id);
+        else epoch.changeTime(id);
+#endif
     }
 
     void forgetNode(fuse_ino_t inode, uint64_t count) noexcept {
         std::lock_guard lock(nodesLock);
         const auto it = nodes.find(inode);
         if (it != nodes.end() && it->second->epoch) {
-            auto& refs = it->second->lookups;
-            if (count >= refs) nodes.erase(it);
-            else refs -= count;
+            const auto& node = it->second;
+            if (count >= node->lookups) {
+#ifndef __APPLE__
+                if (!node->linked.load()) node->epoch->forgetTimes(node->fileId);
+#endif
+                nodes.erase(it);
+            } else node->lookups -= count;
         }
     }
 
@@ -333,7 +464,8 @@ struct Mount::State {
         handlesChanged.notify_all();
     }
 
-    struct stat attributes(fuse_ino_t inode, const Info& info, bool readonly, bool linked = true) const {
+    struct stat attributes(fuse_ino_t inode, const Info& info, bool readonly, bool linked = true,
+            [[maybe_unused]] const Epoch* epoch = nullptr) const {
         require(info.size <= static_cast<uint64_t>(std::numeric_limits<off_t>::max()), EOVERFLOW);
         struct stat out{};
         out.st_ino = inode;
@@ -351,17 +483,18 @@ struct Mount::State {
         out.st_mtimespec.tv_nsec = out.st_ctimespec.tv_nsec = static_cast<long>(info.revision % 1000000000);
 #else
         out.st_mtim.tv_nsec = out.st_ctim.tv_nsec = static_cast<long>(info.revision % 1000000000);
+        if (epoch && !directory) epoch->applyTimes(info.fileId, out);
 #endif
         return out;
     }
 
     static Info synthetic() { return {"", FUSE_ROOT_ID, 0, 0, directoryMode}; }
 
-    fuse_entry_param entry(fuse_ino_t inode, const Info& info, bool readonly) const {
+    fuse_entry_param entry(fuse_ino_t inode, const Info& info, bool readonly, const Epoch* epoch = nullptr) const {
         fuse_entry_param out{};
         out.ino = inode;
         out.generation = 1; // Node IDs, not just the generation field, never alias another tree.
-        out.attr = attributes(inode, info, readonly);
+        out.attr = attributes(inode, info, readonly, true, epoch);
         // Zero TTL for all names, including negative lookups, and all attributes.
         return out;
     }
@@ -383,7 +516,7 @@ struct Mount::State {
             auto& view = *tree->view;
             const auto path = childPath(*dir, name);
             const auto info = view.stat(path);
-            const auto reply = state.entry(tree->inode(info.fileId), info, view.readOnly());
+            const auto reply = state.entry(tree->inode(info.fileId), info, view.readOnly(), tree.get());
             if (!state.retain(reply.ino)) state.remember(dir->branch, tree, info, view.open(path));
             if (fuse_reply_entry(request, &reply) != 0) state.forgetNode(reply.ino, 1);
         }, true);
@@ -411,12 +544,15 @@ struct Mount::State {
             if (ino == FUSE_ROOT_ID) out = state.attributes(ino, synthetic(), true);
             else if (fi && fi->fh) {
                 auto& open = opened(*fi);
-                out = state.attributes(ino, open.view().stat(open.file), open.view().readOnly(), open.node->linked.load());
+                out = state.attributes(ino, open.view().stat(open.file), open.view().readOnly(),
+                    open.node->linked.load(), open.epoch.get());
             } else {
                 const auto node = state.node(ino);
                 std::shared_lock lock(node->branch->names);
-                auto& view = *node->tree()->view;
-                out = state.attributes(ino, node->epoch ? view.stat(node->file) : view.stat(""), view.readOnly(), node->linked.load());
+                const auto tree = node->tree();
+                auto& view = *tree->view;
+                out = state.attributes(ino, node->epoch ? view.stat(node->file) : view.stat(""),
+                    view.readOnly(), node->linked.load(), tree.get());
             }
             fuse_reply_attr(request, &out, 0);
         }, true);
@@ -440,7 +576,8 @@ struct Mount::State {
             supported |= FUSE_SET_ATTR_KILL_SUID | FUSE_SET_ATTR_KILL_SGID;
 #endif
             // Path-based truncate can carry a kernel-generated mtime update.
-            if (resize && (set & FUSE_SET_ATTR_MTIME_NOW)) supported |= FUSE_SET_ATTR_MTIME | FUSE_SET_ATTR_MTIME_NOW;
+            if (resize && (set & FUSE_SET_ATTR_MTIME_NOW)) supported |= modifyTimeFlags;
+            if (!resize && !mode) supported |= fileTimeFlags;
 #endif
             require(!(set & ~supported), EOPNOTSUPP);
             require(!resize || (attr->st_size >= 0 && !mode), EINVAL);
@@ -454,16 +591,28 @@ struct Mount::State {
                 const auto wanted = info.mode == directoryMode ? 0700u : executable(attr->st_mode) & 0777u;
                 require((attr->st_mode & 07777u) == wanted, EOPNOTSUPP);
             }
+#ifndef __APPLE__
+            const bool setTimes = !resize && (set & fileTimeFlags);
+            if (setTimes) {
+                require(info.mode != directoryMode, EOPNOTSUPP);
+                tree->setTimes(info.fileId, *attr, set);
+            }
+#endif
             if (info.mode == directoryMode) require(!resize, EISDIR);
             else if (resize || mode) {
                 auto local = open ? Handle{} : view.open(node->path(), true);
                 auto& handle = open ? open->file : local;
                 journal(*node->branch->health, IoOperation::write, info.fileId, [&] {
-                    if (resize) view.truncate(handle, static_cast<uint64_t>(attr->st_size));
+                    if (resize) interruptible(request, [&](const std::atomic_bool* cancelled) {
+                        view.truncate(handle, static_cast<uint64_t>(attr->st_size), cancelled);
+                    });
                     else view.chmod(handle, executable(attr->st_mode));
                 });
+#ifndef __APPLE__
+                if (resize || info.mode != executable(attr->st_mode)) tree->changeTime(info.fileId, resize);
+#endif
             }
-            const auto out = state.attributes(ino, stat(), false, node->linked.load());
+            const auto out = state.attributes(ino, stat(), false, node->linked.load(), tree.get());
             fuse_reply_attr(request, &out, 0);
         });
     }
@@ -486,7 +635,12 @@ struct Mount::State {
                 open->file = view.open(node.path(), writer);
                 if (fi->flags & O_TRUNC) {
                     require(!directory, EISDIR);
-                    journal(*node.branch->health, IoOperation::write, node.fileId, [&] { view.truncate(open->file, 0); });
+                    journal(*node.branch->health, IoOperation::write, node.fileId, [&] {
+                        interruptible(request, [&](const std::atomic_bool* cancelled) { view.truncate(open->file, 0, cancelled); });
+                    });
+#ifndef __APPLE__
+                    open->epoch->changeTime(node.fileId, true);
+#endif
                     if (!writable(fi->flags)) open->file.releaseWriter();
                 } else if (!directory && !info.size && (fi->flags & O_ACCMODE) != O_WRONLY) {
                     // Buffered reads can return EOF without a FUSE read request.
@@ -565,7 +719,7 @@ struct Mount::State {
             const auto info = view.stat(file);
             require((info.mode == directoryMode) == directory, directory ? ENOTDIR : EISDIR);
             journal(*dir->branch->health, IoOperation::remove, info.fileId, [&] { view.remove(file, path); });
-            state.markUnlinked(tree->inode(info.fileId));
+            state.markUnlinked(*tree, info.fileId);
             file.releaseWriter();
             fuse_reply_err(request, 0);
         });
@@ -598,7 +752,10 @@ struct Mount::State {
                 if (target.fileId != info.fileId) replaced = target.fileId;
             } catch (const Error& error) { if (error.code != Code::notFound) throw; }
             journal(*from->branch->health, IoOperation::write, info.fileId, [&] { view.rename(file, before, after, replace); });
-            if (replaced) state.markUnlinked(tree->inode(replaced));
+            if (replaced) state.markUnlinked(*tree, replaced);
+#ifndef __APPLE__
+            if (before != after) tree->changeTime(info.fileId);
+#endif
             file.releaseWriter();
             fuse_reply_err(request, 0);
         });
@@ -630,29 +787,46 @@ struct Mount::State {
 
     static void symlink(fuse_req_t request, const char*, fuse_ino_t, const char*) noexcept { fuse_reply_err(request, EOPNOTSUPP); }
 
-    static void read(fuse_req_t request, fuse_ino_t, size_t size, off_t offset, fuse_file_info* fi) noexcept {
-        serve(request, [&](State& state) {
-            require(offset >= 0 && size <= UINT32_MAX, EINVAL);
-            auto& open = opened(*fi);
-            journal(*open.node->branch->health, IoOperation::read, open.fileId(), [&] {
-                const detail::MemoryCharge charge(state.buffers, size);
-                std::unique_ptr<char[]> buffer(size ? new char[size] : nullptr);
-                const auto bytes = open.view().read(open.file, static_cast<uint64_t>(offset), buffer.get(), size);
-                fuse_reply_buf(request, buffer.get(), bytes);
-            }, static_cast<uint64_t>(offset), static_cast<uint32_t>(size));
+    static detail::Budget::Ticket reserveReply(fuse_req_t request, State& state, size_t size) {
+        // No mount admission, file or cursor lock may be held while queued.
+        return interruptible(request, [&](const std::atomic_bool* cancelled) {
+            return state.budget.reserve(detail::BudgetClass::io, size, cancelled);
         });
     }
 
+    static void read(fuse_req_t request, fuse_ino_t, size_t size, off_t offset, fuse_file_info* fi) noexcept {
+        try {
+            require(offset >= 0 && size <= UINT32_MAX, EINVAL);
+            auto& state = get(request);
+            auto& open = opened(*fi);
+            journal(*open.node->branch->health, IoOperation::read, open.fileId(), [&] {
+                auto charge = reserveReply(request, state, size);
+                std::unique_ptr<char[]> buffer(size ? new char[size] : nullptr);
+                charge.commit();
+                charge.setPinned(true);
+                const auto bytes = open.view().read(open.file, static_cast<uint64_t>(offset), buffer.get(), size);
+                fuse_reply_buf(request, buffer.get(), bytes);
+            }, static_cast<uint64_t>(offset), static_cast<uint32_t>(size));
+        } catch (...) { fuse_reply_err(request, exceptionStatus()); }
+    }
+
     static void write(fuse_req_t request, fuse_ino_t, const char* data, size_t size, off_t offset, fuse_file_info* fi) noexcept {
-        serve(request, [&](State&) {
+        // The registered Open fences unmount; do not hold admission while
+        // View::write waits for a budget ticket.
+        try {
             require(offset >= 0 && size <= UINT32_MAX, EINVAL);
             auto& open = opened(*fi);
             const auto bytes = journal(*open.node->branch->health, IoOperation::write, open.fileId(), [&] {
-                return open.view().write(open.file, static_cast<uint64_t>(offset), data, size,
-                    !fi->writepage && (open.flags & O_APPEND), fi->writepage);
+                return interruptible(request, [&](const std::atomic_bool* cancelled) {
+                    return open.view().write(open.file, static_cast<uint64_t>(offset), data, size,
+                        !fi->writepage && (open.flags & O_APPEND), fi->writepage, cancelled);
+                });
             }, static_cast<uint64_t>(offset), static_cast<uint32_t>(size), fi->writepage);
+#ifndef __APPLE__
+            if (bytes) open.epoch->changeTime(open.fileId(), true);
+#endif
             fuse_reply_write(request, bytes);
-        });
+        } catch (...) { fuse_reply_err(request, exceptionStatus()); }
     }
 
     static void flush(fuse_req_t request, fuse_ino_t, fuse_file_info* fi) noexcept {
@@ -670,58 +844,79 @@ struct Mount::State {
     }
 
     static void readdir(fuse_req_t request, fuse_ino_t ino, size_t size, off_t offset, fuse_file_info* fi) noexcept {
-        serve(request, [&](State& state) {
-            require(offset >= 0, EINVAL);
+        try {
+            require(offset >= 0 && size <= UINT32_MAX, EINVAL);
             if (!size) { fuse_reply_buf(request, nullptr, 0); return; }
             auto& open = opened(*fi);
-            std::lock_guard lock(open.cursor);
-            const detail::MemoryCharge charge(state.buffers, size);
-            std::unique_ptr<char[]> buffer(new char[size]);
-            size_t used = 0;
-            const auto emit = [&](const char* name, fuse_ino_t child, const Info& info, bool readonly, off_t next) {
-                const auto attr = state.attributes(child, info, readonly);
-                const auto count = fuse_add_direntry(request, buffer.get() + used, size - used, name, &attr, next);
-                if (count > size - used) return false;
-                used += count;
+            const auto run = [&] { readDirectory(request, ino, size, offset, open); };
+            if (open.node)
+                journal(*open.node->branch->health, IoOperation::read, open.fileId(), run,
+                    static_cast<uint64_t>(offset), static_cast<uint32_t>(size));
+            else run();
+        } catch (...) { fuse_reply_err(request, exceptionStatus()); }
+    }
+
+    static void readDirectory(fuse_req_t request, fuse_ino_t ino, size_t size, off_t offset, Open& open) {
+        auto& state = get(request);
+        auto charge = reserveReply(request, state, size);
+        std::unique_ptr<char[]> buffer(new char[size]);
+        charge.commit();
+        charge.setPinned(true);
+        const auto used = fillDirectoryPage(state, request, ino, buffer.get(), size, offset, open);
+        // The reply can immediately let RELEASEDIR destroy Open. Drop the
+        // cursor and branch guards before handing the page to the kernel.
+        fuse_reply_buf(request, used ? buffer.get() : nullptr, used);
+    }
+
+    static size_t fillDirectoryPage(State& state, fuse_req_t request, fuse_ino_t ino, char* buffer,
+            size_t size, off_t offset, Open& open) {
+        std::lock_guard cursor(open.cursor);
+        size_t used = 0;
+        const auto emit = [&](const char* name, fuse_ino_t child, const Info& info, bool readonly, off_t next) {
+            const auto attr = state.attributes(child, info, readonly);
+            const auto count = fuse_add_direntry(request, buffer + used, size - used, name, &attr, next);
+            if (count > size - used) return false;
+            used += count;
+            return true;
+        };
+        const auto node = open.node.get();
+        std::shared_lock<std::shared_mutex> names;
+        if (node) names = std::shared_lock(node->branch->names);
+        const bool readonly = !node || open.view().readOnly();
+        if (offset == 0) {
+            const auto self = node ? open.view().stat(open.file) : synthetic();
+            open.directoryRevision = self.revision;
+            open.next = 0;
+            open.marker.clear();
+            if (!emit(".", ino, self, readonly, ++offset)) return 0;
+        } else if (node && open.directoryRevision == std::numeric_limits<uint64_t>::max()) {
+            open.directoryRevision = open.view().stat(open.file).revision;
+        }
+        if (offset == 1) {
+            const bool volumeParent = !node || !node->epoch;
+            const auto ancestor = volumeParent ? synthetic() : node->linked.load() ? open.view().parent(open.file) : open.view().stat(open.file);
+            const auto number = volumeParent ? FUSE_ROOT_ID : ancestor.fileId == rootFileId ? node->branch->inode : open.epoch->inode(ancestor.fileId);
+            if (!emit("..", number, ancestor, readonly, ++offset)) return used;
+        }
+        if (node) {
+            // Leave the previous cursor intact if this page cannot be read.
+            const bool resume = offset == open.next;
+            const auto marker = resume ? std::string_view(open.marker) : std::string_view{};
+            std::string last;
+            off_t position = resume ? offset : 2;
+            const auto emitChild = [&](std::string_view name, const Info& info) {
+                if (position >= offset && !emit(name.data(), open.epoch->inode(info.fileId), info, readonly, position + 1))
+                    return false;
+                ++position;
+                last.assign(name);
                 return true;
             };
-            const auto node = open.node.get();
-            std::shared_lock<std::shared_mutex> names;
-            if (node) names = std::shared_lock(node->branch->names);
-            const bool readonly = !node || open.view().readOnly();
-            if (offset == 0) {
-                const auto self = node ? open.view().stat(open.file) : synthetic();
-                open.directoryRevision = self.revision;
-                open.next = 0;
-                open.marker.clear();
-                if (!emit(".", ino, self, readonly, ++offset)) { fuse_reply_buf(request, nullptr, 0); return; }
-            } else if (node && open.directoryRevision == std::numeric_limits<uint64_t>::max()) {
-                open.directoryRevision = open.view().stat(open.file).revision;
-            }
-            if (offset == 1) {
-                const bool volumeParent = !node || !node->epoch;
-                const auto ancestor = volumeParent ? synthetic() : node->linked.load() ? open.view().parent(open.file) : open.view().stat(open.file);
-                const auto number = volumeParent ? FUSE_ROOT_ID : ancestor.fileId == rootFileId ? node->branch->inode : open.epoch->inode(ancestor.fileId);
-                if (!emit("..", number, ancestor, readonly, ++offset)) { fuse_reply_buf(request, buffer.get(), used); return; }
-            }
-            if (node) {
-                // Most calls resume the previous page. Seek/telldir can also use any previously returned index.
-                auto last = offset == open.next ? std::move(open.marker) : std::string{};
-                off_t position = offset == open.next ? offset : 2;
-                const auto emitChild = [&](std::string_view name, const Info& info) {
-                    if (position >= offset && !emit(name.data(), open.epoch->inode(info.fileId), info, readonly, position + 1))
-                        return false;
-                    ++position;
-                    last.assign(name);
-                    return true;
-                };
-                open.view().enumerate(open.file, last, open.directoryRevision, std::cref(emitChild));
-                open.next = position;
-                open.marker = std::move(last);
-            }
-            // Capability names are only available through exact lookup, never parent enumeration.
-            fuse_reply_buf(request, buffer.get(), used);
-        });
+            open.view().enumerate(open.file, marker, open.directoryRevision, std::cref(emitChild));
+            open.next = position;
+            if (!resume || !last.empty()) open.marker = std::move(last);
+        }
+        // Capability names are only available through exact lookup, never parent enumeration.
+        return used;
     }
 
     static void statfs(fuse_req_t request, fuse_ino_t) noexcept {
@@ -770,6 +965,71 @@ const fuse_lowlevel_ops& Mount::State::operations() {
     return table;
 }
 
+#ifndef __APPLE__
+void Mount::State::wakeLinux(DispatchStatus status) noexcept {
+    auto previous = DispatchStatus::running;
+    if (!dispatchStatus.compare_exchange_strong(previous, status)) return;
+    while (::eventfd_write(dispatchWake.value, 1) != 0 && errno == EINTR) {}
+}
+
+bool Mount::State::receiveLinux(fuse_buf& buffer) noexcept {
+    while (dispatchStatus == DispatchStatus::running) {
+        const auto result = fuse_session_receive_buf(session, &buffer);
+        if (result > 0) return true;
+        if (result == -EINTR) continue;
+        if (result != -EAGAIN) {
+            wakeLinux(result < 0 ? DispatchStatus::failed : DispatchStatus::stopping);
+            break;
+        }
+        // One idle reader waits for queue readiness; callbacks and reads of
+        // queued requests still run in parallel. Leave the wake fd readable.
+        std::lock_guard lock(dispatchWait);
+        if (dispatchStatus != DispatchStatus::running) break;
+        pollfd fds[] = {{dispatchWake.value, POLLIN, 0}, {fuse_session_fd(session), POLLIN, 0}};
+        if (::poll(fds, 2, -1) < 0 && errno != EINTR) {
+            wakeLinux(DispatchStatus::failed);
+            break;
+        }
+    }
+    return false;
+}
+
+void Mount::State::dispatchLinux() noexcept {
+    struct ReceiveBuffer {
+        fuse_buf value{};
+        ~ReceiveBuffer() { std::free(value.mem); }
+    };
+    {
+        // Finish INIT before parallel receives allocate their negotiated buffers.
+        ReceiveBuffer initBuffer;
+        while (!initReceived) {
+            if (!receiveLinux(initBuffer.value)) return;
+            fuse_session_process_buf(session, &initBuffer.value);
+        }
+    }
+    if (fuse_session_exited(session)) return;
+    const auto serveRequests = [this] {
+        ReceiveBuffer buffer;
+        while (receiveLinux(buffer.value)) fuse_session_process_buf(session, &buffer.value);
+    };
+    // Match libfuse3's ten-worker pool, with this dispatcher as one worker.
+    std::array<std::thread, 9> workers;
+    try {
+        for (auto& worker : workers) worker = std::thread(serveRequests);
+        {
+            std::lock_guard lock(readyLock);
+            initialized = dispatchStatus == DispatchStatus::running;
+        }
+        readySignal.notify_one();
+    } catch (const std::system_error& error) {
+        std::fprintf(stderr, "%s: Cannot start FUSE workers: %s\n", posix::driverFailure, error.what());
+        wakeLinux(DispatchStatus::failed);
+    }
+    serveRequests();
+    for (auto& worker : workers) if (worker.joinable()) worker.join();
+}
+#endif
+
 void Mount::State::start() {
     posix::driverVersion();
 #ifndef __APPLE__
@@ -784,17 +1044,41 @@ void Mount::State::start() {
     if (!session) throw Failure("MACFUSE_ABI", "Cannot create a macFUSE session with the required mount options.");
     fuse_session_add_chan(session, channel);
 #else
+    dispatchWake.value = ::eventfd(0, EFD_CLOEXEC);
+    if (dispatchWake.value < 0)
+        throw Failure(posix::driverFailure, "Cannot create the FUSE dispatcher wake fd: " + posix::systemError(errno));
     posix::Args args("-odefault_permissions,nosuid,nodev,auto_unmount,subtype=omp-workspace,fsname=" + source);
     session = fuse_session_new(&args.value, &operations(), sizeof(fuse_lowlevel_ops), this);
     if (!session) throw Failure("FUSE3_ABI", "Cannot create a FUSE3 session with the required mount options.");
     if (fuse_session_mount(session, point.path.c_str()) != 0) throw Failure(posix::driverFailure, posix::mountHelp);
 #endif
     attached = true;
+#ifndef __APPLE__
+    const auto fd = fuse_session_fd(session);
+    const auto flags = ::fcntl(fd, F_GETFL);
+    if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0)
+        throw Failure(posix::driverFailure, "Cannot configure the FUSE device fd: " + posix::systemError(errno));
+#endif
     dispatcher = std::thread([this] {
 #ifdef __APPLE__
         fuse_session_loop_mt(session);
 #else
-        fuse_session_loop_mt(session, 0);
+        dispatchLinux();
+        if (dispatchStatus == DispatchStatus::failed) {
+            bool unmount;
+            {
+                std::unique_lock lock(admission);
+                unmount = !closing;
+                closing = true;
+            }
+            // A failed receiver can leave statfs and other kernel requests
+            // blocked. Retire the transport after the last worker, not after
+            // the control thread returns from those requests. If close owns
+            // detach already, only close the device and let it finish.
+            if (unmount) fuse_session_unmount(session);
+            fuse_session_destroy(session);
+            session = nullptr;
+        }
 #endif
         {
             std::scoped_lock lock(readyLock, handlesLock);
@@ -806,8 +1090,11 @@ void Mount::State::start() {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
     {
         std::unique_lock lock(readyLock);
-        if (!readySignal.wait_until(lock, deadline, [&] { return initialized || stopped; }) || !initialized || stopped)
-            throw Failure(posix::driverFailure, posix::mountHelp);
+        if (!readySignal.wait_until(lock, deadline, [&] { return initialized || stopped; }) || !initialized || stopped
+#ifndef __APPLE__
+                || dispatchStatus != DispatchStatus::running
+#endif
+        ) throw Failure(posix::driverFailure, posix::mountHelp);
     }
 #ifdef __APPLE__
     // INIT negotiates the connection, not the asynchronous mount helper's outcome.
@@ -862,19 +1149,33 @@ void Mount::State::stop() noexcept {
         }
     }
 #else
-    if (session && attached && !cleanlyDetached) fuse_session_unmount(session);
+    // Normal unmount only detaches this namespace. Other namespaces can
+    // retain the superblock, so never wait for ENODEV to stop our readers.
+    if (dispatcher.joinable()) wakeLinux();
 #endif
     if (dispatcher.joinable()) dispatcher.join();
 #ifndef __APPLE__
-    if (session && attached && cleanlyDetached) fuse_session_unmount(session);
+    if (session && attached) {
+        // libfuse unmount also releases its bookkeeping, but it lazily
+        // unmounts by path if the device is still connected. After a clean
+        // detach only use it when the device is already disconnected.
+        bool releaseMountpoint = !cleanlyDetached;
+        if (cleanlyDetached) {
+            pollfd device{fuse_session_fd(session), 0, 0};
+            int result;
+            do { result = ::poll(&device, 1, 0); } while (result < 0 && errno == EINTR);
+            releaseMountpoint = result > 0 && (device.revents & POLLERR);
+        }
+        if (releaseMountpoint) fuse_session_unmount(session);
+    }
 #endif
     if (session) fuse_session_destroy(session);
     session = nullptr;
     attached = false;
 }
 
-Mount::Mount(std::string instance, bool caseSensitiveNames, detail::MemoryCounter* buffers)
-    : state_(std::make_unique<State>(std::move(instance), caseSensitiveNames, buffers)) { state_->start(); }
+Mount::Mount(std::string instance, bool caseSensitiveNames, detail::Budget* budget)
+    : state_(std::make_unique<State>(std::move(instance), caseSensitiveNames, budget)) { state_->start(); }
 
 Mount::~Mount() = default;
 const Root& Mount::root() const { return state_->mounted; }
@@ -916,7 +1217,7 @@ Root Mount::add(std::shared_ptr<View> view, std::string group) {
     auto& state = *state_;
     verify(state.mounted);
     if (state.nextEpoch > UINT16_MAX) throw Failure("WORKSPACE_RESOURCE", "The mount's inode generation space is exhausted.");
-    auto epoch = std::make_shared<Epoch>(Epoch{state.nextEpoch << identityBits, std::move(view)});
+    auto epoch = std::make_shared<Epoch>(state.nextEpoch << identityBits, std::move(view));
     auto branch = std::make_shared<Branch>(std::move(epoch), std::move(group));
     auto node = std::make_shared<Node>(branch, nullptr, Handle{}, rootFileId);
     const auto label = std::string(viewPrefix) + posix::secret();
@@ -957,9 +1258,12 @@ std::pair<std::shared_ptr<View>, Checkpoint> Mount::switchView(const Root& root,
     }
     if (previous->readOnly()) throw Error(Code::readOnly, "Cannot switch an immutable workspace snapshot.");
     drainWriters(*previous);
-    auto next = std::make_shared<Epoch>(Epoch{state.nextEpoch << identityBits, nullptr});
-    std::unique_lock lock(node->branch->names);
-    auto result = engine.switchView(group, generation, expectedSeq, changes, restoreToken);
+    auto next = std::make_shared<Epoch>(state.nextEpoch << identityBits, nullptr);
+    std::unique_lock<std::shared_mutex> publication;
+    auto result = engine.switchView(group, generation, expectedSeq, changes, restoreToken, [&] {
+        publication = std::unique_lock(node->branch->names);
+        if (node->branch->current->view != previous) throw Error(Code::stale, "The mounted branch changed before the switch.");
+    });
     next->view = result.first;
     // Publish only after durability. New lookups get a new inode/cache domain;
     // the existing root/cwd and read descriptors into the sealed tree remain valid.
@@ -995,6 +1299,9 @@ void Mount::close(std::function<void()> onIdle) {
         for (const auto& [_, node] : state.branches) {
             try {
                 journal(*node->branch->health, IoOperation::flush, 0, [&] { node->branch->current->view->flush(); }, 0, 0, true);
+            } catch (const Error& error) {
+                if (error.code == Code::resource || error.code == Code::cancelled) throw;
+                throw Failure("WORKSPACE_IO_FAULT", "Cannot flush workspace before unmounting: " + posix::systemError(exceptionStatus()));
             } catch (...) {
                 throw Failure("WORKSPACE_IO_FAULT", "Cannot flush workspace before unmounting: " + posix::systemError(exceptionStatus()));
             }

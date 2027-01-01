@@ -72,7 +72,7 @@ async function checkCatalog(root: string, expected: ReadonlyMap<string, number>,
   const loose: string[] = [];
   let verified = 0;
   for (const row of db.query<{ digest: string; size: number; kind: number; body: Uint8Array | null }, []>(
-    'SELECT digest,size,kind,body FROM content_objects').iterate()) {
+    'SELECT digest,size,full_kind AS kind,body FROM content_objects').iterate()) {
     assert.equal(row.size, expected.get(row.digest), `unexpected catalog row ${row.digest}`);
     if (row.size > contentBoundary) {
       assert.equal(row.kind, 0);
@@ -272,7 +272,7 @@ async function sqliteSample(round: number, contention: boolean, evidence = false
       const acquired = performance.now();
       const release = () => {
         try {
-          lock.run('INSERT INTO content_objects(digest,size,kind,body) VALUES(?,?,1,?)', [smallId, small.length, small]);
+          lock.run('INSERT INTO content_objects(digest,size,full_kind,body) VALUES(?,?,1,?)', [smallId, small.length, small]);
           const commit = performance.now();
           lock.exec('COMMIT');
           smallWriterCommitMs = elapsed(commit);

@@ -145,11 +145,11 @@ live('missing dependency bytes cannot fall back to the live tree or give a false
     const storage = join(baseline.root, '.omp', 'conductor');
     {
       using catalog = new Database(join(storage, 'objects.db'), { readwrite: true, strict: true });
-      const row = catalog.query<{ body: Uint8Array }, [string]>('SELECT body FROM content_objects WHERE digest=? AND kind=1').get(object);
+      const row = catalog.query<{ body: Uint8Array }, [string]>('SELECT body FROM content_objects WHERE digest=? AND full_kind=1').get(object);
       expect(Buffer.from(row!.body).toString()).toBe(installed);
       // A valid but unregistered old loose copy must not mask the missing authoritative row.
       writeFileSync(join(storage, 'objects', object), row!.body, { flag: 'wx' });
-      expect(catalog.run('DELETE FROM content_objects WHERE digest=? AND kind=1', [object]).changes).toBe(1);
+      expect(catalog.run('DELETE FROM content_objects WHERE digest=? AND full_kind=1', [object]).changes).toBe(1);
     }
 
     writeFileSync(join(baseline.root, broken), replacement);
@@ -192,7 +192,7 @@ live('an attested empty file with a missing sealed body fails its first readable
     const { object } = baseline.entries.find(entry => entry.path === name)!;
     {
       using catalog = new Database(join(baseline.root, '.omp', 'conductor', 'objects.db'), { readwrite: true, strict: true });
-      expect(catalog.run('DELETE FROM content_objects WHERE digest=? AND kind=1 AND size=0', [object!]).changes).toBe(1);
+      expect(catalog.run('DELETE FROM content_objects WHERE digest=? AND full_kind=1 AND size=0', [object!]).changes).toBe(1);
     }
     const opened = await workspace.openView('empty', 1, undefined, false, crypto.randomUUID());
     const namePath = join(opened.cwd, name);

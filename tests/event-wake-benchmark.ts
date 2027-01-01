@@ -5,6 +5,7 @@ import type { ExtensionContext } from '@oh-my-pi/pi-coding-agent';
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { cpus, release, tmpdir, totalmem } from 'node:os';
 import { join } from 'node:path';
+import { ompVersion } from '../bin/launch.mjs';
 import type { WorkspaceOwner } from '../src/host/dispatch.ts';
 import type { FeedbackRecord } from '../src/planning/control.ts';
 import { processStopped } from '../src/storage/process-identity.ts';
@@ -19,7 +20,7 @@ assert(Number.isInteger(idleMs) && idleMs >= 1250 && idleMs <= 10_000, 'Expected
 const main = 'benchmark-main';
 const ctx = { getAsyncJobSnapshot: () => null } as unknown as ExtensionContext;
 const pollMs = 150;
-const boardQuery = /^SELECT id, format, snapshot FROM goals (?:ORDER BY|WHERE)\b/i;
+const boardQuery = /^SELECT id, goal_format AS format, snapshot FROM goals (?:ORDER BY|WHERE)\b/i;
 
 function meter() {
   const query = Database.prototype.query;
@@ -198,8 +199,7 @@ async function waitFor<T>(result: Promise<T>, label: string): Promise<T> {
   finally { clearTimeout(timeout); }
 }
 
-const pkg = JSON.parse(readFileSync(join(import.meta.dir, '..', 'package.json'), 'utf8')) as { dependencies: Record<string, string> };
 console.log(JSON.stringify({ type: 'event-wake-environment', bun: Bun.version, os: process.platform, release: release(), arch: process.arch,
-  cpu: cpus()[0]?.model, memoryBytes: totalmem(), omp: pkg.dependencies['@oh-my-pi/pi-coding-agent'], idleMs,
+  cpu: cpus()[0]?.model, memoryBytes: totalmem(), omp: ompVersion(join(import.meta.dir, '../bin')), idleMs,
   note: 'CPU includes measurement hooks and this Bun process’s workers, not the native provider process.' }));
 for (const strategy of ['controlled-150ms', 'owner-observe'] as const) await measure(strategy);

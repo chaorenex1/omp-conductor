@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { closeSync, constants, fsyncSync, fstatSync, mkdirSync, openSync, readFileSync, readSync,
   rmSync, writeFileSync, type BigIntStats } from 'node:fs';
+import { open } from 'node:fs/promises';
 import { dirname, isAbsolute, join, toNamespacedPath } from 'node:path';
 import { dlopen, ptr, read } from 'bun:ffi';
 import { identity, stat } from '../baseline/baseline-git.ts';
@@ -18,6 +19,9 @@ export type ContentSource = {
   copy?(fd: number): void;
 };
 export type VerifyContentOptions = { signal?: AbortSignal; onBytes?: (bytes: number) => void };
+
+/** The view is read-only and borrowed until the callback returns, before final source verification. */
+export type ContentWindowVisit = (bytes: Buffer, offset: number) => void;
 
 function mkdir(path: string) {
   try { mkdirSync(path, { mode: 0o700 }); }
@@ -57,7 +61,7 @@ export function checkedContentPaths(root: string, create = false) {
     }
   }
   let catalog = checkFiles();
-  return { file, objects, get catalogKey() {
+  return { file, objects, rootIdentity: identities[0]!, get catalogKey() {
     if (!catalog) throw new Error(`Missing Conductor object catalog: ${file}`);
     return `${identities[0]}/${identity(catalog)}`;
   }, bind() {
@@ -178,12 +182,18 @@ function unchanged(left: BigIntStats, right: BigIntStats): boolean {
     left.mtimeNs === right.mtimeNs && left.ctimeNs === right.ctimeNs;
 }
 
+export function assertLooseBinding(path: string, digest: string, size: number, expected: BigIntStats): void {
+  if (!unchanged(expected, looseInfo(path, digest, size))) throw new Error(`Conductor loose object changed during read: ${digest}`);
+}
+
+const looseReadFlags = constants.O_RDONLY | (windows ? 0 : constants.O_NOFOLLOW);
+
 export function visitLoose<T>(path: string, digest: string, size: number | undefined,
   visit: (fd: number, size: number, info: BigIntStats) => T): T {
   const info = looseInfo(path, digest, size);
   const length = Number(info.size);
   assertObjectKey(digest, length);
-  const fd = openSync(path, constants.O_RDONLY | (windows ? 0 : constants.O_NOFOLLOW));
+  const fd = openSync(path, looseReadFlags);
   try {
     if (!unchanged(info, fstatSync(fd, { bigint: true }))) throw new Error(`Conductor loose object replaced during read: ${digest}`);
     const result = visit(fd, length, info);
@@ -194,26 +204,69 @@ export function visitLoose<T>(path: string, digest: string, size: number | undef
   } finally { closeSync(fd); }
 }
 
-function verifyLooseSnapshot(path: string, digest: string, size?: number, options?: VerifyContentOptions) {
-  return visitLoose(path, digest, size, (fd, length, info) => {
-    const hash = createHash('sha256');
-    const chunk = Buffer.allocUnsafe(Math.min(length, blobLimit));
-    for (let offset = 0; offset < length;) {
+function looseWindows(digest: string, size: number, options?: VerifyContentOptions, visit?: ContentWindowVisit) {
+  const hash = createHash('sha256');
+  const chunk = Buffer.allocUnsafe(Math.min(size, blobLimit));
+  let offset = 0;
+  return {
+    chunk,
+    get offset() { return offset; },
+    get length() { return Math.min(chunk.length, size - offset); },
+    accept(count: number) {
+      if (!count) throw new Error(`Short Conductor loose object read: ${digest}`);
       options?.signal?.throwIfAborted();
-      const read = readSync(fd, chunk, 0, Math.min(chunk.length, length - offset), offset);
-      if (!read) throw new Error(`Short Conductor loose object read: ${digest}`);
-      hash.update(read === chunk.length ? chunk : chunk.subarray(0, read));
-      options?.onBytes?.(read);
-      offset += read;
-    }
-    options?.signal?.throwIfAborted();
-    if (hash.digest('hex') !== digest) throw new Error(`Corrupt Conductor loose object (digest): ${digest}`);
+      const bytes = count === chunk.length ? chunk : chunk.subarray(0, count);
+      hash.update(bytes);
+      options?.onBytes?.(count);
+      options?.signal?.throwIfAborted();
+      visit?.(bytes, offset);
+      options?.signal?.throwIfAborted();
+      offset += count;
+    },
+    finish() {
+      options?.signal?.throwIfAborted();
+      if (hash.digest('hex') !== digest) throw new Error(`Corrupt Conductor loose object (digest): ${digest}`);
+    },
+  };
+}
+
+function verifyLooseSnapshot(path: string, digest: string, size?: number, options?: VerifyContentOptions, visit?: ContentWindowVisit) {
+  options?.signal?.throwIfAborted();
+  return visitLoose(path, digest, size, (fd, length, info) => {
+    const window = looseWindows(digest, length, options, visit);
+    while (window.offset < length) window.accept(readSync(fd, window.chunk, 0, window.length, window.offset));
+    window.finish();
     return info;
   });
 }
 
 export function verifyLoose(path: string, digest: string, size?: number, options?: VerifyContentOptions) {
   return Number(verifyLooseSnapshot(path, digest, size, options).size);
+}
+
+export function streamLoose(path: string, digest: string, size: number, visit: ContentWindowVisit, options?: VerifyContentOptions): void {
+  verifyLooseSnapshot(path, digest, size, options, visit);
+}
+
+export async function streamLooseAsync(path: string, digest: string, size: number, visit: ContentWindowVisit,
+  options?: VerifyContentOptions): Promise<void> {
+  options?.signal?.throwIfAborted();
+  assertObjectKey(digest, size);
+  const info = looseInfo(path, digest, size);
+  const file = await open(path, looseReadFlags);
+  try {
+    if (!unchanged(info, await file.stat({ bigint: true }))) throw new Error(`Conductor loose object replaced during read: ${digest}`);
+    const window = looseWindows(digest, size, options, visit);
+    while (window.offset < size) {
+      options?.signal?.throwIfAborted();
+      window.accept((await file.read(window.chunk, 0, window.length, window.offset)).bytesRead);
+    }
+    window.finish();
+    if (!unchanged(info, await file.stat({ bigint: true })) || !unchanged(info, looseInfo(path, digest, size))) {
+      throw new Error(`Conductor loose object changed during read: ${digest}`);
+    }
+  } finally { await file.close(); }
+  options?.signal?.throwIfAborted();
 }
 
 export function sealContentBytes(bytes: Buffer): Buffer {
@@ -246,9 +299,19 @@ export type StagedLoose = {
 
 /** Keep a new loose object private until an uncommitted catalog insertion wins. */
 export function stageLoose(objects: string, source: Omit<ContentSource, 'object'> & { object?: string }, temporary: string | undefined,
-  options: VerifyContentOptions & { bindTemporary?: (identity: string | null) => void }, check: () => unknown): StagedLoose {
+  options: VerifyContentOptions & { bindTemporary?: (identity: string | null) => void; reuse: (digest: string) => boolean },
+  check: () => unknown): StagedLoose | string {
   const { size, bytes, stream, copy } = source;
   let object = source.object;
+  // A caller-supplied buffer can be hashed before making any spool. If the caller supplies
+  // a temporary binding callback, keep the measured bytes independent of that callback.
+  const measured = object === undefined && bytes
+    ? (options.bindTemporary ? sealContentBytes(bytes) : snapshotSharedBytes(bytes)) : undefined;
+  if (measured) object = createHash('sha256').update(measured).digest('hex');
+  if (object !== undefined && options.reuse(object)) {
+    if (bytes && !measured) verifyBytes(snapshotSharedBytes(bytes), object, size);
+    return object;
+  }
   let destination = object === undefined ? undefined : join(objects, object);
   let proof: BigIntStats | undefined;
   let temp: string | undefined;
@@ -284,9 +347,7 @@ export function stageLoose(objects: string, source: Omit<ContentSource, 'object'
         token = identity(fstatSync(fd, { bigint: true }));
         options.bindTemporary?.(token);
         if (bytes) {
-          const body = snapshotSharedBytes(bytes);
-          if (object === undefined) object = createHash('sha256').update(body).digest('hex');
-          else verifyBytes(body, object, size);
+          const body = measured ?? verifyBytes(snapshotSharedBytes(bytes), object!, size);
           writeFileSync(fd, body);
         } else if (stream) {
           const hash = createHash('sha256');

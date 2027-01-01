@@ -117,7 +117,7 @@ test('startup preflight creates no control state and rejects unknown and malform
 function insertHistoricalGoal(db: Database, goal: string, closed: boolean,
   workspace?: NonNullable<Board['workspace']> & { phase?: 'P1'; p2?: boolean; mode?: 'local' | 'isolated' }) {
   const snapshot = JSON.stringify({ board: { goal, closed, paused: false, decisions: [], tickets: [], workspace } });
-  db.run('INSERT INTO goals (format,snapshot) VALUES (?,?)', [workspace ? 2 : 1, snapshot]);
+  db.run('INSERT INTO goals (goal_format,snapshot) VALUES (?,?)', [workspace ? 2 : 1, snapshot]);
   return snapshot;
 }
 
@@ -128,7 +128,7 @@ test('the shared database rejects an active legacy goal without writing to it', 
   const diagnostic = 'Close the existing legacy goal with its original protocol first.';
   expect(() => assertWorkspaceProtocol(root)).toThrow(diagnostic);
   expect(() => connect(root)).toThrow(diagnostic);
-  expect(db.query('SELECT format,snapshot FROM goals').all()).toEqual([{ format: 1, snapshot }]);
+  expect(db.query('SELECT goal_format AS format,snapshot FROM goals').all()).toEqual([{ format: 1, snapshot }]);
 });
 
 test.each(['preview', 'verification'] as const)('an unfinished %s goal cannot open as a full workflow', protocol => {
@@ -140,7 +140,7 @@ test.each(['preview', 'verification'] as const)('an unfinished %s goal cannot op
   const diagnostic = 'The existing workspace goal uses a retired preview or verification protocol. Complete it with its original launcher before starting a new goal.';
   expect(() => assertWorkspaceProtocol(root)).toThrow(diagnostic);
   expect(() => connect(root)).toThrow(diagnostic);
-  expect(db.query('SELECT format,snapshot FROM goals').all()).toEqual([{ format: 2, snapshot }]);
+  expect(db.query('SELECT goal_format AS format,snapshot FROM goals').all()).toEqual([{ format: 2, snapshot }]);
 });
 
 test('settled historical goals remain listed after starting a new workspace', () => {
@@ -596,7 +596,7 @@ test('a fixed baseline survives reopen and cannot be replaced by a different wor
   const revision = reopened.view().workspace!.goalRev;
   reopened.setBaseline(base, lease);
   expect(reopened.view().workspace!.goalRev).toBe(revision);
-  writeFileSync(file, 'version two\n');
+  writeFileSync(join(root, '.gitignore'), 'version two\n');
   expect(() => reopened.setBaseline(prepareBaseline(root), lease)).toThrow(/already fixed/);
 
   const gitDir = join(root, '.git');
@@ -671,7 +671,7 @@ test('an approved initial Git commit is recovered into the baseline and receipt 
   git('add', 'source.txt');
   git('commit', '-m', 'Historical initialization');
   const journal = writeLegacyInitialization(historical, { sealed: true });
-  const prepared = prepareBaseline(root);
+  const prepared = prepareBaseline(root, { legacyCapture: true });
   const base = { ...prepared, initialization: journal.receipt! };
   expect(base.initialization).toMatchObject({ plan: digest, head: base.head });
   expect(() => store.setBaseline(base, lease)).toThrow(/receipt must be published/);
@@ -854,7 +854,7 @@ function oldWorkspace(root: string, fields: Partial<Board> = {}): Board {
 
 function insertHistoricalWorkspace(root: string, board: Board, format = 2) {
   using db = openControlDb(root, () => {}).db;
-  db.run('INSERT INTO goals (format, snapshot) VALUES (?,?)', [format, JSON.stringify({ board })]);
+  db.run('INSERT INTO goals (goal_format, snapshot) VALUES (?,?)', [format, JSON.stringify({ board })]);
 }
 
 function stoppedCheckpoint(baseline: Baseline, groupId: string, generation: number) {
@@ -878,7 +878,7 @@ function stoppedCheckpoint(baseline: Baseline, groupId: string, generation: numb
 }
 
 function storedGoal(db: Database) {
-  return db.query<{ format: number; snapshot: string }, []>('SELECT format,snapshot FROM goals ORDER BY id DESC LIMIT 1').get()!;
+  return db.query<{ format: number; snapshot: string }, []>('SELECT goal_format AS format,snapshot FROM goals ORDER BY id DESC LIMIT 1').get()!;
 }
 
 function controlDb(root: string) {
@@ -888,7 +888,7 @@ function controlDb(root: string) {
 function useLegacyFormat(db: Database, format: number) {
   retainLooseFixtureObjects(dirname(dirname(dirname(db.filename))));
   removeFixtureVersionRefs(db);
-  db.run(`UPDATE goals SET format=?, snapshot=json_set(json_remove(
+  db.run(`UPDATE goals SET goal_format=?, snapshot=json_set(json_remove(
     CASE WHEN json_extract(snapshot,'$.board.workspace.baselineId') IS NULL THEN json_remove(snapshot,'$.board.workspace.head')
       ELSE snapshot END, '$.board.workspace.realRev','$.board.workspace.inputHistory','$.board.executions'),
     '$.board.workspace.phase','P1','$.board.workspace.p2',json('true'))`, [format]);
@@ -926,13 +926,13 @@ test('format 6 atomically fills goal condition and host role provenance without 
   using db = controlDb(root);
   retainLooseFixtureObjects(root);
   removeFixtureVersionRefs(db);
-  db.exec(`UPDATE goals SET format=6,snapshot=json_remove(snapshot,'$.board.workspace.inputHistory','$.board.goalPlan.conditions[0].revision',
+  db.exec(`UPDATE goals SET goal_format=6,snapshot=json_remove(snapshot,'$.board.workspace.inputHistory','$.board.goalPlan.conditions[0].revision',
     '$.board.goalPlan.conditions[1].revision','$.board.goalHistory[0].goalPlan.conditions[0].revision',
     '$.board.goalHistory[1].goalPlan.conditions[0].revision','$.board.goalHistory[1].goalPlan.conditions[1].revision');
     CREATE TRIGGER workspace_operation_queue_pause AFTER UPDATE OF snapshot ON goals
-      WHEN NEW.format=6 BEGIN SELECT 1; END;
-    CREATE TRIGGER stop_format_seven BEFORE UPDATE OF format ON goals
-      WHEN NEW.format=7 BEGIN SELECT RAISE(ABORT, 'format seven stopped before commit'); END;`);
+      WHEN NEW.goal_format=6 BEGIN SELECT 1; END;
+    CREATE TRIGGER stop_format_seven BEFORE UPDATE OF goal_format ON goals
+      WHEN NEW.goal_format=7 BEGIN SELECT RAISE(ABORT, 'format seven stopped before commit'); END;`);
   const before = storedGoal(db);
   const savedReceipt = () => db.query("SELECT payload FROM workspace_receipts WHERE key='prior-report'").get();
   const priorReceipt = savedReceipt();
@@ -998,7 +998,7 @@ test.each([
   }, lease);
   store.releaseCoordinator(lease);
   using db = controlDb(root);
-  db.exec("UPDATE goals SET format=6,snapshot=json_remove(snapshot,'$.board.workspace.inputHistory')");
+  db.exec("UPDATE goals SET goal_format=6,snapshot=json_remove(snapshot,'$.board.workspace.inputHistory')");
   inject(db);
   const before = storedGoal(db);
   const reopened = connect(root);
@@ -1018,13 +1018,13 @@ test.each([6, 7] as const)('a closed format-%d Git report is historical, not a v
   }, lease);
   store.releaseCoordinator(lease);
   using db = controlDb(root);
-  db.run("UPDATE goals SET format=?,snapshot=json_remove(snapshot,'$.board.workspace.inputHistory')", [format]);
+  db.run("UPDATE goals SET goal_format=?,snapshot=json_remove(snapshot,'$.board.workspace.inputHistory')", [format]);
   const before = storedGoal(db);
   expect(archivedGoals(root)).toEqual([{ id: 1, format, goal: 'Workspace goal', commitId: null,
     reportedGit: { state: 'committed', commit: 'a'.repeat(40) } }]);
   await expect(exportDelivery(root, join(dirname(root), 'unused'))).rejects.toThrow(/No verified delivery/);
   store.start('Next goal');
-  expect(db.query('SELECT format,snapshot FROM goals WHERE id=1').get()).toEqual(before);
+  expect(db.query('SELECT goal_format AS format,snapshot FROM goals WHERE id=1').get()).toEqual(before);
 });
 
 test.each([
@@ -1149,7 +1149,7 @@ test('format 2 is read as-is, certifies ownerless format 7, and claims on final 
   store.assertCoordinatorAdmission();
   expect(storedGoal(db)).toEqual(before);
 
-  db.exec(`CREATE TRIGGER reject_upgrade BEFORE UPDATE OF format ON goals WHEN NEW.format=7
+  db.exec(`CREATE TRIGGER reject_upgrade BEFORE UPDATE OF goal_format ON goals WHEN NEW.goal_format=7
     BEGIN SELECT RAISE(ABORT, 'interrupted upgrade'); END;`);
   expect(() => store.claimCoordinator('first-try')).toThrow('interrupted upgrade');
   expect(storedGoal(db)).toEqual(before);
@@ -1214,7 +1214,7 @@ test.each([undefined, 'Do not commit to Git'] as const)(
     writeFileSync(source, 'physical input\n');
     git('add', 'source.txt');
     git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'Initial');
-    const baseline = prepareBaseline(root);
+    const baseline = prepareBaseline(root, { legacyCapture: true });
     store.setBaseline(baseline);
     const prior = store.claimCoordinator('old-lead');
     const { ticket, attempt } = ticketFixture(prior, 'produce', 'work');
@@ -1282,13 +1282,13 @@ test.each([undefined, 'Do not commit to Git'] as const)(
     using db = controlDb(root);
     retainLooseFixtureObjects(root);
     removeFixtureVersionRefs(db);
-    db.exec("UPDATE goals SET format=5,snapshot=json_remove(snapshot,'$.board.workspace.inputHistory')");
+    db.exec("UPDATE goals SET goal_format=5,snapshot=json_remove(snapshot,'$.board.workspace.inputHistory')");
     const before = storedGoal(db);
     const reopened = connect(root);
     expect(reopened.view().workspace?.head).toBe(batchId);
     reopened.assertCoordinatorAdmission();
     expect(storedGoal(db)).toEqual(before);
-    db.exec(`CREATE TRIGGER reject_cutover BEFORE UPDATE OF format ON goals WHEN NEW.format=7
+    db.exec(`CREATE TRIGGER reject_cutover BEFORE UPDATE OF goal_format ON goals WHEN NEW.goal_format=7
       BEGIN SELECT RAISE(ABORT, 'interrupted cutover'); END;`);
     expect(() => reopened.claimCoordinator('interrupted')).toThrow('interrupted cutover');
     expect(storedGoal(db)).toEqual(before);
@@ -1402,7 +1402,7 @@ test.each([2, 3] as const)('format %d archives old supervision, quality and sche
   delete ws.coordinator;
   retainLooseFixtureObjects(root);
   db.run('INSERT INTO workspace_baselines VALUES (?,?)', [ws.goalId, JSON.stringify(baseline)]);
-  db.run('INSERT INTO goals (format,snapshot) VALUES (?,?)', [format, JSON.stringify({ board: original })]);
+  db.run('INSERT INTO goals (goal_format,snapshot) VALUES (?,?)', [format, JSON.stringify({ board: original })]);
   const previous = storedGoal(db);
   const oldReceipt = { goalId: ws.goalId, runEpoch: ws.runEpoch, actorSid: attempt.sid, attemptId: attempt.attemptId,
     opKey: 'prior-check', kind: 'contribution', state: 'aborted', expectedRevision: 6, payload: { summary: 'Legacy attempt' },
@@ -1413,7 +1413,7 @@ test.each([2, 3] as const)('format %d archives old supervision, quality and sche
     kind: 'plan', result: { diagnoses: control.diagnoses }, publishedRevision: 7 };
   db.run('INSERT INTO workspace_receipts VALUES (?,?,?,?)', [ws.goalId, oldPlan.attemptId, oldPlan.opKey, JSON.stringify(oldPlan)]);
   db.exec(`CREATE TABLE workspace_group_runs (goal_id TEXT, attempt_id TEXT, evidence_ref TEXT, payload TEXT);
-    CREATE TRIGGER reject_upgrade BEFORE UPDATE OF format ON goals WHEN NEW.format=7
+    CREATE TRIGGER reject_upgrade BEFORE UPDATE OF goal_format ON goals WHEN NEW.goal_format=7
     BEGIN SELECT RAISE(ABORT, 'interrupted quality migration'); END;`);
   db.run('INSERT INTO workspace_group_runs VALUES (?,?,?,?)', [ws.goalId, attempt.attemptId!, 'old-proof', 'private output']);
 
@@ -1602,7 +1602,7 @@ test.each([true, false])('format-4 publication preserves real input without inve
   writeFileSync(source, 'original\ninitial note\n');
   git('add', path);
   git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'Original');
-  const baseline = prepareBaseline(root);
+  const baseline = prepareBaseline(root, { legacyCapture: true });
   const first = store.claimCoordinator('first');
   store.setBaseline(baseline, first);
   const { ticket, attempt } = ticketFixture(first, 'produce', 'work');
@@ -1734,7 +1734,7 @@ test.each([2, 3, 4, 5] as const)('closed format-%d delivery exports its original
   writeFileSync(join(root, 'source.txt'), 'original project\n');
   git('add', 'source.txt');
   git('-c', 'user.name=Workspace Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'Initial fixture');
-  const base = prepareBaseline(root);
+  const base = prepareBaseline(root, { legacyCapture: true });
   if (!base.head || !base.headTree.tree) throw new Error('Historical delivery requires a committed fixture.');
   const original = oldWorkspace(root, { closed: true });
   const workspace = original.workspace!;
@@ -1762,7 +1762,7 @@ test.each([2, 3, 4, 5] as const)('closed format-%d delivery exports its original
   expect(storedGoal(db)).toEqual(before);
   store.start('New goal');
   expect(storedGoal(db).format).toBe(currentGoalFormat);
-  expect(db.query('SELECT format,snapshot FROM goals WHERE id=1').get()).toEqual(before);
+  expect(db.query('SELECT goal_format AS format,snapshot FROM goals WHERE id=1').get()).toEqual(before);
 });
 
 test.each([2, 5] as const)('format-%d pre-journal initialization without a startup proposal retains its original owner', async format => {
@@ -1776,7 +1776,7 @@ test.each([2, 5] as const)('format-%d pre-journal initialization without a start
   const old = exitedCoordinator(root, { initialize: approval });
   using db = controlDb(root);
   if (format === 2) useLegacyFormat(db, format);
-  else db.exec("UPDATE goals SET format=5,snapshot=json_remove(snapshot,'$.board.workspace.inputHistory')");
+  else db.exec("UPDATE goals SET goal_format=5,snapshot=json_remove(snapshot,'$.board.workspace.inputHistory')");
   const store = connect(root);
   const before = storedGoal(db);
   const receipt = db.query<{ payload: string }, [string, string]>('SELECT payload FROM workspace_receipts WHERE goal_id=? AND key=?');
@@ -1894,7 +1894,7 @@ function stoppedPreparation() {
   writeFileSync(source, 'Existing Git worktree\n');
   git('add', 'source.txt');
   git('-c', 'user.name=Workspace Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'Initial fixture');
-  const baseline = prepareBaseline(root);
+  const baseline = prepareBaseline(root, { legacyCapture: true });
   const { ticket, attempt } = ticketFixture({ ...store.view().workspace!, session: 'first' }, 'produce', 'work');
   const old = exitedCoordinator(root, { ticket, baseline, beforePrepare: true });
   const actor = { goalId: old.goalId, runEpoch: old.runEpoch, actorSid: attempt.sid! };
@@ -1922,7 +1922,7 @@ test.each(['before', 'after'] as const)('format-2 aborts an unprepared contribut
     store.assertCoordinatorAdmission();
     expect(rawReceipt()).toEqual(unsettled);
     expect(storedGoal(db)).toEqual(snapshot);
-    db.exec(`CREATE TRIGGER reject_recovered_upgrade BEFORE UPDATE OF format ON goals WHEN NEW.format=7
+    db.exec(`CREATE TRIGGER reject_recovered_upgrade BEFORE UPDATE OF goal_format ON goals WHEN NEW.goal_format=7
       BEGIN SELECT RAISE(ABORT, 'interrupted recovered upgrade'); END;`);
     expect(() => store.claimCoordinator('interrupted')).toThrow('interrupted recovered upgrade');
     expect(rawReceipt()).toEqual(unsettled);

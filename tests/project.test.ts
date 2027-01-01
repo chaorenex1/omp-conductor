@@ -63,33 +63,47 @@ async function fixture(run: (owner: ProjectAuthority) => Promise<void>, initiali
   } finally { rmSync(root, { recursive: true, force: true }); }
 }
 
-test('project baseline cites the independent startup HEAD, index and worktree after user changes and reopen', () => fixture(async owner => {
+test('project keeps HEAD contents and the startup .gitignore overlay across index and worktree changes and reopen', () => fixture(async owner => {
   const { root, store, lease } = owner;
+  const file = join(root, 'source.txt');
+  const ignore = join(root, '.gitignore');
+  const rules = 'source.txt\ncache/\n';
+  writeFileSync(ignore, rules);
+  const initialIndex = readFileSync(join(root, '.git', 'index'));
   await prepareStartupBaseline(owner);
   const tool = projectTool(() => owner);
   const startup = store.baseline();
-  const file = join(root, 'source.txt');
+  const startupEntry = startup.entries.find(row => row.path === 'source.txt')!;
+  expect(readContent(root, startupEntry.object!, startupEntry.size)).toEqual(git(root, ['show', 'HEAD:source.txt']).check());
+  const overlay = startup.entries.find(row => row.path === '.gitignore')!;
+  expect(readContent(root, overlay.object!, overlay.size).toString()).toBe(rules);
+  expect(git(root, ['show', ':source.txt']).text()).toBe('staged');
+  expect(readFileSync(join(root, '.git', 'index'))).toEqual(initialIndex);
+  expect(readFileSync(file, 'utf8')).toBe('startup\n');
+  writeFileSync(ignore, 'later/\n');
   writeFileSync(file, 'later\n');
   git(root, ['add', 'source.txt']).check();
   const index = readFileSync(join(root, '.git', 'index'));
   const first = await tool.call('baseline-one', { action: 'baseline' });
   expect(first.details).toMatchObject({ state: 'prepared', scope: '', targetRef: 'refs/heads/fixture', head: startup.head,
     index: startup.index.fingerprint, tree: startup.workingTree.tree, headTree: startup.headTree.tree });
-  const startupEntry = startup.entries.find(row => row.path === 'source.txt')!;
-  expect(readContent(root, startupEntry.object!, startupEntry.size).toString()).toBe('startup\n');
   expect(git(root, ['show', ':source.txt']).text()).toBe('later');
   store.releaseCoordinator(lease);
   const reopened = { ...owner, lease: store.claimCoordinator('next-coordinator') };
   await prepareStartupBaseline(reopened);
   const second = await projectTool(() => reopened).call('baseline-two', { action: 'baseline' });
   expect(second.details).toEqual(first.details);
+  expect(store.baseline().entries).toEqual(startup.entries);
+  expect(readFileSync(ignore, 'utf8')).toBe('later/\n');
   expect(readFileSync(file, 'utf8')).toBe('later\n');
   expect(readFileSync(join(root, '.git', 'index'))).toEqual(index);
   expect(startup.head).toBe(git(root, ['rev-parse', 'HEAD']).text());
 }));
 
-test('cancelling a staged startup capture leaves Git untouched and permits a new capture', () => fixture(async owner => {
+test('cancelling a staged startup capture leaves Git untouched and permits a fresh .gitignore overlay', () => fixture(async owner => {
   const { root, store } = owner;
+  const ignore = join(root, '.gitignore');
+  writeFileSync(ignore, 'cancelled/\n');
   const head = git(root, ['rev-parse', 'HEAD']).text();
   const index = readFileSync(join(root, '.git', 'index'));
   const cancel = new AbortController();
@@ -106,10 +120,21 @@ test('cancelling a staged startup capture leaves Git untouched and permits a new
   expect(readFileSync(join(root, '.git', 'index'))).toEqual(index);
   expect(readFileSync(join(root, 'source.txt'), 'utf8')).toBe('startup\n');
 
+  expect(readFileSync(ignore, 'utf8')).toBe('cancelled/\n');
+  writeFileSync(ignore, 'fresh/\n');
   writeFileSync(join(root, 'source.txt'), 'next capture\n');
   await prepareStartupBaseline(owner);
-  const entry = store.baseline().entries.find(item => item.path === 'source.txt')!;
-  expect(readContent(root, entry.object!, entry.size).toString()).toBe('next capture\n');
+  const baseline = store.baseline();
+  expect(baseline.head).toBe(head);
+  const entry = baseline.entries.find(item => item.path === 'source.txt')!;
+  expect(readContent(root, entry.object!, entry.size)).toEqual(git(root, ['show', 'HEAD:source.txt']).check());
+  const overlay = baseline.entries.find(item => item.path === '.gitignore')!;
+  expect(readContent(root, overlay.object!, overlay.size).toString()).toBe('fresh/\n');
+  expect(readFileSync(ignore, 'utf8')).toBe('fresh/\n');
+  expect(readFileSync(join(root, 'source.txt'), 'utf8')).toBe('next capture\n');
+  expect(git(root, ['show', ':source.txt']).text()).toBe('staged');
+  expect(git(root, ['rev-parse', 'HEAD']).text()).toBe(head);
+  expect(readFileSync(join(root, '.git', 'index'))).toEqual(index);
 }, true), 15_000);
 
 test('startup confirmation refuses changed authority and a changed index after staging', () => fixture(async owner => {

@@ -213,7 +213,7 @@ posix('publishes a mixed batch under one worktree lock, reopens the journal and 
   writeFileSync(user, 'User staged version');
   git(root, ['add', '--', 'user']).check();
   writeFileSync(user, 'User worktree version');
-  const baseline = prepareBaseline(root);
+  const baseline = prepareBaseline(root, { legacyCapture: true });
   expect(baseline.worktreeCapabilities?.issue).toBeNull();
   const before = (path: string) => baseline.entries.find(entry => entry.path === path)!;
   const entry = (path: string, bytes: string) => ({ path, mode: fileMode, size: Buffer.byteLength(bytes), object: writeContent(root, Buffer.from(bytes)) });

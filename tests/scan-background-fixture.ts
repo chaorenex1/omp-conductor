@@ -47,9 +47,6 @@ export function scanFixture(count: number, largeBytes: number, profile: 'mixed' 
     git(root, ['init', '-q', '--initial-branch=main', '--template=']).check();
     git(root, ['config', 'core.autocrlf', 'false']).check();
     writeFileSync(join(root, '.gitignore'), `/${generated}/\n`);
-    git(root, ['add', '.gitignore']).check();
-    git(root, ['-c', 'user.name=Scan Fixture', '-c', 'user.email=scan@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'initial']).check();
-    const originalGit = gitState(root);
     const initial: Files = new Map();
     for (let i = 0; i < count; i++) {
       const dir = `${generated}/${String(Math.floor(i / 128)).padStart(5, '0')}`;
@@ -58,6 +55,11 @@ export function scanFixture(count: number, largeBytes: number, profile: 'mixed' 
       initial.set(path, writeImage(root, path, profile === 'small' ? 512 : sizes[i % sizes.length]!, 0));
     }
     if (largeBytes) initial.set(largePath, writeImage(root, largePath, largeBytes, 0));
+    // Generated inputs belong to real scans, not the committed baseline.
+    git(root, ['add', '--', '.gitignore']).check();
+    git(root, ['-c', 'user.name=Scan Fixture', '-c', 'user.email=scan@example.invalid', '-c', 'commit.gpgsign=false',
+      'commit', '-qm', 'initial', '--', '.gitignore']).check();
+    const originalGit = gitState(root);
     return {
       root, initial, checkGit: () => assert.deepEqual(gitState(root), originalGit), [Symbol.dispose]: dispose,
       rewrite(generation: number, base: Files = initial, paths: Iterable<string> = base.keys()) {

@@ -7,6 +7,7 @@ import { ContributionError } from '../workspace/checkpoints.ts';
 import { checkedContentPaths, objectTempName, syncObjectDirectory } from './content-object-files.ts';
 import { controlLocation } from './control-db.ts';
 import { orphanedInputScans } from './input-history.ts';
+import { assertNoLostControl, assertObjectAdmission } from './object-upgrade.ts';
 import { processIdentity, processOwnerState } from './process-identity.ts';
 import { pendingRealIndexes } from './real-index.ts';
 
@@ -245,6 +246,7 @@ function protectContentSpool(root: string, controlFile: string, owner: Owner, op
   const { objects, directory, parents, temporary } = contentSpoolPaths(root, operation, kind);
   const db = stat(controlFile) ? new Database(controlFile, { readwrite: true, strict: true }) : undefined;
   if (!db && admit) throw new Error('Content spool admission requires a control database.');
+  if (!db) assertNoLostControl(root);
   const proof: SpoolPathProof = { operation, kind, parents, spool_identity: null, witness_identity: null, stream_identity: null, input_identity: null };
   let ownershipIdentity: string | undefined;
   let reserved = false;
@@ -252,6 +254,7 @@ function protectContentSpool(root: string, controlFile: string, owner: Owner, op
     if (db) {
       db.exec('PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL');
       db.transaction(() => {
+        assertObjectAdmission(db);
         assertObjectMaintenanceClear(db);
         admit?.(db);
         db.exec(`CREATE TABLE IF NOT EXISTS ${contentSpoolTable} (
@@ -355,7 +358,7 @@ export function protectContentWriter(root: string, owner?: Owner, operation?: st
     const spool = protectContentSpool(root, file, owner, operation, 'native', admit);
     return Object.assign(spool.close, { ownershipIdentity: spool.ownershipIdentity });
   }
-  const registration = reserveStandaloneWriter(file, 5000, owner, admit);
+  const registration = reserveStandaloneWriter(root, file, 5000, owner, admit);
   return () => {
     if (!registration) return;
     try { registration.retire(); }
@@ -365,11 +368,12 @@ export function protectContentWriter(root: string, owner?: Owner, operation?: st
 
 type ContentWriterRegistration = { db: Database; retire(): void };
 
-function reserveStandaloneWriter(file: string, timeout: number, owner?: Owner,
+function reserveStandaloneWriter(root: string, file: string, timeout: number, owner?: Owner,
   admit?: (db: Database) => void, deferCollection = false): ContentWriterRegistration | null | undefined {
   // Standalone catalogues have no control database and cannot collect archives.
   if (!stat(file)) {
     if (admit) throw new Error('Content writer admission requires a control database.');
+    assertNoLostControl(root);
     return;
   }
   const token = crypto.randomUUID();
@@ -378,6 +382,7 @@ function reserveStandaloneWriter(file: string, timeout: number, owner?: Owner,
   try {
     db.exec(`PRAGMA busy_timeout=${timeout}`);
     const registered = db.transaction(() => {
+      assertObjectAdmission(db);
       const pending = readObjectMaintenance(db);
       if (deferCollection && pending?.kind === 'collection') return false;
       const reason = maintenanceBlocker(pending);
@@ -404,7 +409,7 @@ function writerReservationBusy(error: unknown) {
 /** An async reader reserves without waiting for a state writer or a collection to settle. */
 export function tryProtectContentWriter(root: string): (() => boolean) | undefined {
   let registration: ContentWriterRegistration | null | undefined;
-  try { registration = reserveStandaloneWriter(controlLocation(root).file, 0, undefined, undefined, true); }
+  try { registration = reserveStandaloneWriter(root, controlLocation(root).file, 0, undefined, undefined, true); }
   catch (error) {
     if (writerReservationBusy(error)) return;
     throw error;

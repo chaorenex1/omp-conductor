@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
+import { createHash } from 'node:crypto';
 import type { ExtensionAPI } from '@oh-my-pi/pi-coding-agent';
 import { closeSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmdirSync, rmSync,
   statSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -14,9 +15,10 @@ import { currentGoalFormat, firstVersionGraphFormat, latestControlGoal } from '.
 import { merklePageSlots, merklePageTable, visitMerklePages } from '../src/storage/merkle-pages.ts';
 import { retainGitLooseSourcesForCapture } from '../src/storage/retained-sources.ts';
 import { protectContentWriter, reserveObjectMaintenance } from '../src/storage/workspace-object-maintenance.ts';
-import { acquireVersionPin, confirmStagedRevision, discardStagedRevision, initializeVersionBaseline, insertRevision, prepareVersionStart, releaseVersionPin,
+import { acquireVersionPin, confirmStagedRevision, discardStagedRevision, initializeVersionBaseline, insertRevision, prepareRevision, prepareVersionStart, releaseVersionPin,
   revisionEntry, stageRevision } from '../src/storage/version-store.ts';
-import { collectWorkspaceObjects } from '../src/storage/workspace-collection.ts';
+import { collectWorkspaceObjects, reclaimWorkspaceCheckpoints } from '../src/storage/workspace-collection.ts';
+import { previewWorkspaceCleanup, removeWorkspaces } from '../src/storage/workspace-management.ts';
 import { merkleUpgradeTable } from '../src/storage/workspace-merkle-upgrade.ts';
 import { openWorkspaceStore, type WorkspaceStore } from '../src/storage/workspace-store.ts';
 import { registerRecoveryCommands } from '../src/tools/recovery.ts';
@@ -49,6 +51,22 @@ async function withArchive(run: (fixture: { root: string; store: WorkspaceStore;
 function putRecord(db: Database, goal: string, key: string, result: unknown) {
   db.run('INSERT OR REPLACE INTO workspace_record_receipts VALUES (?,?,?,?,?)', [goal, 'fixture', key, digest(key), JSON.stringify(result)]);
 }
+
+test('cleanup previews leave a predecessor control file untouched and require an active upgrade', () => {
+  const root = mkdtempSync(join(tmpdir(), 'conductor-collection-legacy-'));
+  try {
+    const directory = join(root, '.omp', 'conductor');
+    mkdirSync(directory, { recursive: true });
+    using db = new Database(join(directory, 'state.db'), { create: true, strict: true });
+    db.exec('CREATE TABLE goals (id INTEGER PRIMARY KEY, format INTEGER NOT NULL, snapshot TEXT NOT NULL)');
+    const before = db.query('PRAGMA data_version').get();
+    expect(() => previewWorkspaceCleanup(root)).toThrow('storage upgrade');
+    expect(() => collectWorkspaceObjects(root)).toThrow('storage upgrade');
+    expect(db.query('PRAGMA data_version').get()).toEqual(before);
+    expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 0 });
+    expect(existsSync(join(directory, 'objects.db'))).toBe(false);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
 
 test.skipIf(!canCollect)('confirms current typed roots, not incidental hashes, and fails closed on writers and corrupt references', () => {
   return withArchive(({ root, store, control, goal }) => {
@@ -177,7 +195,7 @@ test.skipIf(!canCollect)('replays a committed BLOB batch without deleting an ide
     expect(() => content.write(Buffer.from('cannot add new bytes'))).toThrow('object collection');
     expect(() => store.start('blocked by collection')).toThrow('object collection');
     expect(() => acquireVersionPin(state, store.baseline(), goal, baseline, { purpose: 'collection-test' })).toThrow('object collection');
-    catalog.run('INSERT INTO content_objects (id,digest,size,kind,body) VALUES (?,?,?,1,?)', [saved.id, a, saved.size, saved.body]);
+    catalog.run('INSERT INTO content_objects (id,digest,size,full_kind,body) VALUES (?,?,?,1,?)', [saved.id, a, saved.size, saved.body]);
     state.exec('DROP TRIGGER interrupt_progress');
     expect(() => collectWorkspaceObjects(store, replay.approval)).toThrow('changed');
     const resume = collectWorkspaceObjects(store);
@@ -190,6 +208,230 @@ test.skipIf(!canCollect)('replays a committed BLOB batch without deleting an ide
     store.start('writer may now start');
   });
 });
+
+test.skipIf(!canCollect)('reciprocal D1 Git bases retain the exact Git proof, not the other descriptor, across retirement replay', () => {
+  const root = mkdtempSync(join(tmpdir(), 'conductor-git-delta-cycle-'));
+  const store = openWorkspaceStore(root);
+  try {
+    const size = 4 * blobLimit;
+    const gitDir = join(root, '.omp', 'conductor');
+    const images = [0x61, 0x62].map(value => {
+      const path = `${value}.bin`;
+      const body = Buffer.alloc(size, 0x31);
+      const fragment = body.subarray(0, 4096);
+      fragment.fill(value);
+      writeFileSync(join(root, path), body);
+      return { path, object: digest(body), size, mode: 0o100644, fragment };
+    });
+    git(root, ['init', '-b', 'fixture', '--template=']).check();
+    git(root, ['-c', 'core.autocrlf=false', 'add', '--', ...images.map(image => image.path)]).check();
+    git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', '-c', 'commit.gpgsign=false', 'commit', '-m', 'pair']).check();
+    store.start('Reciprocal Git sources');
+    const lease = store.claimCoordinator('owner');
+    const baseline = prepareBaseline(root);
+    store.setBaseline(baseline, lease);
+    const pin = store.view().workspace!.gitProtection!;
+    store.releaseCoordinator(lease);
+    using catalog = new Database(join(gitDir, 'objects.db'), { strict: true });
+    using db = new Database(join(gitDir, 'state.db'), { strict: true });
+    const content = contributionObjects(root);
+    for (const [i, image] of images.entries()) {
+      const base = images[1 - i]!;
+      const oid = baseline.headTree.entries.find(entry => entry.path === base.path)!.oid;
+      const ranges = Buffer.alloc(49);
+      ranges[0] = 1;
+      ranges.writeBigUInt64LE(BigInt(image.fragment.length), 9);
+      ranges.write(content.write(image.fragment), 17, 'hex');
+      const header = `D1\n${[image.object, size, 1, base.object, size, size, pin, baseline.head, oid].join('\n')}\n`;
+      const seal = createHash('sha256').update(header).update(ranges).digest('hex');
+      catalog.run(`INSERT INTO content_deltas
+        (digest,size,version,base_kind,base_digest,base_size,visible,git_pin,git_commit,git_oid,ranges,seal)
+        VALUES (?,?,1,1,?,?,?,?,?,?,?,?)`, [image.object, size, base.object, size, size, pin, baseline.head, oid, ranges, seal]);
+    }
+    const { fragment: keptFragment, ...kept } = images[0]!;
+    const other = images[1]!;
+    putRecord(db, lease.goalId, 'retained-target', { changes: [kept] });
+    const cleanup = previewWorkspaceCleanup(root, { id: lease.goalId });
+    const scope = new Set([lease.goalId]);
+    expect(removeWorkspaces(cleanup, scope, scope)[0]?.state).toBe('removed');
+    expect(reclaimWorkspaceCheckpoints(root).pending).toEqual([]);
+    const plan = collectWorkspaceObjects(root);
+    expect(plan.byKind.delta.candidates).toBe(1);
+    catalog.exec(`CREATE TRIGGER stop_before_retirement BEFORE DELETE ON content_deltas
+      BEGIN SELECT RAISE(ABORT, 'before reciprocal retirement'); END`);
+    expect(() => collectWorkspaceObjects(root, plan.approval)).toThrow('before reciprocal retirement');
+    catalog.exec('DROP TRIGGER stop_before_retirement');
+    db.exec(`CREATE TRIGGER stop_after_retirement BEFORE UPDATE OF position ON workspace_object_maintenance
+      BEGIN SELECT RAISE(ABORT, 'after reciprocal retirement'); END`);
+    const retry = collectWorkspaceObjects(root);
+    expect(() => collectWorkspaceObjects(root, retry.approval)).toThrow('after reciprocal retirement');
+    db.exec('DROP TRIGGER stop_after_retirement');
+    const replay = collectWorkspaceObjects(root);
+    expect(replay.recovering).toBe(true);
+    expect(collectWorkspaceObjects(root, replay.approval).byKind.delta.candidates).toBe(0);
+    const now = listContentObjects(root);
+    expect(now.find(row => row.digest === other.object)?.kind).toBe('git');
+    expect(now.find(row => row.digest === kept.object)?.kind).toBe('delta');
+    expect(readContent(root, kept.object).subarray(0, keptFragment.length)).toEqual(keptFragment);
+    db.run("DELETE FROM workspace_record_receipts WHERE call_id='retained-target'");
+    const last = collectWorkspaceObjects(root);
+    expect(collectWorkspaceObjects(root, last.approval).byKind.delta.candidates).toBe(1);
+    expect(reclaimWorkspaceCheckpoints(root).pending).toEqual([]);
+    expect(db.query('SELECT 1 FROM workspace_git_protections WHERE id=?').get(pin)).toBeNull();
+    const dependencies = collectWorkspaceObjects(root);
+    collectWorkspaceObjects(root, dependencies.approval);
+    const remaining = new Set(listContentObjects(root).map(row => row.digest));
+    for (const { object, fragment } of images) {
+      expect(remaining.has(object)).toBe(false);
+      expect(remaining.has(digest(fragment))).toBe(false);
+    }
+  } finally {
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 20_000);
+
+// An independent D1 vector: all targets share one source and one fragment.
+function deltaFixture(root: string, catalog: Database) {
+  const objects = contributionObjects(root);
+  const base = Buffer.alloc(blobLimit + 8192, 'unaltered range');
+  const fragment = Buffer.alloc(512, 'edited block');
+  const baseId = objects.write(base), fragmentId = objects.write(fragment);
+  function descriptor(offset: number, prefix = base.length) {
+    const bytes = Buffer.alloc(base.length);
+    base.copy(bytes, 0, 0, prefix);
+    fragment.copy(bytes, offset);
+    const object = digest(bytes);
+    const ranges = Buffer.alloc(49);
+    ranges[0] = 1;
+    ranges.writeBigUInt64LE(BigInt(offset), 1);
+    ranges.writeBigUInt64LE(BigInt(fragment.length), 9);
+    Buffer.from(fragmentId, 'hex').copy(ranges, 17);
+    const seal = createHash('sha256').update(`D1\n${object}\n${bytes.length}\n0\n${baseId}\n${base.length}\n${prefix}\n\n\n\n`)
+      .update(ranges).digest('hex');
+    catalog.run(`INSERT INTO content_deltas
+      (digest,size,version,base_kind,base_digest,base_size,visible,git_pin,git_commit,git_oid,ranges,seal)
+      VALUES (?,?,1,0,?,?,?,'','','',?,?)`, [object, bytes.length, baseId, base.length, prefix, ranges, seal]);
+    return { bytes, object, seal, image: { object, size: bytes.length, path: 'saved.bin', mode: 0o100644 } };
+  }
+  return { base, fragment, baseId, fragmentId, descriptor };
+}
+
+test.skipIf(!canCollect)('protects complete sources across descriptor batches and archived receipts; counts only descriptor bytes', () =>
+  withArchive(({ store, root, control, goal }) => {
+    using db = new Database(join(control, 'state.db'), { strict: true });
+    using catalog = new Database(join(control, 'objects.db'), { strict: true });
+    const { base, fragment, baseId, fragmentId, descriptor } = deltaFixture(root, catalog);
+    const kept = descriptor(0);
+    putRecord(db, goal, 'delta', { changes: [kept.image] });
+    for (let i = 1; i <= 129; i++) descriptor(i * 1024);
+    const preview = collectWorkspaceObjects(store);
+    expect(preview.candidates).toBe(128);
+    expect(preview.byKind.delta).toMatchObject({ candidates: 128, targetBytes: 128 * base.length });
+    expect(preview.bytes).toBe(preview.byKind.delta.bytes);
+    expect(preview.bytes).toBeLessThan(base.length);
+    const pin = acquireVersionPin(db, store.baseline(), goal, store.baseline().tree, { purpose: 'historical-reader' });
+    try { expect(() => collectWorkspaceObjects(store, preview.approval)).toThrow('all version readers'); }
+    finally { releaseVersionPin(db, pin); }
+    const current = collectWorkspaceObjects(store);
+    expect(collectWorkspaceObjects(store, current.approval)).toMatchObject({ collected: 128, bytes: current.bytes });
+    const last = collectWorkspaceObjects(store);
+    expect(last.byKind.delta.candidates).toBe(1);
+    expect(collectWorkspaceObjects(store, last.approval).collected).toBe(1);
+    expect(collectWorkspaceObjects(store).candidates).toBe(0);
+    const cleanup = previewWorkspaceCleanup(root, { id: goal });
+    expect(cleanup.workspaces[0]).toMatchObject({ deltaTargetBytes: base.length, fragmentBytes: fragment.length });
+    expect(cleanup.workspaces[0].descriptorBytes).toBe(last.bytes);
+    expect(cleanup.workspaces[0].sharedBytes).toBeGreaterThanOrEqual(base.length + fragment.length + last.bytes);
+    expect(removeWorkspaces(cleanup, new Set([goal]), new Set([goal]))[0].state).toBe('removed');
+    const archived = collectWorkspaceObjects(root);
+    expect(archived.byKind.delta.candidates).toBe(0);
+    collectWorkspaceObjects(root, archived.approval);
+    expect(collectWorkspaceObjects(root).candidates).toBe(0);
+    expect(readContent(root, kept.object)).toEqual(kept.bytes);
+    db.run("DELETE FROM workspace_record_receipts WHERE call_id='delta'");
+    const orphan = collectWorkspaceObjects(root);
+    expect(collectWorkspaceObjects(root, orphan.approval).byKind.delta.candidates).toBe(1);
+    expect(readContent(root, baseId)).toEqual(base);
+    expect(readContent(root, fragmentId)).toEqual(fragment);
+    const dependencies = collectWorkspaceObjects(root);
+    expect(collectWorkspaceObjects(root, dependencies.approval).bytes).toBe(base.length + fragment.length);
+  }), 30_000);
+
+test.skipIf(!canCollect)('rejects a damaged non-addressed fragment and stale base proof before retiring unrelated storage', () =>
+  withArchive(({ store, root, control, goal }) => {
+    using db = new Database(join(control, 'state.db'), { strict: true });
+    using catalog = new Database(join(control, 'objects.db'), { strict: true });
+    const { descriptor, fragmentId, baseId, fragment, base } = deltaFixture(root, catalog);
+    const target = descriptor(4096);
+    putRecord(db, goal, 'delta', { changes: [target.image] });
+    const orphan = contributionObjects(root).write(Buffer.from('unrelated'));
+    const preview = collectWorkspaceObjects(store);
+    catalog.run('UPDATE content_objects SET body=zeroblob(size) WHERE digest=?', [fragmentId]);
+    expect(() => collectWorkspaceObjects(store, preview.approval)).toThrow();
+    expect(() => previewWorkspaceCleanup(root, { id: goal })).toThrow();
+    catalog.run('UPDATE content_objects SET body=? WHERE digest=?', [fragment, fragmentId]);
+    const path = join(control, 'objects', baseId);
+    writeFileSync(`${path}.new`, base);
+    renameSync(`${path}.new`, path);
+    expect(() => collectWorkspaceObjects(store, preview.approval)).toThrow('changed');
+    expect(readContent(root, orphan).toString()).toBe('unrelated');
+    expect(readContent(root, target.object)).toEqual(target.bytes);
+  }));
+
+test.skipIf(!canCollect)('an interrupted uncommitted retirement cannot follow the same digest to a different seal', () =>
+  withArchive(({ store, root, control }) => {
+    using catalog = new Database(join(control, 'objects.db'), { strict: true });
+    const { descriptor, base, fragment } = deltaFixture(root, catalog);
+    const offset = base.length - fragment.length;
+    const original = descriptor(offset);
+    const preview = collectWorkspaceObjects(store);
+    catalog.exec(`CREATE TRIGGER interrupt_delta BEFORE DELETE ON content_deltas
+      BEGIN SELECT RAISE(ABORT, 'before descriptor retirement'); END`);
+    expect(() => collectWorkspaceObjects(store, preview.approval)).toThrow('before descriptor retirement');
+    catalog.exec('DROP TRIGGER interrupt_delta');
+    const interrupted = collectWorkspaceObjects(store);
+    expect(interrupted.byKind.delta.candidates).toBe(1);
+    catalog.run('DELETE FROM content_deltas WHERE digest=?', [original.object]);
+    const replacement = descriptor(offset, offset);
+    expect(replacement.object).toBe(original.object);
+    expect(replacement.seal).not.toBe(original.seal);
+    expect(() => collectWorkspaceObjects(store, interrupted.approval)).toThrow('changed');
+    const resume = collectWorkspaceObjects(store);
+    expect(resume).toMatchObject({ candidates: 0, bytes: 0, recovering: true });
+    expect(collectWorkspaceObjects(store, resume.approval).collected).toBe(0);
+    expect(readContent(root, replacement.object)).toEqual(original.bytes);
+  }));
+
+test.skipIf(!canCollect)('replay skips a committed descriptor batch, including same-name regenerated content', () =>
+  withArchive(({ store, root, control }) => {
+    using db = new Database(join(control, 'state.db'), { strict: true });
+    using catalog = new Database(join(control, 'objects.db'), { strict: true });
+    const { descriptor, base, fragment } = deltaFixture(root, catalog);
+    const offset = base.length - fragment.length;
+    const before = descriptor(offset);
+    db.transaction(() => {
+      const token = crypto.randomUUID();
+      reserveObjectMaintenance(db, 'collection', token, '');
+      db.run('DELETE FROM workspace_object_maintenance WHERE token=?', [token]);
+    }).immediate();
+    db.exec(`CREATE TRIGGER interrupt_progress BEFORE UPDATE OF position ON workspace_object_maintenance
+      BEGIN SELECT RAISE(ABORT, 'after descriptor retirement'); END`);
+    const first = collectWorkspaceObjects(store);
+    expect(() => collectWorkspaceObjects(store, first.approval)).toThrow('after descriptor retirement');
+    const empty = collectWorkspaceObjects(store);
+    expect(empty).toMatchObject({ recovering: true, candidates: 0, bytes: 0 });
+    const replacement = descriptor(offset, offset);
+    expect(replacement.object).toBe(before.object);
+    expect(replacement.seal).not.toBe(before.seal);
+    db.exec('DROP TRIGGER interrupt_progress');
+    expect(() => collectWorkspaceObjects(store, empty.approval)).toThrow('changed');
+    const replay = collectWorkspaceObjects(store);
+    expect(replay).toMatchObject({ recovering: true, candidates: 0, bytes: 0 });
+    expect(collectWorkspaceObjects(store, replay.approval)).toMatchObject({ collected: 0, bytes: 0 });
+    expect(readContent(root, before.object)).toEqual(before.bytes);
+    expect(collectWorkspaceObjects(store).byKind.delta.candidates).toBe(1);
+  }));
 
 test.skipIf(!canCollect)('checks native leases and manifests rather than retaining path-like digests', () => {
   return withArchive(({ root, store, control, baseline }) => {
@@ -251,6 +493,28 @@ const pageMapping = (db: Database, goal: string, revision: string) => db.query<{
   'SELECT mapping FROM workspace_version_roots WHERE goal_id=? AND revision=?').get(goal, revision)!.mapping;
 const findPage = (db: Database, id: string) => db.query<{ body: Uint8Array }, [string]>(
   `SELECT body FROM ${merklePageTable} WHERE digest=?`).get(id);
+
+test.skipIf(!canCollect)('blocks collection during unsealed publication and retains the sealed delta including its sources', () =>
+  withArchive(({ root, store, control, goal }) => {
+    using db = new Database(join(control, 'state.db'), { strict: true });
+    using catalog = new Database(join(control, 'objects.db'), { strict: true });
+    const { descriptor } = deltaFixture(root, catalog);
+    const target = descriptor(4096);
+    const base = store.baseline(), before = overlayTree(base.entries, []);
+    const prepared = prepareRevision(base, 'saving', overlayTree(base.entries, [target.image]), {
+      goalId: goal, parent: base.tree, before, source: { kind: 'fixture', id: 'saving' },
+    });
+    let active = false;
+    stageRevision(db, prepared, stageSignal, () => {
+      expect(() => collectWorkspaceObjects(store)).toThrow('unsealed version writers');
+      active = true;
+    });
+    expect(active).toBe(true);
+    expect(collectWorkspaceObjects(store).candidates).toBe(0);
+    expect(readContent(root, target.object)).toEqual(target.bytes);
+    discardStagedRevision(db, 'saving', goal);
+    expect(collectWorkspaceObjects(store).byKind.delta.candidates).toBe(1);
+  }));
 
 test.skipIf(!canCollect)('retains detached history and a stage after publication rollback while collecting a discarded root', () =>
   withArchive(({ root, store, control, goal }) => {
@@ -415,11 +679,11 @@ test.skipIf(!canCollect)('settles a failed format-10 cutover after the source cl
     db.transaction(() => {
       for (const table of ['workspace_version_roots', 'workspace_versions', 'workspace_version_entries',
         'workspace_version_stage_chunks', 'workspace_version_baselines']) db.run(`DELETE FROM ${table} WHERE goal_id=?`, [old.goalId]);
-      db.run('UPDATE goals SET format=? WHERE id=?', [firstVersionGraphFormat, id]);
+      db.run('UPDATE goals SET goal_format=? WHERE id=?', [firstVersionGraphFormat, id]);
       initializeVersionBaseline(db, original, old.goalId);
     }).immediate();
-    db.exec(`CREATE TRIGGER interrupt_format_switch BEFORE UPDATE OF format ON goals
-      WHEN OLD.format=${firstVersionGraphFormat} AND NEW.format=${currentGoalFormat}
+    db.exec(`CREATE TRIGGER interrupt_format_switch BEFORE UPDATE OF goal_format ON goals
+      WHEN OLD.goal_format=${firstVersionGraphFormat} AND NEW.goal_format=${currentGoalFormat}
       BEGIN SELECT RAISE(ABORT, 'interrupted format switch'); END`);
     expect(() => store.claimCoordinator('interrupted-upgrade-owner')).toThrow('interrupted format switch');
     const imported = pageMapping(db, old.goalId, original.tree);
@@ -431,9 +695,12 @@ test.skipIf(!canCollect)('settles a failed format-10 cutover after the source cl
     const originalManifest = readFileSync(manifest);
 
     // The format-10 launcher can close its own goal without activating the newer cursor.
-    db.run(`UPDATE goals SET snapshot=json_set(snapshot,'$.board.closed',json('true')) WHERE id=? AND format=?`,
+    db.run(`UPDATE goals SET snapshot=json_set(snapshot,'$.board.closed',json('true')) WHERE id=? AND goal_format=?`,
       [id, firstVersionGraphFormat]);
     writeFileSync(join(root, 'base.txt'), 'later workspace content\n');
+    git(root, ['add', 'base.txt']).check();
+    git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', '-c', 'commit.gpgsign=false',
+      'commit', '-m', 'Later workspace input']).check();
     store.start('Later goal');
     const current = store.claimCoordinator('later-owner');
     store.setBaseline(prepareBaseline(root), current);
@@ -476,7 +743,7 @@ test.skipIf(process.platform !== 'linux' && process.platform !== 'darwin').each(
     git(worktree, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-m', 'initial']).check();
     store = openWorkspaceStore(root);
     store.start('Closed project');
-    const baseline = prepareBaseline(root);
+    const baseline = prepareBaseline(root, { legacyCapture: true });
     store.setBaseline(baseline);
     const archive = store;
     const objects = contributionObjects(root);
@@ -486,7 +753,7 @@ test.skipIf(process.platform !== 'linux' && process.platform !== 'darwin').each(
     if (format < 6) {
       retainLooseFixtureObjects(root);
       removeFixtureVersionRefs(db);
-      db.run(`UPDATE goals SET format=?, snapshot=json_set(json_remove(snapshot,'$.board.workspace.inputHistory'),'$.board.freeze',json(?))`,
+      db.run(`UPDATE goals SET goal_format=?, snapshot=json_set(json_remove(snapshot,'$.board.workspace.inputHistory'),'$.board.freeze',json(?))`,
         [format, JSON.stringify({ id: 'former-freeze', state: 'blocked', evidence: [legacyObject] })]);
       if (format === 3) db.exec(`UPDATE goals SET snapshot=json_set(json_remove(snapshot,'$.board.workspace.realRev'),
         '$.board.workspace.phase','P1','$.board.workspace.p2',json('true'))`);
@@ -583,7 +850,7 @@ test.skipIf(!['linux', 'darwin'].includes(process.platform) && !(process.platfor
       git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', '-c', 'commit.gpgsign=false', 'commit', '-m', 'initial']).check();
       store.start('Closed hybrid archive');
       const lease = store.claimCoordinator('lead');
-      const baseline = prepareBaseline(root);
+      const baseline = prepareBaseline(root, { legacyCapture: true });
       store.setBaseline(baseline, lease);
       const bytes = Buffer.alloc(blobLimit + 1, 'unreferenced original');
       const id = contributionObjects(root).write(bytes);

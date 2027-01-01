@@ -24,8 +24,8 @@ import { confirmedInput, generated, largePath, scanFixture } from './scan-backgr
 
 const scanner = new URL('../src/publication/real-scan-worker.ts', import.meta.url);
 
-function openIndexedFixture(root: string) {
-  const baseline = prepareBaseline(root);
+function openIndexedFixture(root: string, source: 'head' | 'disk' = 'head') {
+  const baseline = prepareBaseline(root, { legacyCapture: source === 'disk' ? true : undefined });
   const store = openWorkspaceStore(baseline.root);
   store.start('Verify real path index visibility');
   const lease = store.claimCoordinator('fixture');
@@ -227,7 +227,7 @@ test('exhausted scan retries surface a public race without confirming the stale 
 
 test('a lost confirmation reply resolves the committed scan without applying it again', async () => {
   using f = scanFixture(1, 64);
-  const { store, lease } = openIndexedFixture(f.root);
+  const { store, lease } = openIndexedFixture(f.root, 'disk');
   try {
     await reconcileRealInputs(store, { lease });
     const before = store.read((board, db) => readVersionRefs(db, board));
@@ -252,7 +252,7 @@ test('a lost confirmation reply resolves the committed scan without applying it 
 
 test('a staged real scan cannot confirm after both reference IDs return to their original positions', async () => {
   using f = scanFixture(1, 64);
-  const { store, lease, baseline } = openIndexedFixture(f.root);
+  const { store, lease, baseline } = openIndexedFixture(f.root, 'disk');
   try {
     await reconcileRealInputs(store, { lease });
     const before = store.read((board, db) => ({
@@ -286,7 +286,7 @@ test('a staged real scan cannot confirm after both reference IDs return to their
 
 test('a replacement with the same bytes updates only the index, and a stopped epoch gap requires fresh proof', async () => {
   using f = scanFixture(2, 64);
-  const { store, lease, baseline } = openIndexedFixture(f.root);
+  const { store, lease, baseline } = openIndexedFixture(f.root, 'disk');
   let successor: WorkspaceStore | undefined;
   try {
     expect(store.read((board, db) => realIndexCoverage(board, db))).toBeFalse();
@@ -336,7 +336,7 @@ test('a replacement with the same bytes updates only the index, and a stopped ep
 const diskTest = test.skipIf(!['win32', 'linux', 'darwin'].includes(process.platform));
 diskTest('a staged full scan cannot overwrite a later physical team receipt; rescanning distinguishes the user input', async () => {
   using f = scanFixture(2, 64);
-  const { store, lease, baseline } = openIndexedFixture(f.root);
+  const { store, lease, baseline } = openIndexedFixture(f.root, 'disk');
   try {
     await reconcileRealInputs(store, { lease });
     const old = store.view();
@@ -394,7 +394,7 @@ diskTest('a staged full scan cannot overwrite a later physical team receipt; res
 
 diskTest('partial recovery indexes only the physically verified subset of its durable plan', async () => {
   using f = scanFixture(1, 64);
-  const { store, lease, baseline } = openIndexedFixture(f.root);
+  const { store, lease, baseline } = openIndexedFixture(f.root, 'disk');
   try {
     await reconcileRealInputs(store, { lease });
     const paths = [...f.initial.keys()];

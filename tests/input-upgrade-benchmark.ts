@@ -37,7 +37,7 @@ assert.equal(manifest.version, '0.5.1');
 const old: { openWorkspaceStore(root: string, mode: 'local'): WorkspaceStore } = await import(pathToFileURL(oldStoreModule).href);
 using previousProject = temporaryInputProject();
 using candidateProject = temporaryInputProject();
-const prior = seedInputUpgrade(previousProject.root, paths);
+const prior = seedInputUpgrade(previousProject.root, paths, 'isolated', root => old.openWorkspaceStore(root, 'local').close());
 const fixture = seedInputUpgrade(candidateProject.root, paths);
 assert.equal(JSON.stringify(prior.realInputs), JSON.stringify(fixture.realInputs).replaceAll(fixture.baseline.tree, prior.baseline.tree));
 const dbBefore = new Database(controlFile(candidateProject.root), { readonly: true, strict: true });

@@ -460,6 +460,7 @@ struct CapturePayload {
     uint64_t size;
     std::unique_ptr<unsigned char[]> bytes;
     std::unique_ptr<CaptureTemp> temp;
+    std::string deltaSeal;
 };
 
 } // namespace workspace::capture

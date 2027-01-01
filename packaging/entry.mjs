@@ -18,7 +18,7 @@ if (Bun.isMainThread && !process.argv[2]?.startsWith('__omp_worker_')) {
   process.chdir(bin);
   process.argv.splice(2, process.argv.length - 2, ...args);
   // Keep these modules on disk: the host and its Conductor extension must share
-  // one module registry, and shared-hooks patches the pinned OMP sources.
+  // one module registry, and shared-hooks patches the installed OMP sources.
   await import(pathToFileURL(join(bin, 'bootstrap.ts')).href);
   await import(pathToFileURL(join(bin, 'shared-hooks.ts')).href);
 }

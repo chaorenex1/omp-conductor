@@ -4,7 +4,8 @@ import { closeSync, constants, fstatSync, openSync, readSync, type BigIntStats }
 import { join } from 'node:path';
 import { identity, stat, type GitEntry, type GitRepository } from '../baseline/baseline-git.ts';
 import { blobLimit, checkedContentPaths } from './content-object-files.ts';
-import { ensureRetainedSourceSchema, registerRetainedSources, type RetainedSourceCandidate } from './retained-source-catalog.ts';
+import { assertObjectSchema } from './object-schema.ts';
+import { registerRetainedSources, type RetainedSourceCandidate } from './retained-source-catalog.ts';
 import { decodeRetainedLoose, InvalidRetainedLoose, retainedGitOid } from './retained-loose.ts';
 import { protectContentWriter } from './workspace-object-maintenance.ts';
 
@@ -80,7 +81,7 @@ export async function retainGitLooseSourcesForCapture(root: string, repository: 
         throw new Error(`Conductor object catalog is not in WAL mode: ${paths.file}`);
       }
       paths.check();
-      ensureRetainedSourceSchema(db);
+      assertObjectSchema(db, root);
       checkCatalog = paths.check;
     }
     checkCatalog!();

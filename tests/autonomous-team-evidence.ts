@@ -3,7 +3,7 @@ import { Database } from 'bun:sqlite';
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
-import { currentGoalFormat, firstMerkleFormat } from '../src/storage/control-db.ts';
+import { currentGoalFormat, firstMerkleFormat, goalFormatColumn } from '../src/storage/control-db.ts';
 import { processIdentity } from '../src/storage/process-identity.ts';
 import { realVersionId } from '../src/storage/version-refs.ts';
 import { Evidence, Fixture, json, mainPromptSections, type Json } from './p0-driver.ts';
@@ -169,7 +169,7 @@ export function assertInstructions(f: InstalledFixture, role: 'Main' | 'Coordina
 
 export function savedGoal(db: Database, format = currentGoalFormat) {
   const row = db.query<{ id: number; format: number; snapshot: string }, []>(
-    'SELECT id, format, snapshot FROM goals ORDER BY id DESC LIMIT 1',
+    `SELECT id, ${goalFormatColumn(db)} AS format, snapshot FROM goals ORDER BY id DESC LIMIT 1`,
   ).get();
   assert(row, 'No durable goal in the installed launcher database');
   assert.equal(row.format, format);

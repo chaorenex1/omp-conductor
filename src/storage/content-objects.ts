@@ -1,24 +1,33 @@
 import { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
-import { closeSync, constants, fsyncSync, fstatSync, opendirSync, openSync, rmdirSync, unlinkSync } from 'node:fs';
+import { closeSync, constants, fsyncSync, fstatSync, opendirSync, openSync, rmdirSync, unlinkSync, type BigIntStats } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { directoryIdentity, fold, identity, stat } from '../baseline/baseline-git.ts';
-import { assertObjectKey, blobLimit, checkedContentPaths, contentDigest, LooseObjectCollision, looseInfo, moveObjectNoReplace, objectTempName,
-  readLoose, sealContentBytes, snapshotSharedBytes, stageLoose, syncObjectDirectory, verifyBytes, verifyLoose,
-  type ContentSource, type StagedLoose, type VerifyContentOptions } from './content-object-files.ts';
+import { assertLooseBinding, assertObjectKey, blobLimit, checkedContentPaths, contentDigest, LooseObjectCollision, looseInfo, moveObjectNoReplace, objectTempName,
+  readLoose, sealContentBytes, snapshotSharedBytes, stageLoose, streamLoose, streamLooseAsync,
+  syncObjectDirectory, verifyBytes, verifyLoose, type ContentSource, type StagedLoose, type VerifyContentOptions } from './content-object-files.ts';
+import { decodeContentDelta, invalidDelta, maxDeltaRangeBytes, reconstructContentDelta, type ContentDelta,
+  type ContentDependency, type ContentVisit, type DeltaBase, type DeltaRow } from './content-deltas.ts';
 import { controlGoal, controlLocation, readControlBoard } from './control-db.ts';
+import { findGitBlobSource, listGitBlobSources, matchesGitBlobSource, readGitBlob, readGitBlobAsync, removeGitBlobSource,
+  sameGitBlobSource, streamGitBlob, streamGitBlobAsync, verifyGitBlob, type GitBlobSource } from './git-blob-sources.ts';
+import { verifyGitDeltaProtection } from './git-protection.ts';
+import { assertObjectSchema, createObjectSchema } from './object-schema.ts';
+import { assertObjectInitialization, markObjectProject } from './object-upgrade.ts';
 import { processIdentity, processOwnerState } from './process-identity.ts';
-import { ensureRetainedSourceSchema, findRetainedSource, listRetainedSources, materializeRetainedSource,
-  materializeRetainedSourceAsync, removeRetainedSource, verifyRetainedSource, type RetainedSourceMetadata } from './retained-source-catalog.ts';
+import { findRetainedSource, listRetainedSources, materializeRetainedSource, materializeRetainedSourceAsync,
+  readVerifiedRetainedSource, removeRetainedSource, verifyRetainedSource, type RetainedSourceMetadata } from './retained-source-catalog.ts';
 import { cacheStorageRead, storageReadCacheStats } from './storage-read-cache.ts';
 import { assertObjectMaintenanceClear, mkdirPrivateObjectDirectory, protectContentWriter } from './workspace-object-maintenance.ts';
 
 export { blobLimit, discardStreamObjectTemp, type ContentSource, type VerifyContentOptions } from './content-object-files.ts';
+export type { ContentDependency } from './content-deltas.ts';
 
-const schema = `CREATE TABLE IF NOT EXISTS content_objects(id INTEGER PRIMARY KEY, digest TEXT NOT NULL UNIQUE, size INTEGER NOT NULL, kind INTEGER NOT NULL, body BLOB, CHECK(size>=0 AND ((kind=0 AND body IS NULL) OR (kind=1 AND typeof(body)='blob' AND length(body)=size))))`;
 const writerPragmas = 'PRAGMA synchronous = FULL; PRAGMA wal_autocheckpoint = 8192; PRAGMA cache_size = -2048';
 const catalogSidecars = ['-wal', '-shm', '-journal'];
-const columns = 'id,digest,size,kind';
+const columns = 'id,digest,size,full_kind AS kind';
+const bodyColumns = `${columns}, CASE WHEN full_kind=1 AND typeof(body)='blob' AND length(body)<=${blobLimit}
+  THEN body END AS body, typeof(body) AS bodyType`;
 const batchBudget = 4 * 1024 * 1024;
 const contendedBudget = 1024 * 1024;
 const batchRows = 4096;
@@ -28,18 +37,31 @@ const busyLimit = 5000;
 let stagedBytes = 0, peakStagedBytes = 0;
 
 type CatalogRow = { id: number; digest: string; size: number; kind: number };
-type BodyRow = CatalogRow & { body: Uint8Array | null };
+type BodyRow = CatalogRow & { body: Uint8Array | null; bodyType: string };
+type SourceContent = { kind: 'retained'; source: RetainedSourceMetadata } | { kind: 'git'; source: GitBlobSource };
 type AvailableContent = { kind: 'blob'; bytes: Buffer } | { kind: 'loose'; size: number } |
-  { kind: 'retained'; source: RetainedSourceMetadata };
-export type ContentMetadata = { id: number; digest: string; size: number; kind: 'loose' | 'blob' } |
-  { digest: string; size: number; kind: 'retained'; source: RetainedSourceMetadata };
-export type ContentLocation = { size: number; kind: 'blob' } | { size: number; kind: 'loose'; path: string } |
-  { size: number; kind: 'retained'; source: RetainedSourceMetadata };
+  { kind: 'delta'; delta: ContentDelta } | SourceContent;
+type CatalogContent = { id: number; kind: 'loose' | 'blob' } | { kind: 'retained'; source: RetainedSourceMetadata } |
+  { kind: 'delta'; seal: string; base: DeltaBase; descriptorBytes: number };
+export type ContentMetadata = { digest: string; size: number } & (
+  (CatalogContent & { gitSource?: GitBlobSource }) | { kind: 'git'; source: GitBlobSource; gitSource?: undefined });
+export type ContentRetirement = ContentMetadata |
+  (Extract<ContentMetadata, { kind: 'delta' }> & { preserveGitSource: true; gitSource: GitBlobSource });
+export type ContentLocation = { size: number } &
+  ({ kind: 'blob' } | { kind: 'loose'; path: string } | { kind: 'delta'; seal: string } | SourceContent);
 export type ContentReader = {
   locate(digest: string, size?: number): ContentLocation;
   read(digest: string, size?: number): Buffer;
   readBlob(digest: string, size?: number, mode?: 'materialized'): Buffer;
+  /** Consume read-only borrowed windows into a private sink. Success is established only on return. */
+  stream(digest: string, size: number | undefined, visit: ContentVisit, options?: VerifyContentOptions): void;
+  readRange(digest: string, size: number | undefined, offset: number, length: number, options?: VerifyContentOptions): Buffer;
   verify(digest: string, size?: number, options?: VerifyContentOptions): void;
+  hasDeltas(): boolean;
+  deltaSeal(digest: string, size: number): string | undefined;
+  verifyDelta(digest: string, size: number, seal?: string, options?: VerifyContentOptions): boolean;
+  verifyDeltaAsync(digest: string, size: number, seal?: string, options?: VerifyContentOptions): Promise<boolean>;
+  visitDependencies(digest: string, size: number, seal: string, visit: (dependency: ContentDependency) => void): void;
 };
 export type ContentWriter = (source: ContentSource, signal?: AbortSignal) => void;
 /** An earlier committed replay reservation can also protect its synchronous CAS writes. */
@@ -136,8 +158,8 @@ function publishEmptyCatalog(root: string, path: ReturnType<typeof checkedConten
         throw new Error('Cannot initialize a private WAL object catalog.');
       }
       db.exec(writerPragmas);
-      db.exec(schema);
-      ensureRetainedSourceSchema(db);
+      createObjectSchema(db);
+      markObjectProject(root, db);
       const checkpoint = db.query<{ busy: number; log: number; checkpointed: number }, []>('PRAGMA wal_checkpoint(TRUNCATE)').get();
       if (!checkpoint || checkpoint.busy || checkpoint.log || checkpoint.checkpointed) {
         throw new Error('Cannot drain the private Conductor object catalog.');
@@ -188,6 +210,7 @@ function rememberBlob(catalog: string, digest: string, bytes: Buffer): Buffer {
 
 function openCatalog(root: string, mode: 'read' | 'write' | 'batch' | 'initialize', protectMaterialization?: () => void) {
   const init = mode === 'initialize';
+  if (init) assertObjectInitialization(root);
   const path = checkedContentPaths(root, init);
   if (!path.bind()) {
     if (!init) throw new Error(`Missing Conductor object catalog: ${path.file}`);
@@ -200,13 +223,37 @@ function openCatalog(root: string, mode: 'read' | 'write' | 'batch' | 'initializ
     db.exec(`PRAGMA busy_timeout = ${busyLimit}`);
     const modeRow = db.query<{ journal_mode: string }, []>('PRAGMA journal_mode').get();
     if (modeRow?.journal_mode !== 'wal') throw new Error(`Conductor object catalog is not in WAL mode: ${path.file}`);
-    if (mode !== 'read') db.exec(writerPragmas);
     path.check();
-    db.query(`SELECT ${columns},body FROM content_objects LIMIT 0`).all();
-    if (init) ensureRetainedSourceSchema(db);
+    assertObjectSchema(db, root);
+    if (mode !== 'read') db.exec(writerPragmas);
     const catalog = path.catalogKey;
+    const dataVersion = db.query<{ data_version: number }, []>('PRAGMA data_version');
     const metadata = db.query<CatalogRow, [string]>(`SELECT ${columns} FROM content_objects WHERE digest=?`);
-    const content = db.query<BodyRow, [string]>(`SELECT ${columns},body FROM content_objects WHERE digest=?`);
+    const content = db.query<BodyRow, [string]>(`SELECT ${bodyColumns} FROM content_objects WHERE digest=?`);
+    const deltaRows = db.query<DeltaRow & { full: number }, [string]>(`SELECT digest,
+      CASE WHEN typeof(size)='integer' THEN size END AS size, CASE WHEN typeof(version)='integer' THEN version END AS version,
+      CASE WHEN typeof(base_kind)='integer' THEN base_kind END AS base_kind,
+      CASE WHEN length(base_digest)=64 THEN base_digest END AS base_digest,
+      CASE WHEN typeof(base_size)='integer' THEN base_size END AS base_size,
+      CASE WHEN typeof(visible)='integer' THEN visible END AS visible,
+      CASE WHEN length(git_pin)<=36 THEN git_pin END AS git_pin,
+      CASE WHEN length(git_commit)<=64 THEN git_commit END AS git_commit,
+      CASE WHEN length(git_oid)<=64 THEN git_oid END AS git_oid,
+      CASE WHEN typeof(ranges)='blob' AND length(ranges)<=${maxDeltaRangeBytes} THEN ranges END AS ranges,
+      CASE WHEN length(seal)=64 THEN seal END AS seal,
+      EXISTS(SELECT 1 FROM content_objects f WHERE f.digest=d.digest) AS full FROM content_deltas d WHERE digest=?`);
+    function getDelta(digest: string, size?: number, seal?: string) {
+      assertObjectKey(digest, size);
+      const row = deltaRows.get(digest);
+      if (!row) {
+        if (seal !== undefined) return invalidDelta(digest, 'expected binding is missing');
+        return;
+      }
+      if (row.full) return invalidDelta(digest, 'conflicting full object');
+      const delta = decodeContentDelta(row, digest, size);
+      if (seal !== undefined && delta.seal !== seal) return invalidDelta(digest, 'binding changed');
+      return delta;
+    }
     function get(digest: string, size?: number) {
       assertObjectKey(digest, size);
       const row = metadata.get(digest);
@@ -216,7 +263,7 @@ function openCatalog(root: string, mode: 'read' | 'write' | 'batch' | 'initializ
       const row = content.get(digest);
       if (!row) return;
       checkRow(row, digest, size);
-      if (row.kind === 0 && row.body !== null) throw new Error(`Conductor loose object has an unexpected catalog body: ${digest}`);
+      if (row.kind === 0 && row.bodyType !== 'null') throw new Error(`Conductor loose object has an unexpected catalog body: ${digest}`);
       return row;
     }
     function checkedBlob(row: BodyRow) {
@@ -228,34 +275,156 @@ function openCatalog(root: string, mode: 'read' | 'write' | 'batch' | 'initializ
       return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     }
     const loosePath = (digest: string) => join(path.objects, digest);
+    function source(digest: string, size?: number): SourceContent {
+      const retained = findRetainedSource(db, digest, size);
+      if (retained) return { kind: 'retained', source: retained };
+      return { kind: 'git', source: findGitBlobSource(db, path.rootIdentity, digest, size) ?? missing(digest) };
+    }
+    function confirmGitSource(proof: GitBlobSource) {
+      path.check();
+      if (!sameGitBlobSource(findGitBlobSource(db, path.rootIdentity, proof.digest, proof.size), proof)) {
+        throw new Error(`The Conductor Git blob source changed while reading: ${proof.digest}`);
+      }
+    }
+    function expectFull(digest: string, size: number) {
+      // Metadata, body and D1 exclusion must be decided from one snapshot. Never recurse into D1.
+      return db.transaction(() => {
+        if (getDelta(digest, size)) return invalidDelta(digest, 'dependency is not a full object');
+        return body(digest, size) ?? missing(digest);
+      }).deferred();
+    }
+    function exactGitBase(base: Extract<DeltaBase, { kind: 'git' }>, target: string) {
+      const source = findGitBlobSource(db, path.rootIdentity, base.digest, base.size);
+      if (!source || source.oid !== base.oid) return invalidDelta(target, 'missing exact Git base');
+      const validateProtection = verifyGitDeltaProtection(root, path.rootIdentity, source, base.pin, base.commit);
+      return { source, validate() {
+        confirmGitSource(source);
+        validateProtection();
+      } };
+    }
+    function deltaPlan(delta: ContentDelta, visit?: ContentVisit, options?: VerifyContentOptions) {
+      options?.signal?.throwIfAborted();
+      const { base } = delta;
+      const { digest, size } = base;
+      const plan = reconstructContentDelta(delta, fragment, visit, options);
+      let fragments: Map<string, { id: number; size: number; file?: BigIntStats }> | undefined;
+      let version: number | undefined;
+      function fragment(key: string, length: number) {
+        if (!fragments) {
+          fragments = new Map();
+          version = dataVersion.get()!.data_version;
+        }
+        const row = expectFull(key, length);
+        const prior = fragments.get(key);
+        const loose = row.kind === 0 ? loosePath(key) : undefined;
+        if (!prior) {
+          fragments.set(key, { id: row.id, size: length, file: loose === undefined ? undefined : looseInfo(loose, key, length) });
+        } else if (row.id !== prior.id || length !== prior.size || (prior.file !== undefined) !== (loose !== undefined)) {
+          return invalidDelta(delta.digest, 'fragment binding changed');
+        }
+        return loose === undefined ? blob(row) : readLoose(loose, key, length);
+      }
+      let verifyBinding: () => void;
+      let git: GitBlobSource | undefined;
+      if (base.kind === 'loose') {
+        const row = expectFull(digest, size);
+        if (row.kind !== 0) return invalidDelta(delta.digest, 'base is not a loose object');
+        const file = loosePath(digest);
+        const binding = looseInfo(file, digest, size);
+        verifyBinding = () => {
+          const current = expectFull(digest, size);
+          if (current.kind !== 0 || current.id !== row.id) return invalidDelta(delta.digest, 'loose base binding changed');
+          assertLooseBinding(file, digest, size, binding);
+        };
+      } else {
+        const proof = exactGitBase(base, delta.digest);
+        git = proof.source;
+        verifyBinding = proof.validate;
+      }
+      const sourceOptions = options?.signal ? { signal: options.signal } : undefined;
+      let finished = false;
+      return { git, sourceOptions, baseWindow(bytes: Buffer, offset: number) {
+        plan.base(bytes, offset);
+        // Suffix output can invoke client callbacks. Finish it before the source checks its storage binding.
+        if (offset + bytes.length === size) {
+          plan.finish();
+          finished = true;
+        }
+      }, complete() {
+        if (!finished) return invalidDelta(delta.digest, 'incomplete base');
+        verifyBinding();
+        path.check();
+        getDelta(delta.digest, delta.size, delta.seal);
+        if (fragments) {
+          const changed = dataVersion.get()!.data_version !== version;
+          for (const [key, expected] of fragments) {
+            options?.signal?.throwIfAborted();
+            if (changed) {
+              // Another connection can commit while we stream. Check the affected rows rather
+              // than rejecting unrelated commits or holding a read transaction over I/O.
+              const row = expectFull(key, expected.size);
+              if (row.id !== expected.id || row.kind !== (expected.file ? 0 : 1)) {
+                return invalidDelta(delta.digest, 'fragment binding changed');
+              }
+              if (!expected.file) checkedBlob(row);
+            }
+            if (expected.file) assertLooseBinding(loosePath(key), key, expected.size, expected.file);
+          }
+        }
+        options?.signal?.throwIfAborted();
+      } };
+    }
+    function streamDelta(delta: ContentDelta, visit?: ContentVisit, options?: VerifyContentOptions) {
+      const { baseWindow, git, sourceOptions, complete } = deltaPlan(delta, visit, options);
+      if (git) streamGitBlob(git, baseWindow, sourceOptions);
+      else streamLoose(loosePath(delta.base.digest), delta.base.digest, delta.base.size, baseWindow, sourceOptions);
+      complete();
+    }
+    async function streamDeltaAsync(delta: ContentDelta, visit?: ContentVisit, options?: VerifyContentOptions) {
+      const { baseWindow, git, sourceOptions, complete } = deltaPlan(delta, visit, options);
+      if (git) await streamGitBlobAsync(git, baseWindow, sourceOptions);
+      else await streamLooseAsync(loosePath(delta.base.digest), delta.base.digest, delta.base.size, baseWindow, sourceOptions);
+      complete();
+    }
     function verify(digest: string, size?: number, options?: VerifyContentOptions,
       casOnly = false, legacyLoose = false, loose?: StagedLoose) {
       options?.signal?.throwIfAborted();
-      assertObjectKey(digest, size);
-      let row = body(digest, size);
-      if (!row) {
-        if (legacyLoose || casOnly) return missing(digest);
-        // Recheck CAS in the same snapshot as its source: an eager winner retires the proof.
-        row = db.transaction(() => {
-          const current = body(digest, size);
-          if (!current && !verifyRetainedSource(db, digest, size, options)) return missing(digest);
-          return current;
-        }).deferred();
-      }
-      if (row?.kind === 1) {
+      const found = db.transaction(() => {
+        const delta = getDelta(digest, size);
+        if (delta) return { kind: 'delta' as const, delta };
+        const row = body(digest, size);
+        if (row) return { kind: 'full' as const, row };
+        if (casOnly || legacyLoose) return missing(digest);
+        return source(digest, size);
+      }).deferred();
+      if (found.kind === 'delta') {
         if (legacyLoose) throw new Error(`Legacy baseline requires a registered loose object: ${digest}`);
-        checkedBlob(row);
-        options?.onBytes?.(row.size);
-      } else if (row && !loose?.stillVerified()) verifyLoose(loosePath(digest), digest, row.size, options);
+        streamDelta(found.delta, undefined, options);
+      } else if (found.kind === 'full') {
+        const { row } = found;
+        if (row.kind === 1) {
+          if (legacyLoose) throw new Error(`Legacy baseline requires a registered loose object: ${digest}`);
+          checkedBlob(row);
+          options?.onBytes?.(row.size);
+        } else if (!loose?.stillVerified()) verifyLoose(loosePath(digest), digest, row.size, options);
+      } else if (found.kind === 'git') {
+        verifyGitBlob(found.source, options);
+        confirmGitSource(found.source);
+      } else if (!verifyRetainedSource(db, digest, found.source.byte_length, options)) {
+        // Eager materialization may have atomically replaced the legacy proof.
+        verify(digest, found.source.byte_length, options, true);
+      }
       options?.signal?.throwIfAborted();
     }
     function available(digest: string, size: number | undefined, requireBlob: boolean, materialized = false): AvailableContent {
       return db.transaction((): AvailableContent => {
-        const row = get(digest, size);
-        if (!row) {
-          if (materialized) return missing(digest);
-          return { kind: 'retained', source: findRetainedSource(db, digest, size) ?? missing(digest) };
+        const delta = getDelta(digest, size);
+        if (delta) {
+          if (requireBlob) throw new Error(`Expected a Conductor BLOB object: ${digest}`);
+          return { kind: 'delta', delta };
         }
+        const row = get(digest, size);
+        if (!row) return materialized ? missing(digest) : source(digest, size);
         const load = () => body(digest, row.size) ?? missing(digest);
         if (row.kind === 0) {
           if (requireBlob) throw new Error(`Expected a Conductor BLOB object: ${digest}`);
@@ -265,7 +434,7 @@ function openCatalog(root: string, mode: 'read' | 'write' | 'batch' | 'initializ
         // SQLite's data_version is local to each connection. Exact BLOB equality
         // proves a cross-connection hit without exporting a fresh body or rehashing.
         const bytes = cacheBlob(catalog, digest, () => blob(load()), cached => !!db.query(
-          `SELECT 1 FROM content_objects WHERE id=? AND digest=? AND size=? AND kind=1 AND typeof(body)='blob' AND body=?`,
+          `SELECT 1 FROM content_objects WHERE id=? AND digest=? AND size=? AND full_kind=1 AND typeof(body)='blob' AND body=?`,
         ).get(row.id, digest, row.size, cached), sealContentBytes);
         return { kind: 'blob', bytes };
       }).deferred();
@@ -274,6 +443,17 @@ function openCatalog(root: string, mode: 'read' | 'write' | 'batch' | 'initializ
       const result = available(digest, size, requireBlob, materialized);
       if (result.kind === 'blob') return result.bytes;
       if (result.kind === 'loose') return readLoose(loosePath(digest), digest, result.size);
+      if (result.kind === 'delta') {
+        const bytes = Buffer.allocUnsafe(result.delta.size);
+        let offset = 0;
+        streamDelta(result.delta, chunk => { bytes.set(chunk, offset); offset += chunk.length; });
+        return bytes;
+      }
+      if (result.kind === 'git') {
+        const bytes = readGitBlob(result.source);
+        confirmGitSource(result.source);
+        return bytes;
+      }
       const existing = protectMaterialization && { db, check: path.check };
       protectMaterialization?.();
       const bytes = materializeRetainedSource(root, digest, size, {
@@ -281,13 +461,54 @@ function openCatalog(root: string, mode: 'read' | 'write' | 'batch' | 'initializ
       }) ?? missing(digest);
       return rememberBlob(catalog, digest, bytes);
     }
+    function stream(digest: string, size: number | undefined, visit: ContentVisit, options?: VerifyContentOptions,
+      checkLength?: (size: number) => void) {
+      options?.signal?.throwIfAborted();
+      const result = available(digest, size, false);
+      if (result.kind === 'delta') {
+        checkLength?.(result.delta.size);
+        streamDelta(result.delta, visit, options);
+      } else if (result.kind === 'loose') {
+        checkLength?.(result.size);
+        streamLoose(loosePath(digest), digest, result.size, visit, options);
+      } else if (result.kind === 'git') {
+        checkLength?.(result.source.size);
+        streamGitBlob(result.source, visit, options);
+        confirmGitSource(result.source);
+      } else if (result.kind === 'blob') {
+        checkLength?.(result.bytes.length);
+        if (result.bytes.length) visit(result.bytes);
+        options?.onBytes?.(result.bytes.length);
+      } else {
+        const size = result.source.byte_length;
+        const bytes = readVerifiedRetainedSource(db, digest, size);
+        if (bytes) {
+          checkLength?.(size);
+          visit(bytes);
+          options?.onBytes?.(size);
+        } else {
+          // An eager writer may have atomically replaced the retained proof.
+          const current = available(digest, size, false);
+          checkLength?.(size);
+          if (current.kind === 'blob') {
+            visit(current.bytes);
+            options?.onBytes?.(size);
+          } else if (current.kind === 'loose') streamLoose(loosePath(digest), digest, size, visit, options);
+          else return missing(digest);
+        }
+      }
+      path.check();
+      options?.signal?.throwIfAborted();
+    }
     const reader: ContentReader = {
       locate(digest, size) {
         return db.transaction((): ContentLocation => {
+          const delta = getDelta(digest, size);
+          if (delta) return { size: delta.size, kind: 'delta', seal: delta.seal };
           const row = get(digest, size);
           if (!row) {
-            const source = findRetainedSource(db, digest, size) ?? missing(digest);
-            return { size: source.byte_length, kind: 'retained', source };
+            const found = source(digest, size);
+            return { ...found, size: found.kind === 'git' ? found.source.size : found.source.byte_length };
           }
           if (row.kind === 1) return { size: row.size, kind: 'blob' };
           body(digest, row.size) ?? missing(digest);
@@ -298,15 +519,70 @@ function openCatalog(root: string, mode: 'read' | 'write' | 'batch' | 'initializ
       },
       read(digest, size) { return read(digest, size, false); },
       readBlob(digest, size, mode) { return read(digest, size, true, mode === 'materialized'); },
+      stream,
+      readRange(digest, size, offset, length, options) {
+        if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length) || length < 0) {
+          throw new RangeError(`Invalid Conductor object range: ${digest}`);
+        }
+        let result!: Buffer;
+        let position = 0;
+        stream(digest, size, bytes => {
+          const start = Math.max(position, offset), end = Math.min(position + bytes.length, offset + length);
+          if (start < end) result.set(bytes.subarray(start - position, end - position), start - offset);
+          position += bytes.length;
+        }, options, actual => {
+          if (offset > actual || length > actual - offset) throw new RangeError(`Conductor object range exceeds bounds: ${digest}`);
+          result = Buffer.allocUnsafe(length);
+        });
+        return result;
+      },
       verify(digest, size, options) { verify(digest, size, options); },
+      hasDeltas() { return db.query('SELECT 1 FROM content_deltas LIMIT 1').get() !== null; },
+      deltaSeal(digest, size) { return getDelta(digest, size)?.seal; },
+      verifyDelta(digest, size, seal, options) {
+        options?.signal?.throwIfAborted();
+        const delta = getDelta(digest, size, seal);
+        if (!delta) return false;
+        streamDelta(delta, undefined, options);
+        return true;
+      },
+      async verifyDeltaAsync(digest, size, seal, options) {
+        options?.signal?.throwIfAborted();
+        const delta = getDelta(digest, size, seal);
+        if (!delta) return false;
+        await streamDeltaAsync(delta, undefined, options);
+        return true;
+      },
+      visitDependencies(digest, size, seal, visit) {
+        const delta = getDelta(digest, size, seal)!;
+        visit(delta.base);
+        for (const range of delta.ranges) if (range.fragment !== undefined) {
+          visit({ kind: 'fragment', digest: range.fragment, size: range.length });
+        }
+      },
     };
-    function retireSource(expected: Extract<ContentMetadata, { kind: 'retained' }>): boolean {
-      const { digest, size, source } = expected;
-      return digest === source.id && size === source.byte_length && !get(digest, size) &&
-        verifyRetainedSource(db, digest, size) && removeRetainedSource(db, source);
+    function matchesGitPart(expected: ContentMetadata) {
+      const proof = expected.kind === 'git' ? expected.source : expected.gitSource;
+      return matchesGitBlobSource(db, expected.digest, expected.size, proof);
+    }
+    function retireGitPart(expected: ContentMetadata) {
+      const proof = expected.kind === 'git' ? expected.source : expected.gitSource;
+      if (proof && !removeGitBlobSource(db, proof)) {
+        throw new Error(`The unreferenced Git blob source ${expected.digest} changed before collection.`);
+      }
+    }
+    function retireSource(expected: Extract<ContentMetadata, { kind: 'retained' | 'git' }>): boolean {
+      const { digest, size } = expected;
+      if (db.query('SELECT 1 FROM content_deltas WHERE digest=?').get(digest) || get(digest, size) || !matchesGitPart(expected)) return false;
+      if (expected.kind === 'git') {
+        if (findRetainedSource(db, digest, size)) return false;
+      } else if (digest !== expected.source.id || size !== expected.source.byte_length || !removeRetainedSource(db, expected.source)) return false;
+      retireGitPart(expected);
+      return true;
     }
     if (mode === 'batch') db.exec('PRAGMA busy_timeout = 0');
-    return { db, path, reader, get, verify, available, read, retireSource, close };
+    return { db, path, reader, get, getDelta, exactGitBase, verify, available, read, streamDeltaAsync,
+      confirmGitSource, matchesGitPart, retireGitPart, retireSource, close };
   } catch (error) { close(); throw error; }
 }
 
@@ -327,6 +603,15 @@ export function withContentReader<T>(root: string, visit: (reader: ContentReader
   } finally { close(); }
 }
 
+export async function withContentReaderAsync<T>(root: string, visit: (reader: ContentReader) => Promise<T>): Promise<T> {
+  const { reader, path, close } = openCatalog(root, 'read');
+  try {
+    const result = await visit(reader);
+    path.check();
+    return result;
+  } finally { close(); }
+}
+
 export function readContent(root: string, digest: string, size?: number): Buffer {
   const { read, path, close } = openCatalog(root, 'read');
   try {
@@ -339,10 +624,25 @@ export function readContent(root: string, digest: string, size?: number): Buffer
 export async function readContentAsync(root: string, digest: string, size?: number,
   options?: { signal?: AbortSignal; requireBlob?: boolean }): Promise<Buffer> {
   options?.signal?.throwIfAborted();
-  const { path, available, close } = openCatalog(root, 'read');
-  let result: AvailableContent;
-  try { result = available(digest, size, options?.requireBlob ?? false); path.check(); }
-  finally { close(); }
+  const { path, available, streamDeltaAsync, confirmGitSource, close } = openCatalog(root, 'read');
+  let result: Exclude<AvailableContent, { kind: 'git' | 'delta' }>;
+  try {
+    const found = available(digest, size, options?.requireBlob ?? false);
+    path.check();
+    if (found.kind === 'delta') {
+      const bytes = Buffer.allocUnsafe(found.delta.size);
+      let offset = 0;
+      await streamDeltaAsync(found.delta, chunk => { bytes.set(chunk, offset); offset += chunk.length; }, options);
+      return bytes;
+    }
+    if (found.kind === 'git') {
+      const bytes = await readGitBlobAsync(found.source, options?.signal);
+      confirmGitSource(found.source);
+      options?.signal?.throwIfAborted();
+      return bytes;
+    }
+    result = found;
+  } finally { close(); }
   if (result.kind === 'retained') {
     const bytes = await materializeRetainedSourceAsync(root, digest, size, { ...options, proof: result.source, checkCatalog: path.check }) ??
       missing(digest);
@@ -378,15 +678,16 @@ function weightOf(item: CatalogCandidate) {
 }
 
 function contentInserter(db: Database) {
-  const insert = db.query<never, [string, number, number, Buffer | null]>(
-    'INSERT INTO content_objects(digest,size,kind,body) VALUES(?,?,?,?) ON CONFLICT(digest) DO NOTHING');
+  const insert = db.query<never, [string, number, number, Buffer | null, string]>(
+    `INSERT INTO content_objects(digest,size,full_kind,body)
+     SELECT ?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM content_deltas WHERE digest=?) ON CONFLICT(digest) DO NOTHING`);
   const tx = db.transaction((items: Iterable<CatalogCandidate>, budget: number): CatalogInsertResult => {
     let lost: Set<CatalogCandidate> | undefined;
     let rows = 0, bytes = 0;
     for (const item of items) {
       const weight = weightOf(item);
       if (rows >= batchRows || bytes + weight > budget) break;
-      if (!insert.run(item.digest, item.size, item.bytes === null ? 0 : 1, item.bytes).changes) (lost ??= new Set()).add(item);
+      if (!insert.run(item.digest, item.size, item.bytes === null ? 0 : 1, item.bytes, item.digest).changes) (lost ??= new Set()).add(item);
       else item.loose?.install();
       rows++;
       bytes += weight;
@@ -410,7 +711,7 @@ function createStaging(root: string, mode: 'batch' | 'write', owner?: string, ob
   }
   const temp = relative ?? ownerTemp;
   const legacyLoose = options?.legacyLoose ?? false;
-  const { db, path, reader, verify, close } = openCatalog(root, mode, protectMaterialization);
+  const { db, path, reader, getDelta, verify, close } = openCatalog(root, mode, protectMaterialization);
   const spool = relative === undefined ? undefined : join(path.objects, dirname(relative));
   function checkLoose() {
     path.check();
@@ -428,8 +729,6 @@ function createStaging(root: string, mode: 'batch' | 'write', owner?: string, ob
     if (present.size !== size) throw new Error(`Conflicting staged Conductor object size: ${digest}`);
     return true;
   }
-  function prepare(source: Omit<StagingSource, 'object'> & { object?: undefined }, signal?: AbortSignal, retain?: boolean): StagedContent;
-  function prepare(source: StagingSource, signal?: AbortSignal, retain?: boolean): StagedContent | string;
   function prepare(source: StagingSource, signal?: AbortSignal, retain = true): StagedContent | string {
     signal?.throwIfAborted();
     const since = performance.now();
@@ -443,8 +742,17 @@ function createStaging(root: string, mode: 'batch' | 'write', owner?: string, ob
       checkLoose();
       const staged = stageLoose(path.objects, source, temp, {
         signal, onBytes: observed?.verified, bindTemporary: options?.bindTemporary,
+        reuse(key) {
+          const delta = getDelta(key, size);
+          if (!delta) return false;
+          options?.assertAuthority?.();
+          if (legacyLoose) throw new Error(`Legacy baseline requires a registered loose object: ${key}`);
+          reader.verifyDelta(key, size, delta.seal, { signal, onBytes: observed?.verified });
+          options?.assertAuthority?.();
+          return true;
+        },
       }, checkLoose);
-      return { digest: staged.object, size, bytes: null, loose: staged, since };
+      return typeof staged === 'string' ? staged : { digest: staged.object, size, bytes: null, loose: staged, since };
     }
     let body: Buffer;
     if (bytes) body = retain ? sealContentBytes(bytes) : snapshotSharedBytes(bytes);
@@ -509,7 +817,7 @@ function createStaging(root: string, mode: 'batch' | 'write', owner?: string, ob
           if (!(error instanceof LooseObjectCollision)) throw error;
           // A durable filename not yet registered by another writer may win the
           // rename. Validate it outside the write lock, then retry the insertion.
-          loose!.verifyExisting();
+          if (!getDelta(loose!.object)) loose!.verifyExisting();
           path.check();
           result = attempt();
         }
@@ -539,9 +847,9 @@ function createStaging(root: string, mode: 'batch' | 'write', owner?: string, ob
 }
 
 export function withContentWriter<T>(root: string, use: (writer: ContentWriter, flush: () => void) => T, owner?: string,
-  observed?: ContentWriteObserver): T {
+  observed?: ContentWriteObserver, options?: ContentBatchOptions): T {
   using protection = { [Symbol.dispose]: protectContentWriter(root) };
-  const staging = createStaging(root, 'write', owner, observed);
+  const staging = createStaging(root, 'write', owner, observed, options);
   let signal: AbortSignal | undefined;
   function flush() {
     while (staging.weight) {
@@ -587,6 +895,7 @@ export function withContentAccess<T>(root: string, use: (reader: ContentReader, 
     const result = use(staging.reader, bytes => {
       protect();
       const item = staging.prepare({ size: bytes.length, bytes }, undefined, false);
+      if (typeof item === 'string') return item;
       staging.add(item);
       const queue = queues.get(staging.key);
       if (queue) queue.pressureUntil = performance.now() + batchAge * 4;
@@ -872,8 +1181,9 @@ export function readLegacyContent(root: string, digest: string, size: number): B
 export function registerLooseContent(root: string, digest: string, size: number): void {
   assertObjectKey(digest, size);
   using protection = { [Symbol.dispose]: protectContentWriter(root) };
-  const { db, path, verify, close } = openCatalog(root, 'write');
+  const { db, path, getDelta, verify, close } = openCatalog(root, 'write');
   try {
+    if (getDelta(digest, size)) return verify(digest, size, undefined, true);
     verifyLoose(join(path.objects, digest), digest, size);
     syncObjectDirectory(path.objects);
     path.check();
@@ -885,7 +1195,7 @@ export function registerLooseContent(root: string, digest: string, size: number)
 
 /** Only bootstrap or a stopped, authorized migration may examine unregistered legacy names. */
 export function adoptLegacyObjects(root: string): void {
-  const { db, path, verify, get, close } = openCatalog(root, 'initialize');
+  const { db, path, verify, get, getDelta, close } = openCatalog(root, 'initialize');
   try {
     const insert = contentInserter(db);
     const items: CatalogCandidate[] = [];
@@ -902,6 +1212,8 @@ export function adoptLegacyObjects(root: string): void {
       for (let entry = dir.readSync(); entry; entry = dir.readSync()) {
         const digest = entry.name;
         if (!contentDigest.test(digest)) continue;
+        const delta = getDelta(digest);
+        if (delta) { verify(digest, delta.size, undefined, true); continue; }
         const row = get(digest);
         if (row?.kind === 0) { verify(digest, row.size, undefined, true); continue; }
         const size = verifyLoose(join(path.objects, digest), digest, row?.size);
@@ -916,26 +1228,53 @@ export function adoptLegacyObjects(root: string): void {
 }
 
 export function listContentObjects(root: string): ContentMetadata[] {
-  const { db, path, close } = openCatalog(root, 'read');
+  const { db, path, getDelta, close } = openCatalog(root, 'read');
   try {
     const rows = db.transaction(() => {
-      const cas = db.query<CatalogRow, []>(`SELECT ${columns} FROM content_objects ORDER BY digest`).iterate();
-      const sources = listRetainedSources(db);
+      const cas = db.query<CatalogRow & { delta: number }, []>(`SELECT ${columns},0 AS delta FROM content_objects
+        UNION ALL SELECT 0,digest,size,0,1 FROM content_deltas ORDER BY digest`).iterate();
+      const retained = listRetainedSources(db);
+      const git = listGitBlobSources(db);
       const result: ContentMetadata[] = [];
-      let next = 0;
+      let nextRetained = 0, nextGit = 0;
+      function appendBefore(bound?: string) {
+        for (;;) {
+          const legacy = retained[nextRetained], source = git[nextGit];
+          if (legacy && (!source || legacy.id <= source.digest) && (bound === undefined || legacy.id < bound)) {
+            const row: ContentMetadata = { digest: legacy.id, size: legacy.byte_length, kind: 'retained', source: legacy };
+            if (source?.digest === legacy.id) {
+              if (source.size !== row.size) throw new Error(`Conflicting Conductor object size: ${row.digest}`);
+              row.gitSource = source;
+              nextGit++;
+            }
+            result.push(row);
+            nextRetained++;
+          } else if (source && (bound === undefined || source.digest < bound)) {
+            result.push({ digest: source.digest, size: source.size, kind: 'git', source });
+            nextGit++;
+          } else break;
+        }
+      }
       for (const row of cas) {
         assertObjectKey(row.digest, row.size);
-        checkRow(row, row.digest);
-        while (next < sources.length && sources[next]!.id < row.digest) {
-          const source = sources[next++]!;
-          result.push({ digest: source.id, size: source.byte_length, kind: 'retained', source });
+        appendBefore(row.digest);
+        const source = git[nextGit];
+        let object: ContentMetadata;
+        if (row.delta) {
+          const { digest, size, seal, base, descriptorBytes } = getDelta(row.digest, row.size)!;
+          object = { digest, size, seal, base, descriptorBytes, kind: 'delta' };
+        } else {
+          checkRow(row, row.digest);
+          object = { id: row.id, digest: row.digest, size: row.size, kind: row.kind === 1 ? 'blob' : 'loose' };
         }
-        result.push({ ...row, kind: row.kind === 1 ? 'blob' : 'loose' });
+        if (source?.digest === row.digest) {
+          if (source.size !== row.size) throw new Error(`Conflicting Conductor object size: ${row.digest}`);
+          object.gitSource = source;
+          nextGit++;
+        }
+        result.push(object);
       }
-      for (; next < sources.length; next++) {
-        const source = sources[next]!;
-        result.push({ digest: source.id, size: source.byte_length, kind: 'retained', source });
-      }
+      appendBefore();
       return result;
     }).deferred();
     path.check();
@@ -945,52 +1284,125 @@ export function listContentObjects(root: string): ContentMetadata[] {
 
 /** Collection must own the control-side exclusion and durably unlink loose content first. */
 export function removeContentObjectRow(root: string, expected: ContentMetadata): boolean {
-  const { db, path, reader, retireSource, close } = openCatalog(root, 'write');
+  const { db, path, reader, matchesGitPart, retireGitPart, retireSource, close } = openCatalog(root, 'write');
   try {
     assertObjectKey(expected.digest, expected.size);
+    if (expected.kind === 'delta') throw new Error('A Conductor content delta requires batch retirement.');
+    const version = db.query<{ data_version: number }, []>('PRAGMA data_version');
+    const stamp = version.get()!.data_version;
+    const predicate = 'id=? AND digest=? AND size=? AND full_kind=?';
+    if (expected.kind === 'blob' && db.query(`SELECT 1 FROM content_objects WHERE ${predicate}`)
+        .get(expected.id, expected.digest, expected.size, 1)) reader.verify(expected.digest, expected.size);
+    if (expected.kind === 'retained' && !verifyRetainedSource(db, expected.digest, expected.size)) return false;
     const changed = db.transaction(() => {
-      if (expected.kind === 'retained') return retireSource(expected);
-      const predicate = 'id=? AND digest=? AND size=? AND kind=?';
+      if (version.get()!.data_version !== stamp) return false;
+      if (expected.kind === 'git' || expected.kind === 'retained') return retireSource(expected);
+      if (!matchesGitPart(expected)) return false;
       const params = [expected.id, expected.digest, expected.size, expected.kind === 'blob' ? 1 : 0] as const;
-      if (expected.kind === 'blob' && db.query(`SELECT 1 FROM content_objects WHERE ${predicate}`).get(...params)) {
-        reader.verify(expected.digest, expected.size);
-      }
-      return db.query(`DELETE FROM content_objects WHERE ${predicate}`).run(...params).changes === 1;
+      if (db.query(`DELETE FROM content_objects WHERE ${predicate}`).run(...params).changes !== 1) return false;
+      retireGitPart(expected);
+      return true;
     }).immediate();
     path.check();
     return changed;
   } finally { close(); }
 }
 
-/** One catalogue transaction retires the exact database-backed objects and records its replay identity. */
-export function removeContentObjectRows(root: string, batch: string, expected: readonly ContentMetadata[]): boolean {
-  const { db, path, reader, retireSource, close } = openCatalog(root, 'write');
+function retirementBatch(db: Database) {
+  if (db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='content_retirement'").get()) {
+    return db.query<{ batch: string }, []>('SELECT batch FROM content_retirement WHERE id=1').get()?.batch;
+  }
+}
+
+export function contentRetirementBatch(root: string): string | undefined {
+  const { db, path, close } = openCatalog(root, 'read');
   try {
-    const removed = db.transaction(() => {
+    const batch = retirementBatch(db);
+    path.check();
+    return batch;
+  } finally { close(); }
+}
+
+/** Check all descriptors and exact Git grants before retiring a private ref. No content body I/O. */
+export function assertDeltaSeals(root: string): void {
+  const { db, path, getDelta, exactGitBase, close } = openCatalog(root, 'read');
+  try {
+    let rows = db.query<{ digest: string }, []>('SELECT digest FROM content_deltas ORDER BY digest LIMIT 128').all();
+    const subsequent = db.query<{ digest: string }, [string]>('SELECT digest FROM content_deltas WHERE digest>? ORDER BY digest LIMIT 128');
+    const checked = new Set<string>();
+    while (rows.length) {
+      for (const { digest } of rows) {
+        const delta = getDelta(digest);
+        if (!delta) return invalidDelta(digest, 'binding changed');
+        const { base, seal, size } = delta;
+        if (base.kind === 'git') {
+          const binding = `${base.pin}:${base.commit}:${base.oid}:${base.digest}:${base.size}`;
+          if (!checked.has(binding)) {
+            exactGitBase(base, digest).validate();
+            checked.add(binding);
+          }
+          getDelta(digest, size, seal);
+        }
+      }
+      rows = subsequent.all(rows.at(-1)!.digest);
+    }
+    path.check();
+  } finally { close(); }
+}
+
+/** One catalog transaction retires exact objects and records its replay identity. */
+export function removeContentObjectRows(root: string, batch: string, expected: readonly ContentRetirement[],
+  guard?: (apply: () => boolean) => boolean): boolean {
+  const { db, path, reader, getDelta, matchesGitPart, retireGitPart, retireSource, close } = openCatalog(root, 'write');
+  try {
+    const version = db.query<{ data_version: number }, []>('PRAGMA data_version');
+    const stamp = version.get()!.data_version;
+    const find = db.query('SELECT 1 FROM content_objects WHERE id=? AND digest=? AND size=? AND full_kind=1');
+    const retire = db.query('DELETE FROM content_objects WHERE id=? AND digest=? AND size=? AND full_kind=1');
+    const retireDelta = db.query('DELETE FROM content_deltas WHERE digest=? AND size=? AND seal=?');
+    if (retirementBatch(db) !== batch) for (const row of expected) {
+      if (row.kind === 'delta') getDelta(row.digest, row.size, row.seal);
+      else if (row.kind === 'blob' && find.get(row.id, row.digest, row.size)) reader.verify(row.digest, row.size);
+      else if (row.kind === 'retained' && !verifyRetainedSource(db, row.digest, row.size)) {
+        throw new Error(`The unreferenced retained source ${row.digest} changed before collection.`);
+      }
+    }
+    const retireExact = db.transaction(() => {
+      if (retirementBatch(db) === batch) return false;
+      if (version.get()!.data_version !== stamp) throw new Error('The Conductor object catalog changed before collection.');
       db.exec('CREATE TABLE IF NOT EXISTS content_retirement (id INTEGER PRIMARY KEY CHECK(id=1), batch TEXT NOT NULL)');
-      if (db.query('SELECT 1 FROM content_retirement WHERE id=1 AND batch=?').get(batch)) return false;
-      const find = db.query('SELECT 1 FROM content_objects WHERE id=? AND digest=? AND size=? AND kind=1');
-      const retire = db.query('DELETE FROM content_objects WHERE id=? AND digest=? AND size=? AND kind=1');
       for (const row of expected) {
-        if (row.kind === 'retained') {
+        if (row.kind === 'delta') {
+          if (!matchesGitPart(row) || retireDelta.run(row.digest, row.size, row.seal).changes !== 1) {
+            throw new Error(`The unreferenced content delta ${row.digest} changed before collection.`);
+          }
+          if (!('preserveGitSource' in row && row.preserveGitSource)) retireGitPart(row);
+          continue;
+        }
+        if (row.kind === 'retained' || row.kind === 'git') {
           if (!retireSource(row)) {
-            throw new Error(`The unreferenced retained source ${row.digest} changed before collection.`);
+            throw new Error(`The unreferenced ${row.kind} source ${row.digest} changed before collection.`);
           }
           continue;
         }
-        if (row.kind !== 'blob' || !find.get(row.id, row.digest, row.size)) {
+        if (row.kind !== 'blob' || !find.get(row.id, row.digest, row.size) || !matchesGitPart(row)) {
           throw new Error(`The unreferenced BLOB ${row.digest} changed before collection.`);
         }
-        reader.verify(row.digest, row.size);
         if (retire.run(row.id, row.digest, row.size).changes !== 1) {
           throw new Error(`The unreferenced BLOB ${row.digest} changed before catalogue retirement.`);
         }
+        retireGitPart(row);
       }
       db.run('INSERT OR REPLACE INTO content_retirement VALUES (1,?)', [batch]);
       return true;
-    }).immediate();
-    path.check();
-    return removed;
+    });
+    const apply = () => {
+      path.check();
+      const removed = retireExact.immediate();
+      path.check();
+      return removed;
+    };
+    return guard ? guard(apply) : apply();
   } finally { close(); }
 }
 

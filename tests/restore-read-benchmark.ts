@@ -277,14 +277,14 @@ async function corruptionControl(fault: Fault) {
   const entry = image.files[index]!;
   {
     using db = contentCatalog(root);
-    const row = db.query<{ body: Uint8Array }, [string]>('SELECT body FROM content_objects WHERE digest=? AND kind=1').get(entry.object);
+    const row = db.query<{ body: Uint8Array }, [string]>('SELECT body FROM content_objects WHERE digest=? AND full_kind=1').get(entry.object);
     assert(row && body(index).equals(row.body), 'Fault injection did not start from the expected object');
     if (fault === 'catalog-content-missing') {
-      assert.equal(db.run('DELETE FROM content_objects WHERE digest=? AND kind=1', [entry.object]).changes, 1);
+      assert.equal(db.run('DELETE FROM content_objects WHERE digest=? AND full_kind=1', [entry.object]).changes, 1);
     } else {
       const wrong = Buffer.from(row.body);
       wrong[0] ^= 0xff;
-      assert.equal(db.run('UPDATE content_objects SET body=? WHERE digest=? AND kind=1', [wrong, entry.object]).changes, 1);
+      assert.equal(db.run('UPDATE content_objects SET body=? WHERE digest=? AND full_kind=1', [wrong, entry.object]).changes, 1);
     }
   }
   // A faulted mount cannot earn a clean shutdown receipt. End its control

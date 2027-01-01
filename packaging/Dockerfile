@@ -12,7 +12,7 @@ RUN npm install --prefix packaging --ignore-scripts --no-audit --no-fund \
       @oven/bun-linux-x64@1.4.4 resedit@3.1.1 pe-library@2.0.3
 COPY packaging/entry.mjs packaging/
 COPY bin/launch.mjs bin/
-# The runtime resolves the pinned host's package exports on disk. Keep project
+# The runtime resolves the installed host's package exports on disk. Keep project
 # configuration and dotenv loading off, but allow package.json resolution.
 RUN --mount=type=cache,target=/root/.bun/install/cache set -eu; for platform in linux windows; do \
       if [ "$platform" = windows ]; then out=win32-x64/omp-conductor.exe; else out=linux-x64/omp-conductor; fi; \

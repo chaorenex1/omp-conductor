@@ -19,6 +19,7 @@ import { reconcileWorkspace, registerRecoveryCommands } from '../src/tools/recov
 import { advanceBranch, insertRevision, prepareRevision, revisionTree } from '../src/workspace/branch-state.ts';
 import { ledger, readLedger, recoverGroup } from '../src/workspace/checkpoints.ts';
 import { WorkspaceTransportError, type WorkspaceMappingProof } from '../src/workspace/workspace.ts';
+import { looseDelta } from './fixtures/loose-delta.ts';
 import { installedPriorPackage } from './input-upgrade-fixture.ts';
 import { posixP2, recoveryCommand, rejectedOperation, waitForReleasedWriters } from './p2-recovery-fixture.ts';
 import { branch, earlierTailPath, initialize, originalText, publishedRevision, publishedText, seedPublishedInput,
@@ -35,6 +36,12 @@ async function fixture(run: (root: string, store: WorkspaceStore) => Promise<voi
     const store = openNamedTeam(root, 'RecoveryLead', 'Recover the confirmed branch');
     try { await run(root, store); } finally { store.close(); }
   } finally { rmSync(root, { recursive: true, force: true }); }
+}
+
+function commitBaselineFiles(root: string, ...paths: string[]) {
+  git(root, ['add', '-f', '--', ...paths]).check();
+  git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false',
+    'commit', '-m', 'Add restore fixture inputs']).check();
 }
 
 async function departed(root: string, scenario: Interruption) {
@@ -173,7 +180,7 @@ live('normal install attests the mapping without consuming published object byte
     const oid = digest(expected);
     using catalog = new Database(join(root, '.omp', 'conductor', 'objects.db'), { readwrite: true, strict: true });
     function replace(bytes: Buffer) {
-      expect(catalog.run('UPDATE content_objects SET body=? WHERE digest=? AND kind=1', [bytes, oid]).changes).toBe(1);
+      expect(catalog.run('UPDATE content_objects SET body=? WHERE digest=? AND full_kind=1', [bytes, oid]).changes).toBe(1);
     }
     const install = provider.installRestoreView!.bind(provider);
     const unexpected = (name: string) => async () => { throw new Error(`Normal restore unexpectedly called ${name}`); };
@@ -222,6 +229,7 @@ live('seeded restore preserves inherited IDs, proves replacement origins and cre
     const ancestor = 'new-directory';
     const member = `${ancestor}/member.txt`;
     writeFileSync(join(root, replacement), originalText);
+    commitBaselineFiles(root, replacement);
     const owner = startOwner(store, root, 'seeded-namespace-identities');
     const provider = await owner.ensureProvider();
     try {
@@ -322,6 +330,7 @@ live.each(['inherited baseline', 'fresh generated'] as const)('restore rejects a
     const other = 'other.txt';
     const created = 'created.txt';
     writeFileSync(join(root, other), originalText);
+    commitBaselineFiles(root, other);
     const owner = startOwner(store, root, 'unreserved-identity-import');
     const provider = await owner.ensureProvider();
     try {
@@ -355,10 +364,106 @@ live.each(['inherited baseline', 'fresh generated'] as const)('restore rejects a
     } finally { await provider.close(); }
   }), 12_000);
 
+live.each(['attested install', 'untrusted install', 'attested reopen', 'missing descriptor'] as const)('%s rejects unavailable D1 content before release', scenario =>
+  fixture(async (root, store) => {
+    const owner = startOwner(store, root, 'd1-recovery');
+    const base = Buffer.alloc(768 * 1024, 0x61);
+    const replacement = Buffer.from('durable fragment');
+    const delta = looseDelta(root, base, base.length - replacement.length, replacement);
+    const path = scenario === 'untrusted install' ? 'allocated.txt' : tracked;
+    if (scenario !== 'untrusted install') seedPublishedInput(store, owner.lease, delta.bytes);
+    let provider = await owner.ensureProvider();
+    if (scenario === 'untrusted install') {
+      try {
+        // An unattested switch may reuse a reserved identity, but may not prove a
+        // fresh allocation or the original identity of an edited baseline path.
+        const allocator = await provider.openView('identity-allocator', 1);
+        writeFileSync(join(allocator.cwd, path), originalText);
+        await waitForReleasedWriters(provider, 'identity-allocator');
+        const [allocated] = await provider.inspect('identity-allocator', [path]);
+        seedPublishedInput(store, owner.lease, Buffer.from(originalText), [
+          { path, object: delta.object, size: delta.bytes.length, mode: 0o100644, fileId: allocated!.fileId },
+        ]);
+      } catch (error) {
+        await provider.close();
+        throw error;
+      }
+    } else if (scenario === 'attested reopen') {
+      try {
+        const view = await recoverGroup(store, provider, branch);
+        expect(readFileSync(join(view.cwd, tracked))).toEqual(delta.bytes);
+        await owner.drain(context());
+      } catch (error) {
+        await provider.close();
+        throw error;
+      }
+      const lease = store.claimCoordinator('d1-reopening');
+      provider = await new WorkspaceOwner(store, root, lease, 'RecoveryLead', 'Main').ensureProvider();
+    }
+    const previous = state(store)?.checkpoint?.id;
+    const previousView = store.view().groups?.find(group => group.groupId === branch)?.view;
+    const previousReceipt = state(store)?.restoreReceipt;
+    writeFileSync(join(root, path), delta.bytes);
+    using catalog = new Database(join(root, '.omp', 'conductor', 'objects.db'), { readwrite: true, strict: true });
+    let injected = false, released = false;
+    function corrupt() {
+      if (scenario === 'missing descriptor') {
+        expect(catalog.run('DELETE FROM content_deltas WHERE digest=?', [delta.object]).changes).toBe(1);
+      } else {
+        const altered = Buffer.alloc(replacement.length, 0x78);
+        expect(catalog.run('UPDATE content_objects SET body=? WHERE digest=? AND full_kind=1', [altered, delta.fragment]).changes).toBe(1);
+      }
+      injected = true;
+    }
+    const release = provider.releaseRestoreView!.bind(provider);
+    provider.releaseRestoreView = (...args) => { released = true; return release(...args); };
+    if (scenario === 'attested reopen') {
+      const open = provider.openView.bind(provider);
+      provider.openView = async (...args) => {
+        const result = await open(...args);
+        expect(result.proof).toBeDefined();
+        corrupt();
+        return result;
+      };
+    } else if (scenario === 'attested install' || scenario === 'missing descriptor') {
+      const install = provider.installRestoreView!.bind(provider);
+      provider.installRestoreView = async (...args) => {
+        const proof = await install(...args);
+        expect(proof).toBeDefined();
+        corrupt();
+        return proof;
+      };
+    } else {
+      const install = provider.switchView!.bind(provider);
+      provider.installRestoreView = undefined;
+      provider.switchView = async (...args) => {
+        const point = await install(...args);
+        corrupt();
+        return point;
+      };
+    }
+    try {
+      const refused = await rejectedOperation(recoverGroup(store, provider, branch));
+      expect(refused).toMatchObject({ code: 'PREIMAGE_UNAVAILABLE', message: expect.stringContaining(path) });
+      expect(injected).toBe(true);
+      expect(released).toBe(false);
+      expect(state(store)?.checkpoint?.id).toBe(previous);
+      expect(state(store)?.restoreReceipt).toEqual(previousReceipt);
+      expect(state(store)?.restoreIntent?.verified).toBeUndefined();
+      expect(store.view().groups?.find(group => group.groupId === branch)?.view).toEqual(previousView);
+    } finally {
+      if (injected && scenario !== 'missing descriptor') {
+        catalog.run('UPDATE content_objects SET body=? WHERE digest=? AND full_kind=1', [replacement, delta.fragment]);
+      }
+      await provider.close();
+    }
+  }), 12_000);
+
 live('reopening refuses a confirmed manifest carrying the wrong nonzero baseline origin', () =>
   fixture(async (root, store) => {
     const other = 'other.txt';
     writeFileSync(join(root, other), originalText);
+    commitBaselineFiles(root, other);
     const owner = startOwner(store, root, 'wrong-stored-origin');
     seedPublishedInput(store, owner.lease);
     const provider = await owner.ensureProvider();
@@ -398,6 +503,7 @@ live('restoring two swapped identities to their implicit baseline advances their
     const left = `${directory}/left.txt`, right = `${directory}/right.txt`;
     mkdirSync(join(root, directory));
     for (const path of [left, right]) writeFileSync(join(root, path), originalText);
+    commitBaselineFiles(root, left, right);
     const owner = startOwner(store, root, 'swapped-identities');
     const disk = store.baseline();
     const provider = await owner.ensureProvider();
@@ -760,6 +866,94 @@ live.each(['advanced', 'durable manifest'] as const)('restore does not confirm a
     }
   }), 12_000);
 
+live.each([true, false])('lost release reply (applied=%s) requires a fresh D1 verification before readiness', applied =>
+  fixture(async (root, store) => {
+    const owner = startOwner(store, root, 'lost-d1-release');
+    const replacement = Buffer.from('release fragment');
+    const delta = looseDelta(root, Buffer.alloc(384 * 1024, 0x61), 128 * 1024, replacement);
+    seedPublishedInput(store, owner.lease, delta.bytes);
+    using catalog = new Database(join(root, '.omp', 'conductor', 'objects.db'), { readwrite: true, strict: true });
+    const provider = await owner.ensureProvider();
+    const status = provider.status.bind(provider);
+    const release = provider.releaseRestoreView!.bind(provider);
+    const install = provider.installRestoreView!.bind(provider);
+    const lostStatus = new WorkspaceTransportError('Fixture lost the release status');
+    let releases = 0, installs = 0, hideStatus = false;
+    provider.status = () => {
+      if (!hideStatus) return status();
+      hideStatus = false;
+      return Promise.reject(lostStatus);
+    };
+    provider.installRestoreView = (...args) => { installs++; return install(...args); };
+    provider.releaseRestoreView = async binding => {
+      if (++releases !== 1) return release(binding);
+      if (applied) await release(binding);
+      hideStatus = true;
+      throw new WorkspaceTransportError('Fixture lost the native release reply');
+    };
+    const replace = (bytes: Buffer) => {
+      expect(catalog.run('UPDATE content_objects SET body=? WHERE digest=? AND full_kind=1', [bytes, delta.fragment]).changes).toBe(1);
+    };
+    try {
+      expect(await rejectedOperation(recoverGroup(store, provider, branch))).toBe(lostStatus);
+      const before = state(store)?.restoreProgress?.pending;
+      expect(before?.id).toBeDefined();
+      expect(Boolean((await status()).views[branch]?.reservation?.released)).toBe(applied);
+      replace(Buffer.alloc(replacement.length, 0x78));
+      try {
+        expect(await rejectedOperation(recoverGroup(store, provider, branch))).toMatchObject({ code: 'PREIMAGE_UNAVAILABLE' });
+        expect(store.view().groups?.[0]?.view).toBeUndefined();
+        expect(state(store)?.restoreProgress).toMatchObject({ phase: 'releasing', pending: before });
+        expect(releases).toBe(1);
+        expect(installs).toBe(1);
+      } finally { replace(replacement); }
+
+      const cancel = new AbortController();
+      const reason = new Error('Fixture cancelled release revalidation');
+      expect(await rejectedOperation(recoverGroup(store, provider, branch, {
+        signal: cancel.signal, progress(stage) { if (stage === 'verifying_objects') cancel.abort(reason); },
+      }))).toBe(reason);
+      expect(store.view().groups?.[0]?.view).toBeUndefined();
+      expect(state(store)?.restoreProgress).toMatchObject({ phase: 'releasing', pending: before, failure: { transport: true } });
+      expect(releases).toBe(1);
+      expect(installs).toBe(1);
+
+      const view = await recoverGroup(store, provider, branch);
+      expect(readFileSync(join(view.cwd, tracked))).toEqual(delta.bytes);
+      expect(state(store)?.checkpoint).toMatchObject(before!);
+      expect(releases).toBe(applied ? 1 : 2);
+      expect(installs).toBe(1);
+    } finally { await provider.close(); }
+  }), 12_000);
+
+live('descriptor removal after the verification Worker replies blocks authorization', () =>
+  fixture(async (root, store) => {
+    const owner = startOwner(store, root, 'd1-after-worker');
+    const delta = looseDelta(root, Buffer.alloc(384 * 1024, 0x61), 128 * 1024, Buffer.from('staged fragment'));
+    seedPublishedInput(store, owner.lease, delta.bytes);
+    using catalog = new Database(join(root, '.omp', 'conductor', 'objects.db'), { readwrite: true, strict: true });
+    const provider = await owner.ensureProvider();
+    const status = provider.status.bind(provider);
+    const release = provider.releaseRestoreView!.bind(provider);
+    let removed = false, released = false;
+    provider.status = async () => {
+      const live = await status();
+      if (!removed && state(store)?.restoreProgress?.phase === 'confirming') {
+        expect(catalog.run('DELETE FROM content_deltas WHERE digest=?', [delta.object]).changes).toBe(1);
+        removed = true;
+      }
+      return live;
+    };
+    provider.releaseRestoreView = (...args) => { released = true; return release(...args); };
+    try {
+      expect(await rejectedOperation(recoverGroup(store, provider, branch))).toMatchObject({ code: 'PREIMAGE_UNAVAILABLE' });
+      expect(removed).toBe(true);
+      expect(released).toBe(false);
+      expect(state(store)?.restoreIntent?.authorized).toBeUndefined();
+      expect(store.view().groups?.[0]?.view).toBeUndefined();
+    } finally { await provider.close(); }
+  }), 12_000);
+
 live('the native reservation excludes a new writer after final status and through SQLite commit', () =>
   fixture(async (root, store) => {
     const owner = startOwner(store, root, 'native-confirmation-race');
@@ -879,13 +1073,13 @@ live.each(['installed', 'installed-loose'] as const)('%s stopped restore refuses
     const path = join(control, 'objects', oid);
     using catalog = new Database(join(control, 'objects.db'), { readwrite: true, strict: true });
     const kind = scenario === 'installed' ? 1 : 0;
-    expect(catalog.query('SELECT kind,size FROM content_objects WHERE digest=?').get(oid)).toEqual({ kind, size: expected.length });
+    expect(catalog.query('SELECT full_kind AS kind,size FROM content_objects WHERE digest=?').get(oid)).toEqual({ kind, size: expected.length });
     expect(readContent(root, oid, expected.length)).toEqual(expected);
     const before = recovery.view();
     const tail = readFileSync(tailPath(root));
     const fence = state(recovery)?.fence;
     const replace = (body: Buffer) => {
-      if (kind === 1) expect(catalog.run('UPDATE content_objects SET body=? WHERE digest=? AND kind=1', [body, oid]).changes).toBe(1);
+      if (kind === 1) expect(catalog.run('UPDATE content_objects SET body=? WHERE digest=? AND full_kind=1', [body, oid]).changes).toBe(1);
       else writeFileSync(path, body);
     };
     replace(Buffer.alloc(expected.length, 0x78));
@@ -899,6 +1093,32 @@ live.each(['installed', 'installed-loose'] as const)('%s stopped restore refuses
     } finally { replace(expected); }
     expect(await reconcileWorkspace(recovery)).toMatchObject({ state: 'rotated' });
     expect(recovery.view().groups?.[0]?.checkpointId).toBe(native.id);
+  }), 12_000);
+
+live('stopped branch import leaves the original epoch and checkpoint intact on D1 corruption', () =>
+  stoppedFixture('delta-draft', async (root, recovery, output) => {
+    const { id, object, size, fragment } = JSON.parse(output);
+    const original = recovery.view();
+    const checkpoint = state(recovery)?.checkpoint?.id;
+    const tail = readFileSync(tailPath(root));
+    expect(id).not.toBe(checkpoint);
+    using catalog = new Database(join(root, '.omp', 'conductor', 'objects.db'), { readwrite: true, strict: true });
+    const body = Buffer.from('stopped fragment');
+    const replace = (bytes: Buffer) => {
+      expect(catalog.run('UPDATE content_objects SET body=? WHERE digest=? AND full_kind=1', [bytes, fragment]).changes).toBe(1);
+    };
+    replace(Buffer.alloc(body.length, 0x78));
+    try {
+      expect(await rejectedOperation(reconcileWorkspace(recovery))).toMatchObject({
+        code: 'PREIMAGE_UNAVAILABLE', message: expect.stringContaining(tracked),
+      });
+      expect(recovery.view().workspace).toMatchObject({ runEpoch: original.workspace?.runEpoch, coordinator: original.workspace?.coordinator });
+      expect(state(recovery)?.checkpoint?.id).toBe(checkpoint);
+      expect(readFileSync(tailPath(root))).toEqual(tail);
+    } finally { replace(body); }
+    expect(await reconcileWorkspace(recovery)).toMatchObject({ state: 'rotated' });
+    expect(state(recovery)?.checkpoint).toMatchObject({ id, changes: [{ path: tracked, object, size }] });
+    expect(digest(readContent(root, object, size))).toBe(object);
   }), 12_000);
 
 const formatTenLauncher = process.env.OMP_CONDUCTOR_FORMAT10_LAUNCHER;

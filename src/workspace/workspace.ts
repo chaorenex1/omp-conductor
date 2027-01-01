@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { addAbortListener } from 'node:events';
 import { closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
@@ -10,26 +11,48 @@ import type { Readable } from 'node:stream';
 import type { BaseEntry, Baseline } from '../baseline/baseline.ts';
 import { digest, directoryIdentity } from '../baseline/baseline-git.ts';
 import { safeControl } from '../baseline/baseline-files.ts';
+import type { GitDeltaGrant } from '../storage/git-protection.ts';
 import { processIdentity } from '../storage/process-identity.ts';
 
 const maxFrame = 128 * 1024 * 1024;
 const envelopeSize = 17;
 const maxInspectPaths = 256;
 const controlTimeout = 30_000;
+const windowsHelloTimeout = 150_000;
 const Command = {
   hello: 1, open: 2, status: 3, checkpoint: 4, snapshot: 5, close: 6, capture: 7, inspect: 8,
   switchView: 9, snapshotStatus: 10, inspectSnapshot: 11, stats: 12, restoreBaseIds: 13, releaseRestore: 14, watchHandles: 15,
+  protectPaths: 16,
 } as const;
 const faultOperations = ['read', 'write', 'flush', 'delete'] as const;
 const restoreToken = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const digestId = /^[a-f0-9]{64}$/;
 const statsFields = [
-  'cleanBudgetBytes', 'cleanBytes', 'cleanPeakBytes', 'wholeBytes', 'rangeBytes', 'directoryBytes', 'negativeBytes',
-  'cleanHits', 'cleanMisses', 'cleanEvictions', 'directReads', 'indexBytes', 'indexPeakBytes', 'dirtyBytes', 'dirtyPeakBytes',
-  'bufferBytes', 'bufferPeakBytes', 'objectHandles', 'objectHandlesPeak', 'viewHandles', 'viewHandlesPeak',
-  'sqliteBytes', 'sqlitePeakBytes', 'vnodeHandles', 'vnodeHandlesPeak',
+  'cleanBudgetBytes', 'cleanBytes', 'cleanPeakBytes', 'wholeBytes', 'rangeBytes',
+  'cleanHits', 'cleanMisses', 'cleanEvictions', 'directReads', 'indexBytes', 'indexPeakBytes',
+  'objectHandles', 'objectHandlesPeak', 'viewHandles', 'viewHandlesPeak', 'sqliteBytes', 'sqlitePeakBytes', 'vnodeHandles', 'vnodeHandlesPeak',
   'validatedObjectBytes', 'validatedObjects', 'mappingAttestationNs', 'sharedObjectWaits', 'retainedObjectLoads',
+  'privateResidentBudgetBytes', 'privateResidentBytes', 'privateResidentPeakBytes', 'privateBufferBudgetBytes', 'privateBufferBytes',
+  'privateBufferPeakBytes', 'privateRangeBytes', 'privateRangePeakBytes', 'nonEvictableBytes', 'nonEvictablePeakBytes',
+  'gitProcessLaunches', 'gitProcessRestarts', 'gitRequests', 'gitResponses', 'gitReadBytes',
+  'gitHotHits', 'gitHotHitBytes', 'gitHotMisses', 'gitHotEvictions', 'gitSharedWaits', 'gitWindowHits',
+  'gitHotBytes', 'gitHotPeakBytes', 'gitReaderBytes', 'gitReaderPeakBytes',
+  'directoryScanVisits', 'directoryCollectVisits', 'directoryDiffVisits', 'directoryNamespaceVisits', 'directoryMoveVisits',
+  'directoryCollisionVisits', 'directoryCarryVisits', 'directoryNodesBuilt', 'directoryNodeBytes',
+  'temporaryFileBytes', 'temporaryFileHighWaterBytes', 'temporaryUsedBytes', 'temporaryFreeBytes', 'temporaryPendingBytes',
+  'temporaryPendingPeakBytes', 'temporaryPendingExtents', 'temporaryLiveExtents', 'temporaryFreeExtents',
+  'temporaryMetadataBytes', 'temporaryMetadataPeakBytes', 'temporaryReadBytes', 'temporaryVerificationReadBytes', 'temporaryWriteBytes',
+  'temporaryReusedBytes',
+  'privatePayloadBytes', 'privatePayloadPeakBytes', 'dedupUniqueBodies', 'dedupUniquePeakBodies',
+  'dedupIndexEntries', 'dedupIndexPeakEntries', 'dedupIndexBytes', 'dedupIndexPeakBytes',
+  'dedupPending', 'dedupPendingPeak', 'dedupInFlight', 'dedupInFlightPeak',
+  'dedupHits', 'dedupHashBytes', 'dedupCompareBytes', 'dedupCompareNs',
 ] as const;
+const directoryPasses = ['scan', 'collect', 'diff', 'namespace', 'move', 'collision', 'carry'] as const;
+const budgetClasses = ['clean', 'privatePayload', 'reclaimable', 'io'] as const;
+const budgetPoints = ['current', 'peak', 'usedPeak', 'reservedPeak', 'pinnedPeak'] as const;
+const budgetFields = ['limitBytes', 'ioHeadroomBytes', 'completionLimitBytes',
+  'queuedRequests', 'peakQueuedRequests', 'waitedRequests', 'cancelledRequests', 'admittedRequests'] as const;
 
 /** Host-side transport loss, not a native rejection or contradictory response. */
 export class WorkspaceTransportError extends WorkspaceError {
@@ -38,7 +61,8 @@ export class WorkspaceTransportError extends WorkspaceError {
 
 type MountedRoot = { cwd: string; rootIdentity: string };
 type OpenedRoot = MountedRoot & { proof?: WorkspaceMappingProof };
-type MountRegistration = { instance: string; teamId?: string; onSpawn: (process: { pid: number; identity: string }) => void };
+type MountRegistration = { instance: string; teamId?: string; gitDeltaGrant?: GitDeltaGrant;
+  signal?: AbortSignal; onSpawn: (process: { pid: number; identity: string }) => void };
 export type WorkspaceWritersReleased = { groupId: string; generation: number };
 export type WorkspaceTail = { id: string; seq: number; generation: number; dirty: boolean; fingerprint: string };
 export type WorkspaceEntry = BaseEntry & { fileId: string; revision: string; baseFileId?: string };
@@ -85,19 +109,62 @@ export type WorkspaceStatus = {
   mountRoot: string;
   rootIdentity: string;
   views: Record<string, OpenedRoot & {
-    generation: number; seq: number; writableHandles: number; ioFault?: WorkspaceIoFault; reservation?: RestoreReservation;
+    generation: number; seq: number; writableHandles: number; ioFault?: WorkspaceIoFault; readRefusals?: number;
+    reservation?: RestoreReservation;
+    checkpoint: { seq: number; checkpointId: string; dirty: boolean; uncertain: boolean };
   }>;
 };
+type BudgetUsage = { usedBytes: number; reservedBytes: number; pinnedBytes: number };
+type BudgetPoint = BudgetUsage & {
+  /** A subset of I/O usage, not additional bytes. */
+  completionBytes: number;
+  sequence: number;
+  byClass: Record<(typeof budgetClasses)[number], BudgetUsage>;
+};
+type WorkspaceBudget = Record<(typeof budgetFields)[number], number> & Record<(typeof budgetPoints)[number], BudgetPoint>;
+
 /**
- * Owner-process native accounting. Peaks are since mount; hits, misses, evictions and direct reads are cumulative.
- * Clean bytes include cache-node allocation. Directory enumeration and misses retain no separate cache.
- * Index bytes cover the owned baseline/shared index; SQLite bytes sample the connection's page, schema and statement usage.
- * Mapping attestation nanoseconds and object hashes, bytes hashed, shared waits and retained load attempts are cumulative.
+ * Owner-process accounting; cumulative counters and peaks run from provider startup.
+ * Each budget point is a synchronized observation. `peak` maximizes used + reserved;
+ * use its category breakdown, not a sum of independent high waters. Pinned bytes are
+ * already included in used bytes. Cache payload, buffer and index detail may be
+ * subsets of other metrics and must not be added to the budget.
+ * Pool reads and verification reads report their separate actual transfers (including
+ * partial reads); reused bytes count successfully staged payload in recycled ranges.
+ * File length and observed on-disk allocation are distinct; unavailable physical
+ * allocation and backing medium are null.
+ * Private payload counts actual backing allocation once, including allocations
+ * pinned by old readers and preimages. It excludes metadata, holes and free pool
+ * space. Resident and live pool bytes reconcile with it only when settled.
+ * Deduplication counts registered logical bodies separately from weak index
+ * entries and metadata (included in nonEvictableBytes). Pending files and active
+ * seal attempts may overlap. Hash and comparison bytes are actual body bytes
+ * read, comparison counts both sides, and comparison ns sums elapsed monotonic
+ * time, including unequal candidates. Independent peaks are not additive.
  */
-export type WorkspaceStats = Record<(typeof statsFields)[number], number>;
+export type WorkspaceStats = Record<(typeof statsFields)[number], number> & {
+  /** Exact decimal logical lengths (holes included); sparse files can exceed JS safe integers. */
+  dedupUniqueBytes: string;
+  dedupUniquePeakBytes: string;
+  /** Cumulative logical lengths of successful adoptions, not current savings. */
+  dedupMatchedBytes: string;
+  temporaryAllocatedBytes: number | null;
+  temporaryAllocatedHighWaterBytes: number | null;
+  /** Live and peak logical bytes in Git replay scratch files, not RAM or measured disk allocation. */
+  gitWindowFileBytes: number;
+  gitWindowFilePeakBytes: number;
+  temporaryMemoryBacked: boolean | null;
+  directoryVisitSamples: Record<(typeof directoryPasses)[number], { sequence: number; path: string }>;
+  budget: WorkspaceBudget;
+};
 export interface Workspace {
-  openView(groupId: string, generation: number, restore?: string, discardUnconfirmed?: boolean, token?: string): Promise<OpenedRoot>;
-  status(): Promise<WorkspaceStatus>;
+  openView(groupId: string, generation: number, restore?: string, discardUnconfirmed?: boolean, token?: string,
+    protectedPaths?: readonly string[], moveOrigins?: SwitchEntries): Promise<OpenedRoot>;
+  /** Coordinator/owner only; optional images must be from this branch's current saved head. */
+  protectPaths?(groupId: string, generation: number, rootIdentity: string, paths: readonly string[],
+    savedImages?: SwitchEntries): Promise<void>;
+  /** A relay caller can bound its wait without interrupting native provider work. */
+  status(signal?: AbortSignal): Promise<WorkspaceStatus>;
   stats?(): Promise<WorkspaceStats>;
   inspect(groupId: string, paths: readonly string[]): Promise<(WorkspaceFileObservation | null)[]>;
   checkpoint(groupId: string, paths?: readonly string[]): Promise<WorkspaceCheckpoint>;
@@ -111,7 +178,7 @@ export interface Workspace {
   snapshotStatus?(id: string): Promise<MountedRoot>;
   inspectSnapshot?(id: string, paths: readonly string[]): Promise<(WorkspaceFileObservation | null)[]>;
   switchView?(groupId: string, generation: number, expectedSeq: number,
-    changes: SwitchEntries | WorkspaceEntryFile, token?: string): Promise<WorkspaceCheckpoint>;
+    changes: SwitchEntries | WorkspaceEntryFile, token?: string, protectedPaths?: readonly string[]): Promise<WorkspaceCheckpoint>;
   installRestoreView?(groupId: string, generation: number, expectedSeq: number,
     changes: SwitchEntries | WorkspaceEntryFile, token: string): Promise<WorkspaceMappingProof | undefined>;
   restoreBaseIds?(proof: WorkspaceMappingProof, paths: readonly string[]): Promise<(string | null)[]>;
@@ -120,7 +187,7 @@ export interface Workspace {
   close(): Promise<void>;
 }
 
-/** Probe a disposable mount and catalog without opening project data. */
+/** Probe a disposable mount and catalog without opening project data or requesting Windows mount consent. */
 export async function assertWorkspaceAvailable(): Promise<void> {
   const provider = Bun.spawn([providerPath(), '--probe'], {
     stdout: 'pipe', stderr: 'pipe', windowsHide: true, signal: AbortSignal.timeout(5000),
@@ -170,6 +237,10 @@ class Writer {
     this.word(bytes);
     const at = this.take(bytes);
     this.buffer.write(value, at, bytes, 'utf8');
+  }
+  paths(paths: readonly string[]) {
+    this.word(paths.length);
+    for (const path of paths) this.text(path);
   }
   entries(entries: readonly BaseEntry[], includeRevisions = true) {
     this.word(entries.length);
@@ -315,6 +386,56 @@ class PipeReader {
   }
 }
 
+/** Decode the ABI stats body, without its transport envelope. */
+export function decodeWorkspaceStatsPayload(payload: Buffer): WorkspaceStats {
+  const reader = new Reader(payload);
+  const stats = decodeStats(reader);
+  reader.done();
+  return stats;
+}
+
+function decodeStats(response: Reader): WorkspaceStats {
+  const stats = {} as WorkspaceStats;
+  for (const key of statsFields) stats[key] = response.integer();
+  const logicalBytes = () => {
+    const low = response.long();
+    return ((response.long() << 64n) | low).toString();
+  };
+  stats.dedupUniqueBytes = logicalBytes();
+  stats.dedupUniquePeakBytes = logicalBytes();
+  stats.dedupMatchedBytes = logicalBytes();
+  const physicalBytes = () => {
+    const bytes = response.long();
+    return bytes === 0xffff_ffff_ffff_ffffn ? null : unsigned(Number(bytes), 'temporary disk bytes');
+  };
+  stats.temporaryAllocatedBytes = physicalBytes();
+  stats.temporaryAllocatedHighWaterBytes = physicalBytes();
+  stats.gitWindowFileBytes = response.integer();
+  stats.gitWindowFilePeakBytes = response.integer();
+  const medium = response.byte();
+  if (medium > 2) throw new Error('Invalid workspace temporary backing medium.');
+  stats.temporaryMemoryBacked = medium === 0 ? null : medium === 2;
+  stats.directoryVisitSamples = {} as WorkspaceStats['directoryVisitSamples'];
+  for (const pass of directoryPasses) {
+    stats.directoryVisitSamples[pass] = { sequence: response.integer(), path: response.text() };
+  }
+  const budget = {} as WorkspaceBudget;
+  for (const key of budgetFields) budget[key] = response.integer();
+  const readUsage = (): BudgetUsage => ({
+    usedBytes: response.integer(), reservedBytes: response.integer(), pinnedBytes: response.integer(),
+  });
+  for (const key of budgetPoints) {
+    const usage = readUsage();
+    const completionBytes = response.integer();
+    const sequence = response.integer();
+    const byClass = {} as BudgetPoint['byClass'];
+    for (const category of budgetClasses) byClass[category] = readUsage();
+    budget[key] = { ...usage, completionBytes, sequence, byClass };
+  }
+  stats.budget = budget;
+  return stats;
+}
+
 class Control implements Workspace {
   private readonly reader: PipeReader;
   private readonly exited: Promise<number | null>;
@@ -368,18 +489,27 @@ class Control implements Workspace {
       const frame = request.frame(trailer?.length);
       this.sequence = id;
       const deadline = Promise.withResolvers<never>();
+      const windowsMount = process.platform === 'win32' && command === Command.hello;
       const timeout = setTimeout(() => {
-        const action = Object.entries(Command).find(([, value]) => value === command)?.[0] ?? command;
-        deadline.reject(new WorkspaceTransportError(`Workspace provider did not answer ${action} in time.`));
-      }, controlTimeout);
+        if (windowsMount) {
+          deadline.reject(new WorkspaceTransportError(
+            'Windows workspace mounting timed out. Cancel any still-open administrator prompt before retrying the same team.'));
+        } else {
+          const action = Object.entries(Command).find(([, value]) => value === command)?.[0] ?? command;
+          deadline.reject(new WorkspaceTransportError(`Workspace provider did not answer ${action} in time.`));
+        }
+      }, windowsMount ? windowsHelloTimeout : controlTimeout);
       try {
         const transmission = (async () => {
           const reply = this.reader.frame();
           this.provider.stdin.write(frame);
           if (trailer) this.provider.stdin.write(trailer);
           const response = await reply;
-          if (response.word() !== protocol || response.word() !== id || response.integer() !== this.epoch) {
-            throw new Error('Workspace control response protocol, sequence or epoch does not match.');
+          if (response.word() !== protocol) {
+            throw new WorkspaceError('WORKSPACE_PROTOCOL', 'Incompatible workspace provider protocol; install the matching component.');
+          }
+          if (response.word() !== id || response.integer() !== this.epoch) {
+            throw new Error('Workspace control response sequence or epoch does not match.');
           }
           const status = response.byte();
           if (status === 1) {
@@ -407,10 +537,15 @@ class Control implements Workspace {
     return result;
   }
 
-  async start(key: string, baseline: Baseline) {
+  async start(key: string, baseline: Baseline, gitDeltaGrant?: GitDeltaGrant) {
     this.initial = await this.call(Command.hello, w => {
       w.text(key); w.text(this.instance); w.text(baseline.root); w.text(baseline.tree); w.text(this.teamId ?? '');
       w.entries(baseline.entries);
+      w.text(gitDeltaGrant?.pin ?? '');
+      if (gitDeltaGrant) {
+        w.text(gitDeltaGrant.commit);
+        w.paths(gitDeltaGrant.blobs);
+      }
     }, r => this.decodeStatus(r));
   }
 
@@ -469,6 +604,7 @@ class Control implements Workspace {
       const seq = response.integer();
       const writableHandles = response.integer();
       const ioFault = response.fault();
+      const readRefusals = response.integer();
       const proof = this.decodeProof(response, () => {
         if (writableHandles || ioFault) throw new Error('Workspace status attested an unhealthy or writable view.');
         return { instance, epoch: this.epoch, mountRoot: root.cwd, mountIdentity: root.rootIdentity, group,
@@ -478,8 +614,15 @@ class Control implements Workspace {
       if (proof && (!reservation || reservation.token !== proof.token || reservation.released)) {
         throw new WorkspaceError('WORKSPACE_PROTOCOL', 'Current mapping proof does not match the held restore reservation.');
       }
+      const checkpointSeq = response.integer();
+      const checkpointId = response.text(64);
+      const dirty = response.byte();
+      const uncertain = response.byte();
+      if (checkpointSeq > seq || (checkpointId ? !digestId.test(checkpointId) : checkpointSeq !== 0) || dirty > 1 || uncertain > 1)
+        throw new WorkspaceError('WORKSPACE_PROTOCOL', 'Invalid mounted checkpoint status.');
       views[group] = { ...branch, generation, seq, writableHandles, ...(ioFault && { ioFault }),
-        ...(proof && { proof }), ...(reservation && { reservation }) };
+        ...(readRefusals > 0 && { readRefusals }), ...(proof && { proof }), ...(reservation && { reservation }),
+        checkpoint: { seq: checkpointSeq, checkpointId, dirty: dirty === 1, uncertain: uncertain === 1 } };
     }
     const pid = this.provider.pid;
     if (!pid) throw new Error('Workspace provider has no process identity.');
@@ -550,30 +693,35 @@ class Control implements Workspace {
     return proof ? { ...branch, proof } : branch;
   }
 
-  openView(groupId: string, generation: number, restore = '', discardUnconfirmed = false, token = '') {
-    const key = JSON.stringify([groupId, generation, restore, discardUnconfirmed, token]);
-    const existing = this.opens.get(key);
+  openView(groupId: string, generation: number, restore = '', discardUnconfirmed = false, token = '',
+    protectedPaths: readonly string[] = [], moveOrigins: SwitchEntries = []) {
+    const key = protectedPaths.length || moveOrigins.length ? undefined : JSON.stringify([groupId, generation, restore, discardUnconfirmed, token]);
+    const existing = key && this.opens.get(key);
     if (existing) return existing;
     const opening = this.call(Command.open, w => {
       if (token && !restoreToken.test(token)) throw new WorkspaceError('INVALID_PATH', 'Invalid workspace restore token.');
       w.text(groupId); w.long(generation); w.text(restore); w.byte(Number(discardUnconfirmed)); w.text(token);
+      w.paths(protectedPaths);
+      w.entries(moveOrigins, false);
     }, r => this.decodeOpened(r, { group: groupId, generation, token: discardUnconfirmed ? '' : token,
       checkpointId: restore, seq: restore ? undefined : 0 }));
+    if (key === undefined) return opening;
     this.opens.set(key, opening);
     const settled = () => { this.opens.delete(key); };
     void opening.then(settled, settled);
     return opening;
   }
 
+  protectPaths(groupId: string, generation: number, rootIdentity: string, paths: readonly string[], savedImages: SwitchEntries = []) {
+    return this.call(Command.protectPaths, w => {
+      w.text(groupId); w.long(generation); w.text(rootIdentity); w.paths(paths);
+      w.entries(savedImages, false);
+    }, () => {});
+  }
+
   status() { return this.call(Command.status, () => {}, r => this.decodeStatus(r)); }
 
-  stats() {
-    return this.call(Command.stats, () => {}, response => {
-      const stats = {} as WorkspaceStats;
-      for (const key of statsFields) stats[key] = response.integer();
-      return stats;
-    });
-  }
+  stats() { return this.call(Command.stats, () => {}, decodeStats); }
 
   inspect(groupId: string, paths: readonly string[]) { return this.readObservations(Command.inspect, groupId, paths); }
   inspectSnapshot(id: string, paths: readonly string[]) { return this.readObservations(Command.inspectSnapshot, id, paths); }
@@ -606,15 +754,12 @@ class Control implements Workspace {
     return this.call(command, w => {
       w.text(groupId);
       w.byte(paths === undefined ? 0 : 1);
-      if (paths) {
-        w.word(paths.length);
-        for (const path of paths) w.text(path);
-      }
+      if (paths) w.paths(paths);
     }, r => r.checkpoint());
   }
 
   private async replaceView<T>(groupId: string, generation: number, expectedSeq: number, changes: SwitchEntries | WorkspaceEntryFile,
-    token: string, proofOnly: boolean, decode: (response: Reader) => T) {
+    token: string, proofOnly: boolean, protectedPaths: readonly string[], decode: (response: Reader) => T) {
     if ((token || proofOnly) && !restoreToken.test(token)) throw new WorkspaceError('INVALID_PATH', 'Invalid workspace restore token.');
     let trailer: Buffer | undefined;
     if (isWorkspaceEntryFile(changes)) {
@@ -625,12 +770,14 @@ class Control implements Workspace {
     }
     return this.call(Command.switchView, w => {
       w.text(groupId); w.long(generation); w.long(expectedSeq); w.text(token); w.byte(Number(proofOnly));
+      w.paths(protectedPaths);
       if (!isWorkspaceEntryFile(changes)) w.entries(changes, false);
     }, decode, trailer);
   }
 
-  switchView(groupId: string, generation: number, expectedSeq: number, changes: SwitchEntries | WorkspaceEntryFile, token = '') {
-    return this.replaceView(groupId, generation, expectedSeq, changes, token, false, r => r.checkpoint());
+  switchView(groupId: string, generation: number, expectedSeq: number, changes: SwitchEntries | WorkspaceEntryFile, token = '',
+    protectedPaths: readonly string[] = []) {
+    return this.replaceView(groupId, generation, expectedSeq, changes, token, false, protectedPaths, r => r.checkpoint());
   }
 
   async installRestoreView(groupId: string, generation: number, expectedSeq: number, changes: SwitchEntries | WorkspaceEntryFile,
@@ -638,7 +785,7 @@ class Control implements Workspace {
     if (unsigned(expectedSeq, 'installation sequence') === Number.MAX_SAFE_INTEGER) {
       throw new WorkspaceError('WORKSPACE_RESOURCE', 'Workspace sequence space is exhausted.');
     }
-    return this.replaceView(groupId, generation, expectedSeq, changes, token, true,
+    return this.replaceView(groupId, generation, expectedSeq, changes, token, true, [],
       r => this.decodeOpened(r, { group: groupId, generation, token, seq: expectedSeq + 1 }).proof);
   }
 
@@ -713,6 +860,8 @@ export function nativeWorkspaceGroup(groupId: string, teamId?: string): string {
 
 /** Mount a single native volume for the team and execution epoch. */
 export async function mountWorkspace(baseline: Baseline, epoch: number, registration?: MountRegistration): Promise<Workspace> {
+  const signal = registration?.signal;
+  signal?.throwIfAborted();
   const providerExe = providerPath();
   if (!unsigned(epoch, 'run epoch')) throw new RangeError('Workspace run epoch must be positive.');
   if (directoryIdentity(baseline.root) !== baseline.rootIdentity) {
@@ -728,13 +877,31 @@ export async function mountWorkspace(baseline: Baseline, epoch: number, registra
   const env = process.platform === 'win32'
     ? { SystemRoot: process.env.SystemRoot, TEMP: temporary, TMP: temporary }
     : { PATH: '/usr/bin:/bin:/usr/sbin:/sbin', TMPDIR: temporary };
+  if (baseline.gitBaseline && baseline.gitBaseline.version !== 1) {
+    throw new WorkspaceError('WORKSPACE_PROTOCOL', 'Unsupported Git workspace baseline version.');
+  }
+  // A legacy full baseline can still reference a delta written by another team.
+  // Bind its original repository for reads without giving it a new write grant.
+  const { commonDir, commonIdentity, objectFormat } = baseline.repository;
+  if (directoryIdentity(commonDir) !== commonIdentity) {
+    throw new WorkspaceError('WORKSPACE_ROOT', 'The Git common directory changed after baseline capture.');
+  }
+  const git = Bun.which('git');
+  if (!git) throw new WorkspaceError('WORKSPACE_PROVIDER_UNAVAILABLE', 'Git is required to read workspace Git objects.');
+  const gitEnv = {
+    OMP_WORKSPACE_GIT_EXE: realpathSync(git), OMP_WORKSPACE_GIT_COMMON_DIR: commonDir,
+    OMP_WORKSPACE_GIT_COMMON_IDENTITY: commonIdentity, OMP_WORKSPACE_GIT_OBJECT_FORMAT: objectFormat,
+    OMP_WORKSPACE_GIT_ROOT_IDENTITY: baseline.rootIdentity,
+  };
   const key = crypto.randomUUID();
   const instance = registration?.instance ?? crypto.randomUUID();
   const provider = spawn(providerExe, [], {
-    env: { ...env, OMP_WORKSPACE_PIPE_KEY: key },
+    env: { ...env, ...gitEnv, OMP_WORKSPACE_PIPE_KEY: key },
     stdio: 'pipe', windowsHide: true,
   });
   const control = new Control(provider, epoch, instance, teamId);
+  // The helper's authority is tied to the starting provider's lifetime.
+  using cancellation = signal && addAbortListener(signal, () => control.abort());
   try {
     if (registration) {
       const pid = provider.pid;
@@ -743,13 +910,16 @@ export async function mountWorkspace(baseline: Baseline, epoch: number, registra
       // identity in the control DB first, closing the launch-to-journal gap.
       registration.onSpawn({ pid, identity: processIdentity(pid) });
     }
-    await control.start(key, baseline);
+    signal?.throwIfAborted();
+    await control.start(key, baseline, registration?.gitDeltaGrant);
+    signal?.throwIfAborted();
     if (directoryIdentity(baseline.root) !== baseline.rootIdentity) {
       throw new WorkspaceError('WORKSPACE_ROOT', 'The real project directory identity changed during mount.');
     }
     return control;
   } catch (error) {
     await control.stopFailedStart();
+    signal?.throwIfAborted();
     throw error;
   }
 }

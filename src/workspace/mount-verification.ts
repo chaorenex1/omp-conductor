@@ -9,6 +9,7 @@ import type { FileDelta } from '../collaboration/contribution-replay.ts';
 import type { BackgroundProgress } from './background.ts';
 import { runBackground } from './background.ts';
 import type { StagedRestoreCheckpoint } from './checkpoints.ts';
+import type { SealedDeltaImage } from './mount-mapping.ts';
 import type { Workspace, WorkspaceEntryFile, WorkspaceMappingProof, WorkspaceTail } from './workspace.ts';
 
 type MountReference = { root: string; rootIdentity: string; goalId: string; epoch: number; groupId: string;
@@ -20,16 +21,24 @@ type EvidenceFile = { path: string; count: number; digest: string };
 export type ImageEvidence = { path: string; after: BaseEntry | null };
 export type RestoreScope = { paths: string[]; count: number; digest: string };
 export type PreparedRestore = { seed?: WorkspaceEntryFile & { digest: string }; scope: RestoreScope };
-export type PreparedColdRestore = PreparedRestore & { baselineMapping: string };
-export type AttestedOpen = { stamp: string; manifest?: string };
-export type StoppedRestoreProof = { binding: string; native: { id: string; stamp: string }[]; tail: string | null };
+export type PreparedColdRestore = PreparedRestore & { baselineMapping: string; baselineDeltas?: readonly SealedDeltaImage[] };
+export type AttestedOpen = { stamp: string; manifest?: string; deltas?: readonly SealedDeltaImage[] };
+export type AttestedCheckpoint = { stage: StagedRestoreCheckpoint; deltas?: readonly SealedDeltaImage[] };
+export type AuthorizedRestoreBinding = { id: string; seq: number; stamp: string; manifest: string };
+export type AuthorizedRestoreProof = { binding: AuthorizedRestoreBinding; deltas?: readonly SealedDeltaImage[] };
+export type StoppedRestoreProof = {
+  binding: string; native: { id: string; stamp: string }[]; tail: string | null; deltas?: readonly SealedDeltaImage[];
+};
+export type StoppedBranchProof = { binding: string; deltas?: readonly SealedDeltaImage[] };
 export type MountVerification =
   | { op: 'cold_seed'; ref: ColdSeedReference; seedFile?: string }
   | { op: 'prepare'; ref: RestoreReference; seedFile?: string }
   | { op: 'mounted'; ref: RestoreReference; cwd: string; rootIdentity: string; installed?: EvidenceFile; staged?: StagedRestoreCheckpoint; full?: true }
-  | { op: 'attested_open'; ref: RestoreReference; proof: WorkspaceMappingProof; coldBaseline?: string }
-  | { op: 'attested_checkpoint'; ref: RestoreReference; proof: WorkspaceMappingProof; coldBaseline?: string }
+  | { op: 'attested_open'; ref: RestoreReference; proof: WorkspaceMappingProof; coldBaseline?: string; baselineDeltas?: readonly SealedDeltaImage[] }
+  | { op: 'attested_checkpoint'; ref: RestoreReference; proof: WorkspaceMappingProof; coldBaseline?: string; baselineDeltas?: readonly SealedDeltaImage[] }
+  | { op: 'authorized'; ref: RestoreReference }
   | { op: 'stopped'; ref: RestoreReference; tail: WorkspaceTail | null }
+  | { op: 'stopped_branch'; ref: Omit<MountReference, 'token'> & { baseline: string }; tail: WorkspaceTail }
   | { op: 'view'; ref: MountedBranchReference; files: EvidenceFile };
 
 export type MountWorkerRequest = MountVerification & { originPort?: MessagePort };

@@ -233,7 +233,8 @@ if (process.argv[2] === 'hold') {
     let rows: Usage[] = []; // Before first startup there is no catalog yet.
     if (statSync(catalog, { throwIfNoEntry: false })) {
       using db = new Database(catalog, { readonly: true, strict: true });
-      rows = db.query<Usage, []>('SELECT kind,count(*) AS count,sum(size) AS bytes FROM content_objects GROUP BY kind ORDER BY kind').all();
+      rows = db.query<Usage, []>(
+        'SELECT full_kind AS kind,count(*) AS count,sum(size) AS bytes FROM content_objects GROUP BY full_kind ORDER BY full_kind').all();
     }
     this.evidence.snapshot('usage', { label, roots: Object.fromEntries(Object.entries(roots).map(([key, value]) => [key, rootIdentity(value)])),
       objectCount: rows.reduce((count, row) => count + row.count, 0), objectBytes: rows.reduce((bytes, row) => bytes + row.bytes, 0),
@@ -293,6 +294,7 @@ export class Driver {
   failure?: Error;
   hold?: (pid: number, request: Request) => Promise<Response> | Response;
   allowUnlisted?: (step: Step, turn: Turn) => boolean;
+  maxModelRequests?: Readonly<Partial<Record<string, number>>>;
   finalText?: Readonly<Partial<Record<string, string>>>;
   readonly next: (turn: Turn) => Promise<Step | undefined> | Step | undefined;
   constructor(readonly fixture: Fixture, next: Driver['next']) {
@@ -474,7 +476,8 @@ export class Driver {
         actor, index, source: 'scripted', workerThreads: this.fixture.workerThreads, system: systems, user: payload, functions,
       }) + '\n');
     }
-    assert(index < 48, `Too many model requests for ${actor}`);
+    const maxRequests = this.maxModelRequests?.[actor] ?? 48;
+    assert(index < maxRequests, `Too many model requests for ${actor} (limit: ${maxRequests})`);
     this.signal();
     const finalText = this.finalText?.[actor];
     const respond = (step?: Step) => {

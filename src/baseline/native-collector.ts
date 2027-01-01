@@ -3,6 +3,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { dirname, isAbsolute, join } from 'node:path';
 import { collectionProtocol as version, providerPath, WorkspaceError } from '../../bin/workspace-component.mjs';
 import { checkedContentPaths, contentDigest, objectTempName } from '../storage/content-object-files.ts';
+import { requireContentObjects, withContentReaderAsync } from '../storage/content-objects.ts';
 import { processIdentity } from '../storage/process-identity.ts';
 import { protectContentWriter } from '../storage/workspace-object-maintenance.ts';
 import { decode, directoryIdentity } from './baseline-git.ts';
@@ -17,6 +18,7 @@ type ReadTarget = Target & {
   existing?: { object: string; size: number };
 };
 type WireTarget = Required<Target> & { prior: string; priorSize: number };
+type WireObject = NativeObject & { deltaSeal?: string };
 type ChildOwner = { pid: number; identity: string };
 export type NativeCaptureStats = {
   busyRetries: number; blockedFrames: number; walPeakBytes: number; batches: number;
@@ -303,7 +305,7 @@ class Link {
     }, expectAck, () => undefined);
   }
 
-  batch<T extends NativeDirectory | NativeObject>(listing: boolean, targets: readonly ReadTarget[]): Promise<NativeResult<T>[]> {
+  batch<T extends NativeDirectory | WireObject>(listing: boolean, targets: readonly ReadTarget[]): Promise<NativeResult<T>[]> {
     if (targets.length > nativeCaptureBatchSize) return Promise.reject(new RangeError('Too many paths in a native collection batch.'));
     if (!targets.length) return Promise.resolve([]);
     const requests: WireTarget[] = [];
@@ -311,7 +313,8 @@ class Link {
     const capacity = maxFrame - envelopeSize;
     let first = 0, bytes = 8;
     for (const { path, identity = '', version = '', existing } of targets) {
-      if (existing && (!contentDigest.test(existing.object) || !Number.isSafeInteger(existing.size) || existing.size < 0)) {
+      if (existing && (existing.object.length !== 64 || !contentDigest.test(existing.object) ||
+          !Number.isSafeInteger(existing.size) || existing.size < 0)) {
         return Promise.reject(new Error('Invalid admitted-content reference for native collection.'));
       }
       const prior = existing?.object ?? '', priorSize = existing?.size ?? 0;
@@ -331,7 +334,7 @@ class Link {
       .then(results => results.flat());
   }
 
-  private batchFrame<T extends NativeDirectory | NativeObject>(listing: boolean, requests: readonly WireTarget[], bytes: number) {
+  private batchFrame<T extends NativeDirectory | WireObject>(listing: boolean, requests: readonly WireTarget[], bytes: number) {
     const parts = new Map<number, { pages: number; entries: NativeDirectory['entries'] }>();
     const samples = !listing && this.onReadBytes ? new Map<number, number>() : undefined;
     const values = new Array<NativeResult<T>>(requests.length);
@@ -341,7 +344,7 @@ class Link {
       if (at >= values.length || values[at] !== undefined) throw protocolError('Unexpected path in native collection response.');
       return at;
     };
-    const complete = (at: number, value: NativeDirectory | NativeObject) => {
+    const complete = (at: number, value: NativeDirectory | WireObject) => {
       values[at] = { path: requests[at]!.path, ok: true, value: value as T };
       count++;
     };
@@ -384,7 +387,11 @@ class Link {
           if (!n || n > values.length - count) throw protocolError('Invalid native object reply size.');
           for (let i = 0; i < n; i++) {
             const at = index(input), stamp = input.stamp(), object = input.text(), reusedPrior = input.bool();
-            if (!contentDigest.test(object)) throw protocolError('Invalid native object digest.');
+            const deltaSeal = input.text();
+            if (object.length !== 64 || !contentDigest.test(object)) throw protocolError('Invalid native object digest.');
+            if (deltaSeal && (deltaSeal.length !== 64 || !contentDigest.test(deltaSeal))) {
+              throw protocolError('Invalid native object delta seal.');
+            }
             if (reusedPrior && (requests[at]!.prior !== object || requests[at]!.priorSize !== stamp.size)) {
               throw protocolError('Native collection reused a different admitted object.');
             }
@@ -394,7 +401,9 @@ class Link {
               if (remainder) this.onReadBytes?.(remainder);
               samples.delete(at);
             }
-            complete(at, { ...stamp, object, reusedPrior });
+            const value: WireObject = { ...stamp, object, reusedPrior };
+            if (deltaSeal) value.deltaSeal = deltaSeal;
+            complete(at, value);
           }
           break;
         }
@@ -455,7 +464,12 @@ export async function withNativeCollector<T>(root: string, options: Options, use
   const timeout = options.deadlineMs ?? 30_000;
   if (readers !== 1 && readers !== 2 && readers !== 4 && readers !== 8) throw new RangeError('Invalid native collection reader count.');
   if (!Number.isInteger(timeout) || timeout < 1 || timeout > 300_000) throw new RangeError('Invalid native collection deadline.');
-  const checkAuthority = () => { signal?.throwIfAborted(); options.assertAuthority?.(); };
+  const verificationAbort = new AbortController();
+  const checkAuthority = () => {
+    signal?.throwIfAborted();
+    verificationAbort.signal.throwIfAborted();
+    options.assertAuthority?.();
+  };
   checkAuthority();
   const observedRoot = directoryIdentity(root);
   const rootIdentity = options.rootIdentity ?? observedRoot;
@@ -476,6 +490,10 @@ export async function withNativeCollector<T>(root: string, options: Options, use
     throw new Error('Native collection requires the reserved private catalog file identity.');
   }
   using protection = { [Symbol.dispose]: protectContentWriter(root) };
+  if (database === paths.file) {
+    requireContentObjects(root);
+    paths.check();
+  }
   const key = crypto.randomUUID();
   const child = spawn(providerPath(), ['--collect'], {
     env: { ...(process.platform === 'win32' ? { SystemRoot: process.env.SystemRoot } : { PATH: '/usr/bin:/bin:/usr/sbin:/sbin' }),
@@ -487,11 +505,18 @@ export async function withNativeCollector<T>(root: string, options: Options, use
   const link = new Link(child, timeout, checkAuthority, options.onReadBytes);
   let reaper: ReturnType<typeof setTimeout> | undefined;
   let releaseChild: (() => void) | undefined;
+  let verification = Promise.resolve();
+  let rejectedReuses = 0, rejectedReuseBytes = 0, verifiedDeltaBytes = 0;
+  const verificationOptions = {
+    signal: verificationAbort.signal,
+    onBytes(bytes: number) { verifiedDeltaBytes += bytes; },
+  };
   let accepting = true;
   const requireOpen = () => {
     if (!accepting) throw new Error('Native collection is closing.');
   };
   const stop = (error: unknown) => {
+    verificationAbort.abort(error);
     link.fail(error);
     reaper ??= setTimeout(() => { child.kill('SIGKILL'); }, 1000);
   };
@@ -516,12 +541,60 @@ export async function withNativeCollector<T>(root: string, options: Options, use
         if (database !== paths.file && targets.some(target => target.existing)) {
           throw new Error('A private native catalog cannot reuse an admitted-content reference.');
         }
-        return link.batch<NativeObject>(false, targets);
+        const results = await link.batch<WireObject>(false, targets);
+        if (!results.some(result => result.ok && (result.value.deltaSeal || result.value.reusedPrior))) return results;
+        if (database !== paths.file) throw protocolError('A private native catalog cannot reuse an admitted delta.');
+        // Native sampling proves the real file, not the historical winner. Retain writer
+        // custody and verify at most one bounded D1 stream at a time, even across reads.
+        const checked = verification.then(async () => {
+          checkAuthority();
+          paths.check();
+          await withContentReaderAsync(root, async reader => {
+            const proofs = new Map<string, string | undefined>();
+            for (const [index, result] of results.entries()) {
+              if (!result.ok || (!result.value.deltaSeal && !result.value.reusedPrior)) continue;
+              const { object, size, deltaSeal } = result.value;
+              let message: string | undefined, pendingProof: string | undefined;
+              try {
+                const location = deltaSeal ? undefined : reader.locate(object, size);
+                if (options.legacyLooseObjects && location?.kind !== 'loose') {
+                  throw new Error(`Legacy baseline requires a registered loose object: ${object}`);
+                }
+                const seal = deltaSeal ?? (location?.kind === 'delta' ? location.seal : undefined);
+                if (seal) {
+                  const key = `${object}:${size}:${seal}`;
+                  if (proofs.has(key)) message = proofs.get(key);
+                  else {
+                    pendingProof = key;
+                    await reader.verifyDeltaAsync(object, size, seal, verificationOptions);
+                  }
+                }
+              } catch (error) {
+                message = error instanceof Error ? error.message : String(error);
+              }
+              if (pendingProof) {
+                checkAuthority();
+                proofs.set(pendingProof, message);
+              }
+              if (message !== undefined) {
+                rejectedReuses++;
+                rejectedReuseBytes += size;
+                results[index] = { path: result.path, ok: false, code: 'WORKSPACE_OBJECT_STORE', message };
+              } else if (deltaSeal) delete result.value.deltaSeal;
+            }
+          });
+          checkAuthority();
+          paths.check();
+          return results;
+        });
+        verification = checked.then(() => {}, () => {});
+        return checked;
       },
       async flush() { requireOpen(); await link.flush(); },
     });
     accepting = false;
     await link.flush();
+    await verification;
     const stats = await link.close();
     reaper ??= setTimeout(() => { child.kill('SIGKILL'); }, timeout);
     const ended = await exit;
@@ -529,6 +602,9 @@ export async function withNativeCollector<T>(root: string, options: Options, use
     reaper = undefined;
     if (ended.code !== 0) throw lost(`Native collection exited unexpectedly (${ended.code ?? ended.signal}).`);
     checkAuthority();
+    stats.objectsReused -= rejectedReuses;
+    stats.bytesReused -= rejectedReuseBytes;
+    stats.bytesVerifiedInCas += verifiedDeltaBytes;
     options.onStats?.(stats);
     return result;
   } catch (error) {
@@ -538,6 +614,7 @@ export async function withNativeCollector<T>(root: string, options: Options, use
     accepting = false;
     signal?.removeEventListener('abort', abort);
     await exit;
+    await verification;
     clearTimeout(reaper);
     releaseChild?.();
   }

@@ -6,7 +6,7 @@ import * as zod from '@oh-my-pi/omptype/zod';
 import { directoryIdentity } from '../src/baseline/baseline-git.ts';
 import { planExecution } from '../src/planning/plan.ts';
 import { registerHandoff, SharedExpert } from '../src/tools/expert.ts';
-import { pushBranch } from '../src/workspace/branch-state.ts';
+import { protectSavedBranch, pushBranch } from '../src/workspace/branch-state.ts';
 import { recoverGroup } from '../src/workspace/checkpoints.ts';
 import { connectProvider, serveProvider } from '../src/workspace/provider.ts';
 import { WorkspaceTransportError } from '../src/workspace/workspace.ts';
@@ -139,6 +139,7 @@ mounted('interrupted push and lost response replay the saved submit through the 
     expert.edit('first.txt', 'first saved\n');
     let request = 0;
     const relay = serveProvider(fixture.workspace, expert.attempt.group, () => {}, {
+      protectSave: key => protectSavedBranch(fixture.store, fixture.workspace, fixture.lease, expert.attempt.group, key),
       async push(key, signal) {
         request++;
         if (request === 1) throw new WorkspaceTransportError('fault before installing the merge');
@@ -182,6 +183,7 @@ mounted('an unrelated open writer does not block a selected save; scoped writer 
   () => withHandoffFixture(seed, async fixture => {
     const expert = await fixture.start('Author');
     const relay = serveProvider(fixture.workspace, expert.attempt.group, () => {}, {
+      protectSave: key => protectSavedBranch(fixture.store, fixture.workspace, fixture.lease, expert.attempt.group, key),
       push: (key, signal) => pushBranch(fixture.store, fixture.workspace, fixture.lease, expert.attempt.group, key, signal),
     });
     const remote = connectProvider(relay.capability, expert.attempt.group);

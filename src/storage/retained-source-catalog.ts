@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { fold, identity } from '../baseline/baseline-git.ts';
 import { assertObjectKey, blobLimit, checkedContentPaths, contentDigest, readLoose, sealContentBytes, verifyBytes,
   type VerifyContentOptions } from './content-object-files.ts';
+import { assertObjectSchema } from './object-schema.ts';
 import { decodeRetainedLoose, retainedGitOid, type RetainedGitFormat } from './retained-loose.ts';
 import { protectContentWriter, tryProtectContentWriter } from './workspace-object-maintenance.ts';
 
@@ -22,26 +23,6 @@ type MaterializeOptions = {
 };
 type ProtectedCatalog = { db: Database; check: () => unknown };
 type ObjectPaths = { file: string; objects: string; check(): number };
-
-export function ensureRetainedSourceSchema(db: Database): void {
-  db.transaction(() => db.exec(`CREATE TABLE IF NOT EXISTS ${table} (
-    id TEXT PRIMARY KEY CHECK(length(id)=64 AND id NOT GLOB '*[^0-9a-f]*'),
-    byte_length INTEGER NOT NULL CHECK(typeof(byte_length)='integer' AND byte_length BETWEEN 1 AND ${blobLimit}),
-    kind TEXT NOT NULL CHECK(kind='git-loose'),
-    snapshot_id TEXT NOT NULL CHECK(length(snapshot_id)=64 AND snapshot_id NOT GLOB '*[^0-9a-f]*'),
-    object_format TEXT NOT NULL CHECK(object_format IN ('sha1','sha256')),
-    object_id TEXT NOT NULL CHECK(length(object_id)=CASE object_format WHEN 'sha1' THEN 40 ELSE 64 END AND object_id NOT GLOB '*[^0-9a-f]*'),
-    byte_semantics TEXT NOT NULL CHECK(byte_semantics='git-blob-raw'),
-    compressed_bytes BLOB NOT NULL CHECK(typeof(compressed_bytes)='blob' AND length(compressed_bytes)>0 AND length(compressed_bytes)<byte_length)
-  ) WITHOUT ROWID;
-  CREATE TRIGGER IF NOT EXISTS retained_content_sources_retire AFTER INSERT ON content_objects BEGIN
-    DELETE FROM ${table} WHERE id=NEW.digest;
-  END;
-  CREATE TRIGGER IF NOT EXISTS retained_content_sources_retire_update AFTER UPDATE OF digest ON content_objects
-  WHEN OLD.digest != NEW.digest BEGIN
-    DELETE FROM ${table} WHERE id=NEW.digest;
-  END;`)).immediate();
-}
 
 function hasSchema(db: Database) {
   return db.query('SELECT 1 FROM sqlite_schema WHERE type=\'table\' AND name=?').get(table) !== null;
@@ -102,7 +83,8 @@ export function verifyRetainedSource(db: Database, digest: string, size?: number
 export function listRetainedSources(db: Database): RetainedSourceMetadata[] {
   if (!hasSchema(db)) return [];
   return db.query<RetainedSourceMetadata, []>(`SELECT ${metadata} FROM ${table}
-    WHERE NOT EXISTS(SELECT 1 FROM content_objects WHERE digest=${table}.id) ORDER BY id`).all().map(row => checkMetadata(row, row.id));
+    WHERE NOT EXISTS(SELECT 1 FROM content_objects WHERE digest=${table}.id)
+      AND NOT EXISTS(SELECT 1 FROM content_deltas WHERE digest=${table}.id) ORDER BY id`).all().map(row => checkMetadata(row, row.id));
 }
 
 /** Only a collection owner with the existing control-side exclusion may discard a source. */
@@ -115,7 +97,8 @@ export function removeRetainedSource(db: Database, expected: RetainedSourceMetad
 
 /** The producer has already checked the exact source bytes; serialize against eager writers. */
 export function registerRetainedSources(db: Database, sources: Iterable<RetainedSourceCandidate>): Set<string> {
-  const winner = db.query<{ size: number }, [string]>('SELECT size FROM content_objects WHERE digest=?');
+  const winner = db.query<{ size: number }, [string]>(`SELECT size FROM content_objects WHERE digest=?1
+    UNION ALL SELECT size FROM content_deltas WHERE digest=?1`);
   const insert = db.query(`INSERT INTO ${table} (id,byte_length,kind,snapshot_id,object_format,object_id,byte_semantics,compressed_bytes)
     VALUES (?,?,'git-loose',?,?,?,'git-blob-raw',?) ON CONFLICT(id) DO NOTHING`);
   const conflicts: RetainedSourceCandidate[] = [];
@@ -145,7 +128,7 @@ export function registerRetainedSources(db: Database, sources: Iterable<Retained
 }
 
 function casRow(db: Database, digest: string) {
-  return db.query<CasRow, [string]>('SELECT id,digest,size,kind,body FROM content_objects WHERE digest=?').get(digest);
+  return db.query<CasRow, [string]>('SELECT id,digest,size,full_kind AS kind,body FROM content_objects WHERE digest=?').get(digest);
 }
 
 function readWinner(paths: ObjectPaths, row: CasRow, digest: string, size?: number, requireBlob?: boolean): Buffer {
@@ -166,13 +149,14 @@ function checkDeadline(signal: AbortSignal | undefined, deadline: number) {
   if (performance.now() >= deadline) throw new DOMException('Conductor retained object source read timed out.', 'TimeoutError');
 }
 
-function withCatalog<T>(paths: ObjectPaths, write: boolean, timeout: number, visit: (db: Database) => T): T {
+function withCatalog<T>(root: string, paths: ObjectPaths, write: boolean, timeout: number, visit: (db: Database) => T): T {
   paths.check();
   using db = new Database(paths.file, { strict: true, ...(write ? { readwrite: true } : { readonly: true }) });
   db.exec(`PRAGMA busy_timeout=${timeout}`);
   if (db.query<{ journal_mode: string }, []>('PRAGMA journal_mode').get()?.journal_mode !== 'wal') {
     throw new Error(`Conductor object catalog is not in WAL mode: ${paths.file}`);
   }
+  assertObjectSchema(db, root);
   if (write) db.exec('PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=8192');
   paths.check();
   const result = visit(db);
@@ -204,7 +188,7 @@ function complete(db: Database, source: SourceRow, bytes: Buffer, check: () => v
       AND kind=? AND object_format=? AND object_id=? AND byte_semantics=?`).get(source.id, source.snapshot_id, source.byte_length,
       source.compressed_bytes, source.kind, source.object_format, source.object_id, source.byte_semantics);
     if (!current) throw new Error(`Conductor retained source changed during materialization: ${source.id}`);
-    db.run('INSERT INTO content_objects(digest,size,kind,body) VALUES(?,?,1,?)', [source.id, source.byte_length, bytes]);
+    db.run('INSERT INTO content_objects(digest,size,full_kind,body) VALUES(?,?,1,?)', [source.id, source.byte_length, bytes]);
     // Eager insertion uses the same retirement trigger. Require the same atomic result here.
     db.run(`DELETE FROM ${table} WHERE id=? AND snapshot_id=?`, [source.id, source.snapshot_id]);
     check();
@@ -228,7 +212,7 @@ export function materializeRetainedSource(root: string, digest: string, size?: n
   const catalog = options?.catalog;
   const check = () => { checkDeadline(options?.signal, deadline); paths.check(); options?.checkCatalog?.(); catalog?.check(); };
   check();
-  const state = catalog ? inspect(catalog.db, digest, size) : withCatalog(paths, false, Math.max(0, Math.floor(deadline - performance.now())),
+  const state = catalog ? inspect(catalog.db, digest, size) : withCatalog(root, paths, false, Math.max(0, Math.floor(deadline - performance.now())),
     db => inspect(db, digest, size));
   if (state.winner) {
     const bytes = readWinner(paths, state.winner, digest, size ?? options?.proof?.byte_length, options?.requireBlob);
@@ -243,7 +227,7 @@ export function materializeRetainedSource(root: string, digest: string, size?: n
   const verified = readSource(source);
   check();
   const install = (db: Database) => complete(db, source, verified, check);
-  const installed = catalog ? install(catalog.db) : withCatalog(paths, true, Math.max(0, Math.floor(deadline - performance.now())), install);
+  const installed = catalog ? install(catalog.db) : withCatalog(root, paths, true, Math.max(0, Math.floor(deadline - performance.now())), install);
   const bytes = installed.winner ? readWinner(paths, installed.winner, digest, source.byte_length, options?.requireBlob) : installed.bytes;
   check();
   return bytes;
@@ -271,7 +255,7 @@ async function runFlight(root: string, paths: ObjectPaths, proof: RetainedSource
   let retire = tryProtectContentWriter(root);
   let pinned: { source: SourceRow; bytes: Buffer } | undefined;
   if (!retire) {
-    const state = withCatalog(paths, false, 0, db => inspect(db, id, byte_length));
+    const state = withCatalog(root, paths, false, 0, db => inspect(db, id, byte_length));
     if (state.winner) return { bytes: readWinner(paths, state.winner, id, byte_length), kind: state.winner.kind };
     assertSameProof(state.source, proof);
     pinned = { source: state.source, bytes: readSource(state.source) };
@@ -286,13 +270,13 @@ async function runFlight(root: string, paths: ObjectPaths, proof: RetainedSource
     await Bun.sleep(0);
     check();
     if (pinned) {
-      const state = withCatalog(paths, false, 0, db => inspectProof(db, id, byte_length));
+      const state = withCatalog(root, paths, false, 0, db => inspectProof(db, id, byte_length));
       if (state.winner) return { bytes: readWinner(paths, state.winner, id, byte_length), kind: state.winner.kind };
       // Collection can have settled before admission. Deliver the historical snapshot but do not recreate the object.
       if (!state.proof) return { bytes: pinned.bytes, kind: 1 };
       assertSameProof(state.proof, proof);
     } else {
-      const state = withCatalog(paths, false, 0, db => inspect(db, id, byte_length));
+      const state = withCatalog(root, paths, false, 0, db => inspect(db, id, byte_length));
       if (state.winner) return { bytes: readWinner(paths, state.winner, id, byte_length), kind: state.winner.kind };
       assertSameProof(state.source, proof);
       pinned = { source: state.source, bytes: readSource(state.source) };
@@ -301,7 +285,7 @@ async function runFlight(root: string, paths: ObjectPaths, proof: RetainedSource
     for (;;) {
       check();
       try {
-        const installed = withCatalog(paths, true, 0, db => complete(db, source, bytes, check));
+        const installed = withCatalog(root, paths, true, 0, db => complete(db, source, bytes, check));
         return installed.winner
           ? { bytes: readWinner(paths, installed.winner, id, byte_length), kind: installed.winner.kind }
           : { bytes: installed.bytes, kind: 1 };
@@ -329,7 +313,7 @@ export async function materializeRetainedSourceAsync(root: string, digest: strin
   const paths = checkedContentPaths(root);
   const bound = paths.bind();
   if (!bound) throw new Error(`Missing Conductor object catalog: ${paths.file}`);
-  const initial = withCatalog(paths, false, 0, db => inspectProof(db, digest, size));
+  const initial = withCatalog(root, paths, false, 0, db => inspectProof(db, digest, size));
   checkDeadline(signal, deadline);
   options?.checkCatalog?.();
   if (initial.winner) {

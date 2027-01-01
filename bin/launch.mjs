@@ -1,6 +1,26 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+// The compiled runtime resolves packages from the installed bin directory, not its virtual entry.
+function resolvePackage(name, bin) {
+  return typeof Bun === 'undefined' ? fileURLToPath(import.meta.resolve(name)) : Bun.resolveSync(name, bin);
+}
+
+function packageVersion(entry) {
+  return JSON.parse(readFileSync(new URL('../package.json', pathToFileURL(entry)), 'utf8')).version;
+}
+
+export function ompVersion(bin, cli = resolvePackage('@oh-my-pi/pi-coding-agent/cli.js', bin)) {
+  const version = packageVersion(cli);
+  for (const name of ['@oh-my-pi/pi-natives', '@oh-my-pi/pi-utils']) {
+    const installed = packageVersion(resolvePackage(name, bin));
+    if (installed !== version) {
+      throw new Error(`OMP ${version} requires ${name} ${version}, found ${installed}. Update all three OMP packages together.`);
+    }
+  }
+  return version;
+}
 
 export async function prepare(bin, cli) {
   const { backend, driver, target } = await import(pathToFileURL(join(bin, 'workspace-component.mjs')).href);
@@ -20,10 +40,6 @@ export async function prepare(bin, cli) {
   // Bun starts in bin to avoid loading project preloads. Restore the caller's
   // directory before OMP resolves subcommands, relative paths and --cwd.
   process.env.OMP_CONDUCTOR_ROOT = process.cwd();
-  const version = pkg.dependencies['@oh-my-pi/pi-coding-agent'];
-  if (JSON.parse(readFileSync(new URL('../package.json', pathToFileURL(cli)), 'utf8')).version !== version) {
-    console.error(`Shared workspaces require the pinned OMP ${version} host.`);
-    process.exit(2);
-  }
+  ompVersion(bin, cli);
   return args;
 }

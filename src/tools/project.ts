@@ -1,6 +1,6 @@
 import type { ExtensionAPI } from '@oh-my-pi/pi-coding-agent';
 import { realpathSync } from 'node:fs';
-import { captureProject, type CaptureOptions, type InitializationSummary } from '../baseline/baseline-capture.ts';
+import { captureProject, verifyResumedBaseline, type CaptureOptions, type InitializationSummary } from '../baseline/baseline-capture.ts';
 import type { InitializationPlan } from '../baseline/baseline-legacy.ts';
 import { applyGoalDirection } from '../planning/control.ts';
 import type { Assignment, Board } from '../planning/model.ts';
@@ -12,6 +12,7 @@ import { prompt } from '../resources/prompts.ts';
 import { teamNameOf, type WorkspaceLease, type WorkspaceStore } from '../storage/workspace-store.ts';
 import { toolDisplay } from '../ui/tool-renderer.ts';
 import { saveBranch } from '../workspace/branch-state.ts';
+import { protectDeliveredPaths } from '../workspace/checkpoints.ts';
 import type { Workspace } from '../workspace/workspace.ts';
 import { boardResponse } from './board-response.ts';
 import { planToolBlocker } from './plan-tools.ts';
@@ -44,7 +45,7 @@ export async function prepareStartupBaseline({ root, store, lease }: Pick<Projec
   const board = store.view();
   const ws = board.workspace!;
   if (realpathSync.native(root) !== ws.root) throw new Error('Startup baseline root does not match the coordinator workspace.');
-  if (ws.baselineId) return;
+  if (ws.baselineId) return verifyResumedBaseline(store, lease, options);
   if (!ws.nativeScope && lease.runEpoch !== 1) {
     throw new Error('No Git baseline was captured at startup for this historical team; start a new team in a Git worktree.');
   }
@@ -207,8 +208,11 @@ export function registerProjectTool(pi: ExtensionAPI, authority: () => ProjectAu
         if (input.action === 'deliver') {
           if (!current.runTool) throw new PlanError('Only the active workspace owner can deliver team changes.');
           const opKey = input.opKey ?? call;
-          const result = await current.runTool(shutdown =>
-            deliverTeam(store, current.lease, input.paths, opKey, signal ? AbortSignal.any([signal, shutdown]) : shutdown));
+          const result = await current.runTool(async shutdown => {
+            const delivered = await deliverTeam(store, current.lease, input.paths, opKey, signal ? AbortSignal.any([signal, shutdown]) : shutdown);
+            if (current.workspace) await protectDeliveredPaths(store, current.workspace, current.lease, delivered.accepted);
+            return delivered;
+          });
           return boardResponse(result, {}, { action: 'delivery', key: opKey });
         }
         signal?.throwIfAborted();

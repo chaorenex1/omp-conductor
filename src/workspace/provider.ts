@@ -1,15 +1,16 @@
 import { BroadcastChannel } from 'node:worker_threads';
 import type { BaseEntry } from '../baseline/baseline.ts';
 import type { BranchPushResult } from './branch-state.ts';
-import { WorkspaceError, type Workspace, type WorkspaceStatus } from './workspace.ts';
+import { WorkspaceError, type Workspace, type WorkspaceStats, type WorkspaceStatus } from './workspace.ts';
 
 export type PushFromBranch = (opKey: string, signal?: AbortSignal) => Promise<BranchPushResult>;
-export type CoordinatorProvider = Workspace & { disconnect(): void };
+export type CoordinatorProvider = Workspace & { stats(): Promise<WorkspaceStats>; disconnect(): void };
 export interface ProviderRelay { capability: string; close(): void }
 
 declare module './workspace.ts' {
   interface Workspace {
     pushFromBranch?: PushFromBranch;
+    protectBranchSave?(opKey: string): Promise<void>;
   }
 }
 
@@ -66,7 +67,7 @@ function serve(workspace: Workspace, validate: (op: string) => void, handle: (re
 
 const coordinatorOperations = { openView: true, status: true, stats: true, inspect: true, capture: true, checkpoint: true,
   snapshot: true, snapshotRoot: true, snapshotStatus: true, inspectSnapshot: true, switchView: true, installRestoreView: true,
-  restoreBaseIds: true, releaseRestoreView: true, close: true } satisfies Partial<Record<keyof Workspace, true>>;
+  restoreBaseIds: true, releaseRestoreView: true, protectPaths: true, close: true } satisfies Partial<Record<keyof Workspace, true>>;
 
 export function serveCoordinatorProvider(workspace: Workspace, validate: () => void) {
   return serve(workspace, validate, ({ op, args }) => {
@@ -78,7 +79,7 @@ export function serveCoordinatorProvider(workspace: Workspace, validate: () => v
 }
 
 export function serveProvider(workspace: Workspace, group: string, validate: (operation: string) => void,
-  controls: { departed?: () => void; push?: PushFromBranch } = {}) {
+  controls: { departed?: () => void; push?: PushFromBranch; protectSave?: (opKey: string) => Promise<void> } = {}) {
   return serve(workspace, validate, async ({ op, args }, signal) => {
     switch (op) {
       case 'status': {
@@ -92,6 +93,9 @@ export function serveProvider(workspace: Workspace, group: string, validate: (op
       case 'capture': return workspace.capture(group, args[0] as readonly string[] | undefined);
       case 'checkpoint': return workspace.checkpoint(group, args[0] as readonly string[] | undefined);
       case 'inspect': return workspace.inspect(group, args[0] as readonly string[]);
+      case 'protectSave':
+        if (!controls.protectSave || args.length !== 1 || typeof args[0] !== 'string') return denied();
+        return controls.protectSave(args[0]);
       case 'push':
         if (!controls.push || typeof args[0] !== 'string') return denied();
         return controls.push(args[0], signal);
@@ -155,7 +159,7 @@ export function connectCoordinatorProvider(capability: string): CoordinatorProvi
   const { request, onWritersReleased, disconnect } = connect(capability);
   return {
     openView: (...args) => request('openView', args),
-    status: () => request('status'),
+    status: signal => request('status', [], signal),
     stats: () => request('stats'),
     inspect: (...args) => request('inspect', args),
     capture: (...args) => request('capture', args),
@@ -168,6 +172,7 @@ export function connectCoordinatorProvider(capability: string): CoordinatorProvi
     installRestoreView: (...args) => request('installRestoreView', args),
     restoreBaseIds: (...args) => request('restoreBaseIds', args),
     releaseRestoreView: (...args) => request('releaseRestoreView', args),
+    protectPaths: (...args) => request('protectPaths', args),
     onWritersReleased,
     disconnect,
     async close() { await request('close'); disconnect(); },
@@ -179,13 +184,14 @@ export function connectProvider(capability: string, group: string): Workspace & 
   const check = (id: string) => { if (id !== group) denied(); };
   return {
     async openView() { return denied(); },
-    status: () => request('status'),
+    status: signal => request('status', [], signal),
     departed: () => request('departed'),
     capture(id, paths) { check(id); return request('capture', [paths]); },
     checkpoint(id, paths) { check(id); return request('checkpoint', [paths]); },
     inspect(id, paths) { check(id); return request('inspect', [paths]); },
     async snapshot(_candidate: string, _changes: readonly BaseEntry[]) { return denied(); },
     pushFromBranch: (key, signal) => request('push', [key], signal),
+    protectBranchSave: key => request('protectSave', [key]),
     onWritersReleased,
     async close() { disconnect(); },
   };

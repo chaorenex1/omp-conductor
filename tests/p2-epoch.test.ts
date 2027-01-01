@@ -196,9 +196,9 @@ windows.each([5, 6, 7, 8, firstContentObjectsFormat, currentGoalFormat] as const
   if (format !== currentGoalFormat) {
     using db = new Database(join(root, '.omp', 'conductor', 'state.db'), { strict: true });
     retainLooseFixtureObjects(root);
-    if (format < firstInputHistoryFormat) db.run("UPDATE goals SET format=?,snapshot=json_remove(snapshot,'$.board.workspace.inputHistory')", [format]);
-    else db.run('UPDATE goals SET format=?', [format]);
-    const stored = () => db.query('SELECT format,snapshot FROM goals').get();
+    if (format < firstInputHistoryFormat) db.run("UPDATE goals SET goal_format=?,snapshot=json_remove(snapshot,'$.board.workspace.inputHistory')", [format]);
+    else db.run('UPDATE goals SET goal_format=?', [format]);
+    const stored = () => db.query('SELECT goal_format AS format,snapshot FROM goals').get();
     const before = stored();
     const store = open(root);
     const expected = new RegExp(`Git initialization.*\\/reconcile.*original format ${format}`);
@@ -218,7 +218,7 @@ windows.each([5, 6, 7, 8, firstContentObjectsFormat, currentGoalFormat] as const
   const actor = { goalId: prior.goalId, runEpoch: prior.runEpoch, actorSid: prior.session };
   await expect(reconcileEpoch(store, async lease => {
     const pending = store.pendingInitialization(actor)!;
-    const baseline = prepareBaseline(root);
+    const baseline = prepareBaseline(root, { legacyCapture: true });
     store.setBaseline({ ...baseline, initialization: journal.receipt! }, lease, pending);
   })).resolves.toMatchObject({ state: 'rotated' });
   expect(git(root, ['rev-list', '--count', 'HEAD']).text()).toBe('1');
@@ -237,7 +237,7 @@ windows('format-6 recovery retires the original detached execution before new-fo
   writeFileSync(join(root, 'source.txt'), 'Detached execution base\n');
   git(root, ['add', 'source.txt']).check();
   git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-m', 'base']).check();
-  initial.setBaseline(prepareBaseline(root));
+  initial.setBaseline(prepareBaseline(root, { legacyCapture: true }));
   const prior = departed(root, `store.mutate(board => {
     const claim = beginExecution(board, { name: 'UpdateSource', parentSid: lease.session });
     bindAttempt(board, startAttempt(board, claim, 'mount', 'original-view'), 'originating-expert');
@@ -249,14 +249,14 @@ windows('format-6 recovery retires the original detached execution before new-fo
   using db = new Database(join(root, '.omp', 'conductor', 'state.db'), { strict: true });
   retainLooseFixtureObjects(root);
   removeFixtureVersionRefs(db);
-  db.exec("UPDATE goals SET format=6,snapshot=json_remove(snapshot,'$.board.workspace.inputHistory')");
+  db.exec("UPDATE goals SET goal_format=6,snapshot=json_remove(snapshot,'$.board.workspace.inputHistory')");
   const store = open(root);
   const saved = store.view().executions![0].active!;
   expect(epochRecoveryStatus(store)).toMatchObject({ format: 6, attempts: [{ attemptId: saved.attemptId, member: 'UpdateSource' }] });
   expect(() => store.claimCoordinator('too-early')).toThrow(/already has a coordinator/);
   const reconciled = await reconcileWorkspace(store);
   expect(reconciled).toMatchObject({ state: 'rotated', runEpoch: prior.runEpoch + 1 });
-  expect(db.query('SELECT format FROM goals').get()).toEqual({ format: 6 });
+  expect(db.query('SELECT goal_format AS format FROM goals').get()).toEqual({ format: 6 });
   expect(store.view().executions![0]).toMatchObject({ history: [{ attemptId: saved.attemptId, state: 'interrupted' }] });
   const next = store.claimCoordinator('replacement');
   expect(next.runEpoch).toBe(prior.runEpoch + 1);
@@ -330,10 +330,10 @@ windows.each([
   const prior = departed(root, `store.mutate(board => { ${effect} }, lease);`);
   using db = new Database(join(root, '.omp', 'conductor', 'state.db'), { strict: true });
   if (format === 4) {
-    db.exec(`UPDATE goals SET format=4, snapshot=json_set(json_remove(snapshot,'$.board.workspace.inputHistory'),
+    db.exec(`UPDATE goals SET goal_format=4, snapshot=json_set(json_remove(snapshot,'$.board.workspace.inputHistory'),
       '$.board.workspace.phase','P1','$.board.workspace.p2',json('true'))`);
-  } else db.exec("UPDATE goals SET format=5,snapshot=json_remove(snapshot,'$.board.workspace.inputHistory')");
-  const read = () => db.query('SELECT format,snapshot FROM goals').get();
+  } else db.exec("UPDATE goals SET goal_format=5,snapshot=json_remove(snapshot,'$.board.workspace.inputHistory')");
+  const read = () => db.query('SELECT goal_format AS format,snapshot FROM goals').get();
   const before = read();
   const store = open(root);
   const expected = new RegExp(`${kind}.*original format ${format}`);
@@ -350,13 +350,13 @@ windows('recovery only aborts a stopped writeback that did not prepare a worktre
   writeFileSync(join(root, 'source.txt'), 'base\n');
   git(root, ['add', 'source.txt']).check();
   git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-m', 'base']).check();
-  const baseline = prepareBaseline(root);
+  const baseline = prepareBaseline(root, { legacyCapture: true });
   store.setBaseline(baseline);
   const prior = departed(root, '');
   using db = new Database(join(root, '.omp', 'conductor', 'state.db'), { strict: true });
   retainLooseFixtureObjects(root);
   removeFixtureVersionRefs(db);
-  db.exec("UPDATE goals SET format=5,snapshot=json_remove(snapshot,'$.board.workspace.inputHistory')");
+  db.exec("UPDATE goals SET goal_format=5,snapshot=json_remove(snapshot,'$.board.workspace.inputHistory')");
   const current = open(root).view().workspace!;
   db.run('INSERT INTO workspace_receipts VALUES (?,?,?,?)', [prior.goalId, 'coordinator', 'writeback',
     JSON.stringify({ ...prior, actorSid: prior.session, kind: 'writeback', attemptId: 'coordinator', opKey: 'writeback',

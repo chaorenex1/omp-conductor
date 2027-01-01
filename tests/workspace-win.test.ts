@@ -9,13 +9,16 @@ import { grep } from '@oh-my-pi/pi-natives';
 import { protocol } from '../bin/workspace-component.mjs';
 import { prepareBaseline, type Baseline } from '../src/baseline/baseline.ts';
 import { git } from '../src/baseline/baseline-git.ts';
+import { processIdentity, processOwnerState } from '../src/storage/process-identity.ts';
 import { readStoppedBranchCheckpoint } from '../src/workspace/mount-mapping.ts';
 import { assertWorkspaceAvailable, mountWorkspace, nativeWorkspaceGroup, stoppedWorkspaceTail, type Workspace,
   type WorkspaceWritersReleased } from '../src/workspace/workspace.ts';
 
 const live = test.skipIf(process.platform !== 'win32' || process.env.OMP_CONDUCTOR_LIVE !== '1');
 
-function fixture(sharedText = 'original') {
+type FixtureOptions = { sharedText?: string; legacyCapture?: true };
+
+function fixture({ sharedText = 'original', legacyCapture }: FixtureOptions = {}) {
   const root = mkdtempSync(join(tmpdir(), 'conductor-winfsp-'));
   try {
     const directories = ['cold', 'hot', 'nested/changed', 'nested/深い'];
@@ -27,16 +30,16 @@ function fixture(sharedText = 'original') {
     git(root, ['init', '-q']).check();
     git(root, ['add', '.']).check();
     git(root, ['-c', 'user.name=WinFsp Test', '-c', 'user.email=winfsp@example.test', 'commit', '-qm', 'baseline']).check();
-    return prepareBaseline(root);
+    return prepareBaseline(root, { legacyCapture });
   } catch (error) {
     rmSync(root, { recursive: true, force: true });
     throw error;
   }
 }
 
-async function withWorkspace(run: (workspace: Workspace, baseline: Baseline) => Promise<void>, sharedText?: string) {
+async function withWorkspace(run: (workspace: Workspace, baseline: Baseline) => Promise<void>, options?: FixtureOptions) {
   await assertWorkspaceAvailable();
-  const baseline = fixture(sharedText);
+  const baseline = fixture(options);
   let workspace: Workspace | undefined;
   try {
     workspace = await mountWorkspace(baseline, 1);
@@ -251,17 +254,52 @@ live('keeps shared switched directories independent across WinFsp handles and re
   });
 }, 20_000);
 
-live('opens the directory mount from Node and refuses to unmount a held directory', async () => {
+function expectUnelevated(pid: number) {
+  const kernel = dlopen('kernel32.dll', {
+    OpenProcess: { args: ['u32', 'i32', 'u32'], returns: 'u64' },
+    CloseHandle: { args: ['u64'], returns: 'i32' },
+  });
+  const security = dlopen('advapi32.dll', {
+    OpenProcessToken: { args: ['u64', 'u32', 'ptr'], returns: 'i32' },
+    GetTokenInformation: { args: ['u64', 'u32', 'ptr', 'u32', 'ptr'], returns: 'i32' },
+  });
+  const owner = kernel.symbols.OpenProcess(0x1000, 0, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+  const token = new BigUint64Array(1), elevated = new Uint32Array(1), size = new Uint32Array(1);
+  try {
+    expect(owner).not.toBe(0n);
+    expect(security.symbols.OpenProcessToken(owner, 8, ptr(token))).not.toBe(0); // TOKEN_QUERY
+    expect(security.symbols.GetTokenInformation(token[0], 20, ptr(elevated), 4, ptr(size))).not.toBe(0); // TokenElevation
+    expect(size[0]).toBe(4);
+    expect(elevated[0], `PID ${pid} must run without elevation`).toBe(0);
+  } finally {
+    if (token[0]) kernel.symbols.CloseHandle(token[0]);
+    if (owner) kernel.symbols.CloseHandle(owner);
+    security.close();
+    kernel.close();
+  }
+}
+
+live('resolves Node realpaths on WinFsp and refuses to unmount a held directory', async () => {
+  expectUnelevated(process.pid);
   await withWorkspace(async workspace => {
     const view = await workspace.openView('group-a', 1);
-    const child = Bun.spawn(['node', '-e', `
-      const fs = require('node:fs');
-      fs.writeFileSync('child.txt', fs.readFileSync('shared.txt', 'utf8') + ' from Node');
-      process.stdout.write(process.cwd());
-    `], { cwd: view.cwd, stdout: 'pipe', stderr: 'pipe', windowsHide: true });
-    const [exit, cwd, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+    const { pid, backend, mountRoot } = await workspace.status();
+    expect(backend).toBe('winfsp');
+    expect(dirname(view.cwd)).toBe(mountRoot);
+    expect(pid).not.toBe(process.pid);
+    const identity = processIdentity(pid);
+    expectUnelevated(pid);
+    const child = Bun.spawn(['node', '--input-type=module', '-e', `
+      import { readFile, realpath, writeFile } from 'node:fs/promises';
+      const paths = await Promise.all(['.', 'hot', 'hot/input.txt'].map(path => realpath(path)));
+      await writeFile('child.txt', await readFile('shared.txt', 'utf8') + ' from Node');
+      process.stdout.write(JSON.stringify({ cwd: process.cwd(), paths }));
+    `], { cwd: view.cwd, stdout: 'pipe', stderr: 'pipe', windowsHide: true, timeout: 10_000 });
+    const [exit, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
     expect(exit, stderr).toBe(0);
-    expect(cwd).toBe(view.cwd);
+    expect(JSON.parse(stdout)).toEqual({
+      cwd: view.cwd, paths: [view.cwd, join(view.cwd, 'hot'), join(view.cwd, 'hot/input.txt')],
+    });
     expect(readFileSync(join(view.cwd, 'child.txt'), 'utf8')).toBe('original from Node');
 
     const kernel = dlopen('kernel32.dll', {
@@ -273,13 +311,19 @@ live('opens the directory mount from Node and refuses to unmount a held director
       expect(BigInt(handle)).not.toBe(0xffffffffffffffffn);
       const idle = Promise.withResolvers<void>();
       const detach = workspace.onHandlesReleased!(idle.resolve);
-      try { await expectRefusal(workspace.close(), 'VIEWS_BUSY', 'group-a:/'); }
-      finally { expect(kernel.symbols.CloseHandle(handle)).toBe(true); }
+      try {
+        await expectRefusal(workspace.close(), 'VIEWS_BUSY', 'group-a:/');
+        expect(processOwnerState(pid, identity)).toBe('active');
+        expect(readFileSync(join(view.cwd, 'child.txt'), 'utf8')).toBe('original from Node');
+      } finally { expect(kernel.symbols.CloseHandle(handle)).toBe(true); }
       await idle.promise;
       detach();
     } finally { kernel.close(); }
+    await workspace.close();
+    expect(processOwnerState(pid, identity)).toBe('stopped');
+    expect(existsSync(mountRoot)).toBe(false);
   });
-});
+}, 180_000);
 
 live('unmounts on the first close after native modules have been unloaded', async () => {
   await withWorkspace(async workspace => {
@@ -351,7 +395,7 @@ live('records an immutable read failure against only the affected branch and rej
     const source = baseline.entries.find(entry => entry.path === 'shared.txt')!;
     const db = new Database(join(baseline.root, '.omp', 'conductor', 'objects.db'), { create: false });
     try {
-      expect(db.query('DELETE FROM content_objects WHERE digest = ? AND kind = 1').run(source.object!).changes).toBe(1);
+      expect(db.query('DELETE FROM content_objects WHERE digest = ? AND full_kind = 1').run(source.object!).changes).toBe(1);
     } finally { db.close(); }
 
     expect(readdirSync(a.cwd)).toContain('shared.txt');
@@ -373,7 +417,7 @@ live('records an immutable read failure against only the affected branch and rej
     await expectRefusal(workspace.inspect('group-a', ['hot/input.txt']), 'WORKSPACE_IO_FAULT');
     await expectRefusal(workspace.checkpoint('group-a'), 'WORKSPACE_IO_FAULT');
     expect(await childRead(b.cwd, 'hot/input.txt')).toContain('needle-7397');
-  });
+  }, { legacyCapture: true });
 }, 20_000);
 
 live('an attested empty file with a missing sealed body fails its first WinFsp readable open', async () => {
@@ -382,7 +426,7 @@ live('an attested empty file with a missing sealed body fails its first WinFsp r
     const { object } = baseline.entries.find(entry => entry.path === name)!;
     {
       using catalog = new Database(join(baseline.root, '.omp', 'conductor', 'objects.db'), { readwrite: true, strict: true });
-      expect(catalog.run('DELETE FROM content_objects WHERE digest=? AND kind=1 AND size=0', [object!]).changes).toBe(1);
+      expect(catalog.run('DELETE FROM content_objects WHERE digest=? AND full_kind=1 AND size=0', [object!]).changes).toBe(1);
     }
     const opened = await workspace.openView('empty', 1, undefined, false, crypto.randomUUID());
     const [entry] = await workspace.inspect('empty', [name]);
@@ -402,7 +446,7 @@ live('an attested empty file with a missing sealed body fails its first WinFsp r
     expect(fault).toMatchObject({ operation: 'read', fileId: entry!.fileId, offset: '0', length: 0 });
     expect(fault!.seq).toBeGreaterThan(0);
     expect(status.views.empty.proof).toBeUndefined();
-  }, '');
+  }, { legacyCapture: true, sharedText: '' });
 }, 20_000);
 
 live('rejects a stale Win32 delete disposition and preserves legacy delete through another handle cleanup', async () => {
@@ -484,7 +528,7 @@ live('shares native cache bytes and refreshes catalog and directory identities i
     try {
       db.transaction(() => {
         expect(db.query('DELETE FROM content_objects WHERE digest=?').run(digest).changes).toBe(1);
-        db.query(`INSERT INTO content_objects(id,digest,size,kind,body)
+        db.query(`INSERT INTO content_objects(id,digest,size,full_kind,body)
           SELECT MAX(id)+2,?, ?,1,? FROM content_objects`).run(digest, data.length, data);
       })();
     } finally { db.close(); }
@@ -506,11 +550,9 @@ live('shares native cache bytes and refreshes catalog and directory identities i
     expect(readFileSync(join(dir, 'new.txt'), 'utf8')).toBe('reinstalled directory');
     expect(readdirSync(join(b.cwd, 'hot'))).toEqual(['input.txt']);
     const after = await workspace.stats!();
-    expect(after.directoryBytes).toBe(0);
-    expect(after.negativeBytes).toBe(0);
     expect(after.viewHandlesPeak).toBeGreaterThan(0);
-    expect(after.bufferPeakBytes).toBeGreaterThan(0);
-  });
+    expect(after.budget.peak.usedBytes + after.budget.peak.reservedBytes).toBeLessThanOrEqual(after.budget.limitBytes);
+  }, { legacyCapture: true });
 }, 20_000);
 
 live('rejects an incompatible control header before touching a project', async () => {
@@ -530,7 +572,7 @@ live('rejects an incompatible control header before touching a project', async (
   expect(reply.toString('utf8', 25, 25 + reply.readUInt32LE(21))).toBe('WORKSPACE_PROTOCOL');
 });
 
-live('an ordinary directory mount starts from visible input, not HEAD or the index', async () => {
+live('an ordinary directory mount starts from HEAD, not the index or uncommitted files', async () => {
   const { root } = fixture();
   let workspace: Workspace | undefined;
   try {
@@ -538,17 +580,18 @@ live('an ordinary directory mount starts from visible input, not HEAD or the ind
     writeFileSync(tracked, 'staged bytes');
     git(root, ['add', 'shared.txt']).check();
     writeFileSync(tracked, 'unstaged bytes');
-    writeFileSync(join(root, 'untracked.txt'), 'visible without staging');
+    writeFileSync(join(root, 'untracked.txt'), 'user-only content');
     const baseline = prepareBaseline(root);
     workspace = await mountWorkspace(baseline, 1);
     const { cwd } = await workspace.openView('main', 1);
-    expect(readFileSync(join(cwd, 'shared.txt'), 'utf8')).toBe('unstaged bytes');
-    expect(readFileSync(join(cwd, 'untracked.txt'), 'utf8')).toBe('visible without staging');
+    expect(readFileSync(join(cwd, 'shared.txt'), 'utf8')).toBe('original');
+    expect(existsSync(join(cwd, 'untracked.txt'))).toBeFalse();
     expect(existsSync(join(cwd, '.omp', 'conductor'))).toBe(false);
     expect((await workspace.checkpoint('main')).changes).toEqual([]);
     expect(git(root, ['show', 'HEAD:shared.txt']).text()).toBe('original');
     expect(git(root, ['show', ':shared.txt']).text()).toBe('staged bytes');
     expect(readFileSync(tracked, 'utf8')).toBe('unstaged bytes');
+    expect(readFileSync(join(root, 'untracked.txt'), 'utf8')).toBe('user-only content');
   } finally {
     await workspace?.close();
     rmSync(root, { recursive: true, force: true });

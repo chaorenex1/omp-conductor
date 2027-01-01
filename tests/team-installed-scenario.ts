@@ -2,6 +2,7 @@ import { strict as assert } from 'node:assert';
 import { Database } from 'bun:sqlite';
 import { closeSync, existsSync, openSync, writeFileSync, writeSync } from 'node:fs';
 import { join, parse, relative } from 'node:path';
+import { goalFormatColumn } from '../src/storage/control-db.ts';
 import { type InstalledFixture, type LiveEvidence } from './autonomous-team-evidence.ts';
 import { liveRpc, type UserCommand } from './autonomous-team-rpc.ts';
 import { call, json, original, read, shell, write, x, y, type Driver, type Json } from './p0-driver.ts';
@@ -35,7 +36,8 @@ export function nativeTasks(items: readonly (readonly [name: string, text: strin
 
 export function teamBoards(f: InstalledFixture) {
   using db = new Database(join(f.cwd, '.omp', 'conductor', 'state.db'), { readonly: true, strict: true });
-  return db.query<{ snapshot: string; format: number }, []>('SELECT snapshot, format FROM goals ORDER BY id').all()
+  return db.query<{ snapshot: string; format: number }, []>(
+    `SELECT snapshot, ${goalFormatColumn(db)} AS format FROM goals ORDER BY id`).all()
     .map(({ snapshot, format }) => ({ ...object(json(snapshot).board), format } as Json));
 }
 

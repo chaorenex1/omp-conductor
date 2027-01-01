@@ -39,7 +39,7 @@ bun run start --cwd /path/to/test-repo
 
 - `bin/omp-conductor.mjs` starts Bun with `bin/bootstrap.ts` and `bin/shared-hooks.ts`. `src/host/extension.ts` registers role-specific tools and session hooks.
 - `src/storage/workspace-store.ts` manages `.omp/conductor/state.db`. For interrupted operations, use `/reconcile status`, then `/reconcile` after old jobs stop. Do not delete state.
-- `package.json` pins OMP 19.8.14; the launcher enforces it. `tsconfig.json` covers `src/`, `tests/`, and `bin/*.ts`.
+- `package.json` tracks OMP `latest`; `bun.lock` records the source install. The launcher requires matching installed OMP versions. `tsconfig.json` covers `src/`, `tests/`, and `bin/*.ts`.
 
 ## Runtime/Tooling Preferences
 

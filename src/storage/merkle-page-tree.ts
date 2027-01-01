@@ -1,7 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import { cacheStorageRead, storageReadScope } from './storage-read-cache.ts';
 import { corrupt, hashPattern } from './version-record.ts';
-import { branchItemSize, branchPackingFloor, checkPageLayout, decodePage, defaultPageLayout, encodePage, isLeaf, isRef, merklePathRules,
+import { branchItemSize, branchPackingFloor, checkPageLayout, decodePage, defaultPageLayout, encodePage, isLeaf, isRef, liveSpace, merklePathRules,
   pageDigest, pageHeaderSize, pageReference, pageSize, sameRef, type LeafItem, type MerklePageLayout, type MerklePathRules,
   type Node, type Page, type PageRef,
 } from './merkle-page-codec.ts';
@@ -300,6 +300,18 @@ export class PageTree {
     for (const group of groups(items, itemWidth, 1, this.layout)) yield { level: 0, items: group };
   }
 
+  // On multi-page builds keep lookup data separate from listing/identity keys. Otherwise
+  // inserting an early name also copies the last live paths via the first listing page.
+  private *separateIndexes(nodes: Iterable<Node>): IterableIterator<Node> {
+    for (const node of nodes) {
+      if (!isRef(node) && isLeaf(node) && node.items[0]!.key[0] === liveSpace && node.items.at(-1)!.key[0] !== liveSpace) {
+        const split = node.items.findIndex(item => item.key[0] !== liveSpace);
+        yield { level: 0, items: node.items.splice(0, split) };
+      }
+      yield node;
+    }
+  }
+
   private *branches(nodes: Iterable<Node>, level: number): IterableIterator<BranchPage> {
     const storage = this;
     function* refs() { for (const node of nodes) yield storage.store(node); }
@@ -312,7 +324,15 @@ export class PageTree {
       node.items.length < this.layout.slots / 3 && pageSize(node) < this.layout.budget / 3);
     for (const next of nodes) {
       if (!pending) { pending = next; continue; }
-      if (!short(pending) && !short(next)) { yield pending; pending = next; continue; }
+      // Do not borrow from an unchanged neighboring index to fill a short leaf. Two
+      // rewritten leaves may still collapse into one when a small tree shrinks.
+      if ((!short(pending) && !short(next)) ||
+          (isRef(pending) && !isRef(next) && isLeaf(next) && pending.max[0] !== next.items[0]!.key[0]) ||
+          (isRef(next) && !isRef(pending) && isLeaf(pending) && next.min[0] !== pending.items.at(-1)!.key[0])) {
+        yield pending;
+        pending = next;
+        continue;
+      }
       const a = isRef(pending) ? this.read(pending.hash, pending).page : pending;
       const b = isRef(next) ? this.read(next.hash, next).page : next;
       let parts: Page[] | undefined;
@@ -354,7 +374,10 @@ export class PageTree {
       const storage = this, items = page.items;
       function* children() {
         for (let i = 0; i < items.length; i++) {
-          yield* storage.rewrite(items[i]!, items[i + 1]?.min ?? high, head);
+          const child = items[i]!, next = items[i + 1]?.min;
+          // The first key of an index can move earlier without belonging to the preceding namespace.
+          const boundary = next && child.max[0] !== next[0] ? next[0] : next;
+          yield* storage.rewrite(child, boundary ?? high, head);
         }
       }
       next = this.branches(this.rebalance(children()), page.level);
@@ -403,7 +426,8 @@ export class PageTree {
             yield* tail;
           } finally { tail.return?.(); }
         }
-        nodes = this.branches(this.rebalance(layer()), first.value.level + 1);
+        const balanced = this.rebalance(layer());
+        nodes = this.branches(!original && first.value.level === 0 ? this.separateIndexes(balanced) : balanced, first.value.level + 1);
       }
     } finally { nodes.return?.(); }
   }

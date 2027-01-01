@@ -13,7 +13,7 @@ RUN curl -fsSL --retry 3 -o /tmp/winfsp.tar.gz \
 WORKDIR /workspace-src
 COPY native/workspace/*.hpp native/workspace/main.cpp native/workspace/core.cpp native/workspace/winfsp.cpp ./
 RUN "$CXX" -std=c++17 -O2 -DNOMINMAX -D_WIN32_WINNT=0x0A00 -isystem /opt/winfsp/inc \
-      main.cpp winfsp.cpp core.cpp -static -Wl,--no-insert-timestamp -ladvapi32 -lbcrypt \
+      main.cpp winfsp.cpp core.cpp -static -Wl,--no-insert-timestamp -ladvapi32 -lbcrypt -lshell32 -lole32 \
       -o /omp-workspace.exe
 
 FROM scratch AS artifact

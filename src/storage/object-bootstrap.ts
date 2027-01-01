@@ -7,6 +7,7 @@ import { directoryIdentity, identity, stat } from '../baseline/baseline-git.ts';
 import { assertObjectKey, blobLimit, checkedContentPaths, looseInfo, moveObjectNoReplace, objectTempName, syncObjectDirectory } from './content-object-files.ts';
 import { createContentBatch, initializeContentObjects, requireContentObjects, withContentReader } from './content-objects.ts';
 import { controlLocation } from './control-db.ts';
+import { assertObjectSchema, projectCatalogId } from './object-schema.ts';
 import { processIdentity, processOwnerState } from './process-identity.ts';
 import { assertObjectMaintenanceClear, mkdirPrivateObjectDirectory, objectBootstrapTable as table } from './workspace-object-maintenance.ts';
 
@@ -93,7 +94,8 @@ function paths(root: string, operation: string, row: Custody) {
 }
 
 /** Only the first goal can defer publishing the catalogue. Existing stores use the regular WAL path. */
-export function canDeferFirstObjectCatalog(root: string): boolean {
+export function canDeferFirstObjectCatalog(root: string, db: Database): boolean {
+  if (db.query('SELECT 1 FROM goals LIMIT 1').get()) return false;
   const { file, objects } = checkedContentPaths(root, true);
   if (fileInfo(file) || sidecars(file)) return false;
   const dir = opendirSync(objects);
@@ -390,6 +392,15 @@ export function beginObjectBootstrap(root: string, operation: string, assertAuth
           throw new Error('The reserved object catalogue was replaced or is not drained.');
         }
         const stamp = snapshot(privateDb);
+        {
+          // The writer has exited. Close the WAL connection before sealing and moving the single file.
+          using source = new Database(p.database, { readwrite: true, strict: true });
+          assertObjectSchema(source);
+          if (source.query<{ application_id: number }, []>('PRAGMA application_id').get()?.application_id !== projectCatalogId ||
+              source.query<{ journal_mode: string }, []>('PRAGMA journal_mode').get()?.journal_mode !== 'wal') {
+            throw new Error('The private native object catalog is not a project WAL catalog.');
+          }
+        }
         const fd = openSync(p.database, constants.O_RDWR | noFollow);
         try {
           if (!matches(fstatSync(fd, { bigint: true }), stamp)) throw new Error('The private object catalogue was replaced.');
@@ -452,10 +463,11 @@ export function beginObjectBootstrap(root: string, operation: string, assertAuth
           using source = new Database(p.database, { readonly: true, strict: true });
           const opened = fileInfo(p.database);
           if (!opened || !matches(opened, stamp)) throw new Error('The private object catalogue was replaced before replay.');
+          assertObjectSchema(source);
           const blob = source.query<{ body: Uint8Array }, [string, number]>(`SELECT body FROM content_objects
-            WHERE digest=? AND size=? AND kind=1 AND typeof(body)='blob' AND length(body)=size`);
+            WHERE digest=? AND size=? AND full_kind=1 AND typeof(body)='blob' AND length(body)=size`);
           const loose = source.query<{ found: number }, [string, number]>(`SELECT 1 AS found FROM content_objects
-            WHERE digest=? AND size=? AND kind=0 AND body IS NULL`);
+            WHERE digest=? AND size=? AND full_kind=0 AND body IS NULL`);
           using batch = createContentBatch(root, undefined, undefined, signal, { assertAuthority: checkAuthority });
           for (const [object, size] of entries) {
             checkAuthority();

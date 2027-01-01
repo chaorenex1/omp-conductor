@@ -115,12 +115,13 @@ export function knownRealImages(tree: Tree, identities?: Readonly<Record<string,
 export async function captureRealImages(baseline: RepositoryBinding, known: RealKnown, pending: ReadonlySet<string>, options: {
   paths?: readonly string[]; namespaces?: readonly string[]; mountRoot?: string; signal?: AbortSignal; timing?: ScanTiming;
   resolvedNamespaces?: ReadonlySet<string>; discoveryCheckpoint?: boolean;
+  delivery?: { assertAuthority(): void; priorGit?: ReadonlyMap<string, { object: string; size: number }> };
   scan?: {
     id: string; assertAuthority: () => void; admitWriter?: (db: Database) => void;
     observed: (bytes: number, complete?: true) => void;
   };
 } = {}): Promise<RealImages> {
-  const { paths, namespaces, mountRoot, signal, scan, timing, resolvedNamespaces } = options;
+  const { paths, namespaces, mountRoot, signal, scan, timing, resolvedNamespaces, delivery } = options;
   const needsWriteProof = options.discoveryCheckpoint && process.platform === 'win32';
   let discoveryVerified = true;
   const { root } = baseline;
@@ -157,6 +158,7 @@ export async function captureRealImages(baseline: RepositoryBinding, known: Real
   let unstableIdentities: Set<string> | undefined;
   let allDirectories = false;
   const queued = (path: string, includingSelf = true) => {
+    if (delivery) return includingSelf && roots.has(path);
     if (roots.has('')) return includingSelf || path !== '';
     for (let name = includingSelf ? path : parent(path); name; name = parent(name)) {
       if (roots.has(name)) return true;
@@ -164,7 +166,7 @@ export async function captureRealImages(baseline: RepositoryBinding, known: Real
     return false;
   };
   const expand = (path: string) => {
-    if (queued(path)) return;
+    if (delivery || queued(path)) return;
     roots.add(path);
     rootQueue.push(path);
     expanded.push(path);
@@ -176,6 +178,7 @@ export async function captureRealImages(baseline: RepositoryBinding, known: Real
   };
   let aliasReservations: Map<string, boolean> | undefined;
   const expandAliases = (key: string) => {
+    if (delivery) return false;
     const prior = aliasReservations?.get(key);
     if (prior !== undefined) return prior;
     const whole = roots.has('');
@@ -338,6 +341,7 @@ export async function captureRealImages(baseline: RepositoryBinding, known: Real
       const expected = relativePosix(root, real);
       if (fold(expected) !== fold(path)) throw new SamplingError('Working path resolved outside its original binding.');
       if (expected !== path) {
+        if (delivery) throw new SamplingError('The working path has a different canonical spelling.');
         // If this is a required ancestor, the rename covers both entire directory spellings.
         if (info.isDirectory()) { expand(path); expand(expected); }
         else expand(expected);
@@ -394,9 +398,11 @@ export async function captureRealImages(baseline: RepositoryBinding, known: Real
       }
       const alias = info.nlink > 1n ? { first: binding, more: [] } : undefined;
       if (alias) (shared ??= new Map()).set(key, alias);
-      // Only the scan worker pins the admitted version that owns this object.
+      // A prior match still hashes the real file. Only an admitted scan
+      // version or an independently verified original Git image may skip a CAS write.
       const entry = previous?.entry;
-      const existing = scan?.admitWriter && entry?.path === path && entry.object ? { object: entry.object, size: entry.size } : undefined;
+      const existing = scan?.admitWriter && entry?.path === path && entry.object ? { object: entry.object, size: entry.size } :
+        delivery?.priorGit?.get(path);
       fileQueue.push({ binding, existing, shared: alias });
     } catch (error) { note(path, error); }
   };
@@ -458,7 +464,7 @@ export async function captureRealImages(baseline: RepositoryBinding, known: Real
       while (directoryQueue.length < directoryBatchSize && fileQueue.length + directoryQueue.length < nativeCaptureBatchSize) {
         if (nextRoot < rootQueue.length) {
           const path = rootQueue[nextRoot++]!;
-          if (!queued(path, false)) readPath(path, true);
+          if (!queued(path, false)) readPath(path, !delivery);
           continue;
         }
         const walk = walks.at(-1);
@@ -604,7 +610,7 @@ export async function captureRealImages(baseline: RepositoryBinding, known: Real
   }
   if (roots.size || namespaces?.length) {
     await withNativeCollector(root, {
-      rootIdentity: baseline.rootIdentity, operation: scan?.id, assertAuthority: scan?.assertAuthority,
+      rootIdentity: baseline.rootIdentity, operation: scan?.id, assertAuthority: scan?.assertAuthority ?? delivery?.assertAuthority,
       admitWriter: scan?.admitWriter, signal,
       onReadBytes(bytes) { scanStats.bytesHashed += bytes; scan?.observed(bytes); },
       onStats(stats) {
@@ -618,7 +624,8 @@ export async function captureRealImages(baseline: RepositoryBinding, known: Real
     }, collect);
   }
   let opaqueDirectories = false;
-  if (unsupported.size) {
+  // A delivery must block on unsupported objects even if Git would ignore them.
+  if (unsupported.size && !delivery) {
     const protect = (path: string) => {
       for (let dir = fold(path); dir; dir = parent(dir)) unsupported.delete(dir);
     };
@@ -692,8 +699,8 @@ export async function captureRealImages(baseline: RepositoryBinding, known: Real
     }
     if (!covered) subtrees.add(path);
   }
-  // Reconcile previously confirmed descendants only below the sampled roots.
-  for (const path of known.subtrees(subtrees)) {
+  // Point delivery has no authority to infer the state of unmeasured children.
+  for (const path of delivery ? roots : known.subtrees(subtrees)) {
     signal?.throwIfAborted();
     if (!path || excluded(path) || images.has(path) || deferred.has(path) || obstructed(path)) continue;
     if (isReserved(path)) deferred.add(path);

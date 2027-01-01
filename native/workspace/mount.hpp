@@ -29,6 +29,7 @@ struct Root {
     std::shared_ptr<BranchHealth> health;
 
     IoFault fault() const noexcept;
+    uint64_t readRefusals() const noexcept;
 };
 
 struct HandleStats {
@@ -69,9 +70,9 @@ public:
 class Mount {
 public:
 #ifdef _WIN32
-    Mount(std::string instance, const std::filesystem::path& parent, detail::MemoryCounter* buffers = nullptr);
+    Mount(std::string instance, const std::filesystem::path& parent, detail::Budget* budget = nullptr);
 #else
-    Mount(std::string instance, bool caseSensitiveNames, detail::MemoryCounter* buffers = nullptr);
+    Mount(std::string instance, bool caseSensitiveNames, detail::Budget* budget = nullptr);
 #endif
     void drainWriters(const View& view) const;
     ~Mount();

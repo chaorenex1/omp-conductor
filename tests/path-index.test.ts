@@ -55,7 +55,7 @@ test('each confirmed path batch agrees with independent enumeration, bytes, and 
   try {
     store.start('Verify the real path index');
     const lease = store.claimCoordinator('index-oracle');
-    store.setBaseline(prepareBaseline(root), lease);
+    store.setBaseline(prepareBaseline(root, { legacyCapture: true }), lease);
     expect(store.read(board => realIndexCoverage(board))).toBeFalse();
     let oracle = enumerate(root, onDisk);
     let control = confirmed(root);

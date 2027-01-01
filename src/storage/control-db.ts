@@ -2,6 +2,9 @@ import { Database } from 'bun:sqlite';
 import { lstatSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import type { Board } from '../planning/model.ts';
+import { assertNoLostControl, finishObjectUpgrade, goalFormatColumn, prepareObjectUpgrade, teamKey } from './object-upgrade.ts';
+
+export { goalFormatColumn };
 
 interface Snapshot {
   board: Board;
@@ -84,13 +87,13 @@ export function controlLocation(cwd: string) {
   const file = join(directory, 'state.db');
   for (const suffix of ['', '-wal', '-shm', '-journal']) {
     const stat = lstatSync(file + suffix, { throwIfNoEntry: false });
-    if (stat && !stat.isFile()) throw new Error('协调器状态文件必须是普通文件。');
+    if (stat && (!stat.isFile() || stat.nlink !== 1)) throw new Error('协调器状态文件必须是单链接普通文件。');
   }
   return { root, directory, file };
 }
 
-export function latestControlGoal(db: Database) {
-  return db.query<ControlGoal, []>(`SELECT id, format, snapshot FROM goals WHERE NOT (
+export function latestControlGoal(db: Database, column: 'format' | 'goal_format' = 'goal_format') {
+  return db.query<ControlGoal, []>(`SELECT id, ${column} AS format, snapshot FROM goals WHERE NOT (
     json_extract(snapshot,'$.board.closed') IS 1
     AND json_type(snapshot,'$.board.workspace') IS NULL
     AND json_type(snapshot,'$.board.workspaceRemoved.goalId') IS 'text'
@@ -100,15 +103,13 @@ export function latestControlGoal(db: Database) {
   ) ORDER BY id DESC LIMIT 1`);
 }
 
-const teamKey = "json_extract(snapshot, '$.board.workspace.goalId')";
-
 export function controlGoal(db: Database, goalId: string): ControlGoal | null {
-  return db.query<ControlGoal, [string]>(`SELECT id, format, snapshot FROM goals WHERE json_valid(snapshot) AND ${teamKey} = ?`).get(goalId);
+  return db.query<ControlGoal, [string]>(`SELECT id, goal_format AS format, snapshot FROM goals WHERE json_valid(snapshot) AND ${teamKey} = ?`).get(goalId);
 }
 
-type Selection = { teamId?: string; all?: true };
+type Selection = { teamId?: string; all?: true; existing?: true };
 
-function inspectControl(db: Database, check: (row: ControlGoal) => void, { teamId, all }: Selection): void {
+function inspectControl(db: Database, check: (row: ControlGoal) => void, { teamId, all }: Selection): boolean {
   const schema = db.query<{ goals: number; nonempty: number }, []>(`
     SELECT count(*) FILTER (WHERE type = 'table' AND name = 'goals') AS goals, count(*) AS nonempty
     FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'
@@ -116,15 +117,18 @@ function inspectControl(db: Database, check: (row: ControlGoal) => void, { teamI
   if (!schema.goals) {
     if (schema.nonempty) throw new Error('Unknown conductor control database schema.');
     if (teamId !== undefined) throw new Error(`Workspace team not found: ${teamId}`);
-    return;
+    return false;
   }
+  const column = goalFormatColumn(db);
   if (all) {
-    for (const row of db.query<ControlGoal, []>('SELECT id, format, snapshot FROM goals ORDER BY id DESC').iterate()) check(row);
-    return;
+    for (const row of db.query<ControlGoal, []>(`SELECT id, ${column} AS format, snapshot FROM goals ORDER BY id DESC`).iterate()) check(row);
+    return true;
   }
-  const row = teamId === undefined ? latestControlGoal(db).get() : controlGoal(db, teamId);
+  const row = teamId === undefined ? latestControlGoal(db, column).get() :
+    db.query<ControlGoal, [string]>(`SELECT id, ${column} AS format, snapshot FROM goals WHERE json_valid(snapshot) AND ${teamKey}=?`).get(teamId);
   if (row) check(row);
   else if (teamId !== undefined) throw new Error(`Workspace team not found: ${teamId}`);
+  return true;
 }
 
 export function inspectControlFile(file: string, check: (row: ControlGoal) => void, selection: Selection = {}): void {
@@ -135,7 +139,7 @@ export function inspectControlFile(file: string, check: (row: ControlGoal) => vo
   const db = new Database(file, { readonly: true, strict: true });
   try {
     db.exec('PRAGMA busy_timeout = 5000');
-    inspectControl(db, check, selection);
+    db.transaction(() => inspectControl(db, check, selection)).deferred();
   } finally {
     db.close();
   }
@@ -144,25 +148,39 @@ export function inspectControlFile(file: string, check: (row: ControlGoal) => vo
 export function openControlDb(cwd: string, check: (row: ControlGoal) => void, selection: Selection = {}) {
   const { root, directory, file } = controlLocation(cwd);
   inspectControlFile(file, check, selection);
+  const existing = lstatSync(file, { throwIfNoEntry: false });
+  if (!existing) {
+    if (selection.existing) throw new Error('The Conductor control file disappeared before admission.');
+    assertNoLostControl(root);
+  }
   if (mkdirSync(directory, { recursive: true })) {
     writeFileSync(join(directory, '.gitignore'), '*\n', { flag: 'wx' });
   }
-  const db = new Database(file, { create: selection.teamId === undefined, strict: true });
+  const db = new Database(file, { create: !existing && selection.teamId === undefined, readwrite: true, strict: true });
   try {
-    db.exec('PRAGMA busy_timeout = 5000');
-    db.transaction(() => {
-      inspectControl(db, check, selection);
-      db.exec(`CREATE TABLE IF NOT EXISTS goals (
+    db.exec('PRAGMA busy_timeout = 5000; PRAGMA synchronous=FULL');
+    const pending = db.transaction(() => {
+      const fresh = !inspectControl(db, check, selection);
+      if (fresh && existing) throw new Error('Existing Conductor state.db is missing its control schema.');
+      if (fresh) db.exec(`CREATE TABLE goals (
         id INTEGER PRIMARY KEY,
-        format INTEGER NOT NULL,
+        goal_format INTEGER NOT NULL,
         snapshot TEXT NOT NULL
-      );
-      CREATE UNIQUE INDEX IF NOT EXISTS goals_team ON goals (${teamKey}) WHERE json_valid(snapshot);`);
+      )`);
+      return prepareObjectUpgrade(db, root, currentGoalFormat, fresh);
     }).immediate();
+    if (pending) finishObjectUpgrade(db, root, currentGoalFormat);
     db.exec('PRAGMA journal_mode = WAL');
     return { root, file, db };
   } catch (error) {
     db.close();
     throw error;
   }
+}
+
+/** Direct maintenance commands may target an all-removed archive without opening a team. */
+export function upgradeExistingControl(cwd: string): void {
+  const { file } = controlLocation(cwd);
+  if (!lstatSync(file, { throwIfNoEntry: false })) return;
+  openControlDb(cwd, readControlBoard, { existing: true }).db.close();
 }

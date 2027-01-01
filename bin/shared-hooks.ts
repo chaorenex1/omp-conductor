@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { withSharedApproval } from '../src/host/approval.ts';
 import { registerNativeJobs } from '../src/host/boundary.ts';
+import { bindMountedLanguageDrain, mountedLanguageDisposer } from '../src/host/mounted-lsp.ts';
 import { bindNativePoolDrain, bindRouteReviver, carryNativeTaskItem, conductorRoutesIsolation, guardRouteStartup, identifyNativeTask,
   managedNativeTask, nativeDispatchName, prepareNativeTaskJob, rememberNativeRoleSession, routedPrompt, routeSubprocess,
   routeWorker, stageNativeTaskItems, validateNativePoolWorker, withNativeWorkspaceShutdown } from '../src/host/route.ts';
@@ -37,6 +38,7 @@ const asyncJobs = nativeSource('thread/services/async-jobs');
 const asyncJobsProtocol = nativeSource('thread/services/async-jobs-protocol');
 const jobManager = nativeSource('async/job-manager');
 const agentSession = nativeSource('session/agent-session');
+const lspClient = nativeSource('lsp/client');
 const agentThreadsModule = import.meta.resolveSync('@oh-my-pi/pi-coding-agent/thread/services/agents');
 const agentThreads = agentThreadsModule.startsWith('file:') ? fileURLToPath(agentThreadsModule) : agentThreadsModule;
 const agentLifecycleModule = import.meta.resolveSync('@oh-my-pi/pi-coding-agent/registry/agent-lifecycle');
@@ -68,9 +70,10 @@ plugin({
     // Keep the executor/SDK cycle synchronous. Bind at the native prompt
     // builder, before rendering any role, task, or context text.
     build.module('conductor-shared-boundaries', () => ({ loader: 'object',
-      exports: { bindNativePoolDrain, bindRouteReviver, carryNativeTaskItem, conductorRoutesIsolation, guardRouteStartup, identifyNativeTask,
-        managedNativeTask, nativeDispatchName, prepareNativeTaskJob, registerNativeJobs, rememberNativeRoleSession,
-        routedPrompt, routeSubprocess, routeWorker, stageNativeTaskItems, validateNativePoolWorker, withNativeWorkspaceShutdown, withSharedApproval } }));
+      exports: { bindMountedLanguageDrain, bindNativePoolDrain, bindRouteReviver, carryNativeTaskItem, conductorRoutesIsolation, guardRouteStartup,
+        identifyNativeTask, managedNativeTask, mountedLanguageDisposer, nativeDispatchName, prepareNativeTaskJob, registerNativeJobs,
+        rememberNativeRoleSession, routedPrompt, routeSubprocess, routeWorker, stageNativeTaskItems, validateNativePoolWorker,
+        withNativeWorkspaceShutdown, withSharedApproval } }));
     build.onLoad({ filter: nativePathFilter(structuredSubagent) }, ({ path }) => {
       const contents = replaceNative(readFileSync(path, 'utf8'), [
         ['export interface StructuredSubagentRequest {', 'export interface StructuredSubagentRequest {\nconductorTaskParams?: object;\nconductorPoolWorker?: boolean;'],
@@ -160,18 +163,61 @@ plugin({
       ], 'authorized task items and job identity');
       return { loader: 'ts', contents: `${contents}\nimport { carryNativeTaskItem, managedNativeTask, nativeDispatchName, prepareNativeTaskJob, rememberNativeRoleSession, stageNativeTaskItems } from 'conductor-shared-boundaries';` };
     });
+    build.onLoad({ filter: nativePathFilter(lspClient) }, ({ path }) => {
+      // Bind the host's own per-worker registry; importing a second client module
+      // would not see the native tool's running servers.
+      const contents = replaceNative(readFileSync(path, 'utf8'), [
+        ['function tunnelTransport(', 'const conductorMuxExits = new WeakSet<Promise<number>>();\nfunction tunnelTransport('],
+        ['serverExit = parseMuxServerExit(Buffer.concat(tail).toString("utf-8"));', `serverExit = parseMuxServerExit(Buffer.concat(tail).toString("utf-8"));
+          if (serverExit) conductorMuxExits.add(exited.promise);`],
+        ['postmortem.register("lsp-shutdown", () => shutdownAll());', `postmortem.register("lsp-shutdown", () => shutdownAll());
+          bindMountedLanguageDrain(async (cwd: string) => {
+            const root = path.resolve(cwd);
+            const matches = (client: { cwd: string }) => pathIsWithinLexical(root, path.resolve(client.cwd));
+            await Promise.allSettled(Array.from(clientLocks.values()).filter(matches).map(pending => pending.promise));
+            const scoped = Array.from(clients.values()).filter(matches);
+            const stopped = await Promise.allSettled(scoped.map(async client => {
+              if (!client.proc.sharedMux) return shutdownClientInstance(client);
+              // A mux shutdown/exit only closes the client link. Keep the link
+              // open until the owned server exits and notifies this client.
+              await sendNotification(client, MUX_RESTART_METHOD, undefined, AbortSignal.timeout(EXIT_TIMEOUT_MS));
+              return await waitForExit(client, EXIT_TIMEOUT_MS) && conductorMuxExits.has(client.proc.exited);
+            }));
+            const busy = scoped.filter((_, i) => stopped[i]?.status !== "fulfilled" || !stopped[i].value);
+            if (busy.length) throw new Error("Mounted language servers did not stop: " + busy.map(client => client.config.command).join(", "));
+          });`],
+      ], 'mounted language registry');
+      return { loader: 'ts', contents: `${contents}\nimport { bindMountedLanguageDrain } from 'conductor-shared-boundaries';` };
+    });
     build.onLoad({ filter: nativePathFilter(agentSession) }, ({ path }) => {
       const contents = replaceNative(readFileSync(path, 'utf8'), [
         ['try {\n\t\t\tawait emitSessionShutdownEvent(this.#extensionRunner);', `let conductorEvalCleanup: Promise<void> | undefined;
           const conductorShutdownSid = this.sessionManager.getSessionId();
+          const conductorLanguageCleanup = mountedLanguageDisposer(conductorShutdownSid);
           try {
             await withNativeWorkspaceShutdown(conductorShutdownSid, () => conductorEvalCleanup ??= (async () => {
               releaseShellSessions(conductorShutdownSid);
               await this.#eval.disposeKernels();
             })(), () => emitSessionShutdownEvent(this.#extensionRunner));`],
         ['\n\t\t\tthis.#eval.disposeKernels(),', '\n\t\t\tconductorEvalCleanup ?? this.#eval.disposeKernels(),'],
+        ['await Promise.all([drainAbortedShells(this.sessionManager.getSessionId()), this.#bash.drainCancelled()]);', `
+          await Promise.all([drainAbortedShells(this.sessionManager.getSessionId()), this.#bash.drainCancelled()]);
+          if (conductorLanguageCleanup) {
+            const close = () => conductorLanguageCleanup.release().catch(error => {
+              logger.warn("Mounted language session cleanup failed", { error: String(error) });
+            });
+            if (drained) await close();
+            else {
+              // A parked session can reattach under the same SID before this run
+              // quiesces. Drop only the SID lookup; retain the old root reference.
+              conductorLanguageCleanup.detach();
+              void this.agent.waitForIdle().then(() => this.#drainInFlightEventHandlers()).then(close, error => {
+                logger.warn("Mounted language session did not confirm native tool quiescence", { error: String(error) });
+              });
+            }
+          }`],
       ], 'native session disposal');
-      return { loader: 'ts', contents: `${contents}\nimport { withNativeWorkspaceShutdown } from 'conductor-shared-boundaries';` };
+      return { loader: 'ts', contents: `${contents}\nimport { mountedLanguageDisposer, withNativeWorkspaceShutdown } from 'conductor-shared-boundaries';` };
     });
     build.onLoad({ filter: nativePathFilter(agentLifecycle) }, ({ path }) => {
       // Native adoption survives loss of a reviver. A Conductor attempt may

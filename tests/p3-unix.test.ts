@@ -165,8 +165,10 @@ live('a shared mapping retains its writer through late dirty pages and msync', a
 }, 45_000);
 
 live('SIGKILL separates dirty, fsync-durable and confirmed checkpoint recovery', async () => {
+  const retained = 'unchanged.txt';
   await withUnixWorkspace(root => {
     writeFileSync(join(root, 'file.txt'), 'initial\n');
+    writeFileSync(join(root, retained), 'committed baseline\n');
   }, async ({ baseline, workspace, teamId, mount, crash }) => {
     const [dirty, flushed, fixed] = await Promise.all([
       workspace.openView('dirty', 1), workspace.openView('flushed', 1), workspace.openView('fixed', 1),
@@ -205,6 +207,7 @@ live('SIGKILL separates dirty, fsync-durable and confirmed checkpoint recovery',
     errno(() => readFileSync(file(fixed)), 'ENOTCONN', 'EIO', 'ENOENT', 'ENODEV', 'ENXIO', 'ESTALE');
 
     const durable = tail('flushed')!;
+    writeFileSync(join(baseline.root, retained), 'new user edit\n');
     const replacement = await mount(2);
     await refusal(replacement.openView('fixed', 1, point.id), 'STALE_GENERATION');
     await refusal(replacement.openView('dirty', 2, prior.id), 'UNCONFIRMED');
@@ -217,6 +220,8 @@ live('SIGKILL separates dirty, fsync-durable and confirmed checkpoint recovery',
     expect(againFixed.rootIdentity).not.toBe(fixed.rootIdentity);
     expect(againFixed.cwd).not.toBe(fixed.cwd);
     expect(readFileSync(file(againFixed), 'utf8')).toBe('confirmed elsewhere\n');
+    expect(readFileSync(join(againFixed.cwd, retained), 'utf8')).toBe('committed baseline\n');
+    expect(readFileSync(join(baseline.root, retained), 'utf8')).toBe('new user edit\n');
     expect(await replacement.capture('fixed')).toEqual(point);
     expect(readFileSync(file(againFlushed), 'utf8')).toBe('flushed\n');
     expect((await replacement.capture('flushed')).id).toBe(durable.id);

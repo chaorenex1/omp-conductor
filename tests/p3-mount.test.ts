@@ -1,5 +1,5 @@
-import { expect } from 'bun:test';
-import { chmodSync, closeSync, existsSync, fstatSync, linkSync, mkdirSync, openSync, readFileSync, readdirSync, readSync,
+import { expect, test } from 'bun:test';
+import { chmodSync, closeSync, existsSync, fstatSync, linkSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, readSync,
   renameSync, statSync, symlinkSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { mountWorkspace } from '../src/workspace/workspace.ts';
@@ -98,6 +98,45 @@ live('real POSIX directory mount isolates branches and preserves open inodes acr
     errno(() => statSync(a.cwd), 'ENOENT');
   });
 }, 45_000);
+
+const namespace = ['unshare', '--user', '--map-root-user', '--mount', '--propagation', 'private', '--'];
+const namespaceLive = test.skipIf(process.platform !== 'linux' || process.env.OMP_CONDUCTOR_LIVE !== '1' ||
+  (process.arch !== 'x64' && process.arch !== 'arm64') || !Bun.which('unshare') || !Bun.which('bash') ||
+  Bun.spawnSync([...namespace, 'true'], { timeout: 2_000 }).exitCode !== 0);
+
+namespaceLive('FUSE closes after local unmount while an idle child retains a copy of the mount namespace', async () => {
+  await withUnixWorkspace(root => writeFileSync(join(root, 'seed'), 'original'), async ({ workspace }) => {
+    const { cwd } = await workspace.openView('main', 1);
+    const { mountRoot } = await workspace.status();
+    const file = join(cwd, 'seed');
+    const reader = openSync(file, 'r');
+    try {
+      const busy = await workspace.close().catch((error: unknown) => error);
+      expect(busy).toMatchObject({ code: 'VIEWS_BUSY' });
+      expect(readFileSync(file, 'utf8')).toBe('original');
+    } finally { closeSync(reader); }
+
+    // The child holds no workspace fd or cwd. Its watchdog breaks the old circular wait
+    // by exiting unsuccessfully if close waits for the last namespace to disappear.
+    const child = Bun.spawn([...namespace, 'bash', '-c', 'printf R; read -r -t 3 reply && test "$reply" = closed'], {
+      stdin: 'pipe', stdout: 'pipe', stderr: 'inherit',
+    });
+    try {
+      const ready = await child.stdout.getReader().read();
+      expect(new TextDecoder().decode(ready.value)).toBe('R');
+      expect(readlinkSync(`/proc/${child.pid}/ns/mnt`)).not.toBe(readlinkSync('/proc/self/ns/mnt'));
+      expect(mountedType(mountRoot, child.pid)).toBe(volumeType);
+      await workspace.close();
+      expect(mountedType(mountRoot)).toBeUndefined();
+      errno(() => statSync(mountRoot), 'ENOENT');
+      child.stdin.write('closed\n');
+    } finally {
+      child.stdin.end();
+      await child.exited;
+    }
+    expect(child.exitCode).toBe(0);
+  });
+}, 10_000);
 
 live('two POSIX directory mounts of the same baseline own independent mainlines', async () => {
   await withUnixWorkspace(root => writeFileSync(join(root, 'tracked.txt'), 'actual input'), async ({ baseline, workspace }) => {

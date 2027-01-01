@@ -19,11 +19,11 @@ import { insertRevision, prepareRevision, revisionTree } from '../src/workspace/
 const initial = 'a=1; b=2; c=3\n';
 const tracked = 'tracked.txt';
 
-function fixture(ignored = false, prepare?: (root: string) => void) {
+function fixture(source: 'head' | 'disk' | 'ignored' = 'head', prepare?: (root: string) => void) {
   const root = mkdtempSync(join(tmpdir(), 'conductor-real-input-'));
   try {
     writeFileSync(join(root, tracked), initial);
-    if (ignored) {
+    if (source === 'ignored') {
       writeFileSync(join(root, '.gitignore'), 'cache/\n');
       mkdirSync(join(root, 'cache'));
       writeFileSync(join(root, 'cache/start.txt'), 'already ignored\n');
@@ -32,7 +32,7 @@ function fixture(ignored = false, prepare?: (root: string) => void) {
     prepare?.(root);
     git(root, ['add', '.']).check();
     git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'fixture']).check();
-    const baseline = prepareBaseline(root);
+    const baseline = prepareBaseline(root, { legacyCapture: source !== 'head' ? true : undefined });
     const store = openWorkspaceStore(root);
     store.start('Verified real working input');
     const lease = store.claimCoordinator('real-input-test');
@@ -54,7 +54,7 @@ function fixture(ignored = false, prepare?: (root: string) => void) {
 }
 
 test('a direct scoped sample observes an ignored child created without any watcher', async () => {
-  const f = fixture(true);
+  const f = fixture('ignored');
   try {
     const known = knownRealImages(f.realTree(), undefined, f.baseline.diskIdentities);
     mkdirSync(join(f.root, 'cache/nested'));
@@ -105,7 +105,7 @@ test('a cancelled multi-batch scan never appears in a pinned reader or the share
 
 test('concurrent requests hash their path union once without admitting a stale coordinator', async () => {
   const peer = 'peer.txt', unowned = 'unowned.txt';
-  const f = fixture(false, root => {
+  const f = fixture('head', root => {
     writeFileSync(join(root, peer), 'peer before\n');
     writeFileSync(join(root, unowned), 'unowned before\n');
   });
@@ -161,7 +161,7 @@ test.each(['covered', 'private'] as const)('cancelling one admitted %s scope lea
 
 test('a range union beyond the scan limit keeps equivalent requests together', async () => {
   const peer = 'peer.txt';
-  const f = fixture(false, root => writeFileSync(join(root, peer), 'peer before\n'));
+  const f = fixture('head', root => writeFileSync(join(root, peer), 'peer before\n'));
   try {
     await reconcileRealInputs(f.store, { lease: f.lease });
     const sequence = f.store.view().workspace!.realIndex!.sequence;
@@ -259,7 +259,7 @@ test.each(['admission', 'native sampling', 'confirmation'] as const)('a writebac
 });
 
 test('a scoped scan verifies removals below a moved ancestor without ingesting unrelated siblings', async () => {
-  const f = fixture(true);
+  const f = fixture('ignored');
   try {
     renameSync(join(f.root, 'cache'), join(f.root, 'offline-move'));
     writeFileSync(join(f.root, 'unrelated.txt'), 'not part of this sample\n');
@@ -277,7 +277,7 @@ test('a scoped scan verifies removals below a moved ancestor without ingesting u
 
 test('an ignored untracked nested repository is opaque without blocking unrelated real changes', async () => {
   const nested = 'vendor';
-  const f = fixture(true, root => {
+  const f = fixture('ignored', root => {
     writeFileSync(join(root, '.gitignore'), `cache/\n/${nested}/\n`);
     mkdirSync(join(root, nested));
     writeFileSync(join(root, nested, '.git'), 'gitdir: missing\n');
@@ -296,7 +296,7 @@ test('an ignored untracked nested repository is opaque without blocking unrelate
 });
 
 test('nested Git markers obstruct sampling without reporting confirmed files as removed', async () => {
-  const f = fixture(true);
+  const f = fixture('ignored');
   try {
     const known = knownRealImages(f.realTree(), undefined, f.baseline.diskIdentities);
     const nested = join(f.root, 'cache');
@@ -316,6 +316,9 @@ test('nested Git markers obstruct sampling without reporting confirmed files as 
 test('same bytes under a new identity do not advance the real revision; a rename compares both ends', async () => {
   const f = fixture();
   try {
+    await reconcileRealInputs(f.store, { lease: f.lease });
+    const previousIdentity = f.store.read((board, db) => realIdentities(db, board, [tracked])[tracked]);
+    expect(previousIdentity).toBeTruthy();
     const version = f.store.view().workspace?.realRev ?? f.baseline.tree;
     const temp = join(f.root, '.omp/conductor/replacement');
     writeFileSync(temp, initial);
@@ -323,7 +326,9 @@ test('same bytes under a new identity do not advance the real revision; a rename
     await reconcileRealInputs(f.store, { lease: f.lease, paths: [tracked] });
     const state = f.store.view().workspace!;
     expect(state.realRev ?? f.baseline.tree).toBe(version);
-    expect(f.store.read((board, db) => realIdentities(db, board, [tracked])[tracked])).not.toBe(f.baseline.diskIdentities?.[tracked]);
+    const replacementIdentity = f.store.read((board, db) => realIdentities(db, board, [tracked])[tracked]);
+    expect(replacementIdentity).toBeTruthy();
+    expect(replacementIdentity).not.toBe(previousIdentity);
 
     renameSync(join(f.root, tracked), join(f.root, 'moved.txt'));
     await reconcileRealInputs(f.store, { lease: f.lease, paths: ['moved.txt'], namespaces: [''] });
@@ -335,7 +340,7 @@ test('same bytes under a new identity do not advance the real revision; a rename
 });
 
 test('legacy sampling defers only paths reserved by an original handoff', async () => {
-  const f = fixture();
+  const f = fixture('disk');
   try {
     const before = f.realTree().get(tracked)!;
     const team = Buffer.from('a=4; b=2; c=3\n');
@@ -360,7 +365,7 @@ test('legacy sampling defers only paths reserved by an original handoff', async 
 });
 
 test('indexed reconciliation distinguishes same-length bytes with restored timestamps, an empty file, and removal', async () => {
-  const f = fixture(true);
+  const f = fixture('ignored');
   try {
     const path = join(f.root, tracked);
     const second = 1_700_000_000;
@@ -394,7 +399,7 @@ test('indexed reconciliation distinguishes same-length bytes with restored times
 
 test.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
   'an unreadable indexed directory keeps its confirmed bytes until it is accessible again', async () => {
-    const f = fixture(true);
+    const f = fixture('ignored');
     const directory = join(f.root, 'cache');
     try {
       await reconcileRealInputs(f.store, { lease: f.lease });
@@ -418,7 +423,7 @@ test.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
 
 test('an ignored untracked link stays opaque without blocking unrelated input; removing the ignore denies it', async () => {
   const link = 'cache/bin-link';
-  const f = fixture(true, root => symlinkSync(join(root, '.git'), join(root, link), process.platform === 'win32' ? 'junction' : 'dir'));
+  const f = fixture('ignored', root => symlinkSync(join(root, '.git'), join(root, link), process.platform === 'win32' ? 'junction' : 'dir'));
   try {
     expect(f.baseline.workingTree.exclusions.map(entry => entry.path)).toContain(link);
     writeFileSync(join(f.root, tracked), 'unrelated update\n');
@@ -435,7 +440,7 @@ test('an ignored untracked link stays opaque without blocking unrelated input; r
 });
 
 test('an ignored link cannot hide a newly tracked path even before any verified real image', async () => {
-  const f = fixture(true);
+  const f = fixture('ignored');
   const link = 'cache/tracked-later';
   try {
     const disk = join(f.root, link);
@@ -448,7 +453,7 @@ test('an ignored link cannot hide a newly tracked path even before any verified 
 });
 
 test('reconciliation retains ignored input and reports unsupported objects without treating them as deletions', async () => {
-  const f = fixture(true);
+  const f = fixture('ignored');
   try {
     await reconcileRealInputs(f.store, { lease: f.lease });
     expect(f.text('cache/start.txt')).toBe('already ignored\n');
@@ -508,7 +513,7 @@ async function landVerifiedFixture(f: ReturnType<typeof fixture>, delta: Publica
 }
 
 test('legacy real input history keeps disjoint physical and shared images', async () => {
-  const f = fixture();
+  const f = fixture('disk');
   try {
     await reconcileRealInputs(f.store, { lease: f.lease });
     const team = Buffer.from('a=4; b=2; c=6\n');

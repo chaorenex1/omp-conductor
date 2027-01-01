@@ -1,15 +1,16 @@
 import { Database } from 'bun:sqlite';
 import { isDeepStrictEqual } from 'node:util';
+import { logger } from '@oh-my-pi/pi-utils';
 import { readBaselineRecord } from '../baseline/baseline-capture.ts';
 import { digest, directoryMode } from '../baseline/baseline-git.ts';
 import type { Baseline } from '../baseline/baseline.ts';
-import { contributionObjects, coversPath, diffSpans, inheritBaselineIdentitiesFrom, pathKey,
-  treeDeltas, type ContributionObjects, type FileDelta, type Tree, type TreeEntry } from '../collaboration/contribution-replay.ts';
+import { baselineIdentities, contributionObjects, coversPath, diffSpans, inheritBaselineIdentitiesFrom, pathKey,
+  textComparisonLimit, treeDeltas, type ContributionObjects, type FileDelta, type Tree, type TreeEntry } from '../collaboration/contribution-replay.ts';
 import { mergeBranchTrees, type MergeConflict, type MergeResult } from '../collaboration/merge.ts';
 import type { Board } from '../planning/model.ts';
 import { mainBranchId } from '../planning/names.ts';
 import type { LogicalGroup } from '../planning/plan.ts';
-import { withContentReader } from '../storage/content-objects.ts';
+import { withContentReader, type ContentReader } from '../storage/content-objects.ts';
 import { controlLocation } from '../storage/control-db.ts';
 import { advanceVersionRefs, readVersionRefs } from '../storage/version-refs.ts';
 import { assertVersionExists, confirmStagedRevision, discardStagedRevision, includeRevisionSubtrees, prepareRevisionDelta, revisionChanges,
@@ -19,13 +20,14 @@ import type { WorkspaceLease, WorkspaceStore } from '../storage/workspace-store.
 import { captureBranchPoint, ledgerTransaction, mountedRoot, normalizedPaths, readLedger, recordCheckpoint, verifyRoot, writeState,
   type LedgerTransaction, type NativeRoot } from './checkpoints.ts';
 import { ContributionError } from './contribution-error.ts';
-import { readStoppedBranchCheckpoint } from './mount-mapping.ts';
+import { assertDeltaBindings, readStoppedBranchCheckpoint, verifyReferencedDeltas } from './mount-mapping.ts';
+import type { MountVerification, StoppedBranchProof } from './mount-verification.ts';
 import { nativeWorkspaceGroup, stoppedWorkspaceTail, WorkspaceTransportError, type Workspace, type WorkspaceCheckpoint,
   type WorkspaceTail } from './workspace.ts';
 
 export type BranchSaveResult = { state: 'saved' | 'no_change'; head: string; paths: string[]; commitId?: string };
 export type BranchPushResult = { state: 'merged' | 'no_change' | 'conflict'; head: string; paths: string[]; conflicts?: BranchConflict[] };
-type ConflictContent = { path: string; object: string; size: number; text?: string; base64?: string; location?: string };
+type ConflictContent = { path: string; object: string; size: number; text?: string; base64?: string; location?: string; truncated?: true };
 export type BranchConflict = Omit<MergeConflict, 'contributors' | 'realInput'> & {
   scope: 'main' | 'draft'; content: Partial<Record<'base' | 'ours' | 'theirs', ConflictContent>>;
 };
@@ -47,10 +49,14 @@ declare module './checkpoints.ts' {
   }
 }
 
+type InstalledFileChange = { path: string; kind: 'created' | 'changed' | 'deleted' };
+type NotifyInstall = (cwd: string, changes: readonly InstalledFileChange[]) => Promise<void>;
+
 export type BranchInstall = {
   token: string; epoch: number; generation: number; groupId: string; opKey: string; source: string; base: string;
   main: string; from: { id: string; seq: number }; mapping: string; revision: RevisionReference; paths: string[];
   overlay: TreeEntry[]; appliedPaths: string[]; directoryIds?: DirectoryIds;
+  fileChanges?: InstalledFileChange[];
 };
 
 type Authorize = (board: Board) => void;
@@ -85,12 +91,14 @@ function rootMatches(tx: LedgerTransaction, root: Root): boolean {
   return now.cwd === root.cwd && now.rootIdentity === root.rootIdentity && now.generation === root.generation && now.instance === root.instance;
 }
 
-function readOperation<T>(db: Database, goalId: string, groupId: string, kind: Kind, key: string, input: string): T | undefined {
+function readOperation<T>(db: Database, goalId: string, groupId: string, kind: Kind, key: string, input?: string): T | undefined {
   if (!db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='workspace_branch_operations'").get()) return;
   const row = db.query<{ input: string; result: string }, [string, string, Kind, string]>(`SELECT input,result
     FROM workspace_branch_operations WHERE goal_id=? AND group_id=? AND kind=? AND op_key=?`).get(goalId, groupId, kind, key);
   if (!row) return;
-  if (row.input !== input) throw new ContributionError('REPLAY_MISMATCH', 'This branch operation key already belongs to a different request.');
+  if (input !== undefined && row.input !== input) {
+    throw new ContributionError('REPLAY_MISMATCH', 'This branch operation key already belongs to a different request.');
+  }
   return JSON.parse(row.result) as T;
 }
 
@@ -141,9 +149,18 @@ function equalImage(a: TreeEntry | undefined | null, b: TreeEntry | undefined | 
 
 function pointChanges(ctx: ImageContext, head: string, point: WorkspaceCheckpoint): FileDelta[] {
   const paths = new Set(names(revisionChanges(ctx.db, ctx.baseline, ctx.baseline.tree, head, ctx.goalId, undefined, { explicitFileIds: true })));
-  for (const entry of point.changes) paths.add(entry.path);
+  let retired: Map<string, string> | undefined;
+  for (const entry of point.changes) {
+    paths.add(entry.path);
+    if (!entry.mode && entry.baseFileId) (retired ??= new Map()).set(entry.path, entry.baseFileId);
+  }
   const before = exactEntries(ctx, head, paths);
-  return treeDeltas(before, treeAtPoint(ctx, point, paths), point.changes);
+  const files = treeDeltas(before, treeAtPoint(ctx, point, paths), point.changes);
+  if (retired) for (const file of files) {
+    const origin = retired.get(file.path);
+    if (origin && !file.after && file.before?.fileId === origin) file.before = { ...file.before, baseFileId: origin };
+  }
+  return files;
 }
 
 /** Compare durable evidence only; current mount activity can be newer than this checkpoint. */
@@ -180,13 +197,21 @@ function selectedFiles(files: readonly FileDelta[], paths: readonly string[] | u
   return [...selected].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
 }
 
+function saveFiles(tx: LedgerTransaction, head: string, point: WorkspaceCheckpoint, requested?: string[]): FileDelta[] {
+  // The provider already projected the durable tree using the live rules, including
+  // any .gitignore that influenced selection but was itself excluded from the manifest.
+  const changes = pointChanges(image(tx), head, point);
+  return requested ? selectedFiles(changes, requested) : changes;
+}
+
 function prepareDelta(ctx: ImageContext, rev: string, before: string, files: readonly FileDelta[], kind: string, id: string,
-  signal?: AbortSignal): PreparedRevision {
+  signal?: AbortSignal, inherited?: ReadonlyMap<string, string>): PreparedRevision {
   // The merge can hydrate native IDs, but a sealed version delta requires the raw immutable preimage.
   const old = exactEntries(ctx, before, new Set(files.map(file => file.path)));
   const origins = new Map<string, string>();
   const changes = files.map(file => {
-    const origin = file.after?.baseFileId ?? file.before?.baseFileId;
+    const retired = !file.after ? inherited?.get(file.path) : undefined;
+    const origin = file.after?.baseFileId ?? file.before?.baseFileId ?? (retired === file.before?.fileId ? retired : undefined);
     if (origin) origins.set(file.path, origin);
     return { ...file, before: old.get(file.path) ?? null };
   });
@@ -223,10 +248,41 @@ function advance(tx: LedgerTransaction, head: string, point: WorkspaceCheckpoint
   else if (tx.state.branchInstall === undefined) writeState(tx);
 }
 
+function savedProtection(tx: LedgerTransaction, paths: readonly string[]) {
+  const images: TreeEntry[] = [];
+  for (const entry of exactEntries(image(tx), tx.group.head, new Set(paths)).values()) {
+    if (entry.fileId) images.push(entry);
+  }
+  return { root: mountedRoot(tx), images };
+}
+
+/** Expert relay refreshes a committed save; it never accepts path names from the caller. */
+export async function protectSavedBranch(store: WorkspaceStore, workspace: Workspace, lease: WorkspaceLease, groupId: string,
+  opKey: string, authorize?: Authorize): Promise<void> {
+  const protection = store.read((board, db) => {
+    authorize?.(board);
+    const tx = current(board, db, groupId);
+    const result = readOperation<BranchSaveResult>(db, lease.goalId, groupId, 'save', opKey);
+    if (!result) throw stale('No committed save matches this branch operation.');
+    if (result.paths.length) return { ...savedProtection(tx, result.paths), paths: result.paths };
+  }, lease);
+  if (protection) {
+    const { root, paths, images } = protection;
+    await workspace.protectPaths?.(groupId, root.generation, root.rootIdentity, paths, images);
+  }
+}
+
 export async function saveBranch(store: WorkspaceStore, workspace: Workspace, lease: WorkspaceLease, groupId: string,
   contributor: string, paths: string[] | undefined, opKey: string, signal?: AbortSignal, authorize?: Authorize): Promise<BranchSaveResult> {
   const requested = paths?.length ? normalizedPaths(paths) : paths;
   const input = JSON.stringify(requested ?? null);
+  async function remember(result: BranchSaveResult) {
+    if (result.paths.length) {
+      if (workspace.protectBranchSave) await workspace.protectBranchSave(opKey);
+      else if (workspace.protectPaths) await protectSavedBranch(store, workspace, lease, groupId, opKey, authorize);
+    }
+    return result;
+  }
   const inspect = () => store.read((board, db) => {
     authorize?.(board);
     const replay = readOperation<BranchSaveResult>(db, lease.goalId, groupId, 'save', opKey, input);
@@ -239,12 +295,10 @@ export async function saveBranch(store: WorkspaceStore, workspace: Workspace, le
   for (;;) {
     signal?.throwIfAborted();
     const attempt = inspect();
-    if ('replay' in attempt) return attempt.replay!;
+    if ('replay' in attempt) return remember(attempt.replay!);
     const { head, root, rootPath } = attempt;
-    const chosen = (point: WorkspaceCheckpoint) => store.read((board, db) => {
-      const tx = current(board, db, groupId);
-      return selectedFiles(pointChanges(image(tx), head, point), requested);
-    }, lease);
+    const chosen = (point: WorkspaceCheckpoint) => store.read((board, db) =>
+      saveFiles(current(board, db, groupId), head, point, requested), lease);
     // A new parent may be saved as scaffolding without selecting unrelated children.
     const requiresScope = ({ path, before, after }: FileDelta) =>
       before || after?.mode !== directoryMode || !requested?.some(selected => coversPath(path, selected));
@@ -255,7 +309,8 @@ export async function saveBranch(store: WorkspaceStore, workspace: Workspace, le
     }
     const point = await captureBranchPoint(workspace, groupId, lease.runEpoch, root, effective);
     const files = requested?.length === 0 ? [] : chosen(point);
-    if (effective && files.some(file => requiresScope(file) && !effective.some(path => coversPath(path, file.path)))) continue;
+    if (effective && files.some(file => requiresScope(file) && !effective.some(scope => coversPath(scope, file.path)))) continue;
+    const deltas = files.length ? await verifyReferencedDeltas(rootPath, selectedImages(files), { signal, requireAvailable: true }) : undefined;
     signal?.throwIfAborted();
     const prepared = files.length ? store.read((board, db) => prepareDelta(image(current(board, db, groupId)), crypto.randomUUID(), head,
       files, 'branch-commit', JSON.stringify([groupId, contributor]), signal), lease) : undefined;
@@ -268,6 +323,7 @@ export async function saveBranch(store: WorkspaceStore, workspace: Workspace, le
       assertBranch(tx.group);
       if (!rootMatches(tx, root)) throw stale('The mounted branch changed before save.');
       if (tx.group.head !== head || tx.state.branchInstall || tx.state.fence) return;
+      assertDeltaBindings(rootPath, deltas);
       if (receipt) confirmStagedRevision(db, receipt);
       const next = receipt?.revision ?? head;
       advance(tx, next, point);
@@ -277,7 +333,7 @@ export async function saveBranch(store: WorkspaceStore, workspace: Workspace, le
       return result;
     }, lease);
     const result = prepared ? stage(rootPath, prepared, signal, confirm) : confirm();
-    if (result) return result;
+    if (result) return remember(result);
   }
 }
 
@@ -293,24 +349,48 @@ function unchangedSource(board: Board, db: Database, groupId: string, source: So
   return tx && isDeepStrictEqual(source, sourceFor(tx)) ? tx : undefined;
 }
 
-function contentFor(root: string, entry: TreeEntry | null): ConflictContent | undefined {
+const conflictSideBytes = 16 * 1024;
+const conflictBatchBytes = 64 * 1024;
+
+function contentFor(reader: ContentReader, entry: TreeEntry | null, budget: { remaining: number }, signal?: AbortSignal):
+  ConflictContent | undefined {
   if (!entry?.object) return;
   const { path, object, size } = entry;
-  return withContentReader(root, reader => {
-    const location = reader.locate(object, size);
-    if (location.kind === 'loose') return { path, object, size, location: location.path };
-    const bytes = reader.read(object, size);
+  const location = reader.locate(object, size);
+  if (location.kind === 'loose') return { path, object, size, location: location.path };
+  const length = Math.min(conflictSideBytes, budget.remaining, size);
+  const preview: ConflictContent = { path, object, size };
+  if (length < size) preview.truncated = true;
+  if (!length && size) return preview;
+  const bytes = reader.readRange(object, size, 0, length, { signal });
+  budget.remaining -= length;
+  if (!bytes.includes(0)) {
     try {
-      if (!bytes.includes(0)) return { path, object, size, text: new TextDecoder('utf-8', { fatal: true }).decode(bytes) };
+      preview.text = new TextDecoder('utf-8', { fatal: true }).decode(bytes, { stream: preview.truncated });
+      return preview;
     } catch { /* binary data */ }
-    return { path, object, size, base64: bytes.toString('base64') };
-  });
+  }
+  preview.base64 = bytes.toString('base64');
+  return preview;
 }
 
-function reportConflicts(root: string, scope: BranchConflict['scope'], conflicts: readonly MergeConflict[]): BranchConflict[] {
-  return conflicts.map(({ contributors: _contributors, realInput: _real, ...conflict }) => ({ ...conflict, scope,
-    content: { base: contentFor(root, conflict.base), ours: contentFor(root, conflict.ours), theirs: contentFor(root, conflict.theirs) },
+function conflictMetadata(scope: BranchConflict['scope'], { contributors: _contributors, realInput: _real, ...conflict }: MergeConflict) {
+  return { ...conflict, scope };
+}
+
+function reportConflicts(root: string, conflicts: BranchConflictInput['conflicts'], signal?: AbortSignal): BranchConflict[] {
+  const budget = { remaining: conflictBatchBytes };
+  return withContentReader(root, reader => conflicts.map(conflict => {
+    signal?.throwIfAborted();
+    return { ...conflict, content: {
+      base: contentFor(reader, conflict.base, budget, signal), ours: contentFor(reader, conflict.ours, budget, signal),
+      theirs: contentFor(reader, conflict.theirs, budget, signal),
+    } };
   }));
+}
+
+function* selectedImages(...ranges: readonly (readonly FileDelta[])[]) {
+  for (const files of ranges) for (const { after } of files) if (after?.object) yield after;
 }
 
 function addPaths(paths: Set<string>, files: readonly FileDelta[], directories: Set<string>) {
@@ -340,6 +420,7 @@ function resolvePrevious(ctx: ImageContext, objects: ContributionObjects, previo
     const prior = conflict.ours, next = prior && incoming.get(prior.path);
     if (conflict.coordinates?.length && prior?.object && next?.object && prior.object !== next.object &&
         conflict.base && equalImage(conflict.base, base.get(conflict.base.path))) {
+      if (Math.max(prior.size, next.size) > textComparisonLimit) continue;
       const changes = diffSpans(objects.read(prior), objects.read(next));
       if (!Array.isArray(changes)) continue;
       const ranges: { start: number; end: number; edited: boolean }[] = [];
@@ -433,14 +514,13 @@ function planPush(tx: LedgerTransaction, source: Source, point: WorkspaceCheckpo
   const merged = direct.conflicts.length && previous
     ? resolvePrevious(ctx, objects, previous, paths, base, ours, main, joinedDirectories) ?? direct : direct;
   if (merged.conflicts.length) {
-    const root = tx.board.workspace!.root;
-    const conflicts = reportConflicts(root, 'main', merged.conflicts);
-    return { conflicts, retryConflicts: direct === merged ? conflicts : reportConflicts(root, 'main', direct.conflicts) };
+    return { conflicts: merged.conflicts.map(conflict => conflictMetadata('main', conflict)),
+      retryConflicts: direct === merged ? undefined : direct.conflicts.map(conflict => conflictMetadata('main', conflict)) };
   }
-  if (!merged.files.length) return { directoryIds: joinedDirectories.size ? [...joinedDirectories] : undefined };
+  if (!merged.files.length) return { selected: [pending], directoryIds: joinedDirectories.size ? [...joinedDirectories] : undefined };
   const work = treeAtPoint(ctx, point, paths);
   const rebased = draft.length ? mergeBranchTrees(main, merged.tree, work, objects, { joinedDirectories }) : merged;
-  if (rebased.conflicts.length) return { conflicts: reportConflicts(tx.board.workspace!.root, 'draft', rebased.conflicts) };
+  if (rebased.conflicts.length) return { conflicts: rebased.conflicts.map(conflict => conflictMetadata('draft', conflict)) };
   // If the coordinator already created this directory in a private draft,
   // seal its installed identity, not the expert's, without sealing draft children.
   if (draft.length && joinedDirectories.size) for (const file of merged.files) {
@@ -450,9 +530,19 @@ function planPush(tx: LedgerTransaction, source: Source, point: WorkspaceCheckpo
     if (fileId) file.after = { ...entry, fileId };
   }
   const prepared = prepareDelta(ctx, crypto.randomUUID(), head, merged.files, 'branch-push',
-    JSON.stringify([source.groupId, source.base, source.head]), signal);
+    JSON.stringify([source.groupId, source.base, source.head]), signal, baselineIdentities(merged.tree));
   return { prepared, overlay: rebased.files.length ? installOverlay(ctx, point, rebased.files) : undefined,
-    paths: names(merged.files), appliedPaths: names(rebased.files), directoryIds: joinedDirectories.size ? [...joinedDirectories] : undefined };
+    paths: names(merged.files), appliedFiles: rebased.files, selected: [pending, merged.files],
+    directoryIds: joinedDirectories.size ? [...joinedDirectories] : undefined };
+}
+
+function installedFileChanges(files: readonly FileDelta[]): InstalledFileChange[] {
+  const changes: InstalledFileChange[] = [];
+  for (const { path, before, after } of files) {
+    if (equalImage(before, after)) continue;
+    changes.push({ path, kind: !before ? 'created' : !after ? 'deleted' : 'changed' });
+  }
+  return changes;
 }
 
 function matchesInstall(intent: BranchInstall, point: WorkspaceCheckpoint) {
@@ -504,11 +594,44 @@ export function stoppedBranchRecoverable(tx: LedgerTransaction, tail: WorkspaceT
   return !!stoppedBranchPoint(tx, tail);
 }
 
-export function settleStoppedBranch(tx: LedgerTransaction, tail: WorkspaceTail | null): boolean {
+type StoppedBranchRequest = Extract<MountVerification, { op: 'stopped_branch' }>;
+
+export function stoppedBranchRequest(tx: LedgerTransaction, tail: WorkspaceTail | null): StoppedBranchRequest {
+  const { board, epoch, group, key } = tx;
+  const { root, rootIdentity, baselineId } = board.workspace!;
+  if (!baselineId || !tail) throw new ContributionError('RECOVERY_REQUIRED', `Missing stopped branch evidence for ${key.groupId}.`);
+  return { op: 'stopped_branch', tail,
+    ref: { ...key, root, rootIdentity, baseline: baselineId, epoch, generation: group.mountGeneration, head: group.head,
+      workRev: group.workRev } };
+}
+
+function stoppedBranchBinding(tx: LedgerTransaction, tail: WorkspaceTail) {
+  const { ref } = stoppedBranchRequest(tx, tail);
+  return digest(JSON.stringify([ref, tx.state.checkpoint?.id, tx.state.branchInstall, tail.fingerprint]));
+}
+
+export async function verifyStoppedBranch(tx: LedgerTransaction, request: StoppedBranchRequest,
+  signal?: AbortSignal): Promise<StoppedBranchProof> {
+  const { ref, tail } = request;
+  const unavailable = () => new ContributionError('RECOVERY_REQUIRED', `The stopped branch ${ref.groupId} could not be verified.`);
+  if (!isDeepStrictEqual(ref, stoppedBranchRequest(tx, tail).ref)) throw unavailable();
+  const point = stoppedBranchPoint(tx, tail);
+  if (!point) throw unavailable();
+  const deltas = await verifyReferencedDeltas(ref.root, point.changes, { signal, requireAvailable: true });
+  const nativeGroup = nativeWorkspaceGroup(ref.groupId, tx.board.workspace!.nativeScope);
+  if (stoppedWorkspaceTail(ref.root, ref.baseline, nativeGroup)?.fingerprint !== tail.fingerprint) throw unavailable();
+  return { binding: stoppedBranchBinding(tx, tail), deltas };
+}
+
+export function settleStoppedBranch(tx: LedgerTransaction, tail: WorkspaceTail | null, proof: StoppedBranchProof): boolean {
   const ws = tx.board.workspace!;
-  if (!tail || stoppedWorkspaceTail(ws.root, ws.baselineId!, nativeWorkspaceGroup(tx.key.groupId, ws.nativeScope))?.fingerprint !== tail.fingerprint) return false;
+  if (!tail || stoppedWorkspaceTail(ws.root, ws.baselineId!, nativeWorkspaceGroup(tx.key.groupId, ws.nativeScope))?.fingerprint !== tail.fingerprint ||
+      stoppedBranchBinding(tx, tail) !== proof.binding) return false;
+  // Unlike an interrupted restore, a flushed draft may have no separate receipt;
+  // stoppedBranchPoint rehashes the manifest named by the bound native tail.
   const point = stoppedBranchPoint(tx, tail);
   if (!point) return false;
+  assertDeltaBindings(ws.root, proof.deltas);
   const intent = tx.state.branchInstall;
   if (intent && point.id !== intent.from.id) branchInstallResult(tx, intent, point);
   else {
@@ -521,10 +644,10 @@ export function settleStoppedBranch(tx: LedgerTransaction, tail: WorkspaceTail |
 const pushes = new WeakMap<WorkspaceStore, Promise<void>>();
 
 export async function pushBranch(store: WorkspaceStore, workspace: Workspace, lease: WorkspaceLease, groupId: string,
-  opKey: string, signal?: AbortSignal, authorize?: Authorize): Promise<BranchPushResult> {
+  opKey: string, signal?: AbortSignal, authorize?: Authorize, notifyInstall?: NotifyInstall): Promise<BranchPushResult> {
   if (workspace.pushFromBranch) return workspace.pushFromBranch(opKey, signal);
   const prior = pushes.get(store);
-  const result = (prior ?? Promise.resolve()).then(() => integrate(store, workspace, lease, groupId, opKey, signal, authorize));
+  const result = (prior ?? Promise.resolve()).then(() => integrate(store, workspace, lease, groupId, opKey, signal, authorize, notifyInstall));
   const tail = result.then(() => {}, () => {});
   pushes.set(store, tail);
   try { return await result; }
@@ -532,9 +655,26 @@ export async function pushBranch(store: WorkspaceStore, workspace: Workspace, le
 }
 
 async function integrate(store: WorkspaceStore, workspace: Workspace, lease: WorkspaceLease, groupId: string,
-  opKey: string, signal?: AbortSignal, authorize?: Authorize): Promise<BranchPushResult> {
+  opKey: string, signal?: AbortSignal, authorize?: Authorize, notifyInstall?: NotifyInstall): Promise<BranchPushResult> {
   const mainId = store.read(mainBranchId, lease);
   const mutate = <T>(apply: (tx: LedgerTransaction) => T) => store.mutate((board, db) => apply(ledgerTransaction(board, db, mainId)), lease);
+  async function confirmInstall(root: Root, intent: BranchInstall, point: WorkspaceCheckpoint) {
+    const result = mutate(tx => branchInstallResult(tx, intent, point));
+    if (notifyInstall && intent.fileChanges?.length) {
+      // The switch changes backing inodes without a filesystem watcher event.
+      // Finish invalidation before acknowledging the merge, without making it part of the durable transaction.
+      try { await notifyInstall(root.cwd, intent.fileChanges); }
+      catch (error) { logger.warn('Could not notify language servers of the installed mainline changes', { cwd: root.cwd, error: String(error) }); }
+    }
+    return result;
+  }
+  async function protectMerge(result: BranchPushResult) {
+    if (result.state === 'merged' && workspace.protectPaths) {
+      const { root, images } = store.read((board, db) => savedProtection(current(board, db, mainId), result.paths), lease);
+      await workspace.protectPaths(mainId, root.generation, root.rootIdentity, result.paths, images);
+    }
+    return result;
+  }
   for (;;) {
     signal?.throwIfAborted();
     const plan = store.read((board, db) => {
@@ -547,12 +687,13 @@ async function integrate(store: WorkspaceStore, workspace: Workspace, lease: Wor
       if (main.state.fence) throw new ContributionError('WORKSPACE_BUSY', 'The mainline has a recovery operation in progress.');
       return { source, main: main.group.head, root: mountedRoot(main), rootPath: board.workspace!.root, pending: main.state.branchInstall };
     }, lease);
-    if ('replay' in plan) return plan.replay!;
+    if ('replay' in plan) return protectMerge(plan.replay!);
     const { root, source, main, rootPath, pending } = plan;
     if (pending) {
       const observed = await captureBranchPoint(workspace, mainId, lease.runEpoch, root, []);
       if (matchesInstall(pending, observed)) {
-        mutate(tx => branchInstallResult(tx, pending, observed));
+        await verifyReferencedDeltas(rootPath, observed.changes, { signal, requireAvailable: true });
+        await confirmInstall(root, pending, observed);
       } else if (observed.id === pending.from.id && observed.seq === pending.from.seq) {
         abandonInstall(store, lease, pending, rootPath);
       } else throw new ContributionError('UNCONFIRMED_TAIL', 'The interrupted push could not be matched to its native effect.', { paths: pending.paths });
@@ -565,6 +706,11 @@ async function integrate(store: WorkspaceStore, workspace: Workspace, lease: Wor
       return planPush(tx, source, point, signal);
     }, lease);
     if (!compared) continue;
+    const reported = compared.conflicts && { metadata: compared.retryConflicts ?? compared.conflicts,
+      conflicts: reportConflicts(rootPath, compared.conflicts, signal) };
+    // Metadata equality can select or consume D1 without opening it.
+    const deltas = compared.selected && await verifyReferencedDeltas(rootPath,
+      selectedImages(...compared.selected), { signal, requireAvailable: true });
     const reserve = (receipt?: RevisionReference): BranchPushResult | BranchInstall | undefined => mutate(tx => {
       signal?.throwIfAborted();
       authorize?.(tx.board);
@@ -573,10 +719,10 @@ async function integrate(store: WorkspaceStore, workspace: Workspace, lease: Wor
       const expert = unchangedSource(tx.board, tx.db, groupId, source);
       if (!rootMatches(tx, root)) throw stale('The mounted mainline changed before push.');
       if (!expert || tx.group.head !== main || tx.state.branchInstall || tx.state.fence) return;
-      const conflicts = compared.conflicts;
-      if (conflicts) {
-        expert.state.branchConflict = { base: source.base, source: source.head, main,
-          conflicts: (compared.retryConflicts ?? conflicts).map(({ content: _content, ...entry }) => entry) };
+      assertDeltaBindings(rootPath, deltas);
+      if (reported) {
+        const { conflicts, metadata } = reported;
+        expert.state.branchConflict = { base: source.base, source: source.head, main, conflicts: metadata };
         writeState(expert);
         const result: BranchPushResult = { state: 'conflict', head: main, paths: [...new Set(conflicts.flatMap(conflict => conflict.paths))].sort(), conflicts };
         advance(tx, main, point);
@@ -584,10 +730,12 @@ async function integrate(store: WorkspaceStore, workspace: Workspace, lease: Wor
         return result;
       }
       if (receipt && compared.overlay) {
+        const files = compared.appliedFiles!;
         const intent: BranchInstall = { token: crypto.randomUUID(), epoch: lease.runEpoch, generation: root.generation,
           groupId, opKey, source: source.head, base: source.base, main, from: { id: point.id, seq: point.seq },
           mapping: mapping(compared.overlay), revision: receipt, paths: compared.paths!, overlay: compared.overlay,
-          appliedPaths: compared.appliedPaths!, directoryIds: compared.directoryIds };
+          appliedPaths: names(files), directoryIds: compared.directoryIds,
+          fileChanges: notifyInstall ? installedFileChanges(files) : undefined };
         advance(tx, main, point);
         tx.state.branchInstall = intent;
         writeState(tx);
@@ -603,7 +751,7 @@ async function integrate(store: WorkspaceStore, workspace: Workspace, lease: Wor
     });
     const reserved = compared.prepared ? stage(rootPath, compared.prepared, signal, reserve, value => !!value && 'token' in value) : reserve();
     if (!reserved) continue;
-    if ('state' in reserved) return reserved;
+    if ('state' in reserved) return protectMerge(reserved);
     if (!workspace.switchView) {
       abandonInstall(store, lease, reserved, rootPath);
       throw stale('The provider cannot install a mainline merge.');
@@ -613,8 +761,15 @@ async function integrate(store: WorkspaceStore, workspace: Workspace, lease: Wor
     try {
       await verifyRoot(workspace, mainId, lease.runEpoch, root);
       issued = true;
-      installed = await workspace.switchView(mainId, root.generation, point.seq, reserved.overlay);
+      installed = await workspace.switchView(mainId, root.generation, point.seq, reserved.overlay, undefined, reserved.paths);
     } catch (error) {
+      if (error instanceof Error && 'code' in error && error.code === 'EPHEMERAL_CONFLICT') {
+        // The native provider rejected the overlap before publishing the replacement.
+        abandonInstall(store, lease, reserved, rootPath);
+        throw new ContributionError('EPHEMERAL_CONFLICT',
+          'The merge overlaps a temporary mainline file. Ask the coordinator to move it aside or change the ignore rule, then retry the same submit key.',
+          { paths: reserved.paths });
+      }
       if (error instanceof Error && 'code' in error && ['STALE', 'STALE_SEQUENCE', 'WRITERS_PENDING'].includes(String(error.code))) {
         abandonInstall(store, lease, reserved, rootPath);
         if (error.code === 'STALE' || error.code === 'STALE_SEQUENCE') continue;
@@ -633,7 +788,7 @@ async function integrate(store: WorkspaceStore, workspace: Workspace, lease: Wor
       }
       throw error;
     }
-    return mutate(tx => branchInstallResult(tx, reserved, installed));
+    return confirmInstall(root, reserved, installed);
   }
 }
 

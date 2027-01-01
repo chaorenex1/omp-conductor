@@ -1,8 +1,9 @@
 import { expect, test } from 'bun:test';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { saveBranch, pushBranch, settleStoppedBranch } from '../src/workspace/branch-state.ts';
-import { ledger, recoverGroup } from '../src/workspace/checkpoints.ts';
+import { saveBranch, pushBranch, settleStoppedBranch, stoppedBranchRequest } from '../src/workspace/branch-state.ts';
+import { ledger, readLedger, recoverGroup } from '../src/workspace/checkpoints.ts';
+import { verifyMount, type StoppedBranchProof } from '../src/workspace/mount-verification.ts';
 import { readVersionRefs } from '../src/storage/version-refs.ts';
 import { mountWorkspace, nativeWorkspaceGroup, stoppedWorkspaceTail, WorkspaceTransportError,
   type Workspace } from '../src/workspace/workspace.ts';
@@ -30,7 +31,9 @@ test.skipIf(process.env.OMP_CONDUCTOR_LIVE !== '1')('an automatically persisted 
     workspace = undefined;
     const tail = stoppedWorkspaceTail(root, baseline.tree, nativeWorkspaceGroup('main', lease.goalId));
     expect(tail).toMatchObject({ dirty: false });
-    expect(ledger(store, 'main', tx => settleStoppedBranch(tx, tail), lease)).toBe(true);
+    const request = store.read((board, db) => stoppedBranchRequest(readLedger(board, db, 'main')!, tail), lease);
+    const proof = await verifyMount<StoppedBranchProof>(request);
+    expect(ledger(store, 'main', tx => settleStoppedBranch(tx, tail, proof), lease)).toBe(true);
     workspace = await start();
     const reopened = await recoverGroup(store, workspace, 'main');
     expect(readFileSync(join(reopened.cwd, file), 'utf8')).toBe('authorless native draft');
@@ -136,25 +139,59 @@ test('a fresh coordinator draft directory keeps its ID without committing its pr
   } finally { f.close(); }
 });
 
-test('a lost native switch reply settles the original push without applying it again', async () => {
+test('a lost native switch reply announces the installed changes once, after the original push settles', async () => {
   const f = branchFixture();
   try {
     const { store, workspace, lease } = f;
     f.seed('one');
     f.edit('one', file, 'new content');
+    f.edit('one', 'new.txt', 'new file');
+    const point = f.points.get('one')!;
+    await workspace.switchView!('one', 1, point.seq, [...point.changes, { path: 'notes.txt', mode: 0, object: null, size: 0 }]);
     await saveBranch(store, workspace, lease, 'one', 'Expert', undefined, 'ready');
+    const notices: unknown[] = [];
+    const push = () => pushBranch(store, workspace, lease, 'one', 'submit', undefined, undefined, async (cwd, changes) => {
+      notices.push({ cwd, changes, committed: f.committed('main', file) });
+      throw new Error('Language service unavailable after commit');
+    });
     f.afterSwitch(() => { throw new WorkspaceTransportError('Reply lost after switch.'); });
-    await expect(pushBranch(store, workspace, lease, 'one', 'submit')).rejects.toMatchObject({ code: 'UNCONFIRMED_TAIL' });
+    await expect(push()).rejects.toMatchObject({ code: 'UNCONFIRMED_TAIL' });
+    expect(notices).toEqual([]);
     const applied = f.points.get('main')!;
     f.edit('main', 'later.txt', 'coordinator wrote after the switch');
     const installed = f.points.get('main')!;
     expect(installed.seq).toBeGreaterThan(applied.seq);
     expect(f.committed('main', file)).toBe(f.initial);
-    expect(await pushBranch(store, workspace, lease, 'one', 'submit')).toMatchObject({ state: 'merged', paths: [file] });
+    const receipt = await push();
+    expect(receipt).toMatchObject({ state: 'merged', paths: ['new.txt', 'notes.txt', file] });
+    expect(await push()).toEqual(receipt);
+    expect(notices).toEqual([{ cwd: join(f.root, '.view-main'), committed: 'new content', changes: [
+      { path: 'new.txt', kind: 'created' }, { path: 'notes.txt', kind: 'deleted' }, { path: file, kind: 'changed' },
+    ] }]);
     expect(f.points.get('main')).toEqual(installed);
     expect(f.committed('main', file)).toBe('new content');
     expect(f.working('main', 'later.txt')).toBe('coordinator wrote after the switch');
     expect(f.committed('main', 'later.txt')).toBe(f.initial);
+  } finally { f.close(); }
+});
+
+test('committing identical mounted bytes does not announce an edit', async () => {
+  const f = branchFixture();
+  try {
+    const { store, workspace, lease } = f;
+    f.seed('one');
+    f.edit('one', file, 'already present');
+    f.edit('main', file, 'already present');
+    const mounted = f.points.get('main');
+    await saveBranch(store, workspace, lease, 'one', 'Expert', undefined, 'ready');
+    const notices: unknown[] = [];
+    const result = await pushBranch(store, workspace, lease, 'one', 'submit', undefined, undefined, async (_cwd, changes) => {
+      notices.push(changes);
+    });
+    expect(result).toMatchObject({ state: 'merged', paths: [file] });
+    expect(f.committed('main', file)).toBe('already present');
+    expect(f.points.get('main')).toEqual(mounted);
+    expect(notices).toEqual([]);
   } finally { f.close(); }
 });
 

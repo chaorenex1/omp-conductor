@@ -10,9 +10,11 @@
 
 #ifdef __APPLE__
 #include <CommonCrypto/CommonDigest.h>
+#include <sys/clonefile.h>
 #else
 #include <linux/fs.h>
 #include <openssl/evp.h>
+#include <sys/ioctl.h>
 #include <sys/syscall.h>
 #endif
 
@@ -130,11 +132,44 @@ public:
             ptr += got;
         }
     }
+    void writeAt(uint64_t offset, const void* data, size_t length) const {
+        const auto* ptr = static_cast<const unsigned char*>(data);
+        while (length) {
+            const auto got = interrupted([&] { return pwrite(file_, ptr, std::min(length, ioChunk), static_cast<off_t>(offset)); });
+            if (got <= 0) systemFailure("writing workspace data", got ? errno : EIO);
+            offset += static_cast<uint64_t>(got);
+            length -= static_cast<size_t>(got);
+            ptr += got;
+        }
+    }
+    void resize(uint64_t size) const {
+        if (interrupted([&] { return ftruncate(file_, static_cast<off_t>(size)); }) == -1)
+            systemFailure("resizing workspace data");
+    }
 };
 
 using DiskIdentity = struct stat;
 inline uint64_t dataSize(const DiskIdentity& info) { return static_cast<uint64_t>(info.st_size); }
 inline bool singleLink(const DiskIdentity& info) { return info.st_nlink == 1; }
+inline std::pair<uint64_t, uint64_t> cloneIdentity(const DiskIdentity& info) {
+    return {static_cast<uint64_t>(info.st_dev), static_cast<uint64_t>(info.st_ino)};
+}
+
+inline CloneOutcome classifyCloneError(unsigned error) {
+    switch (error) {
+        case EXDEV: return CloneOutcome::crossVolume;
+        case ECANCELED:
+        case EINTR: return CloneOutcome::cancelled;
+#if ENOTSUP != EOPNOTSUPP
+        case ENOTSUP:
+#endif
+        case EOPNOTSUPP:
+        case ENOTTY:
+        case ENOSYS: return CloneOutcome::unsupported;
+        case EINVAL: return CloneOutcome::ineligible;
+        default: return CloneOutcome::failed;
+    }
+}
 inline bool sameFile(const DiskIdentity& a, const DiskIdentity& b) {
     return S_ISREG(b.st_mode) && a.st_dev == b.st_dev && a.st_ino == b.st_ino;
 }
@@ -219,6 +254,14 @@ inline DiskFile lockJournal(const StoreDirectory& directory, const std::filesyst
     return lease;
 }
 
+inline void verifyJournalLease(const StoreDirectory& directory, const std::filesystem::path& tail, const DiskFile& lease) {
+    auto path = tail;
+    path.replace_extension(".lease");
+    const auto identity = lease.identity();
+    if (!singleLink(identity) || !directory.bound(path.c_str(), identity))
+        fail(Code::staleGeneration, "workspace journal lease changed");
+}
+
 inline DiskFile openData(const StoreDirectory& directory, const char* name, bool optional = false, bool = false) {
     const auto fd = interrupted([&] { return openat(directory.get(), name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK); });
     if (fd == -1) {
@@ -237,26 +280,81 @@ class DurableFile {
     DiskFile file_;
     bool published_ = false;
 
-    DiskFile create() {
+    void nextName() {
         static std::atomic_uint64_t next{0};
+        name_ = ".pending-" + std::to_string(getpid()) + "-" + std::to_string(next.fetch_add(1, std::memory_order_relaxed));
+    }
+    DiskFile create(bool clone) {
         for (;;) {
-            name_ = ".pending-" + std::to_string(getpid()) + "-" + std::to_string(next.fetch_add(1, std::memory_order_relaxed));
+            nextName();
             const auto fd = interrupted([&] {
-                return openat(directory_.get(), name_.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+                return openat(directory_.get(), name_.c_str(),
+                    (clone ? O_RDWR : O_WRONLY) | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
             });
             if (fd != -1) return DiskFile(fd);
             if (errno != EEXIST) systemFailure("creating workspace temporary file");
         }
     }
 public:
-    explicit DurableFile(const StoreDirectory& directory) : directory_(directory), file_(create()) {}
-    ~DurableFile() { if (!published_) unlinkat(directory_.get(), name_.c_str(), 0); }
+    explicit DurableFile(const StoreDirectory& directory, bool clone = false) : directory_(directory) {
+#ifdef __APPLE__
+        // fclonefileat creates a new name; it cannot clone onto an existing file.
+        if (clone) return;
+#endif
+        file_ = create(clone);
+    }
+    ~DurableFile() {
+        if (published_ || name_.empty()) return;
+        DiskIdentity identity{};
+        if (!file_ || (fstat(file_.get(), &identity) == 0 && directory_.bound(name_.c_str(), identity)))
+            unlinkat(directory_.get(), name_.c_str(), 0);
+    }
     void write(const void* data, size_t length) const { file_.write(data, length); }
-    bool publish(const std::filesystem::path& path, bool replace = false) {
+    const DiskFile& disk() const { return file_; }
+    void verify(const DiskIdentity& identity) const { directory_.verify(name_.c_str(), identity, file_); }
+    CloneEvent cloneFrom(const DiskFile& source, const DiskIdentity& input, uint64_t,
+                         const CheckpointControl& control) {
+        checkCancelled(control);
+#ifdef OMP_WORKSPACE_CLONE_TEST
+        if (cloneErrorForTest) return {classifyCloneError(cloneErrorForTest), 0, cloneErrorForTest, false};
+#endif
+#ifdef __APPLE__
+        for (;;) {
+            nextName();
+            if (fclonefileat(source.get(), directory_.get(), name_.c_str(), CLONE_NOOWNERCOPY) == 0) break;
+            const auto error = errno;
+            if (error == EEXIST) continue;
+            name_.clear();
+            return {classifyCloneError(error), 0, static_cast<unsigned>(error), true};
+        }
+        const auto fd = interrupted([&] {
+            return openat(directory_.get(), name_.c_str(), O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+        });
+        if (fd == -1) systemFailure("opening workspace clone target");
+        file_ = DiskFile(fd);
+        const auto identity = file_.identity();
+        if (!singleLink(identity) || sameFile(input, identity))
+            fail(Code::corrupt, "workspace clone target is not private");
+        directory_.verify(name_.c_str(), identity, file_);
+        if (interrupted([&] { return fchmod(file_.get(), 0600); }) == -1)
+            systemFailure("protecting workspace clone target");
+#else
+        if (ioctl(file_.get(), FICLONE, source.get()) == -1) {
+            const auto error = errno;
+            return {classifyCloneError(error), 0, static_cast<unsigned>(error), true};
+        }
+#endif
+        return {CloneOutcome::cloned, dataSize(input), 0, true};
+    }
+    void preparePublish() {
         file_.sync();
         file_.syncDisk();
+    }
+    bool installPrepared(const std::filesystem::path& path, bool replace = false) {
         const auto dir = directory_.get();
-        if (!directory_.bound(name_.c_str(), file_.identity())) fail(Code::corrupt, "workspace temporary file identity changed");
+        const auto identity = file_.identity();
+        if (!singleLink(identity) || !directory_.bound(name_.c_str(), identity))
+            fail(Code::corrupt, "workspace temporary file identity changed");
         const auto result = interrupted([&]() -> long {
             if (replace) return renameat(dir, name_.c_str(), dir, path.c_str());
 #ifdef __APPLE__
@@ -278,6 +376,12 @@ public:
             throw;
         }
         return published_;
+    }
+    template<class BeforePublish = void(*)()>
+    bool publish(const std::filesystem::path& path, bool replace = false, BeforePublish beforePublish = [] {}) {
+        preparePublish();
+        beforePublish();
+        return installPrepared(path, replace);
     }
 };
 

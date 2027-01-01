@@ -8,7 +8,7 @@ import { projectPreparations } from '../host/preparations.ts';
 import { assertWorktreePublicationClear } from '../publication/publication-input.ts';
 import { ContributionError, readLedger, readNativeCheckpoint, settleStoppedRestore, stoppedRestoreDisposition, stoppedRestoreRequest,
   unfinished, type LedgerTransaction } from '../workspace/checkpoints.ts';
-import { verifyMount, type StoppedRestoreProof } from '../workspace/mount-verification.ts';
+import { verifyMount, type StoppedBranchProof, type StoppedRestoreProof } from '../workspace/mount-verification.ts';
 import type { Assignment, Board, Ticket } from '../planning/model.ts';
 import { closeAttempt, executions, teamMemberName, type LogicalGroup } from '../planning/plan.ts';
 import { processOwnerState } from './process-identity.ts';
@@ -18,7 +18,7 @@ import { teamNameOf, type WorkspaceLease, type WorkspaceReceipt, type WorkspaceS
 import { currentGoalFormat, firstExecutionFormat, firstGoalIntentFormat } from './control-db.ts';
 import { acquireVersionPin, releaseVersionPin } from './version-store.ts';
 import { objectMaintenanceBlocker } from './workspace-object-maintenance.ts';
-import { settleStoppedBranch, stoppedBranchRecoverable } from '../workspace/branch-state.ts';
+import { settleStoppedBranch, stoppedBranchRecoverable, stoppedBranchRequest } from '../workspace/branch-state.ts';
 
 const branchSafePoint = 'branch-safe-point';
 
@@ -486,6 +486,10 @@ export function epochRecoveryStatus(store: WorkspaceStore): EpochRecoveryStatus 
     if (legacyBlocker) blockers.push(legacyBlocker);
     const objectBlocker = objectMaintenanceBlocker(db);
     if (objectBlocker) blockers.push(objectBlocker);
+    if (ws.gitProtection && (!hasTable(db, 'workspace_git_protections') || !db.query(
+      "SELECT 1 FROM workspace_git_protections WHERE goal_id=? AND id=? AND phase='accepted'").get(ws.goalId, ws.gitProtection))) {
+      blockers.push('The retained Git baseline protection record is missing or mismatched; do not rebuild it from current HEAD.');
+    }
     if (!ws.coordinator && (current.publicationPending || (current.teamDeliveryPending && current.teamDeliveryPending.state !== 'resume') ||
         current.delivery?.state === 'pending' ||
         unsettledPublication(db, ws.goalId) || unsettledDraftRepair(current, db) || format >= firstGoalIntentFormat &&
@@ -617,21 +621,24 @@ async function verifyInterruptedRestores(store: WorkspaceStore, lease: Workspace
     }
     assertDiscardApproval(status.discardApproval, discardApproval);
     return { format, requests: status.branchEvidence.flatMap(({ branch, settlement }) => {
-      if (!settlement || settlement === 'branch') return [];
+      if (!settlement) return [];
       const tx = readLedger(board, db, branch.groupId);
       if (!tx) throw new ContributionError('RECOVERY_REQUIRED', `Missing stopped restore for ${branch.groupId}.`);
-      return [stoppedRestoreRequest(tx, branch.tail)];
+      return [settlement === 'branch' ? stoppedBranchRequest(tx, branch.tail) : stoppedRestoreRequest(tx, branch.tail)];
     }) };
   });
-  const proofs = new Map<string, StoppedRestoreProof>();
+  const proofs = { restores: new Map<string, StoppedRestoreProof>(), branches: new Map<string, StoppedBranchProof>() };
   for (const request of requests) {
     store.assertRecoveryLease(lease);
     const { ref } = request;
     const pin = format === currentGoalFormat ? store.read((_board, db) =>
       acquireVersionPin(db, { tree: ref.baseline, rootIdentity: ref.rootIdentity }, ref.goalId, ref.head, { purpose: 'stopped-mount' })) : undefined;
     try {
-      const proof = await verifyMount<StoppedRestoreProof>(request);
-      proofs.set(ref.groupId, proof);
+      if (request.op === 'stopped_branch') {
+        proofs.branches.set(ref.groupId, await verifyMount<StoppedBranchProof>(request));
+      } else {
+        proofs.restores.set(ref.groupId, await verifyMount<StoppedRestoreProof>(request));
+      }
     } catch (error) {
       if (error instanceof Error && 'code' in error && error.code === 'RESTORE_SOURCE_INVALID') {
         throw new ContributionError('RECOVERY_REQUIRED', error.message, 'evidence' in error ? error.evidence : undefined);
@@ -682,18 +689,21 @@ export async function reconcileEpoch<T>(store: WorkspaceStore, resolve: (lease: 
         if (!settlement) continue;
         const tx = readLedger(board, db, branch.groupId);
         if (settlement === 'branch') {
-          if (!tx || !settleStoppedBranch(tx, branch.tail)) {
+          const proof = proofs.branches.get(branch.groupId);
+          if (!tx || !proof || !settleStoppedBranch(tx, branch.tail, proof)) {
             throw new ContributionError('RECOVERY_REQUIRED', `The stopped branch ${branch.groupId} could not be verified.`);
           }
+          proofs.branches.delete(branch.groupId);
           continue;
         }
-        const proof = proofs.get(branch.groupId);
+        const proof = proofs.restores.get(branch.groupId);
         if (!tx || !proof || !settleStoppedRestore(tx, branch.tail, proof)) {
           throw new ContributionError('RECOVERY_REQUIRED', `The stopped restore for ${branch.groupId} could not be verified.`);
         }
-        proofs.delete(branch.groupId);
+        proofs.restores.delete(branch.groupId);
       }
-      if (proofs.size) throw new ContributionError('RECOVERY_REQUIRED', 'The set of interrupted restores changed during verification.');
+      if (proofs.restores.size || proofs.branches.size)
+        throw new ContributionError('RECOVERY_REQUIRED', 'The set of interrupted restores changed during verification.');
       if (status.discardApproval) for (const { branch, settlement } of status.branchEvidence) {
         if (!branch.gap || settlement) continue;
         (board.workspace!.epochDiscards ??= Object.create(null))[branch.groupId] = {

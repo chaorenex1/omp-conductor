@@ -3,8 +3,9 @@ import { strict as assert } from 'node:assert';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, truncateSync, writeFileSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileMode } from '../src/baseline/baseline-files.ts';
-import { initializeContentObjects, readContent, registerLooseContent, verifyContent, writeContent } from '../src/storage/content-objects.ts';
-import { assertWorkspaceAvailable, mountWorkspace, workspaceBackend } from '../src/workspace/workspace.ts';
+import { git } from '../src/baseline/baseline-git.ts';
+import { initializeContentObjects, readContent, registerLooseContent, verifyContent, withContentReader, writeContent } from '../src/storage/content-objects.ts';
+import { mountWorkspace, workspaceBackend } from '../src/workspace/workspace.ts';
 import { posixP2, rejectedOperation, waitForReleasedWriters } from './p2-recovery-fixture.ts';
 import { catalogCheckpoint, compareRange, contentBaseline, contentBoundary, contentBytes, contentCatalog, contentDigest,
   contentFixture, contentRow, contentWalBytes, looseContentPath } from './content-interoperability-fixture.ts';
@@ -39,26 +40,35 @@ test('independent SQL verifies the catalog columns, uniqueness, CHECK and WAL mo
   initializeContentObjects(fixture.root);
   using db = contentCatalog(fixture.root);
   expect(db.query('PRAGMA journal_mode').get()).toEqual({ journal_mode: 'wal' });
+  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 1 });
+  expect(() => db.query('SELECT kind FROM content_objects').get()).toThrow(/no such column/i);
   const columns = db.query('SELECT name, type, "notnull" AS required, pk FROM pragma_table_info(\'content_objects\') ORDER BY cid');
   expect(columns.all()).toEqual([
     { name: 'id', type: 'INTEGER', required: 0, pk: 1 },
     { name: 'digest', type: 'TEXT', required: 1, pk: 0 },
     { name: 'size', type: 'INTEGER', required: 1, pk: 0 },
-    { name: 'kind', type: 'INTEGER', required: 1, pk: 0 },
+    { name: 'full_kind', type: 'INTEGER', required: 1, pk: 0 },
     { name: 'body', type: 'BLOB', required: 0, pk: 0 },
   ]);
   const validBlob = contentDigest(Buffer.alloc(0));
   const validLoose = contentDigest(Buffer.from('no SQL body'));
-  db.query('INSERT INTO content_objects(digest,size,kind,body) VALUES (?,0,1,zeroblob(0)), (?,11,0,NULL)').run(validBlob, validLoose);
+  db.query('INSERT INTO content_objects(digest,size,full_kind,body) VALUES (?,0,1,zeroblob(0)), (?,11,0,NULL)').run(validBlob, validLoose);
   expect(contentRow(db, validBlob)).toMatchObject({ size: 0, kind: 1, bodyType: 'blob', bodySize: 0 });
   expect(contentRow(db, validLoose)).toMatchObject({ size: 11, kind: 0, bodyType: 'null', bodySize: null });
-  const insert = db.query('INSERT INTO content_objects(digest,size,kind,body) VALUES (?,?,?,?)');
+  const insert = db.query('INSERT INTO content_objects(digest,size,full_kind,body) VALUES (?,?,?,?)');
   expect(() => insert.run(validBlob, 0, 1, Buffer.alloc(0))).toThrow(/UNIQUE/i);
   const invalid = contentDigest(Buffer.from('invalid row'));
   for (const [size, kind, body] of [
     [-1, 0, null], [0, 2, null], [0, 0, new Uint8Array()], [0, 1, null], [1, 1, new Uint8Array()], [1, 1, 'x'],
   ] as const) expect(() => insert.run(invalid, size, kind, body)).toThrow(/CHECK/i);
   expect(contentRow(db, invalid)).toBeNull();
+  const sourceColumns = db.query(`SELECT name, type, "notnull" AS required, pk
+    FROM pragma_table_info('git_blob_sources') ORDER BY cid`).all();
+  expect(sourceColumns).toEqual([
+    { name: 'digest', type: 'TEXT', required: 1, pk: 1 },
+    { name: 'size', type: 'INTEGER', required: 1, pk: 0 },
+    ...['oid', 'object_format', 'common_dir', 'common_identity', 'verification'].map(name => ({ name, type: 'TEXT', required: 1, pk: 0 })),
+  ]);
 });
 
 test('actual SQLITE_FULL rolls back the production BLOB batch and allows subsequent writes', async () => {
@@ -101,15 +111,17 @@ live('Bun objects reach native ranges and native checkpoints reach Bun across th
 
     const output = new Map(sizes().map((size, i) => [`native-${size}`, contentBytes(size, 940 + i)]));
     for (const [name, bytes] of output) writeFileSync(join(native.cwd, name), bytes);
-    const editedPath = `nested/base-${contentBoundary}`;
-    const original = input.get(editedPath)!;
-    const edited = Buffer.from(original);
-    const patch = contentBytes(37, 948);
-    const fd = openSync(join(native.cwd, editedPath), 'r+');
-    try { assert.equal(writeSync(fd, patch, 0, patch.length, 4093), patch.length); }
-    finally { closeSync(fd); }
-    patch.copy(edited, 4093);
-    output.set(editedPath, edited);
+    const fullEditPath = `nested/base-${contentBoundary}`;
+    const deltaEditPath = `nested/base-${contentBoundary + 1}`;
+    for (const [path, seed] of [[fullEditPath, 948], [deltaEditPath, 950]] as const) {
+      const edited = Buffer.from(input.get(path)!);
+      const patch = contentBytes(37, seed);
+      const fd = openSync(join(native.cwd, path), 'r+');
+      try { assert.equal(writeSync(fd, patch, 0, patch.length, 4093), patch.length); }
+      finally { closeSync(fd); }
+      patch.copy(edited, 4093);
+      output.set(path, edited);
+    }
 
     // Stage the native draft before Bun wins the CAS insert. FUSE may seal
     // the draft on close; other backends can wait until the checkpoint.
@@ -130,23 +142,62 @@ live('Bun objects reach native ranges and native checkpoints reach Bun across th
     const saved = await workspace.checkpoint('native-writer');
     expect(contentRow(catalog, sharedId)?.id).toBe(winnerId);
     expect(saved.changes.map(row => row.path).sort()).toEqual([...output.keys()].sort());
-    expect(count()).toBe(input.size + output.size - 1); // the empty digest already existed
+    expect(count()).toBe(input.size + output.size - 1); // The empty digest was reused; D1 added its fragment instead of a full target.
     const frozen = await workspace.snapshotRoot!('frozen-content', saved.changes);
     for (const [name, bytes] of output) {
       const digest = contentDigest(bytes);
       expect(saved.changes.find(row => row.path === name)).toMatchObject({ object: digest, size: bytes.length });
-      assertCatalogObject(root, digest, bytes, bytes.length <= contentBoundary ? 1 : 0);
+      if (name === deltaEditPath) {
+        const original = input.get(name)!;
+        const delta = catalog.query<{ base: string; baseKind: number; visible: number; rangeBytes: number }, [string]>(`
+          SELECT base_digest AS base, base_kind AS baseKind, visible, length(ranges) AS rangeBytes
+          FROM content_deltas WHERE digest = ?`).get(digest);
+        expect(delta).toEqual({ base: contentDigest(original), baseKind: 0, visible: original.length, rangeBytes: 49 });
+        expect(contentRow(catalog, digest)).toBeNull();
+        expect(existsSync(looseContentPath(root, digest))).toBeFalse();
+        withContentReader(root, reader => {
+          expect(reader.readRange(digest, bytes.length, 4089, 49)).toEqual(bytes.subarray(4089, 4138));
+        });
+      } else {
+        assertCatalogObject(root, digest, bytes, bytes.length <= contentBoundary ? 1 : 0);
+      }
       assert(readContent(root, digest, bytes.length).equals(bytes), `native -> Bun bytes: ${name}`);
       assert(readFileSync(join(frozen.cwd, name)).equals(bytes), `native snapshot bytes: ${name}`);
-      if (name !== editedPath) {
-        expect(existsSync(join(observer.cwd, name))).toBe(false);
-        expect(existsSync(join(root, name))).toBe(false);
+      const original = input.get(name);
+      for (const path of [join(observer.cwd, name), join(root, name)]) {
+        if (original) assert(readFileSync(path).equals(original), `checkpoint changed its original: ${path}`);
+        else expect(existsSync(path)).toBe(false);
       }
     }
-    assert(readFileSync(join(observer.cwd, editedPath)).equals(original));
-    assert(readFileSync(join(root, editedPath)).equals(original));
   } finally { await workspace.close(); }
 }, 30_000);
+
+live('native and Bun read repacked Git sources without writing CAS equivalents', async () => {
+  using fixture = contentFixture();
+  const { root } = fixture;
+  const inputs = new Map(sizes().map((size, i) => [`git-source-${size}.bin`, contentBytes(size, 811 + i)]));
+  const baseline = contentBaseline(root, inputs, 'git');
+  git(root, ['repack', '-ad']).check();
+  git(root, ['prune-packed']).check();
+  const workspace = await mountWorkspace(baseline, 1);
+  try {
+    const view = await workspace.openView('git-source-reader', 1);
+    using db = contentCatalog(root);
+    for (const [path, bytes] of inputs) {
+      const digest = contentDigest(bytes);
+      const fd = openSync(join(view.cwd, path), 'r');
+      try {
+        for (const offset of [0, 4_093, 65_531, Math.max(0, bytes.length - 7), bytes.length]) {
+          compareRange(fd, bytes, offset, 37);
+        }
+      } finally { closeSync(fd); }
+      expect(readFileSync(join(view.cwd, path)).equals(bytes)).toBeTrue();
+      expect(readContent(root, digest, bytes.length).equals(bytes)).toBeTrue();
+      expect(contentRow(db, digest)).toBeNull();
+      expect(existsSync(looseContentPath(root, digest))).toBeFalse();
+    }
+  } finally { await workspace.close(); }
+}, 15_000);
 
 live('native snapshot verification and Bun refuse incorrect authoritative locations without probing valid decoys', async () => {
   using fixture = contentFixture();

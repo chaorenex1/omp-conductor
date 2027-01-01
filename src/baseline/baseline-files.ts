@@ -16,6 +16,7 @@ export type CaptureControl = {
   signal?: AbortSignal;
   scan?: (stage: string) => { onEntry: () => void; onBytes: (bytes: number) => void };
   assertAuthority?: () => void;
+  legacyCapture?: true;
   legacyLooseObjects?: true;
 };
 
@@ -31,6 +32,33 @@ export { directoryMode };
 export const fileMode = 0o100644;
 export const executableMode = 0o100755;
 const windows = process.platform === 'win32';
+
+export function committedNamespace<T extends GitEntry>(rows: readonly T[], signal?: AbortSignal): Map<string, T | BaseEntry> {
+  const entries = new Map<string, T | BaseEntry>();
+  for (const row of rows) {
+    signal?.throwIfAborted();
+    const { path, mode } = row;
+    checkPath(path);
+    if (mode !== fileMode && mode !== executableMode) throw new Error(`Unsupported Git input (symlink, submodule or special mode): ${path}`);
+    const key = fold(path);
+    const collision = entries.get(key);
+    if (collision) throw new Error(`Ambiguous committed path: ${path} collides with ${collision.path}`);
+    entries.set(key, row);
+    for (let end = path.lastIndexOf('/'); end !== -1; end = path.lastIndexOf('/', end - 1)) {
+      const parent = path.slice(0, end);
+      const name = fold(parent);
+      const prior = entries.get(name);
+      if (prior) {
+        if (prior.mode !== directoryMode || prior.path !== parent) {
+          throw new Error(`Ambiguous committed parent: ${parent} collides with ${prior.path}`);
+        }
+        break;
+      }
+      entries.set(name, { path: parent, mode: directoryMode, object: null, size: 0 });
+    }
+  }
+  return entries;
+}
 
 export function safeControl(root: string, create: boolean) {
   for (const path of [join(root, '.omp'), controlPath(root)]) {
@@ -80,16 +108,23 @@ function fileSize(info: BigIntStats) {
   return size;
 }
 
+export class UnstableWorkingFile extends Error {}
+
 function stableFile<T>(path: string, info: BigIntStats, visit: (fd: number, size: number) => T) {
-  const fd = openSync(path, constants.O_RDONLY | (windows ? 0 : constants.O_NOFOLLOW));
+  const verifyName = () => {
+    const current = stat(path);
+    if (!current?.isFile() || !unchanged(info, current)) throw new UnstableWorkingFile(`Working file changed while collecting: ${path}`);
+  };
+  let fd: number;
+  try { fd = openSync(path, constants.O_RDONLY | (windows ? 0 : constants.O_NOFOLLOW | constants.O_NONBLOCK)); }
+  catch (error) { verifyName(); throw error; }
   try {
     const initial = fstatSync(fd, { bigint: true });
-    if (!initial.isFile() || !unchanged(info, initial)) throw new Error(`Working file replaced while collecting: ${path}`);
+    if (!initial.isFile() || !unchanged(info, initial)) throw new UnstableWorkingFile(`Working file replaced while collecting: ${path}`);
+    verifyName();
     const result = visit(fd, fileSize(info));
-    const after = stat(path);
-    if (!after?.isFile() || !unchanged(info, after) || !unchanged(info, fstatSync(fd, { bigint: true }))) {
-      throw new Error(`Working file changed while collecting: ${path}`);
-    }
+    verifyName();
+    if (!unchanged(info, fstatSync(fd, { bigint: true }))) throw new UnstableWorkingFile(`Working file changed while collecting: ${path}`);
     return result;
   } finally { closeSync(fd); }
 }
@@ -98,7 +133,7 @@ function readChunks(fd: number, size: number, bytes: Buffer, visit: (bytes: Buff
   for (let offset = 0; offset < size;) {
     signal?.throwIfAborted();
     const count = readSync(fd, bytes, 0, Math.min(bytes.length, size - offset), offset);
-    if (count === 0) throw new Error('Working file was truncated while collecting.');
+    if (count === 0) throw new UnstableWorkingFile('Working file was truncated while collecting.');
     offset += count;
     visit(count === bytes.length ? bytes : bytes.subarray(0, count));
   }
@@ -129,7 +164,7 @@ export function hashStable(path: string, info: BigIntStats, options: {
     if (oneChunk) {
       for (let offset = 0; offset < size;) {
         const count = readSync(fd, buffer, offset, size - offset, offset);
-        if (!count) throw new Error(`Working file was truncated while collecting: ${path}`);
+        if (!count) throw new UnstableWorkingFile(`Working file was truncated while collecting: ${path}`);
         offset += count;
         onBytes?.(count);
       }
@@ -145,6 +180,54 @@ export function hashStable(path: string, info: BigIntStats, options: {
     } }, signal);
     return { object, size };
   });
+}
+
+function sampleGitignore(root: string) {
+  const path = join(root, '.gitignore');
+  const rootIdentity = directoryIdentity(root);
+  const info = stat(path);
+  if (directoryIdentity(root) !== rootIdentity) throw new Error(`Project root changed while checking ${path}`);
+  const stamp = JSON.stringify([rootIdentity,
+    info ? [identity(info), String(info.mode), String(info.size), String(info.mtimeNs), String(info.ctimeNs)] : null]);
+  return { path, rootIdentity, info, stamp };
+}
+
+/** Metadata-only acceptance check for the one local input to a Git baseline. */
+export function gitignoreStamp(root: string): string {
+  return sampleGitignore(root).stamp;
+}
+
+export function captureGitignore(root: string, rootIdentity: string, original: BaseEntry | undefined,
+  write: ContentWriter, control?: CaptureControl): { stamp: string; overlay?: BaseEntry } {
+  const sample = sampleGitignore(root);
+  const { path, info, stamp } = sample;
+  if (sample.rootIdentity !== rootIdentity) throw new Error(`Project root changed while collecting ${path}`);
+  if (!info) return { stamp };
+  if (!info.isFile() || !info.ino) throw new Error(`Cannot capture ${path}: expected a regular file, not a link or special file.`);
+  if (original?.mode === directoryMode) throw new Error(`Cannot capture ${path}: the committed path is a directory.`);
+  const progress = control?.scan?.('capturing-gitignore');
+  let captured: { object: string; size: number };
+  try {
+    if (gitignoreStamp(root) !== stamp) throw new UnstableWorkingFile('File or project root changed before reading.');
+    if (windows && fold(realpathSync.native(path)) !== fold(path)) throw new Error('Expected a regular file, not a reparse point.');
+    captured = hashStable(path, info, {
+      signal: control?.signal, onBytes: progress?.onBytes, onReread: progress?.onBytes,
+      write(source, signal) {
+        if (source.object !== original?.object || source.size !== original.size) write(source, signal);
+      },
+    });
+  } catch (error) {
+    control?.signal?.throwIfAborted();
+    const reason = error instanceof Error ? error.message : String(error);
+    if (error instanceof UnstableWorkingFile || gitignoreStamp(root) !== stamp) {
+      throw new UnstableWorkingFile(`Working file changed during baseline capture: ${path}: ${reason}`, { cause: error });
+    }
+    throw new Error(`Cannot capture ${path}: ${reason}`, { cause: error });
+  }
+  progress?.onEntry();
+  const { object, size } = captured;
+  if (original?.object === object && original.size === size) return { stamp };
+  return { stamp, overlay: { path: original?.path ?? '.gitignore', mode: original?.mode ?? fileMode, object, size } };
 }
 
 type ScanOptions = {

@@ -16,8 +16,8 @@ import { assertTree, dir, directory, editImage, entry, executable, file, interru
   type Image, type ImageEntry } from './version-replay-fixture.ts';
 
 const run = (values: ImageEntry[]): Image => new Map(values.map(value => [value.path, value]));
-const setup = (root: string, image: Image) => {
-  const fixture = seedReplay(root, image);
+const setup = (root: string, image: Image, capture?: { legacyCapture: true }) => {
+  const fixture = seedReplay(root, image, capture);
   const { baseline, lease } = fixture;
   return { ...fixture, scope: { goalId: lease.goalId, baselineTree: baseline.tree, rootIdentity: baseline.rootIdentity } };
 };
@@ -46,7 +46,7 @@ test('indexed paths, listings and every ancestor interval equal an independent f
   const oldChildren = Array.from({ length: 40 }, (_, i) => file(`pkg/sub/old-${i}`, `old bytes ${i}\n`));
   const start = run([file('line.txt', text), file('empty.bin', ''), file('move.txt', Buffer.from([0, 255, 9])),
     dir('pkg'), dir('pkg/sub'), file('pkg/sub/ghost', 'old\n'), ...oldChildren, dir('pkg/empty')]);
-  const { baseline, lease, store, scope } = setup(temp.root, start);
+  const { baseline, lease, store, scope } = setup(temp.root, start, { legacyCapture: true });
   try {
     using db = new Database(controlLocation(temp.root).file, { strict: true });
     const merged = mergeContent(Buffer.from(text), Buffer.from('label: lilac / group: ten\n'), Buffer.from('label: amber / group: four\n'));

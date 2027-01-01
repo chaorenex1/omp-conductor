@@ -7,6 +7,8 @@ import { directoryMode, executableMode, fileMode, safeControl } from '../baselin
 import { checkPath, digest, isControl } from '../baseline/baseline-git.ts';
 import type { BaseEntry, Baseline } from '../baseline/baseline.ts';
 import { overlayTree, type TreeEntry } from '../collaboration/contribution-replay.ts';
+import { withContentReader, withContentReaderAsync, type VerifyContentOptions } from '../storage/content-objects.ts';
+import { ContributionError } from './contribution-error.ts';
 import { restoreOriginBatch, type LookupOrigins } from './mount-verification.ts';
 import { openWindowsNameOrder } from './windows-names.ts';
 import { nativeCheckpointStamp, stoppedWorkspaceTail, WorkspaceError, type WorkspaceCheckpoint, type WorkspaceEntry, type WorkspaceMappingProof,
@@ -611,6 +613,107 @@ function manifestDigest({ changes, revisions }: WorkspaceCheckpoint, signal?: Ab
   return hash.update(']').digest('hex');
 }
 
+export type SealedDeltaImage = BaseEntry & { object: string; seal: string };
+
+export function mergeDeltaBindings(...lists: readonly (readonly SealedDeltaImage[] | undefined)[]): readonly SealedDeltaImage[] | undefined {
+  let first: readonly SealedDeltaImage[] | undefined;
+  let seen: Map<string, SealedDeltaImage> | undefined;
+  for (const list of lists) {
+    if (!list?.length) continue;
+    if (!first) { first = list; continue; }
+    seen ??= new Map(first.map(item => [item.object, item]));
+    for (const item of list) {
+      const prior = seen.get(item.object);
+      if (prior && (prior.seal !== item.seal || prior.size !== item.size)) {
+        throw unavailableDelta(item.path, item.object, 'The durable D1 binding changed during verification.');
+      }
+      seen.set(item.object, item);
+    }
+  }
+  return seen ? [...seen.values()] : first;
+}
+
+export function assertDeltaBindings(root: string, deltas?: readonly SealedDeltaImage[]) {
+  if (!deltas?.length) return;
+  withContentReader(root, reader => {
+    for (const { path, object, size, seal } of deltas) {
+      try {
+        if (reader.deltaSeal(object, size) !== seal) throw new Error('The verified D1 descriptor changed.');
+      } catch (error) {
+        throw unavailableDelta(path, object, error);
+      }
+    }
+  });
+}
+
+function unavailableDelta(path: string, object: string, error: unknown) {
+  return new ContributionError('PREIMAGE_UNAVAILABLE', `Cannot verify the durable preimage for ${path}.`, {
+    path, object, reason: error instanceof Error ? error.message : String(error),
+  });
+}
+
+/** A shared cold mount records only baseline paths that actually use D1. */
+export function referencedBaselineDeltas(root: string, entries: readonly BaseEntry[], signal?: AbortSignal): SealedDeltaImage[] | undefined {
+  if (!entries.some(entry => entry.object)) return;
+  return withContentReader(root, reader => {
+    if (!reader.hasDeltas()) return;
+    let result: Map<string, SealedDeltaImage> | undefined;
+    for (const entry of entries) {
+      signal?.throwIfAborted();
+      const { path, object, size } = entry;
+      if (!object || result?.get(object)?.size === size) continue;
+      try {
+        const seal = reader.deltaSeal(object, size);
+        if (seal) (result ??= new Map()).set(object, { ...entry, object, seal });
+      } catch (error) {
+        throw unavailableDelta(path, object, error);
+      }
+    }
+    return result && [...result.values()];
+  });
+}
+
+/** Mapping proofs identify logical objects, not the physical D1 binding that supplies their bytes. */
+export async function verifyReferencedDeltas(root: string, entries: Iterable<BaseEntry & { seal?: string }>,
+  options?: VerifyContentOptions & { onObject?: () => void; requireAvailable?: boolean }): Promise<SealedDeltaImage[] | undefined> {
+  function* files() {
+    for (const entry of entries) if (entry.object) yield entry;
+  }
+  const work = files();
+  const first = work.next();
+  if (first.done) return;
+  const verified = new Map<string, SealedDeltaImage>();
+  await withContentReaderAsync(root, async reader => {
+    const hasDeltas = options?.requireAvailable || reader.hasDeltas();
+    for (let item: IteratorResult<BaseEntry & { seal?: string }> = first; !item.done; item = work.next()) {
+      options?.signal?.throwIfAborted();
+      const { path, object, size } = item.value;
+      let { seal } = item.value;
+      if (!object || !hasDeltas && !seal) continue;
+      const previous = verified.get(object);
+      if (previous?.size === size && (!seal || previous.seal === seal)) continue;
+      try {
+        if (!seal && options?.requireAvailable) {
+          const location = reader.locate(object, size);
+          // Ordinary representations need only metadata on the attested path.
+          // An entirely missing descriptor must still fail if nothing supplies this object.
+          if (location.kind !== 'delta') continue;
+          seal = location.seal;
+        }
+        seal ??= reader.deltaSeal(object, size);
+        if (!seal) continue;
+        await reader.verifyDeltaAsync(object, size, seal, options);
+        verified.set(object, { ...item.value, object, seal });
+      } catch (error) {
+        options?.signal?.throwIfAborted();
+        throw unavailableDelta(path, object, error);
+      }
+      options?.onObject?.();
+    }
+  });
+  return verified.size ? [...verified.values()] : undefined;
+}
+
 /** Reopening binds the ledger's numeric origins as well as the path mapping. */
 export async function attestOpen(root: string, baseline: Pick<MountBaseline, 'digest'>, source: WorkspaceCheckpoint | undefined,
   proof: WorkspaceMappingProof, lookup: LookupOrigins, signal?: AbortSignal) {
@@ -629,7 +732,7 @@ export async function attestOpen(root: string, baseline: Pick<MountBaseline, 'di
   return { stamp, manifest };
 }
 
-/** Read the sealed overlay metadata once. No file contents are read by the attested path. */
+/** Bind the sealed overlay, file identities and allocations before checking its durable D1 objects. */
 export async function attestSeed(root: string, baseline: MountBaseline | SparseMountBaseline, baselineId: string, nativeGroup: string, seed: readonly TreeEntry[],
   source: WorkspaceCheckpoint | undefined, proof: WorkspaceMappingProof, lookup: LookupOrigins, signal?: AbortSignal) {
   const stamp = nativeCheckpointStamp(root, proof.checkpointId);

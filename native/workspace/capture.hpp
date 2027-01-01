@@ -130,7 +130,7 @@ struct Target {
     uint64_t priorSize = 0;
 };
 struct Ticket { uint32_t request, index; };
-struct FileResult { Ticket ticket; Stamp stamp; std::string object; bool reusedPrior = false; };
+struct FileResult { Ticket ticket; Stamp stamp; std::string object; bool reusedPrior; std::string deltaSeal; };
 struct Stats {
     CaptureWriterStats writer;
     uint64_t peakPayloadBytes, peakPendingEntries, peakStreams, priorObjects, priorBytes;
@@ -382,7 +382,7 @@ private:
                     data.permit = Permit();
                     std::lock_guard send(output_);
                     cancel();
-                    const FileResult prior{task.ticket, std::move(data.stamp), std::move(data.object), true};
+                    const FileResult prior{task.ticket, std::move(data.stamp), std::move(data.object), true, {}};
                     completed(task.ticket);
                     ++priorObjects_;
                     priorBytes_ += prior.stamp.size;
@@ -461,8 +461,8 @@ private:
                 }
                 idle = std::min(idle, item.idle);
                 auto& data = item.data;
-                objects.push_back({std::move(data.object), data.stamp.size, std::move(data.bytes), std::move(data.temp)});
-                results.push_back({item.ticket, std::move(data.stamp), {}});
+                objects.push_back({std::move(data.object), data.stamp.size, std::move(data.bytes), std::move(data.temp), {}});
+                results.push_back({item.ticket, std::move(data.stamp), {}, false, {}});
             }
             std::exception_ptr error;
             const char* code = "WORKSPACE_OBJECT_STORE";
@@ -487,7 +487,10 @@ private:
                 if (failure.code == "DEADLINE") code = "DEADLINE";
                 error = std::current_exception();
             } catch (const std::exception&) { error = std::current_exception(); }
-            if (!error) for (size_t i = 0; i < results.size(); ++i) results[i].object = std::move(objects[i].digest);
+            if (!error) for (size_t i = 0; i < results.size(); ++i) {
+                results[i].object = std::move(objects[i].digest);
+                results[i].deltaSeal = std::move(objects[i].deltaSeal);
+            }
             // Finalize/destroy borrowed bindings and the stream before returning their permits.
             objects.clear();
             batch.clear();

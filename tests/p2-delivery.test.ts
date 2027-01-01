@@ -171,13 +171,13 @@ test('selecting a migrated goal reads the original reports, retired receipts and
     insertReceipt.run(id, receipt.attemptId, receipt.opKey, JSON.stringify(receipt));
     const otherId = goalId(other);
     insertReceipt.run(otherId, receipt.attemptId, receipt.opKey, JSON.stringify({ ...receipt, goalId: otherId }));
-    db.run('UPDATE goals SET format=5, snapshot=? WHERE id=?', [JSON.stringify({ board: legacy }), rowId]);
+    db.run('UPDATE goals SET goal_format=5, snapshot=? WHERE id=?', [JSON.stringify({ board: legacy }), rowId]);
 
     const lease = store.claimCoordinator('successor');
     expect(store.view().goalPlan?.constraints).toEqual(['Keep the audit log']);
     expect(store.view().freeze).toBeUndefined();
     store.mutate(board => { board.goalPlan!.constraints = ['Current only']; }, lease);
-    const before = db.query<ControlGoal, []>('SELECT id, format, snapshot FROM goals ORDER BY id').all();
+    const before = db.query<ControlGoal, []>('SELECT id, goal_format AS format, snapshot FROM goals ORDER BY id').all();
 
     expect(legacyGoalHistory(root)).toEqual([`#${rowId} · format 5 · read-only migration archive`]);
     const detail = legacyGoalHistory(root, rowId);
@@ -189,7 +189,7 @@ test('selecting a migrated goal reads the original reports, retired receipts and
     expect(await teamHistory(root, other, `legacy ${rowId}`)).toEqual([detail.join('\n')]);
     expect(await teamHistory(root, other, `legacy ${controlGoal(db, otherId)!.id}`)).toEqual(['No matching legacy migration archive.']);
     await expect(exportDelivery(root, destination, rowId)).rejects.toThrow(/Only a closed delivery/);
-    expect(db.query<ControlGoal, []>('SELECT id, format, snapshot FROM goals ORDER BY id').all()).toEqual(before);
+    expect(db.query<ControlGoal, []>('SELECT id, goal_format AS format, snapshot FROM goals ORDER BY id').all()).toEqual(before);
     expect(existsSync(join(root, '.git'))).toBe(false);
     store.releaseCoordinator(lease);
   } finally { other.close(); store.close(); }
@@ -257,13 +257,13 @@ test('selecting a removed legacy delivery exports committed blobs; another team�
     delete board.workspace!.teamName;
     board.freeze = { id: freezeId, state: 'verified', binding: { parent: base.head, tree } };
     board.delivery = { state: 'committed', key: 'old-finish', freezeId, commit, parent: base.head, tree, targetRef };
-    db.run('UPDATE goals SET format=5, snapshot=? WHERE id=?', [JSON.stringify({ board }), rowId]);
+    db.run('UPDATE goals SET goal_format=5, snapshot=? WHERE id=?', [JSON.stringify({ board }), rowId]);
     const preview = previewWorkspaceCleanup(root, { id });
     expect(removeWorkspaces(preview, new Set([id]), new Set())).toMatchObject([{ id, state: 'removed' }]);
     expect(() => openWorkspaceStore(root, id)).toThrow(/not found/i);
     writeFileSync(path, 'Later user work\n');
     const index = readFileSync(base.repository.indexPath);
-    const originals = db.query<ControlGoal, []>('SELECT id, format, snapshot FROM goals ORDER BY id').all();
+    const originals = db.query<ControlGoal, []>('SELECT id, goal_format AS format, snapshot FROM goals ORDER BY id').all();
     expect(await teamHistory(root, current)).toEqual([
       `#2 Coordinator reported Git: committed ${commit} (not independently recorded) · Current report\n#${rowId} ${commit} · Historical delivery`,
     ]);
@@ -275,7 +275,7 @@ test('selecting a removed legacy delivery exports committed blobs; another team�
     expect(readFileSync(path, 'utf8')).toBe('Later user work\n');
     expect(readFileSync(base.repository.indexPath)).toEqual(index);
     expect(git(root, ['rev-parse', 'HEAD']).text()).toBe(commit);
-    expect(db.query<ControlGoal, []>('SELECT id, format, snapshot FROM goals ORDER BY id').all()).toEqual(originals);
+    expect(db.query<ControlGoal, []>('SELECT id, goal_format AS format, snapshot FROM goals ORDER BY id').all()).toEqual(originals);
 
     db.run("UPDATE goals SET snapshot=json_set(snapshot, '$.board.workspaceRemoved.goalId', ?) WHERE id=?", [goalId(current), rowId]);
     rmSync(join(output, 'source.txt'));

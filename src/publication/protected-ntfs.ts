@@ -61,7 +61,7 @@ const wide = (text: string) => Buffer.from(`${text}\0`, 'utf16le');
 
 export type NtfsObject = { handle: bigint; path: string; identity: string; fileId: string; volume: string; directory: boolean };
 export type NtfsInheritedDirectory = { path: string; descriptor: Pointer };
-type Access = 'read' | 'inspect' | 'catalog' | 'content-directory' | 'replace' | 'retire' | 'create' | 'reservation';
+type Access = 'read' | 'inspect' | 'catalog' | 'content-directory' | 'replace' | 'retire' | 'create' | 'reservation' | 'stage';
 
 export class NtfsHandles {
   #native = dlopen('ntdll.dll', nativeOpen);
@@ -271,18 +271,18 @@ export class NtfsHandles {
     attributes.writeBigUInt64LE(parent.handle, 8);
     attributes.writeBigUInt64LE(BigInt(ptr(name)), 16);
     attributes.writeUInt32LE(0x1040, 24); // OBJ_DONT_REPARSE | OBJ_CASE_INSENSITIVE
-    const reserve = access === 'reservation';
-    if (reserve) attributes.writeBigUInt64LE(this.#reservationSecurity!, 32);
+    const temporary = access === 'reservation' || access === 'stage';
+    if (temporary) attributes.writeBigUInt64LE(this.#reservationSecurity!, 32);
     const out = Buffer.alloc(8);
-    const create = access === 'create' || reserve;
-    const writable = !directory && (access === 'create' || access === 'replace' || access === 'retire');
-    const remove = access === 'retire' || reserve;
+    const create = access === 'create' || temporary;
+    const writable = !directory && (access === 'create' || access === 'replace' || access === 'retire' || access === 'stage');
+    const remove = access === 'retire' || temporary;
     const desired = readAttributes | synchronize | (access === 'inspect' || access === 'catalog' ? 0 : readData) |
       (writable ? writeData : 0) | (remove ? deleteAccess : 0) | (directory ? readControl : 0);
     // OPEN_REPARSE_POINT | SYNCHRONOUS_IO_NONALERT; WRITE_THROUGH for changes.
-    // DELETE_ON_CLOSE also releases an unfinished reservation if the process exits.
+    // DELETE_ON_CLOSE also releases an unfinished reservation or private output on process exit.
     const options = 0x200020 | (directory === undefined ? 0 : directory ? 1 : 0x40) |
-      (create || writable ? 2 : 0) | (reserve ? 0x1000 : 0);
+      (access !== 'stage' && (create || writable) ? 2 : 0) | (temporary ? 0x1000 : 0);
     // A catalog handle pins the name but must allow ordinary SQLite reads/writes.
     const share = remove ? 0 : access === 'content-directory' || access === 'catalog' ? 3 : access === 'inspect' ? 7 : shareRead;
     const status = this.#native.symbols.NtCreateFile(out, desired, attributes, this.#result, null, 0x80,
@@ -384,38 +384,55 @@ export class NtfsHandles {
     if (!this.#kernel.symbols.SetFilePointerEx(object.handle, 0n, null, 0)) this.#win(object.path, 'Seek protected file');
   }
 
-  #read(object: NtfsObject, count: number, fn: (chunk: Buffer, length: number) => void) {
+  readWindows(object: NtfsObject, count: number, visit: (bytes: Buffer) => void) {
     if (!count) return;
     const api = this.#kernel.symbols;
-    const chunk = this.#chunk ??= Buffer.allocUnsafe(1024 * 1024);
+    const chunk = this.#chunk ??= Buffer.allocUnsafe(256 * 1024);
     this.#seek(object);
     while (count) {
       if (!api.ReadFile(object.handle, chunk, Math.min(count, chunk.length), this.#result, null)) this.#win(object.path, 'Read protected file');
       const read = this.#result.readUInt32LE();
       if (!read) throw new Error(`Unexpected end of original file: ${object.path}`);
-      fn(chunk, read);
+      visit(read === chunk.length ? chunk : chunk.subarray(0, read));
       count -= read;
     }
   }
 
-  readBytes(object: NtfsObject, size: number) {
-    const bytes = Buffer.allocUnsafe(size);
-    const api = this.#kernel.symbols;
-    this.#seek(object);
-    for (let offset = 0; offset < size;) {
-      const remaining = bytes.subarray(offset, Math.min(offset + 1024 * 1024, size));
-      if (!api.ReadFile(object.handle, remaining, remaining.length, this.#result, null)) this.#win(object.path, 'Read protected original bytes');
-      const count = this.#result.readUInt32LE();
-      if (!count) throw new Error(`Unexpected end of original file: ${object.path}`);
-      offset += count;
-    }
-    return bytes;
-  }
-
   hash(object: NtfsObject, size: number) {
     const hash = createHash('sha256');
-    this.#read(object, size, (chunk, count) => hash.update(chunk.subarray(0, count)));
+    this.readWindows(object, size, bytes => hash.update(bytes));
     return hash.digest('hex');
+  }
+
+  #write(object: NtfsObject, bytes: Buffer) {
+    if (!this.#kernel.symbols.WriteFile(object.handle, bytes, bytes.length, this.#result, null)) this.#win(object.path, 'Write protected file');
+    if (this.#result.readUInt32LE() !== bytes.length) throw new Error(`Short write to protected file: ${object.path}`);
+  }
+
+  withStagedContent<T>(parent: NtfsObject, size: number, digest: string, stream: (write: (bytes: Buffer) => void) => void,
+    install: (source: NtfsObject) => T, signal?: AbortSignal): T {
+    this.prepareReservations();
+    const leaf = `install-${crypto.randomUUID()}`;
+    const path = `${parent.path}/${leaf}`;
+    const handle = this.#open(parent, leaf, path, 'stage', false)!;
+    try {
+      const source = this.#object(handle, path, false);
+      let length = 0;
+      stream(bytes => {
+        if (bytes.length > size - length) throw new Error(`Staged output exceeds planned size: ${digest}`);
+        this.#write(source, bytes);
+        length += bytes.length;
+      });
+      // The producer validates its complete source before returning. Verify what
+      // actually reached the private handle before authorizing any worktree effect.
+      if (!this.#kernel.symbols.FlushFileBuffers(handle)) this.#win(path, 'Flush protected staging file');
+      const actual = this.check(source, false);
+      if (source.volume !== parent.volume || length !== size || actual !== BigInt(size) || this.hash(source, size) !== digest) {
+        throw new Error(`Staged output verification failed: ${digest}`);
+      }
+      signal?.throwIfAborted();
+      return install(source);
+    } finally { this.#closeHandle(handle, path); }
   }
 
   install(object: NtfsObject, source: NtfsObject | Buffer, size: number) {
@@ -428,12 +445,8 @@ export class NtfsHandles {
       this.#win(object.path, 'Truncate protected file');
     }
     this.#seek(object);
-    const write = (chunk: Buffer, count: number) => {
-      if (!api.WriteFile(object.handle, chunk, count, this.#result, null)) this.#win(object.path, 'Write protected file');
-      if (this.#result.readUInt32LE() !== count) throw new Error(`Short write to original file: ${object.path}`);
-    };
-    if (!Buffer.isBuffer(source)) this.#read(source, size, write);
-    else if (size) write(source, size);
+    if (!Buffer.isBuffer(source)) this.readWindows(source, size, bytes => this.#write(object, bytes));
+    else if (size) this.#write(object, source);
     if (!api.FlushFileBuffers(object.handle)) this.#win(object.path, 'Durably install protected file');
   }
 

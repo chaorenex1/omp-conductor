@@ -12,9 +12,10 @@ import { teamDeliveryOutstanding } from '../publication/team-delivery.ts';
 import { recordedBranchDraft } from '../workspace/branch-engine.ts';
 import { readLedger } from '../workspace/checkpoints.ts';
 import { nativeWorkspaceGroup, stoppedWorkspaceTail } from '../workspace/workspace.ts';
-import { controlGoal, controlLocation, currentGoalFormat, firstExecutionFormat, isWorkspaceFormat, readControlBoard,
-  type ControlGoal } from './control-db.ts';
-import { listContentObjects } from './content-objects.ts';
+import { controlGoal, controlLocation, currentGoalFormat, firstContentObjectsFormat, firstExecutionFormat, isWorkspaceFormat, readControlBoard,
+  upgradeExistingControl, type ControlGoal } from './control-db.ts';
+import { listContentObjects, withContentReader } from './content-objects.ts';
+import { markGitProtectionRemoved } from './git-protection.ts';
 import { visitInputHistoryObjects } from './input-history.ts';
 import { merklePageTable, visitMerklePages } from './merkle-pages.ts';
 import { processOwnerState } from './process-identity.ts';
@@ -23,7 +24,8 @@ import { versionTables } from './version-store.ts';
 import { announceWorkspaceCommit, initializeWorkspaceSignals, noteWorkspaceSignal } from './workspace-signals.ts';
 import { assertBaselineCaptureSettled, assertObjectBootstrapSettled, objectMaintenanceBlocker } from './workspace-object-maintenance.ts';
 import { assertWorkspaceJournalStopped, assertWorkspaceProviderStopped, manifestObjects, visitFileImages,
-  workspaceArtifactStamp } from './workspace-collection.ts';
+  requireCollectionFormat, retireArchivedGitProtection, visitDeltaStorage, visitRetainedImages } from './workspace-collection.ts';
+import { workspaceArtifactStamp } from './workspace-leases.ts';
 import { teamNameOf } from './workspace-store.ts';
 
 export type CleanupSelection = { id: string } | { closed: true } | { before: number };
@@ -33,7 +35,8 @@ type RemovedNative = { baseline: string; groups: string[]; scope?: string };
 
 declare module '../planning/model.ts' {
   interface Board {
-    workspaceRemoved?: { goalId: string; at: number; anchor?: CollectionAnchor; historical?: Board; native?: RemovedNative; checkpoints?: RetiredCheckpoint[] };
+    workspaceRemoved?: { goalId: string; at: number; anchor?: CollectionAnchor; historical?: Board; native?: RemovedNative;
+      checkpoints?: RetiredCheckpoint[]; gitProtection?: string };
   }
 }
 
@@ -73,6 +76,7 @@ type WorkspaceEntry = {
   id: string; name?: string; goal: string; updatedAt?: number; state: 'active' | 'protected' | 'closed' | 'stopped';
   blockers: string[]; losses: string[]; branches: { id: string; revision: string; checkpoint?: string }[];
   privateBytes: number; sharedBytes: number; checkpointBytes: number; logicalBytes: number;
+  deltaTargetBytes: number; descriptorBytes: number; fragmentBytes: number; gitBytes: number;
 };
 type Candidate = WorkspaceEntry & { stamp: string; checkpoints: RetiredCheckpoint[]; inventory: Inventory; row: ControlGoal; board: Board };
 export type CleanupPreview = { root: string; rootIdentity: string; controlIdentity: string; workspaces: WorkspaceEntry[];
@@ -202,7 +206,11 @@ function inspect(db: Database, root: string, row: ControlGoal, board: Board, nat
   const ws = board.workspace!, id = ws.goalId;
   const { live, blockers } = blockersFor(db, board, row.format);
   const inventory = emptyInventory();
-  const remember = (object: string, size?: number) => { if (size !== undefined) inventory.objects.set(object, size); };
+  const remember = (object: string, size?: number) => {
+    if (size === undefined) return;
+    if (inventory.objects.has(object) && inventory.objects.get(object) !== size) throw new Error(`Conflicting workspace object size: ${object}`);
+    inventory.objects.set(object, size);
+  };
   for (const [object, size] of native?.objects ?? []) remember(object, size);
   const hash = createHash('sha256').update(row.snapshot);
   const include = (value: unknown) => hash.update(JSON.stringify(value)).update('\n');
@@ -261,6 +269,8 @@ function inspect(db: Database, root: string, row: ControlGoal, board: Board, nat
       });
     }
     if (ws.baselineId && row.format >= currentGoalFormat) visitInputHistoryObjects(db, board, remember);
+    visitFileImages(board, remember);
+    visitRetainedImages(db, remember, id);
     rowScope(db, board, (table, where, scope) => {
       include(table);
       for (const data of db.query<Record<string, unknown>, [string]>(`SELECT * FROM ${table} WHERE ${where}`).iterate(scope)) {
@@ -277,35 +287,94 @@ function inspect(db: Database, root: string, row: ControlGoal, board: Board, nat
   return { id, name: teamNameOf(board), goal: board.goalPlan?.text ?? board.goal, updatedAt: ws.updatedAt,
     state: live ? 'active' : blockers.length ? 'protected' : board.closed ? 'closed' : 'stopped', blockers, losses, branches,
     stamp: hash.digest('hex'), checkpoints: immutable, inventory, row, board, privateBytes: 0, sharedBytes: 0,
+    deltaTargetBytes: 0, descriptorBytes: 0, fragmentBytes: 0, gitBytes: 0,
     checkpointBytes: immutable.reduce((bytes, file) => bytes + file.size, 0), logicalBytes };
 }
 
 function workspaceRows(db: Database): { row: ControlGoal; board: Board }[] {
   if (!has(db, 'goals')) return [];
-  return db.query<ControlGoal, []>('SELECT id,format,snapshot FROM goals ORDER BY id DESC').all().flatMap(row => {
+  requireCollectionFormat(db);
+  return db.query<ControlGoal, []>('SELECT id,goal_format AS format,snapshot FROM goals ORDER BY id DESC').all().flatMap(row => {
     const board = readControlBoard(row);
     if (row.format !== 1 && !isWorkspaceFormat(row.format)) throw new Error(`Unknown workspace format ${row.format}.`);
     return board.workspace ? [{ row, board }] : [];
   });
 }
 
-function sharedRoots(db: Database, root: string): Set<string> {
+function sharedRoots(db: Database): Set<string> {
   const keep = new Set<string>();
   const remember = (object: string) => keep.add(object);
-  for (const table of ['workspace_receipts', 'workspace_record_receipts', 'workspace_publication_plans',
-    'workspace_publication_recovery_source', 'workspace_team_deliveries', 'workspace_team_delivery_paths']) {
-    if (!has(db, table)) continue;
-    const column = table === 'workspace_record_receipts' ? 'result' : 'payload';
-    for (const { body } of db.query<{ body: string }, []>(`SELECT ${column} AS body FROM ${table}`).iterate()) {
-      visitFileImages(JSON.parse(body), remember);
-    }
-  }
-  // Original backups retain catalogue objects as well as old native point files.
-  // Be conservative about estimating release if that immutable archive is present.
-  if (stat(join(root, '.omp', 'conductor', 'input-history-backups'))) {
-    for (const row of listContentObjects(root)) keep.add(row.digest);
-  }
+  visitRetainedImages(db, remember);
+  if (has(db, 'goals')) for (const row of db.query<ControlGoal, []>(`SELECT id,goal_format AS format,snapshot FROM goals
+    WHERE json_type(snapshot,'$.board.workspaceRemoved')='object'`).iterate()) visitFileImages(readControlBoard(row), remember);
   return keep;
+}
+
+/** Expand physical storage, not logical target sizes. Only complete CAS dependencies
+ * enter the byte inventory; a Git pin remains necessary even when a CAS copy exists. */
+function measureContent(root: string, items: Candidate[], selected: ReadonlySet<string>, external?: Set<string>) {
+  const catalogue = stat(join(root, '.omp', 'conductor', 'objects.db'));
+  if (!catalogue) {
+    if (items.some(item => item.row.format >= firstContentObjectsFormat && item.board.workspace!.baselineId)) {
+      throw new Error('Missing workspace object catalogue; cannot verify cleanup.');
+    }
+    return;
+  }
+  const catalogueId = identity(catalogue);
+  const rows = new Map(listContentObjects(root).map(row => [row.digest, row]));
+  if (external && stat(join(root, '.omp', 'conductor', 'input-history-backups'))) {
+    for (const key of rows.keys()) external.add(key);
+  }
+  const owned = new Set<string>();
+  const verified = new Set<string>();
+  withContentReader(root, content => {
+    for (const item of items) {
+      const { objects } = item.inventory;
+      const fragments = new Set<string>(), git = new Set<string>();
+      const includeGit = (key: string, size: number) => {
+        if (!git.has(key)) item.gitBytes += size;
+        git.add(key);
+      };
+      for (const [key, size] of objects) {
+        const row = rows.get(key);
+        if (row?.kind === 'git') {
+          includeGit(key, size);
+          objects.delete(key);
+        } else if (row?.kind === 'delta') {
+          if (size !== row.size) throw new Error(`Inconsistent delta size for ${key}.`);
+          owned.add(key);
+          const verify = selected.has(item.id) && !verified.has(key);
+          const proof = visitDeltaStorage(root, content, rows, row, source => {
+            if (source.kind === 'git') {
+              includeGit(source.digest, source.size);
+              // A same-digest full row and its Git proof retire together.
+              if (!selected.has(item.id) && rows.get(source.digest)?.kind !== 'delta') external?.add(source.digest);
+              return;
+            }
+            if (source.kind === 'fragment' && !fragments.has(source.digest)) {
+              fragments.add(source.digest);
+              item.fragmentBytes += source.size;
+            }
+            objects.set(source.digest, source.size);
+          }, verify);
+          if (verify) verified.add(key);
+          item.stamp = digest(`${item.stamp}\n${catalogueId}\n${proof}`);
+          item.deltaTargetBytes += size;
+          item.descriptorBytes += row.descriptorBytes;
+          objects.set(key, row.descriptorBytes);
+        }
+      }
+    }
+    // Archives and orphaned descriptors outlive the selected team. Their sources
+    // cannot contribute to this selection's estimated release.
+    if (external) for (const row of rows.values()) {
+      if (row.kind === 'delta' && (!owned.has(row.digest) || external.has(row.digest))) {
+        content.visitDependencies(row.digest, row.size, row.seal, dep => {
+          if (dep.kind !== 'git' || rows.get(dep.digest)?.kind !== 'delta') external.add(dep.digest);
+        });
+      }
+    }
+  });
 }
 
 export function previewWorkspaceCleanup(cwd: string, selection?: CleanupSelection): CleanupPreview {
@@ -314,7 +383,7 @@ export function previewWorkspaceCleanup(cwd: string, selection?: CleanupSelectio
   if (!info) return { root, rootIdentity, controlIdentity: '', workspaces: [], approvals: new Map(), estimatedBytes: 0, pendingCheckpoints: [] };
   using db = new Database(file, { readonly: true, strict: true });
   db.exec('PRAGMA busy_timeout=5000');
-  return db.transaction(() => {
+  const { items, candidates, pendingCheckpoints, external } = db.transaction(() => {
     const rows = workspaceRows(db);
     let native: Map<string, NativeInventory> | undefined, nativeError: string | undefined;
     try { native = checkpointInventory(root, rows.map(item => item.board)); }
@@ -329,51 +398,52 @@ export function previewWorkspaceCleanup(cwd: string, selection?: CleanupSelectio
     });
     const candidates = items.filter(item => !selection || ('id' in selection ? item.id === selection.id :
       'closed' in selection ? item.board.closed : item.updatedAt !== undefined && item.updatedAt < selection.before));
-    const selected = new Set(candidates.filter(item => !item.blockers.length && item.board.workspace!.nativeScope).map(item => item.id));
-    const external = sharedRoots(db, root);
-    const retained = new Set(external);
-    const keptPages = new Set<string>();
-    const count = new Map<string, number>();
-    const countPage = new Map<string, number>();
-    for (const item of items) {
-      for (const key of item.inventory.objects.keys()) {
-        count.set(key, (count.get(key) ?? 0) + 1);
-        if (!selected.has(item.id)) retained.add(key);
-      }
-      for (const key of item.inventory.pages.keys()) {
-        countPage.set(key, (countPage.get(key) ?? 0) + 1);
-        if (!selected.has(item.id)) keptPages.add(key);
-      }
-    }
-    const deduplicate = emptyInventory();
-    const approvals = new Map<string, string>();
-    let checkpointBytes = 0;
-    for (const item of candidates) {
-      for (const [key, bytes] of item.inventory.objects) {
-        if (external.has(key) || count.get(key)! > 1) item.sharedBytes += bytes;
-        else item.privateBytes += bytes;
-        if (selected.has(item.id) && !retained.has(key)) deduplicate.objects.set(key, bytes);
-      }
-      for (const [key, bytes] of item.inventory.pages) {
-        if (countPage.get(key)! > 1) item.sharedBytes += bytes;
-        else item.privateBytes += bytes;
-        if (selected.has(item.id) && !keptPages.has(key)) deduplicate.pages.set(key, bytes);
-      }
-      if (!item.blockers.length) checkpointBytes += item.checkpointBytes;
-      item.privateBytes += item.checkpointBytes;
-      if (!item.blockers.length) approvals.set(item.id, item.stamp);
-    }
-    let estimatedBytes = 0;
-    if (selection) {
-      estimatedBytes = checkpointBytes;
-      for (const size of deduplicate.objects.values()) estimatedBytes += size;
-      for (const size of deduplicate.pages.values()) estimatedBytes += size;
-    }
-    const workspaces = candidates.map(({ stamp: _stamp, checkpoints: _checkpoints, inventory: _inventory, row: _row, board: _board, ...item }) => item);
     const pendingCheckpoints = has(db, 'goals') ? db.query<{ id: string }, []>(`SELECT json_extract(snapshot,'$.board.workspaceRemoved.goalId') AS id
       FROM goals WHERE json_type(snapshot,'$.board.workspaceRemoved.checkpoints')='array'`).all().map(row => row.id) : [];
-    return { root, rootIdentity, controlIdentity: identity(info), workspaces, approvals, estimatedBytes, pendingCheckpoints };
+    return { items, candidates, pendingCheckpoints, external: sharedRoots(db) };
   }).deferred();
+  const selected = new Set(candidates.filter(item => !item.blockers.length && item.board.workspace!.nativeScope).map(item => item.id));
+  measureContent(root, items, selection ? selected : new Set(), external);
+  const retained = new Set(external);
+  const keptPages = new Set<string>();
+  const count = new Map<string, number>();
+  const countPage = new Map<string, number>();
+  for (const item of items) {
+    for (const key of item.inventory.objects.keys()) {
+      count.set(key, (count.get(key) ?? 0) + 1);
+      if (!selected.has(item.id)) retained.add(key);
+    }
+    for (const key of item.inventory.pages.keys()) {
+      countPage.set(key, (countPage.get(key) ?? 0) + 1);
+      if (!selected.has(item.id)) keptPages.add(key);
+    }
+  }
+  const deduplicate = emptyInventory();
+  const approvals = new Map<string, string>();
+  let checkpointBytes = 0;
+  for (const item of candidates) {
+    for (const [key, bytes] of item.inventory.objects) {
+      if (external.has(key) || count.get(key)! > 1) item.sharedBytes += bytes;
+      else item.privateBytes += bytes;
+      if (selected.has(item.id) && !retained.has(key)) deduplicate.objects.set(key, bytes);
+    }
+    for (const [key, bytes] of item.inventory.pages) {
+      if (countPage.get(key)! > 1) item.sharedBytes += bytes;
+      else item.privateBytes += bytes;
+      if (selected.has(item.id) && !keptPages.has(key)) deduplicate.pages.set(key, bytes);
+    }
+    if (!item.blockers.length) checkpointBytes += item.checkpointBytes;
+    item.privateBytes += item.checkpointBytes;
+    if (!item.blockers.length) approvals.set(item.id, item.stamp);
+  }
+  let estimatedBytes = 0;
+  if (selection) {
+    estimatedBytes = checkpointBytes;
+    for (const size of deduplicate.objects.values()) estimatedBytes += size;
+    for (const size of deduplicate.pages.values()) estimatedBytes += size;
+  }
+  const workspaces = candidates.map(({ stamp: _stamp, checkpoints: _checkpoints, inventory: _inventory, row: _row, board: _board, ...item }) => item);
+  return { root, rootIdentity, controlIdentity: identity(info), workspaces, approvals, estimatedBytes, pendingCheckpoints };
 }
 
 function archive(board: Board, at: number, checkpoints: RetiredCheckpoint[]): Board {
@@ -388,11 +458,13 @@ function archive(board: Board, at: number, checkpoints: RetiredCheckpoint[]): Bo
     groups: (board.groups ?? []).map(group => group.groupId) } : undefined;
   return { goal: board.goal, projectGoal: board.projectGoal, closed: true, paused: false, decisions: [], tickets: [],
     supervision: board.supervision, teamDelivery: board.teamDelivery, delivery: board.delivery, freeze: board.freeze,
-    workspaceRemoved: { goalId: ws.goalId, at, anchor, historical, native, ...(checkpoints.length ? { checkpoints } : {}) } };
+    workspaceRemoved: { goalId: ws.goalId, at, anchor, historical, native, gitProtection: ws.gitProtection,
+      ...(checkpoints.length ? { checkpoints } : {}) } };
 }
 
 export function removeWorkspaces(preview: CleanupPreview, confirmed: ReadonlySet<string>, discard: ReadonlySet<string>): CleanupResult[] {
   if (!confirmed.size) return [];
+  upgradeExistingControl(preview.root);
   const { root, file } = controlLocation(preview.root);
   using db = new Database(file, { readwrite: true, strict: true });
   db.exec('PRAGMA busy_timeout=5000');
@@ -412,6 +484,7 @@ export function removeWorkspaces(preview: CleanupPreview, confirmed: ReadonlySet
       }).deferred();
       if (!actual) return { id, state: 'skipped', reason: 'The original workspace no longer exists.' };
       if (actual.blockers.length) return { id, state: 'skipped', reason: actual.blockers.join(' ') };
+      measureContent(root, [actual], confirmed);
       if (actual.stamp !== preview.approvals.get(id)) return { id, state: 'skipped', reason: 'The workspace state or recovery data changed; preview again.' };
       const archived = JSON.stringify({ board: archive(actual.board, Date.now(), actual.checkpoints) });
       const result = db.transaction((): CleanupResult => {
@@ -436,6 +509,7 @@ export function removeWorkspaces(preview: CleanupPreview, confirmed: ReadonlySet
             }
           }
         }
+        markGitProtectionRemoved(db, ws);
         rowScope(db, actual.board, (table, where, scope) => db.run(`DELETE FROM ${table} WHERE ${where}`, [scope]));
         db.run('UPDATE goals SET snapshot=? WHERE id=?', [archived, actual.row.id]);
         initializeWorkspaceSignals(db);
@@ -443,7 +517,13 @@ export function removeWorkspaces(preview: CleanupPreview, confirmed: ReadonlySet
         db.run('DELETE FROM workspace_signals WHERE goal_id=?', [id]);
         return { id, state: 'removed', logicalBytes: actual.logicalBytes - Buffer.byteLength(archived), pendingBytes: previous.privateBytes };
       }).immediate();
-      if (result.state === 'removed') announceWorkspaceCommit(file);
+      if (result.state === 'removed') {
+        announceWorkspaceCommit(file);
+        if (actual.board.workspace!.gitProtection) {
+          try { retireArchivedGitProtection(db, root, id); }
+          catch (error) { result.reason = `Git baseline protection retirement pending: ${String(error)}`; }
+        }
+      }
       return result;
     } catch (error) { return { id, state: 'failed', reason: error instanceof Error ? error.message : String(error) }; }
   });

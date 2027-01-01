@@ -13,10 +13,14 @@ const statFs = { args: ['i32', 'ptr'], returns: 'i32' } as const;
 const errnoLocation = { args: [], returns: 'ptr' } as const;
 const flock = { args: ['i32', 'i32'], returns: 'i32' } as const;
 const mkdirat = { args: ['i32', 'ptr', 'u32'], returns: 'i32' } as const;
+const createAt = { args: ['i32', 'ptr', 'i32', 'u32'], returns: 'i32' } as const;
+const unlinkat = { args: ['i32', 'ptr', 'i32'], returns: 'i32' } as const;
 const rename = { args: ['i32', 'ptr', 'i32', 'ptr', 'u32'], returns: 'i32' } as const;
 
 type Libc = {
   open(parent: number, path: Buffer, flags: number): number;
+  create(parent: number, path: Buffer, flags: number, mode: number): number;
+  unlink(parent: number, path: Buffer, flags: number): number;
   stat(fd: number, buffer: Buffer): number;
   lock(fd: number, flags: number): number;
   mkdir(parent: number, path: Buffer, mode: number): number;
@@ -28,22 +32,24 @@ function openLibc(): Libc {
   if (!supportedAbi) throw new Error('No dirfd probe ABI for this platform and architecture');
   if (darwin) {
     const path = '/usr/lib/libSystem.B.dylib';
-    const common = { openat: openAt, flock, mkdirat, renameatx_np: rename, __error: errnoLocation };
+    // The fixed-argument wrapper is required for Darwin arm64's variadic ABI.
+    const common = { openat: openAt, __openat: createAt, unlinkat, flock, mkdirat, renameatx_np: rename, __error: errnoLocation };
     // Darwin x86-64 exports both statfs layouts; arm64 has only the modern one.
     if (process.arch === 'x64') {
       const library = dlopen(path, { ...common, 'fstatfs$INODE64': statFs });
       const api = library.symbols;
-      return { open: api.openat, stat: api['fstatfs$INODE64'], lock: api.flock, mkdir: api.mkdirat,
+      return { open: api.openat, create: api.__openat, unlink: api.unlinkat, stat: api['fstatfs$INODE64'], lock: api.flock, mkdir: api.mkdirat,
         move: api.renameatx_np, errno: api.__error, close: () => library.close() };
     }
     const library = dlopen(path, { ...common, fstatfs: statFs });
     const api = library.symbols;
-    return { open: api.openat, stat: api.fstatfs, lock: api.flock, mkdir: api.mkdirat,
+    return { open: api.openat, create: api.__openat, unlink: api.unlinkat, stat: api.fstatfs, lock: api.flock, mkdir: api.mkdirat,
       move: api.renameatx_np, errno: api.__error, close: () => library.close() };
   }
-  const library = dlopen('libc.so.6', { openat: openAt, fstatfs: statFs, flock, mkdirat, renameat2: rename, __errno_location: errnoLocation });
+  const library = dlopen('libc.so.6', { openat: createAt, fstatfs: statFs, flock, mkdirat, unlinkat, renameat2: rename, __errno_location: errnoLocation });
   const api = library.symbols;
-  return { open: api.openat, stat: api.fstatfs, lock: api.flock, mkdir: api.mkdirat,
+  return { open: (parent, name, flags) => api.openat(parent, name, flags, 0),
+    create: api.openat, unlink: api.unlinkat, stat: api.fstatfs, lock: api.flock, mkdir: api.mkdirat,
     move: api.renameat2, errno: api.__errno_location, close: () => library.close() };
 }
 
@@ -212,6 +218,21 @@ export class PosixWorktree {
     const code = errno ? read.i32(errno) : undefined;
     if (code === os.errno.ENOENT) return;
     throw new PosixProbeError(name, 'path-lookup', `Cannot open ${kind} without following links (errno ${code}): ${name}`, code);
+  }
+
+  createFile(parent: number, name: string) {
+    this.#last();
+    const errno = this.#libc.errno();
+    const fd = this.#libc.create(parent, leaf(name), noFollow | fs.O_CREAT | fs.O_EXCL | fs.O_RDWR, 0o600);
+    if (fd < 0) throw new Error(`Cannot create protected staging file (errno ${errno && read.i32(errno)}): ${name}`);
+    return fd;
+  }
+
+  unlinkFile(parent: number, name: string) {
+    this.#last();
+    const errno = this.#libc.errno();
+    if (this.#libc.unlink(parent, leaf(name), 0) !== 0)
+      throw new Error(`Cannot remove protected staging file (errno ${errno && read.i32(errno)}): ${name}`);
   }
 
   mkdir(parent: number, name: string) {

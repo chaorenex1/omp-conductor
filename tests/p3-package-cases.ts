@@ -1,9 +1,11 @@
 import { strict as assert } from 'node:assert';
+import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { Database } from 'bun:sqlite';
 import { isolateDaemonForSmokeTest } from '@oh-my-pi/pi-coding-agent/daemon/client';
+import { goalFormatColumn } from '../src/storage/control-db.ts';
 import { Driver, Evidence, Fixture, mainPromptSections, rpc, terminal } from './p0-driver.ts';
 import { sha256 } from './team-acceptance-install.ts';
 const controlFile = (f: Fixture) => join(f.cwd, '.omp', 'conductor', 'state.db');
@@ -43,7 +45,7 @@ function preserveSnapshots(f: Fixture, label: string, before: FixtureSnapshots) 
   assert.deepEqual(after, before, `${label} changed project or private Conductor state`);
 }
 
-async function withFixture(root: string, name: string, launcher: string, run: (f: Fixture) => Promise<void>) {
+async function withFixture(root: string, name: string, launcher: string, run: (f: Fixture) => void | Promise<void>) {
   const evidence = new Evidence(root, name, launcher);
   console.log(`Package ${name}: ${evidence.dir}`);
   try {
@@ -57,7 +59,28 @@ async function withFixture(root: string, name: string, launcher: string, run: (f
   }
 }
 
-export function refused(root: string, name: string, launcher: string, reason: RegExp, setup?: (f: Fixture) => void) {
+export function refusedLaunch(root: string, name: string, launcher: string, reason: RegExp) {
+  return withFixture(root, name, launcher, f => {
+    f.env.OMP_DAEMON_DIR = join(f.dir, 'daemon');
+    const beforeGit = f.gitState('before-refusal');
+    const before = fixtureSnapshots(f);
+    const beforeProfile = snapshot(f.profile);
+    const [node, ...args] = f.args();
+    const result = spawnSync(node, [...args, '--mode', 'rpc'], { cwd: f.cwd, env: f.env,
+      stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', timeout: 5_000, windowsHide: true });
+    f.evidence.note('launcher-refusal', { exitCode: result.status, stdout: result.stdout, stderr: result.stderr });
+    assert.ifError(result.error);
+    assert(result.status !== null && result.status !== 0, 'The launcher did not exit with a startup error');
+    assert.match(result.stderr, reason, 'The launcher did not report the expected component error');
+    assert.equal(result.stdout.trim(), '', 'The rejected launcher entered RPC');
+    preserveSnapshots(f, 'after-refusal', before);
+    assert.deepEqual(f.gitState('after-refusal'), beforeGit);
+    assert.deepEqual(snapshot(f.profile), beforeProfile, 'The rejected launcher changed the isolated profile');
+    assert(!existsSync(f.env.OMP_DAEMON_DIR), 'The rejected launcher started a daemon');
+  });
+}
+
+function refused(root: string, name: string, launcher: string, reason: RegExp, setup?: (f: Fixture) => void) {
   return withFixture(root, name, launcher, async f => {
     setup?.(f);
     const before = fixtureSnapshots(f);
@@ -171,6 +194,7 @@ async function legacyArchive(root: string, launcher: string) {
       paths.length, 'The installed archive command exported extra or missing files');
     for (const path of paths) assert.equal(readFileSync(join(destination, path), 'utf8'), f.git('show', `${commit}:${path}`));
     using db = new Database(controlFile(f), { readonly: true });
+    assert.equal(goalFormatColumn(db), 'format', 'Read-only archive commands must not migrate the legacy schema');
     assert.deepEqual(db.query('SELECT id, format, snapshot FROM goals').all(), [{ id: 1, format: 1, snapshot: archive }]);
     assert.deepEqual(f.gitState('after-archive'), before);
     assert.deepEqual(snapshot(dirname(repo)), privateBefore);

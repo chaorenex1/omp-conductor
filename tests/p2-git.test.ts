@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { captureProject } from '../src/baseline/baseline-capture.ts';
-import { git } from '../src/baseline/baseline-git.ts';
+import { digest, git } from '../src/baseline/baseline-git.ts';
 import { readContent } from '../src/storage/content-objects.ts';
 import { revisionChanges, revisionTree } from '../src/storage/version-store.ts';
 import { openWorkspaceStore } from '../src/storage/workspace-store.ts';
@@ -43,9 +43,11 @@ test('startup captures the requested team even when a newer team exists', () => 
     const source = join(scope, 'source.txt');
     writeFileSync(source, 'Staged value\n');
     git(scope, ['add', '--', 'source.txt']).check();
-    writeFileSync(source, 'First snapshot\n');
+    writeFileSync(source, 'User working copy\n');
+    const ignore = join(scope, '.gitignore');
+    writeFileSync(ignore, 'first-rule\n');
     writeFileSync(join(scope, 'extra.txt'), 'Untracked input\n');
-    writeFileSync(join(scope, 'ignored.txt'), 'Visible ignored input\n');
+    writeFileSync(join(scope, 'ignored.txt'), 'Ignored input\n');
     const internal = join(scope, '.omp', 'conductor', 'mounts', 'test');
     mkdirSync(internal, { recursive: true });
     writeFileSync(join(internal, 'other-team.txt'), 'Another branch\n');
@@ -55,15 +57,14 @@ test('startup captures the requested team even when a newer team exists', () => 
 
     await captureProject(one, oneLease);
     expect(two.view().workspace!.baselineId).toBeUndefined();
-    writeFileSync(source, 'Second snapshot\n');
+    writeFileSync(ignore, 'second-rule\n');
     await captureProject(two, twoLease);
 
-    for (const [store, content] of [[one, 'First snapshot\n'], [two, 'Second snapshot\n']] as const) {
+    for (const [store, rules] of [[one, 'first-rule\n'], [two, 'second-rule\n']] as const) {
       const baseline = store.baseline();
       expect(baseline.head).toBe(head);
       expect(baseline.targetRef).toBe('refs/heads/team');
-      const staged = baseline.index.entries.find(entry => entry.path === 'source.txt')!;
-      expect(readContent(scope, staged.object!, staged.size).toString()).toBe('Staged value\n');
+      expect(baseline.index).toEqual({ fingerprint: digest(index), entries: [] });
       store.read((board, db) => {
         const { goalId, head: mainline } = board.workspace!;
         const tree = revisionTree(db, baseline, mainline!, goalId);
@@ -71,15 +72,17 @@ test('startup captures the requested team even when a newer team exists', () => 
           const entry = tree.get(path)!;
           return readContent(scope, entry.object!, entry.size).toString();
         };
-        expect(bytes('source.txt')).toBe(content);
-        expect(bytes('extra.txt')).toBe('Untracked input\n');
-        expect(bytes('ignored.txt')).toBe('Visible ignored input\n');
-        expect(tree.has('.omp')).toBeFalse();
+        expect(bytes('source.txt')).toBe('Parent value\n');
+        expect(bytes('.gitignore')).toBe(rules);
+        for (const path of ['extra.txt', 'ignored.txt', 'outside.txt', '.omp']) expect(tree.has(path)).toBeFalse();
         expect(revisionChanges(db, baseline, baseline.tree, mainline!, goalId)).toEqual([]);
       });
     }
     expect(readFileSync(indexPath)).toEqual(index);
     expect(git(root, ['rev-parse', 'HEAD']).text()).toBe(head);
+    expect(git(scope, ['show', ':project/source.txt']).check().toString()).toBe('Staged value\n');
+    expect(readFileSync(source, 'utf8')).toBe('User working copy\n');
+    expect(readFileSync(ignore, 'utf8')).toBe('second-rule\n');
   } finally {
     two.close();
     one.close();

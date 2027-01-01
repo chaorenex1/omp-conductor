@@ -119,7 +119,7 @@ function verifyCatalog(root: string, entries: readonly Entry[], materialized: nu
   assert.deepEqual(db.query('PRAGMA integrity_check').values(), [['ok']]);
   assert.deepEqual(db.query('PRAGMA journal_mode').values(), [['wal']]);
   const cas = db.query<{ kind: number; size: number; body: Uint8Array }, [string]>(
-    'SELECT kind,size,body FROM content_objects WHERE digest=?');
+    'SELECT full_kind AS kind,size,body FROM content_objects WHERE digest=?');
   const retained = materialized < entries.length ? db.query<{ byte_length: number; object_id: string; snapshot_id: string;
     kind: string; object_format: string; byte_semantics: string; compressed_bytes: Uint8Array }, [string]>(
     'SELECT byte_length,object_id,snapshot_id,kind,object_format,byte_semantics,compressed_bytes FROM retained_content_sources WHERE id=?') : undefined;
@@ -206,8 +206,8 @@ function counters(before: WorkspaceStats, after: WorkspaceStats) {
     cleanEvictions: after.cleanEvictions - before.cleanEvictions, directReads: after.directReads - before.directReads,
     memory: { cleanBytes: after.cleanBytes, cleanPeakBytes: after.cleanPeakBytes, cleanBudgetBytes: after.cleanBudgetBytes,
       wholeBytes: after.wholeBytes, rangeBytes: after.rangeBytes, indexBytes: after.indexBytes, indexPeakBytes: after.indexPeakBytes,
-      dirtyBytes: after.dirtyBytes, dirtyPeakBytes: after.dirtyPeakBytes, bufferBytes: after.bufferBytes,
-      bufferPeakBytes: after.bufferPeakBytes, sqliteBytes: after.sqliteBytes, sqlitePeakBytes: after.sqlitePeakBytes } };
+      privateResidentBytes: after.privateResidentBytes, privateResidentPeakBytes: after.privateResidentPeakBytes,
+      budget: after.budget, sqliteBytes: after.sqliteBytes, sqlitePeakBytes: after.sqlitePeakBytes } };
 }
 
 async function readDemand(readers: readonly Read[], selected: readonly Entry[]) {

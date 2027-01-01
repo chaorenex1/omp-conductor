@@ -4,6 +4,9 @@ import { closeSync, fsyncSync, fstatSync, readdirSync, unlinkSync, type BigIntSt
 import { join, parse } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { readBaselineRecord } from '../baseline/baseline-capture.ts';
+import { collectGitManifests } from '../baseline/git-manifest.ts';
+import { releaseRemovedGitProtection } from './git-protection.ts';
+import { verifyGitSources } from './git-blob-sources.ts';
 import type { Baseline } from '../baseline/baseline.ts';
 import { checkPath, decode, digest, directoryIdentity, identity, isControl, stat } from '../baseline/baseline-git.ts';
 import { directoryMode, executableMode, fileMode, readStable } from '../baseline/baseline-files.ts';
@@ -13,10 +16,11 @@ import { PosixWorktree } from '../publication/posix-worktree.ts';
 import { NtfsHandles, type NtfsObject } from '../publication/protected-ntfs.ts';
 import { assertWorktreePublicationClear } from '../publication/publication-input.ts';
 import { nativeWorkspaceGroup, stoppedWorkspaceTail } from '../workspace/workspace.ts';
-import { listContentObjects, objectCollectionSpace, removeContentObjectRow, removeContentObjectRows, verifyLegacyContent,
-  withContentReader, type ContentMetadata } from './content-objects.ts';
+import { assertDeltaSeals, contentRetirementBatch, listContentObjects, objectCollectionSpace, removeContentObjectRow, removeContentObjectRows, verifyLegacyContent,
+  withContentReader, type ContentDependency, type ContentMetadata, type ContentReader, type ContentRetirement } from './content-objects.ts';
 import { controlLocation, currentGoalFormat, firstContentObjectsFormat, firstExecutionFormat, firstInputHistoryFormat,
-  firstMerkleFormat, firstVersionGraphFormat, firstWorkspaceFormat, isWorkspaceFormat, controlGoal, readControlBoard, type ControlGoal } from './control-db.ts';
+  firstMerkleFormat, firstVersionGraphFormat, firstWorkspaceFormat, isWorkspaceFormat, controlGoal, goalFormatColumn, readControlBoard,
+  upgradeExistingControl, type ControlGoal } from './control-db.ts';
 import { executionReportStampTable } from './execution-reports.ts';
 import { inputHistoryTables, visitDeltas, visitInputHistoryObjects } from './input-history.ts';
 import { pageDigest } from './merkle-page-codec.ts';
@@ -27,6 +31,7 @@ import { inputBackupDirectory, verifyInputBackupDatabase, type InputBackupAudit,
   type PendingInputBackup } from './workspace-input-upgrade.ts';
 import type { WorkspaceStore } from './workspace-store.ts';
 import type { CollectionAnchor, RetiredCheckpoint } from './workspace-management.ts';
+import { assertNativeLeaseStopped, checkpointDirectory, workspaceArtifactStamp } from './workspace-leases.ts';
 import { assertObjectWritersStopped, contentSpoolTable, contentWriterTable, maintenanceStopped, objectBootstrapTable, ownsObjectMaintenance,
   readObjectMaintenance, reserveObjectMaintenance } from './workspace-object-maintenance.ts';
 import { readRevisionPayload } from './version-legacy.ts';
@@ -35,13 +40,15 @@ import { assertVersionExists, versionPins, versionTables, visitVersionObjects } 
 import { archivedMerkleCutovers, merkleUpgradeTable, retireArchivedMerkleCutovers } from './workspace-merkle-upgrade.ts';
 
 type LooseCandidate = { identity: string; mtime: string; ctime: string };
-type Candidate = { digest: string; size: number; row: ContentMetadata | null; loose?: LooseCandidate };
+type Candidate = { digest: string; size: number; row: ContentMetadata | null; loose?: LooseCandidate; dependencies?: string;
+  preserveGitSource?: true };
 type PageCandidate = Pick<Candidate, 'digest' | 'size'>;
 type CollectionPlan = { approval: string; goalId: string; runEpoch: number; goalRev: number; rootIdentity: string;
   objectIdentity: string; catalogueIdentity: string; archive?: string; candidates: Candidate[]; pages?: PageCandidate[];
   deltaSets?: PageCandidate[]; cutovers?: string[] };
 type CountAndBytes = { candidates: number; bytes: number };
-type StorageStats = { bytes: number; byKind: Record<'blob' | 'loose' | 'retained', CountAndBytes> };
+type StorageStats = { bytes: number; byKind: Record<'blob' | 'loose' | 'retained' | 'git', CountAndBytes> &
+  { delta: CountAndBytes & { targetBytes: number } } };
 type MerkleSweepStats = { merklePages: CountAndBytes; inputDeltaSets: CountAndBytes; abandonedMerkleCutovers: number };
 type CollectionPreview = StorageStats & MerkleSweepStats & { candidates: number; approval: string; recovering: boolean };
 type CollectionResult = StorageStats & MerkleSweepStats & { collected: number; reusablePages: number; reusableBytes: number;
@@ -55,7 +62,8 @@ const maxBatch = 128;
 // Explicit schemas: the encoded indexes are handled separately from JSON file images.
 const indexedTables = new Set<string>([...inputHistoryTables, ...realIndexTables, ...versionTables, 'workspace_refs',
   'workspace_input_upgrades', merkleUpgradeTable, 'workspace_execution_reports', executionReportStampTable, 'workspace_main_revisions', 'workspace_main_revision_chunks',
-  'workspace_baselines', 'workspace_baseline_payloads', 'workspace_object_maintenance', contentWriterTable, contentSpoolTable, objectBootstrapTable,
+  'workspace_baselines', 'workspace_baseline_payloads', 'workspace_git_protections', 'workspace_git_manifests',
+  'workspace_object_maintenance', contentWriterTable, contentSpoolTable, objectBootstrapTable,
   'workspace_signals', 'member_counts', 'workspace_team_delivery_identities', 'workspace_team_delivery_steps',
   'workspace_collab_draft_keys', 'workspace_collab_save_cursor', 'workspace_operation_queue']);
 const imageColumns: Readonly<Record<string, string>> = {
@@ -153,10 +161,7 @@ export function manifestObjects(data: Buffer, id: string, mark: MarkObject): Nat
 }
 
 function sameRow(a: ContentMetadata | undefined, b: ContentMetadata | null): boolean {
-  if (!b) return a === undefined;
-  if (!a || a.digest !== b.digest || a.kind !== b.kind || a.size !== b.size) return false;
-  if (a.kind === 'retained') return b.kind === 'retained' && isDeepStrictEqual(a.source, b.source);
-  return b.kind !== 'retained' && a.id === b.id;
+  return isDeepStrictEqual(a ?? null, b);
 }
 
 function matchesLoose(info: BigIntStats, item: Candidate): boolean {
@@ -166,13 +171,59 @@ function matchesLoose(info: BigIntStats, item: Candidate): boolean {
 }
 
 function storageStats(candidates: readonly Candidate[]): StorageStats {
-  const byKind = { blob: { candidates: 0, bytes: 0 }, loose: { candidates: 0, bytes: 0 }, retained: { candidates: 0, bytes: 0 } };
-  for (const item of candidates) {
-    const bucket = byKind[item.loose ? 'loose' : item.row?.kind === 'retained' ? 'retained' : 'blob'];
+  const byKind = { blob: { candidates: 0, bytes: 0 }, loose: { candidates: 0, bytes: 0 }, retained: { candidates: 0, bytes: 0 },
+    git: { candidates: 0, bytes: 0 }, delta: { candidates: 0, bytes: 0, targetBytes: 0 } };
+  for (const { row, size } of candidates) {
+    const bucket = byKind[row?.kind ?? 'loose'];
     bucket.candidates++;
-    bucket.bytes += item.size;
+    if (row?.kind === 'delta') {
+      bucket.bytes += row.descriptorBytes;
+      byKind.delta.targetBytes += size;
+    } else if (row?.kind !== 'git') bucket.bytes += size;
   }
-  return { byKind, bytes: byKind.blob.bytes + byKind.loose.bytes + byKind.retained.bytes };
+  return { byKind, bytes: byKind.blob.bytes + byKind.loose.bytes + byKind.retained.bytes + byKind.delta.bytes };
+}
+
+/** Bind a compact approval to the exact physical sources, never to a materialized target.
+ * Git proof may coexist with a full object: the same catalogue retirement would delete both. */
+export function visitDeltaStorage(root: string, content: ContentReader, rows: ReadonlyMap<string, ContentMetadata>,
+  row: Extract<ContentMetadata, { kind: 'delta' }>, visit: (source: ContentDependency) => void, verify: boolean): string {
+  const hash = createHash('sha256').update(JSON.stringify(row));
+  content.visitDependencies(row.digest, row.size, row.seal, source => {
+    const found = rows.get(source.digest);
+    if (!found || found.size !== source.size || (source.kind === 'git'
+      ? (found.kind === 'git' ? found.source : found.gitSource)?.oid !== source.oid
+      : found.kind !== 'loose' && !(source.kind === 'fragment' && found.kind === 'blob'))) {
+      throw new Error(`Unverified delta source ${source.digest} for ${row.digest}.`);
+    }
+    // A bound Git edge does not read a coexisting D1. Its proof must remain
+    // stable across retirement of that unrelated descriptor and crash replay.
+    hash.update(JSON.stringify(source.kind === 'git' ? found.kind === 'git' ? found.source : found.gitSource : found));
+    if (source.kind !== 'git' && found.kind === 'loose') {
+      const info = stat(join(root, '.omp', 'conductor', 'objects', source.digest));
+      if (!info?.isFile() || info.size !== BigInt(source.size)) throw new Error(`Missing delta source ${source.digest}.`);
+      hash.update(workspaceArtifactStamp(info));
+    }
+    visit(source);
+  });
+  if (verify) content.verifyDelta(row.digest, row.size, row.seal);
+  return hash.digest('hex');
+}
+
+// Preserve dependencies of *all* descriptors through this batch, including orphans and
+// candidates past the batch limit. Only a later approval may retire the last source.
+function deltaInventory(root: string, rows: ReadonlyMap<string, ContentMetadata>, verify: boolean) {
+  const sources = new Set<string>();
+  const proofs = new Map<string, string>();
+  const fingerprint = createHash('sha256');
+  withContentReader(root, content => {
+    for (const row of rows.values()) if (row.kind === 'delta') {
+      const proof = visitDeltaStorage(root, content, rows, row, source => sources.add(source.digest), verify);
+      proofs.set(row.digest, proof);
+      fingerprint.update(proof);
+    }
+  });
+  return { sources, proofs, fingerprint: fingerprint.digest('hex') };
 }
 
 function pageSweep(db: Database) {
@@ -227,56 +278,6 @@ function inputDeltaSweep(db: Database) {
   };
 }
 
-export function workspaceArtifactStamp(info: BigIntStats): string {
-  return `${identity(info)}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
-}
-
-function ntfsControlDirectory(nt: NtfsHandles, root: string, directory: string, rootIdentity: string) {
-  const drive = parse(root).root;
-  let parent = nt.drive(drive);
-  for (const part of root.slice(drive.length).split('\\').filter(Boolean)) parent = nt.child(parent, part, part, true, 'read', false);
-  if (parent.identity !== rootIdentity) throw new Error('Workspace root identity changed.');
-  const omp = nt.child(parent, '.omp', '.omp', true, 'content-directory');
-  return nt.child(omp, 'conductor', directory, true, 'content-directory');
-}
-
-function checkpointDirectory(nt: NtfsHandles, root: string, directory: string, rootIdentity: string) {
-  const control = ntfsControlDirectory(nt, root, directory, rootIdentity);
-  return nt.child(control, 'checkpoints', join(directory, 'checkpoints'), true, 'content-directory');
-}
-
-function assertNativeLeaseStopped(root: string, directory: string, name: string, journal: boolean): void {
-  const parent = journal ? join(directory, 'checkpoints') : directory;
-  const path = join(parent, name);
-  const folder = stat(parent);
-  if (!folder) return;
-  if (!folder.isDirectory()) throw new Error('Unsafe native lease directory.');
-  const lease = stat(path);
-  if (!lease) return;
-  if (!lease.isFile() || !lease.ino || lease.nlink !== 1n || lease.size !== 0n) throw new Error('Invalid native journal lease.');
-  try {
-    if (process.platform === 'win32') {
-      const handles = new NtfsHandles();
-      try {
-        const rootIdentity = directoryIdentity(root);
-        const dir = journal ? checkpointDirectory(handles, root, directory, rootIdentity) : ntfsControlDirectory(handles, root, directory, rootIdentity);
-        const file = handles.child(dir, name, path, false, 'read');
-        if (file.identity !== identity(lease) || handles.check(file, false) !== 0n) throw new Error('Replaced native journal lease.');
-      } finally { handles.close(); }
-    } else {
-      const dir = new PosixWorktree(parent);
-      try {
-        const fd = dir.child(dir.rootFd, name, 'update');
-        if (fd === undefined) throw new Error('Missing native journal lease.');
-        try {
-          if (workspaceArtifactStamp(fstatSync(fd, { bigint: true })) !== workspaceArtifactStamp(lease)) throw new Error('Replaced native journal lease.');
-          dir.serialize(fd);
-        } finally { closeSync(fd); }
-      } finally { dir.close(); }
-    }
-  } catch (cause) { throw new Error(`Cannot prove that the native ${journal ? 'journal' : 'provider'} lease ${name} is unowned.`, { cause }); }
-}
-
 export function assertWorkspaceJournalStopped(root: string, baseline: string, nativeGroup: string): void {
   const { directory } = controlLocation(root);
   assertNativeLeaseStopped(root, directory, `${digest(`${baseline}\0${nativeGroup}`)}.lease`, true);
@@ -317,14 +318,52 @@ function protectedBackupCheckpoints(db: Database, directory: string): Set<string
   return files;
 }
 
-/** Replay only private checkpoint files authorized by the durable cleanup record. */
+export function visitRetainedImages(db: Database, mark: MarkObject, goalId?: string) {
+  const exists = db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?");
+  for (const table of ['workspace_receipts', 'workspace_record_receipts', 'workspace_team_deliveries',
+    'workspace_team_delivery_paths', 'workspace_publication_plans', 'workspace_publication_recovery_source',
+    'workspace_draft_cancellations']) {
+    if (!exists.get(table)) continue;
+    const where = goalId === undefined ? '' : ' WHERE goal_id=?';
+    const query = db.query<{ body: string }, string[]>(`SELECT ${imageColumns[table]} AS body FROM ${table}${where}`);
+    const rows = goalId === undefined ? query.iterate() : query.iterate(goalId);
+    for (const { body } of rows) visitFileImages(JSON.parse(body), mark);
+  }
+}
+
+/** Delivery journals and historical receipts outlive the team's private versions. Keep their
+ * original protection until those records vanish or independent content is available. */
+export function retireArchivedGitProtection(db: Database, root: string, goalId: string) {
+  releaseRemovedGitProtection(db, root, goalId, archive => {
+    // A damaged pin field can evade the indexed pin check. Require every descriptor
+    // to decode with its original seal, even if the archive itself has no images.
+    assertDeltaSeals(root);
+    const required = new Map<string, number | undefined>();
+    const remember: MarkObject = (object, size) => {
+      if (required.has(object) && required.get(object) !== size) throw new Error(`Conflicting archived object size: ${object}`);
+      required.set(object, size);
+    };
+    visitFileImages(archive, remember);
+    visitRetainedImages(db, remember, goalId);
+    return required.size > 0 && withContentReader(root, content => {
+      for (const [object, size] of required) {
+        if (content.locate(object, size).kind === 'git') return true;
+        content.verify(object, size);
+      }
+      return false;
+    });
+  });
+}
+
+/** Replay only private checkpoint files and refs authorized by the durable cleanup record. */
 export function reclaimWorkspaceCheckpoints(cwd: string) {
+  upgradeExistingControl(cwd);
   const { root, file, directory } = controlLocation(cwd);
   if (!stat(file)) return { released: 0, pending: [] as { id: string; reason: string }[] };
   using db = new Database(file, { readwrite: true, strict: true });
   if (!db.query("SELECT 1 FROM sqlite_schema WHERE name='goals'").get()) return { released: 0, pending: [] as { id: string; reason: string }[] };
   db.exec('PRAGMA busy_timeout=5000');
-  const records = db.query<ControlGoal, []>(`SELECT id,format,snapshot FROM goals
+  const records = db.query<ControlGoal, []>(`SELECT id,goal_format AS format,snapshot FROM goals
     WHERE json_type(snapshot,'$.board.workspaceRemoved.checkpoints')='array'`).all();
   const checkpoints = join(directory, 'checkpoints');
   const pending: { id: string; reason: string }[] = [];
@@ -332,8 +371,10 @@ export function reclaimWorkspaceCheckpoints(cwd: string) {
   for (const row of records) {
     const board = readControlBoard(row), removed = board.workspaceRemoved!;
     try {
-      db.transaction(() => {
-        if (db.query<{ snapshot: string }, [number]>('SELECT snapshot FROM goals WHERE id=?').get(row.id)?.snapshot !== row.snapshot) return;
+      const version = db.query<{ data_version: number }, []>('PRAGMA data_version');
+      const observed = version.get()!.data_version;
+      if (db.query<{ snapshot: string }, [number]>('SELECT snapshot FROM goals WHERE id=?').get(row.id)?.snapshot !== row.snapshot) continue;
+      const prepare = () => {
         if (readObjectMaintenance(db)) throw new Error('Finish interrupted object collection before retiring native checkpoints.');
         const scope = removed.native;
         if (board.workspace || !board.closed || !scope || !removed.anchor || removed.anchor.root !== root ||
@@ -352,7 +393,7 @@ export function reclaimWorkspaceCheckpoints(cwd: string) {
           names.add(`${key}.lease`);
         }
         // Historical namespaces can overlap; a surviving board may still own the same native group.
-        for (const retained of db.query<ControlGoal, [number]>('SELECT id,format,snapshot FROM goals WHERE id<>?').all(row.id)) {
+        for (const retained of db.query<ControlGoal, [number]>('SELECT id,goal_format AS format,snapshot FROM goals WHERE id<>?').all(row.id)) {
           const current = readControlBoard(retained), ws = current.workspace;
           if (ws?.baselineId === scope.baseline && current.groups?.some(group => groups.has(nativeWorkspaceGroup(group.groupId, ws.nativeScope)))) {
             throw new Error('A surviving workspace still owns this native checkpoint scope.');
@@ -361,6 +402,7 @@ export function reclaimWorkspaceCheckpoints(cwd: string) {
         const keep = protectedBackupCheckpoints(db, directory);
         const inventory = removed.checkpoints!;
         const paths = new Set(inventory.map(entry => entry.name));
+        const required = new Map<string, number>();
         for (const item of inventory) {
           if (!/^[a-f0-9]{64}\.(?:checkpoint|receipt|tail|lease)$/.test(item.name) ||
               !Number.isSafeInteger(item.size) || item.size < 0 || typeof item.stamp !== 'string') {
@@ -370,21 +412,45 @@ export function reclaimWorkspaceCheckpoints(cwd: string) {
           if (item.name.endsWith('.checkpoint')) {
             const path = join(checkpoints, item.name), info = stat(path);
             if (info) {
-              if (!info.isFile() || workspaceArtifactStamp(info) !== item.stamp) throw new Error(`Checkpoint ${item.name} has changed.`);
-              const point = manifestObjects(readStable(path, info), stem, () => {});
+              if (!info.isFile() || info.size > maxManifest || workspaceArtifactStamp(info) !== item.stamp) throw new Error(`Checkpoint ${item.name} has changed.`);
+              const point = manifestObjects(readStable(path, info), stem, (object, size) => {
+                if (size === undefined || !Number.isSafeInteger(size) || required.has(object) && required.get(object) !== size) {
+                  throw new Error(`Invalid archived checkpoint object ${object}.`);
+                }
+                required.set(object, size);
+              });
               if (point.baseline !== scope.baseline || !groups.has(point.group)) throw new Error('Native checkpoint ownership changed.');
             }
-          } else if (item.name.endsWith('.receipt') ? !paths.has(`${stem}.checkpoint`) : !names.has(item.name)) {
-            throw new Error('Native artifact is not owned by the archived scope.');
-          }
+          } else if (item.name.endsWith('.receipt')) {
+            const path = join(checkpoints, item.name), info = stat(path);
+            if (!paths.has(`${stem}.checkpoint`) || info && (!info.isFile() || info.size !== 64n ||
+                workspaceArtifactStamp(info) !== item.stamp || !readStable(path, info).equals(Buffer.from(stem)))) {
+              throw new Error(`Cannot verify archived receipt ${item.name}.`);
+            }
+          } else if (!names.has(item.name)) throw new Error('Native artifact is not owned by the archived scope.');
         }
+        if (required.size && row.format >= firstContentObjectsFormat) withContentReader(root, content => {
+          for (const [object, size] of required) {
+            const location = content.locate(object, size);
+            if (location.kind === 'delta') content.verifyDelta(object, size, location.seal);
+          }
+        });
+        return { scope, groups, keep, inventory, anchor: removed.anchor };
+      };
+      const { scope, groups, keep, inventory, anchor } = prepare();
+      db.transaction(() => {
+        if (version.get()!.data_version !== observed || readObjectMaintenance(db) || directoryIdentity(root) !== anchor.rootIdentity) {
+          throw new Error('The archive changed before native checkpoint retirement.');
+        }
+        assertWorkspaceProviderStopped(root, scope.scope);
+        for (const group of groups) assertWorkspaceJournalStopped(root, scope.baseline, group);
         const folder = stat(checkpoints);
         if (folder) {
           if (!folder.isDirectory()) throw new Error('Unsafe native checkpoint directory.');
           const nt = process.platform === 'win32' ? new NtfsHandles() : undefined;
           const posix = nt ? undefined : new PosixWorktree(checkpoints);
           try {
-            const parent = nt && checkpointDirectory(nt, root, directory, removed.anchor.rootIdentity);
+            const parent = nt && checkpointDirectory(nt, root, directory, anchor.rootIdentity);
             const retire = (item: RetiredCheckpoint) => {
               if (keep.has(item.name)) return;
               const path = join(checkpoints, item.name), info = stat(path);
@@ -420,6 +486,13 @@ export function reclaimWorkspaceCheckpoints(cwd: string) {
       }).immediate();
     } catch (error) { pending.push({ id: removed.goalId, reason: error instanceof Error ? error.message : String(error) }); }
   }
+  if (db.query("SELECT 1 FROM sqlite_schema WHERE name='workspace_git_protections'").get() && !readObjectMaintenance(db)) {
+    const retired = db.query<{ goal_id: string }, []>("SELECT goal_id FROM workspace_git_protections WHERE phase='removed'").all();
+    for (const { goal_id: id } of retired) {
+      try { retireArchivedGitProtection(db, root, id); }
+      catch (error) { pending.push({ id, reason: `Git baseline protection retirement pending: ${String(error)}` }); }
+    }
+  }
   return { released, pending };
 }
 
@@ -435,10 +508,18 @@ export function workspaceControlSpace(cwd: string) {
   return { databaseBytes, walBytes, reusableBytes: pages * pageSize, hasCatalogue };
 }
 
+/** A preview must not perform a two-database upgrade or interpret a pending cutover. */
+export function requireCollectionFormat(db: Database): void {
+  if (goalFormatColumn(db) !== 'goal_format' || db.query<{ user_version: number }, []>('PRAGMA user_version').get()!.user_version !== 1) {
+    throw new Error('Open the project with the matching Conductor installation to finish its storage upgrade before previewing cleanup.');
+  }
+}
+
 function collectionAnchor(cwd: string) {
   const { root, file } = controlLocation(cwd);
   using db = new Database(file, { readonly: true, strict: true });
-  for (const row of db.query<ControlGoal, []>(`SELECT id,format,snapshot FROM goals
+  requireCollectionFormat(db);
+  for (const row of db.query<ControlGoal, []>(`SELECT id,goal_format AS format,snapshot FROM goals
     ORDER BY json_type(snapshot, '$.board.workspaceRemoved') IS NOT NULL DESC,id DESC`).iterate()) {
     const board = readControlBoard(row), ws = board.workspace, removed = board.workspaceRemoved;
     const anchor: CollectionAnchor | undefined = ws?.repository ? { root: ws.root, rootIdentity: ws.rootIdentity, repository: ws.repository }
@@ -452,6 +533,7 @@ function collectionAnchor(cwd: string) {
 export function collectWorkspaceObjects(source: WorkspaceStore | string): CollectionPreview;
 export function collectWorkspaceObjects(source: WorkspaceStore | string, approval: string): CollectionResult;
 export function collectWorkspaceObjects(source: WorkspaceStore | string, approval?: string): CollectionPreview | CollectionResult {
+  if (approval !== undefined && typeof source === 'string') upgradeExistingControl(source);
   const project = typeof source === 'string' ? collectionAnchor(source) : undefined;
   const store = typeof source === 'string' ? undefined : source;
   const baseline = project?.baseline ?? store!.baseline();
@@ -478,7 +560,7 @@ export function collectWorkspaceObjects(source: WorkspaceStore | string, approva
     const hasTable = db.query('SELECT 1 FROM sqlite_schema WHERE type=\'table\' AND name=?');
     const eligibility = () => {
       const row = current ? controlGoal(db, current.goalId)
-        : db.query<ControlGoal, [number]>('SELECT id,format,snapshot FROM goals WHERE id=?').get(project!.row.id);
+        : db.query<ControlGoal, [number]>('SELECT id,goal_format AS format,snapshot FROM goals WHERE id=?').get(project!.row.id);
       if (!row || !isWorkspaceFormat(row.format) || (project && row.snapshot !== project.row.snapshot)) {
         throw new Error('Collection requires an unchanged workspace baseline.');
       }
@@ -488,7 +570,7 @@ export function collectWorkspaceObjects(source: WorkspaceStore | string, approva
       });
       if (!ws || current && (ws.goalId !== current.goalId || ws.runEpoch !== current.runEpoch) ||
           ws.rootIdentity !== directoryIdentity(root) || db.query(`SELECT 1 FROM goals WHERE
-            (format <> 1 AND format NOT BETWEEN ${firstWorkspaceFormat} AND ${currentGoalFormat}) OR
+            (goal_format <> 1 AND goal_format NOT BETWEEN ${firstWorkspaceFormat} AND ${currentGoalFormat}) OR
             json_extract(snapshot, '$.board.closed') IS NOT 1 OR
             json_type(snapshot, '$.board.workspace.coordinator')='object' OR
             json_type(snapshot, '$.board.workspace.provider')='object' OR
@@ -498,7 +580,7 @@ export function collectWorkspaceObjects(source: WorkspaceStore | string, approva
             (json_extract(snapshot, '$.board.workspace.coordinatorLaunch.runEpoch')=json_extract(snapshot, '$.board.workspace.runEpoch') AND
              json_extract(snapshot, '$.board.workspace.coordinatorLaunch.phase')<>'settled') OR
             json_extract(snapshot, '$.board.delivery.state')='pending' OR EXISTS (
-              SELECT 1 FROM json_each(snapshot, CASE WHEN format < ${firstExecutionFormat} THEN '$.board.tickets' ELSE '$.board.executions' END)
+              SELECT 1 FROM json_each(snapshot, CASE WHEN goal_format < ${firstExecutionFormat} THEN '$.board.tickets' ELSE '$.board.executions' END)
               WHERE json_type(value, '$.active')='object'
             ) LIMIT 1`).get() ||
           db.query(`SELECT 1 FROM workspace_receipts WHERE
@@ -525,6 +607,13 @@ export function collectWorkspaceObjects(source: WorkspaceStore | string, approva
           (hasTable.get('workspace_proof_state') && db.query(`SELECT 1 FROM workspace_proof_state
             WHERE json_type(payload,'$.fence')='object' OR json_type(payload,'$.restoreIntent')='object' OR json_type(payload,'$.branchInstall')='object' LIMIT 1`).get())) {
         throw new Error('Collection requires all workspace operations to have been settled.');
+      }
+      // Until sealing, a writer may still have prepared objects outside its published chunks.
+      if (hasTable.get('workspace_version_stages')) for (const owner of db.query<{ owner_pid: number; owner_identity: string }, []>(`
+        SELECT DISTINCT owner_pid,owner_identity FROM workspace_version_stages WHERE sealed<>1`).iterate()) {
+        if (processOwnerState(owner.owner_pid, owner.owner_identity) !== 'stopped') {
+          throw new Error('Collection requires all unsealed version writers to have stopped.');
+        }
       }
       if (hasTable.get('workspace_version_snapshots')) for (const owner of db.query<{ owner_pid: number; owner_identity: string }, []>(`
         SELECT owner_pid,owner_identity FROM workspace_version_snapshots WHERE state=0`).iterate()) {
@@ -632,7 +721,7 @@ export function collectWorkspaceObjects(source: WorkspaceStore | string, approva
         const { pages, deltaSets, cutovers } = db.transaction(() => {
           eligibility();
           const cutovers = archivedMerkleCutovers(db);
-          for (const archived of db.query<ControlGoal, []>('SELECT id,format,snapshot FROM goals ORDER BY id').iterate()) {
+          for (const archived of db.query<ControlGoal, []>('SELECT id,goal_format AS format,snapshot FROM goals ORDER BY id').iterate()) {
             const archivedBoard = readControlBoard(archived);
             const board = archivedBoard.workspaceRemoved?.historical ?? archivedBoard;
             bind(archived);
@@ -644,7 +733,7 @@ export function collectWorkspaceObjects(source: WorkspaceStore | string, approva
               }
             }
             if (archived.format < firstInputHistoryFormat) markLegacy(archived.snapshot);
-            visitFileImages(board, markInputObject);
+            visitFileImages(archivedBoard, markInputObject);
             const ws = board.workspace;
             if (!ws) continue;
             if (boards.has(ws.goalId) || ws.coordinator || ws.provider || ws.recovery || board.publicationPending ||
@@ -672,6 +761,8 @@ export function collectWorkspaceObjects(source: WorkspaceStore | string, approva
           for (const { name } of db.query<{ name: string }, []>(`SELECT name FROM sqlite_schema
             WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name`).iterate()) {
             if (name === 'goals' || name === 'workspace_object_maintenance') continue;
+            // An additive empty intent table must not invalidate an interrupted pre-upgrade collection.
+            if (name === 'workspace_git_protections' && !db.query('SELECT 1 FROM workspace_git_protections LIMIT 1').get()) continue;
             const column = Object.hasOwn(imageColumns, name) ? imageColumns[name] : undefined;
             if (!column && !indexedTables.has(name) && !legacyTables.has(name)) throw new Error(`Unknown control table ${name}; refusing collection.`);
             if (derivedTables.has(name)) continue;
@@ -912,13 +1003,24 @@ export function collectWorkspaceObjects(source: WorkspaceStore | string, approva
           }
         }
         verifyNativeStopped();
+        const deltas = deltaInventory(root, locations, true);
+        const gitRoots: { oid: string; object: string; size: number }[] = [];
         withContentReader(root, content => {
           for (const row of requiredRoots.values()) {
             bind(row);
+            if (row.kind === 'delta') {
+              bind(deltas.proofs.get(row.digest));
+              continue;
+            }
+            if (row.kind === 'git') {
+              gitRoots.push({ oid: row.source.oid, object: row.digest, size: row.size });
+              continue;
+            }
             if (row.kind === 'loose') track(join(objectDir, row.digest));
             content.verify(row.digest, row.size);
           }
         });
+        verifyGitSources(root, baseline.repository, gitRoots);
         const looseNames = readdirSync(objectDir).sort();
         for (const name of looseNames) if (!locations.has(name) && legacyRoots.has(name)) {
           track(join(objectDir, name));
@@ -944,7 +1046,9 @@ export function collectWorkspaceObjects(source: WorkspaceStore | string, approva
               JSON.stringify(plan.cutovers ?? []) !== JSON.stringify(cutoverIds) ||
               !Number.isSafeInteger(position) || position < 0 || position > plan.candidates.length ||
               plan.candidates.slice(position).some(item => !sha256.test(item.digest) || requiredRoots.has(item.digest) || legacyRoots.has(item.digest) ||
-                !Number.isSafeInteger(item.size) || item.size < 0)) {
+                !Number.isSafeInteger(item.size) || item.size < 0 || item.row && (item.row.digest !== item.digest || item.row.size !== item.size) ||
+                item.row?.kind === 'delta' && (!item.dependencies || !sha256.test(item.dependencies)) ||
+                item.preserveGitSource !== undefined && (item.preserveGitSource !== true || item.row?.kind !== 'delta' || !item.row.gitSource))) {
             throw new Error('The interrupted collection no longer matches the protected archive.');
           }
         } else {
@@ -952,13 +1056,19 @@ export function collectWorkspaceObjects(source: WorkspaceStore | string, approva
           withContentReader(root, content => {
             for (const row of locations.values()) {
               if (requiredRoots.has(row.digest) || row.kind === 'loose') continue;
-              content.verify(row.digest, row.size);
-              candidates.push({ digest: row.digest, size: row.size, row });
+              // Two independent D1 targets may use each other's Git bytes.
+              // Retire just the descriptor, never the still-referenced Git proof.
+              const source = deltas.sources.has(row.digest);
+              if (source && row.kind !== 'delta') continue;
+              // Git may already have collected an orphaned blob. D1 was verified with its dependencies.
+              if (row.kind !== 'git' && row.kind !== 'delta') content.verify(row.digest, row.size);
+              candidates.push({ digest: row.digest, size: row.size, row, dependencies: deltas.proofs.get(row.digest),
+                preserveGitSource: source ? true : undefined });
               if (candidates.length === maxBatch) break;
             }
           });
           if (candidates.length < maxBatch) for (const name of looseNames) {
-            if (requiredRoots.has(name) || legacyRoots.has(name) || !sha256.test(name)) continue;
+            if (requiredRoots.has(name) || deltas.sources.has(name) || legacyRoots.has(name) || !sha256.test(name)) continue;
             const path = join(objectDir, name);
             const info = stat(path);
             if (!info?.isFile() || !info.ino || info.nlink !== 1n || info.size > BigInt(Number.MAX_SAFE_INTEGER)) continue;
@@ -983,7 +1093,17 @@ export function collectWorkspaceObjects(source: WorkspaceStore | string, approva
         const inputDeltaSets = { candidates: deltaCandidates.length, bytes: deltaCandidates.reduce((total, set) => total + set.size, 0) };
         const merkleStats = { merklePages, inputDeltaSets, abandonedMerkleCutovers: cutoverIds.length };
         const remaining = plan.candidates.slice(position);
-        const stats = storageStats(remaining);
+        const batch = maintenance && remaining.length && !remaining[0].loose ? `${maintenance.token}:${position}` : undefined;
+        const committed = batch !== undefined && contentRetirementBatch(root) === batch;
+        const eligible = (item: Candidate) => {
+          if (deltas.sources.has(item.digest) && !item.preserveGitSource) return false;
+          const row = locations.get(item.digest);
+          if (!item.loose) return !committed && sameRow(row, item.row) && item.dependencies === deltas.proofs.get(item.digest);
+          const info = stat(join(objectDir, item.digest));
+          return sameRow(row, item.row) && (info ? matchesLoose(info, item) : !!row);
+        };
+        const pending = maintenance ? remaining.filter(eligible) : remaining;
+        const stats = storageStats(pending);
         function inventory(rows: ReadonlyMap<string, ContentMetadata>) {
           return remaining.map(item => {
             const info = item.loose && stat(join(objectDir, item.digest));
@@ -992,13 +1112,14 @@ export function collectWorkspaceObjects(source: WorkspaceStore | string, approva
         }
         const observed = JSON.stringify(inventory(locations));
         // A replay has a new confirmation even when the original sweep already took effect.
-        const receipt = digest(JSON.stringify([plan.approval, archive, controlVersion, position, observed]));
+        const receipt = digest(JSON.stringify([plan.approval, archive, controlVersion, position, observed, deltas.fingerprint, committed]));
         verifyPosix();
         if (dataVersion.get()!.data_version !== version) throw new Error('The archive changed; request a fresh collection.');
-        if (approval === undefined) return { candidates: remaining.length, ...stats, ...merkleStats, approval: receipt, recovering: !!maintenance };
+        if (approval === undefined) return { candidates: pending.length, ...stats, ...merkleStats, approval: receipt, recovering: !!maintenance };
         if (approval !== receipt) throw new Error('The archive or unreferenced objects changed; request a fresh collection.');
         const before = objectCollectionSpace(root);
-        if (!remaining.length && !merklePages.candidates && !inputDeltaSets.candidates && !cutoverIds.length && !maintenance) return {
+        const hasGitManifests = hasTable.get('workspace_git_manifests');
+        if (!remaining.length && !merklePages.candidates && !inputDeltaSets.candidates && !cutoverIds.length && !maintenance && !hasGitManifests) return {
           collected: 0, ...stats, ...merkleStats, reusablePages: before.reusablePages,
           reusableBytes: before.reusablePages * before.pageSize, releasedFileBytes: { database: 0, wal: 0, loose: 0, total: 0 } };
         const token = maintenance?.token ?? crypto.randomUUID();
@@ -1035,20 +1156,25 @@ export function collectWorkspaceObjects(source: WorkspaceStore | string, approva
         };
         // Keep other SQLite writers out between the root/reader recheck and retirement, including
         // while retiring from the separate object database. No full remark is needed on an unchanged archive.
-        function retire(next: number, action: () => void) {
-          db.transaction(() => {
+        function retire<T>(next: number, action: () => T): T {
+          const result = db.transaction(() => {
             checkArchive();
-            action();
+            const value = action();
             db.run('UPDATE workspace_object_maintenance SET position=? WHERE token=?', [next, token]);
+            return value;
           }).immediate();
           position = next;
+          return result;
         }
         try {
           checkArchive();
           verifyArtifacts();
           verifyNativeStopped();
           const actual = new Map(listContentObjects(root).map(row => [row.digest, row]));
-          if (JSON.stringify(inventory(actual)) !== observed) throw new Error('The unreferenced objects changed; request a fresh collection.');
+          if (JSON.stringify(inventory(actual)) !== observed || deltaInventory(root, actual, false).fingerprint !== deltas.fingerprint ||
+              batch !== undefined && (contentRetirementBatch(root) === batch) !== committed) {
+            throw new Error('The unreferenced objects changed; request a fresh collection.');
+          }
           const catalogueRows: Candidate[] = [];
           while (position + catalogueRows.length < plan.candidates.length) {
             const item = plan.candidates[position + catalogueRows.length];
@@ -1056,59 +1182,77 @@ export function collectWorkspaceObjects(source: WorkspaceStore | string, approva
             catalogueRows.push(item);
           }
           if (catalogueRows.length) {
-            const expected: ContentMetadata[] = [];
+            const expected: ContentRetirement[] = [];
             for (const item of catalogueRows) {
-              if (item.row?.kind !== 'blob' && item.row?.kind !== 'retained') throw new Error('Invalid protected object catalogue inventory.');
-              if (sameRow(actual.get(item.digest), item.row)) expected.push(item.row);
-              else if (!maintenance) throw new Error(`The unreferenced catalogue object ${item.digest} changed before collection.`);
-            }
-            // The object database records the idempotency key inside the same transaction as the deletes.
-            retire(position + catalogueRows.length, () => {
-              if (removeContentObjectRows(root, `${token}:${position}`, expected)) {
-                for (const item of catalogueRows) if (sameRow(actual.get(item.digest), item.row)) retired.push(item);
+              if (item.row?.kind !== 'blob' && item.row?.kind !== 'retained' && item.row?.kind !== 'git' && item.row?.kind !== 'delta') {
+                throw new Error('Invalid protected object catalogue inventory.');
               }
-            });
+              if (!eligible(item)) {
+                if (!maintenance) throw new Error(`The unreferenced catalogue object ${item.digest} changed before collection.`);
+                continue;
+              }
+              const row = item.row;
+              if (item.preserveGitSource && row.kind === 'delta' && row.gitSource) {
+                expected.push({ ...row, gitSource: row.gitSource, preserveGitSource: true });
+              } else expected.push(row);
+            }
+            // Verify bytes before acquiring the control writer. The catalogue records
+            // the replay key in the same transaction as the exact deletes.
+            const next = position + catalogueRows.length;
+            if (!expected.length) retire(next, () => false);
+            else if (removeContentObjectRows(root, `${token}:${position}`, expected, apply => retire(next, apply))) {
+              for (const item of catalogueRows) if (eligible(item)) retired.push(item);
+            }
           }
-          for (; position < plan.candidates.length;) retire(position + 1, () => {
+          while (position < plan.candidates.length) {
             const item = plan.candidates[position];
             const row = actual.get(item.digest);
             const path = join(objectDir, item.digest);
             const found = stat(path);
-            const changed = !item.loose || (row && !sameRow(row, item.row)) ||
-              (found && (!matchesLoose(found, item) || (!!item.row && !row)));
-            if (!maintenance && (changed || !found)) throw new Error(`The unreferenced object ${item.digest} changed before collection.`);
-            // A replacement isn't the object this reservation authorized, even at an identical name.
-            if (!changed) {
-              if (found) {
-                if (nt && objects) {
-                  const retirement = new NtfsHandles();
-                  try {
-                    const handle = retirement.child(objects, item.digest, path, false, 'retire');
-                    if (handle.identity !== item.loose!.identity || retirement.check(handle, false, true) !== BigInt(item.size) ||
-                        retirement.hash(handle, item.size) !== item.digest) throw new Error(`The unreferenced object ${item.digest} changed before collection.`);
-                    retirement.retireObject(handle);
-                  } finally { retirement.close(); }
+            const changed = () => new Error(`The unreferenced object ${item.digest} changed before collection.`);
+            if (!item.loose || !eligible(item) || (found && !matchesLoose(found, item))) {
+              if (!maintenance) throw changed();
+              // A replacement isn't the object this reservation authorized.
+              retire(position + 1, () => false);
+              continue;
+            }
+            let retirement: NtfsHandles | undefined, handle: NtfsObject | undefined;
+            try {
+              if (found && nt && objects) {
+                retirement = new NtfsHandles();
+                handle = retirement.child(objects, item.digest, path, false, 'retire');
+                if (handle.identity !== item.loose.identity || retirement.check(handle, false, true) !== BigInt(item.size) ||
+                    retirement.hash(handle, item.size) !== item.digest) throw changed();
+              } else if (found) verifyLegacyContent(root, item.digest, item.size);
+              else if (!maintenance) throw changed();
+              retire(position + 1, () => {
+                if (retirement && handle && nt && objects) {
+                  retirement.retireObject(handle);
+                  const retiredFile = retirement;
+                  retirement = undefined;
+                  retiredFile.close();
                   nt.assertAbsent(objects, item.digest, path);
                 } else {
-                  verifyLegacyContent(root, item.digest, item.size);
-                  verifyPosix();
                   const now = stat(path);
-                  if (!now || !matchesLoose(now, item)) throw new Error(`The unreferenced object ${item.digest} changed before collection.`);
-                  unlinkSync(path);
+                  if (found) {
+                    if (!now || !matchesLoose(now, item)) throw changed();
+                    unlinkSync(path);
+                  } else if (now) throw changed();
                 }
-                looseBytes += item.size;
-              }
-              if (posixObjects) fsyncSync(posixObjects.rootFd);
-              if (row && !removeContentObjectRow(root, row)) throw new Error(`The unreferenced object ${item.digest} changed before catalogue retirement.`);
-              retired.push(item);
-            }
-          });
+                if (found) looseBytes += item.size;
+                if (posixObjects) fsyncSync(posixObjects.rootFd);
+                if (row && !removeContentObjectRow(root, row)) throw new Error(`The unreferenced object ${item.digest} changed before catalogue retirement.`);
+                retired.push(item);
+              });
+            } finally { retirement?.close(); }
+          }
           const after = objectCollectionSpace(root);
           db.transaction(() => {
             checkArchive();
             retireArchivedMerkleCutovers(db, cutovers);
             sweep.retire(pageCandidates);
             deltaSweep?.retire(deltaCandidates);
+            if (hasGitManifests) collectGitManifests(db);
             db.run('DELETE FROM workspace_object_maintenance WHERE token=?', [token]);
           }).immediate();
           settled = true;

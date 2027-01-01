@@ -1,3 +1,4 @@
+import { join } from 'node:path';
 import type { ExtensionContext } from '@oh-my-pi/pi-coding-agent';
 import type { AsyncJob } from '@oh-my-pi/pi-coding-agent/async/job-manager';
 import type { SingleResult } from '@oh-my-pi/pi-coding-agent/task/task-details';
@@ -9,9 +10,10 @@ import { mainBranchId } from '../planning/names.ts';
 import { assertWorkNotCancelled, beginNativeAttempt, bindAttempt, closeAttempt, currentGoalContext, ensureMainBranch, executions,
   logicalGroup, planExecution, requireActiveAttempt, reserveNativeBranch, startAttempt } from '../planning/plan.ts';
 import { prompt } from '../resources/prompts.ts';
+import { prepareGitDeltaGrant } from '../storage/git-protection.ts';
 import type { WorkspaceSignal } from '../storage/workspace-signals.ts';
 import type { WorkspaceLease, WorkspaceState, WorkspaceStore } from '../storage/workspace-store.ts';
-import { pushBranch } from '../workspace/branch-state.ts';
+import { protectSavedBranch, pushBranch } from '../workspace/branch-state.ts';
 import { checkpointBranch, ContributionError, hasRestoreFence, readLedger, recoverGroup } from '../workspace/checkpoints.ts';
 import type { RealScanProgress } from '../workspace/background.ts';
 import { assertHealthyView, serveProvider } from '../workspace/provider.ts';
@@ -219,16 +221,25 @@ export class WorkspaceOwner {
     this.mounting = Promise.resolve(provider);
   }
 
-  private async openProvider() {
+  private async openProvider(signal: AbortSignal) {
+    let startup: AbortSignal | undefined;
+    if (process.platform === 'win32') {
+      startup = signal === this.stop.signal ? signal : AbortSignal.any([signal, this.stop.signal]);
+      startup.throwIfAborted();
+    }
     const instance = crypto.randomUUID();
-    const teamId = this.store.mutate(board => {
-      if (board.workspace!.provider) throw new WorkspaceError('PROVIDER_LOST', 'The previous provider registration is unresolved.');
-      board.workspace!.provider = { state: 'starting', instance };
-      return board.workspace!.nativeScope;
+    const { teamId, goalId, gitProtection } = this.store.mutate(board => {
+      const workspace = board.workspace!;
+      if (workspace.provider) throw new WorkspaceError('PROVIDER_LOST', 'The previous provider registration is unresolved.');
+      workspace.provider = { state: 'starting', instance };
+      return { teamId: workspace.nativeScope, goalId: workspace.goalId, gitProtection: workspace.gitProtection };
     }, this.lease);
     let provider: Workspace;
     try {
-      provider = await mountWorkspace(this.store.baseline(), this.lease.runEpoch, { instance, teamId,
+      const baseline = this.store.baseline();
+      const gitDeltaGrant = prepareGitDeltaGrant(baseline, goalId, gitProtection);
+      this.store.assertProduction(this.lease);
+      provider = await mountWorkspace(baseline, this.lease.runEpoch, { instance, teamId, gitDeltaGrant, signal: startup,
         onSpawn: child => this.store.mutate(board => {
           const registered = board.workspace!.provider;
           if (registered?.state !== 'starting' || registered.instance !== instance || registered.pid !== undefined) {
@@ -248,6 +259,7 @@ export class WorkspaceOwner {
     this.setProvider(provider);
     try {
       const status = await provider.status();
+      startup?.throwIfAborted();
       if (this.drainExpired) throw new Error('The workspace owner is draining.');
       this.store.mutate(board => {
         const registered = board.workspace!.provider;
@@ -265,10 +277,10 @@ export class WorkspaceOwner {
     }
   }
 
-  ensureProvider() {
+  ensureProvider(signal = this.stop.signal) {
     this.assertRunning();
     this.store.assertProduction(this.lease);
-    this.mounting ??= this.openProvider().catch(error => {
+    this.mounting ??= this.openProvider(signal).catch(error => {
       if (!this.provider) this.mounting = undefined;
       throw error;
     });
@@ -333,7 +345,7 @@ export class WorkspaceOwner {
     signal.throwIfAborted();
     if (!this.mainMount) {
       const main = this.store.mutate(ensureMainBranch, this.lease);
-      this.mainMount = this.trackPreparation(this.ensureProvider().then(provider => this.beginView(provider, main.groupId, signal)))
+      this.mainMount = this.trackPreparation(this.ensureProvider(signal).then(provider => this.beginView(provider, main.groupId, signal)))
         .catch(error => { this.mainMount = undefined; throw error; });
     }
     const view = await wait(this.mainMount, signal);
@@ -805,7 +817,22 @@ export class WorkspaceOwner {
       };
       const relay = serveProvider(provider, group, validate, { departed: () => this.wakeChild(member),
         push: (opKey, signal) => this.runTool(() => pushBranch(this.store, provider, this.lease, group, opKey, signal,
-          board => validate('push', board))) });
+          board => validate('push', board), async (cwd, changes) => {
+            // Loading OMP's LSP client before a live install primes Bun's package
+            // resolver with the source checkout's OMP instead of the candidate.
+            const { notifyWorkspaceWatchedFiles } = await import('@oh-my-pi/pi-coding-agent/lsp/client');
+            const { FileChangeType } = await import('@oh-my-pi/pi-coding-agent/lsp/types');
+            await notifyWorkspaceWatchedFiles(cwd, changes.map(({ path, kind }) => ({ filePath: join(cwd, path),
+              type: kind === 'created' ? FileChangeType.Created : kind === 'deleted' ? FileChangeType.Deleted : FileChangeType.Changed })));
+          })),
+        protectSave: opKey => this.runTool(() => protectSavedBranch(this.store, provider, this.lease, group, opKey, board => {
+          validate('protectSave', board);
+          const { attemptId } = preparationForRoute(board, route);
+          const key: unknown = JSON.parse(opKey);
+          if (!Array.isArray(key) || key.length !== 2 || key[0] !== attemptId || typeof key[1] !== 'string') {
+            throw new Error('The save protection request does not belong to this expert attempt.');
+          }
+        })) });
       const completion = Promise.withResolvers<void>();
       const child: Child = { route, pending, relay, completion: completion.promise, complete: completion.resolve };
       try { this.dispatches.advance(pending, row => { row.stage = 'awaiting-child'; addHold(row, 'child'); }); }

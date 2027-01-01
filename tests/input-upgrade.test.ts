@@ -4,6 +4,7 @@ import type { ExtensionAPI, ExtensionContext, ToolDefinition } from '@oh-my-pi/p
 import * as zod from '@oh-my-pi/omptype/zod';
 import { existsSync, readFileSync, renameSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { captureProject } from '../src/baseline/baseline-capture.ts';
 import { digest, git } from '../src/baseline/baseline-git.ts';
 import { prepareBaseline } from '../src/baseline/baseline.ts';
 import type * as PriorBaseline from '../src/baseline/baseline.ts';
@@ -13,9 +14,10 @@ import { createPlanGroup } from '../src/planning/plan.ts';
 import { currentRealTree, externalFiles, mainlineSteps, settleRealInputs } from '../src/publication/external-input.ts';
 import type * as PriorInputs from '../src/publication/external-input.ts';
 import { recoveredSourceSeed, saveRecoveredSource } from '../src/publication/publication-state.ts';
-import { controlGoal, currentGoalFormat, firstContentObjectsFormat } from '../src/storage/control-db.ts';
+import { controlGoal, currentGoalFormat, firstContentObjectsFormat, goalFormatColumn } from '../src/storage/control-db.ts';
 import type * as PriorControl from '../src/storage/control-db.ts';
 import { blobLimit, listContentObjects, readContent, writeContent } from '../src/storage/content-objects.ts';
+import type * as PriorObjects from '../src/storage/content-objects.ts';
 import { readExecutionReport } from '../src/storage/execution-reports.ts';
 import { ensureInputHistory, externalInputs, realIdentities, realInputs, realInputsAtRevisions } from '../src/storage/input-history.ts';
 import type * as PriorHistory from '../src/storage/input-history.ts';
@@ -23,7 +25,8 @@ import { legacyRevisionTree, saveLegacyRevision } from '../src/storage/version-l
 import { readVersionRefs, realVersionId } from '../src/storage/version-refs.ts';
 import { processIdentity } from '../src/storage/process-identity.ts';
 import { readVerifiedRetainedSource, registerRetainedSources } from '../src/storage/retained-source-catalog.ts';
-import { assertVersionRoot, confirmStagedRevision, initializeVersionStore } from '../src/storage/version-store.ts';
+import { acquireVersionPin, assertVersionRoot, clearStoppedVersionPins, confirmStagedRevision, initializeVersionStore,
+  releaseVersionPin } from '../src/storage/version-store.ts';
 import { merkleUpgradeTable } from '../src/storage/workspace-merkle-upgrade.ts';
 import { collectWorkspaceObjects } from '../src/storage/workspace-collection.ts';
 import { openWorkspaceStore, type WorkspaceStore } from '../src/storage/workspace-store.ts';
@@ -31,7 +34,7 @@ import type * as PriorStore from '../src/storage/workspace-store.ts';
 import { registerPlanTools } from '../src/tools/plan-tools.ts';
 import { revisionTree } from '../src/workspace/branch-state.ts';
 import { fragmentHistory, ledgerTransaction, readLedger, replaceDrafts, writeState } from '../src/workspace/checkpoints.ts';
-import { comparableVersionTree, controlFile, formatTenGraphRows, inputGoal, installedPriorPackage, loadFormatTen, migrationBaseline,
+import { comparableVersionTree, controlFile, formatTenGraphRows, inputGoal, installedPriorPackage, loadFormatTen,
   prepareMigrationRepository, removeFixtureVersionRefs, seedFormatTen, seedInputUpgrade, temporaryInputProject,
   type InputUpgradeFixture } from './input-upgrade-fixture.ts';
 
@@ -39,6 +42,8 @@ function versionParents(db: Database, goalId: string) {
   return new Map(db.query<{ revision: string; parent: string | null }, [string]>(
     'SELECT revision,parent FROM workspace_versions WHERE goal_id=?').all(goalId).map(row => [row.revision, row.parent]));
 }
+
+const oldGoalColumnRefusal = /no such column: format\b/i;
 
 const upgrades = (db: Database) => db.query<{
   batch: string; state: string; backup: string | null; certification: string | null;
@@ -106,7 +111,7 @@ test.each([['staging', 'isolated'], ['cutover', 'local']] as const)(
   ensureInputHistory(db);
   const original = inputGoal(db);
   db.exec(`CREATE TRIGGER interrupt_input_upgrade ${boundary === 'staging' ? 'BEFORE INSERT ON workspace_input_delta_items' :
-    `BEFORE UPDATE OF format ON goals WHEN OLD.format=7 AND NEW.format=${currentGoalFormat}`}
+    `BEFORE UPDATE OF goal_format ON goals WHEN OLD.goal_format=7 AND NEW.goal_format=${currentGoalFormat}`}
     BEGIN SELECT RAISE(ABORT, 'test interrupted at ${boundary}'); END;`);
   const store = openWorkspaceStore(project.root);
   try {
@@ -187,7 +192,7 @@ test.skipIf(!formatEightLauncher)('an installed format-8 goal adopts original lo
     expect(existsSync(cataloguePath)).toBe(false);
     const owner = store.claimCoordinator('new-owner');
     expect(inputGoal(db).format).toBe(currentGoalFormat);
-    expect(() => priorStore.assertWorkspaceProtocol(root)).toThrow(`Unsupported conductor state format: ${currentGoalFormat}`);
+    expect(() => priorStore.assertWorkspaceProtocol(root)).toThrow(oldGoalColumnRefusal);
     expect(readSource()).toEqual(history);
     expect(readFileSync(objectPath)).toEqual(bytes);
     expect(readContent(root, hash, bytes.length)).toEqual(bytes);
@@ -213,6 +218,7 @@ test.skipIf(!formatNineLauncher)('installed format 9 retains both version chains
   const priorBaseline: typeof PriorBaseline = await import(installed('src/baseline/baseline.ts'));
   const priorInputs: typeof PriorInputs = await import(installed('src/publication/external-input.ts'));
   const priorHistory: typeof PriorHistory = await import(installed('src/storage/input-history.ts'));
+  const priorObjects: typeof PriorObjects = await import(installed('src/storage/content-objects.ts'));
   using project = temporaryInputProject();
   const { root } = project;
   const path = 'later.txt';
@@ -250,31 +256,30 @@ test.skipIf(!formatNineLauncher)('installed format 9 retains both version chains
     expect(before.shared).toHaveLength(3);
     const receipt = old.receipt(actor, 'coordinator', opKey);
     expect(receipt).toMatchObject({ state: 'succeeded', result: outcome });
-    const denied = openWorkspaceStore(root);
-    try {
-      expect(() => denied.claimCoordinator('must-not-take-over')).toThrow(/already has a coordinator/i);
-      expect(old.view().workspace?.coordinator?.session).toBe(owner.session);
-    } finally { denied.close(); }
+    using db = new Database(controlFile(root), { strict: true });
+    expect(() => openWorkspaceStore(root)).toThrow(/Cannot upgrade the object catalog while a workspace owner may be active/);
+    expect(goalFormatColumn(db)).toBe('format');
+    expect(old.view().workspace?.coordinator?.session).toBe(owner.session);
     old.releaseCoordinator(owner);
-    expect(listContentObjects(root)).toEqual(expect.arrayContaining([
+    expect(old.view().workspace?.head).toBe(before.refs.shared);
+    expect(priorObjects.listContentObjects(root)).toEqual(expect.arrayContaining([
       expect.objectContaining({ digest: digest(first), kind: 'blob' }),
       expect.objectContaining({ digest: digest(second), kind: 'blob' }),
       expect.objectContaining({ digest: digest(loose), kind: 'loose' }),
     ]));
 
-    using db = new Database(controlFile(root), { strict: true });
     const original = inputGoal(db);
     const originalInputRow = db.query('SELECT * FROM workspace_input_history').get();
     const originalReceipts = db.query('SELECT * FROM workspace_receipts ORDER BY attempt_id,key').all();
     expect(original.format).toBe(9);
     const store = openWorkspaceStore(root);
     try {
-      db.exec(`CREATE TRIGGER stop_format_nine_cutover BEFORE UPDATE OF format ON goals
-        WHEN OLD.format=9 AND NEW.format=${currentGoalFormat} BEGIN SELECT RAISE(ABORT, 'test stopped format nine cutover'); END`);
+      db.exec(`CREATE TRIGGER stop_format_nine_cutover BEFORE UPDATE OF goal_format ON goals
+        WHEN OLD.goal_format=9 AND NEW.goal_format=${currentGoalFormat} BEGIN SELECT RAISE(ABORT, 'test stopped format nine cutover'); END`);
       expect(() => store.claimCoordinator('failed-ten-owner')).toThrow('test stopped format nine cutover');
       expect(inputGoal(db)).toEqual(original);
       expect(upgrades(db).map(row => row.state)).toEqual(['abandoned']);
-      expect(old.view().workspace?.head).toBe(before.refs.shared);
+      expect(() => old.view()).toThrow(oldGoalColumnRefusal);
       if (db.query("SELECT 1 FROM sqlite_schema WHERE name='workspace_refs'").get()) {
         expect(db.query('SELECT * FROM workspace_refs').all()).toEqual([]);
       }
@@ -283,8 +288,8 @@ test.skipIf(!formatNineLauncher)('installed format 9 retains both version chains
       const lease = store.claimCoordinator('format-ten-owner');
       expect(lease).toMatchObject({ goalId: owner.goalId, runEpoch: owner.runEpoch + 1 });
       expect(inputGoal(db)).toMatchObject({ id: original.id, format: currentGoalFormat });
-      expect(() => old.view()).toThrow(`Unsupported conductor state format: ${currentGoalFormat}`);
-      expect(() => priorStore.assertWorkspaceProtocol(root)).toThrow(`Unsupported conductor state format: ${currentGoalFormat}`);
+      expect(() => old.view()).toThrow(oldGoalColumnRefusal);
+      expect(() => priorStore.assertWorkspaceProtocol(root)).toThrow(oldGoalColumnRefusal);
       expect(db.query('SELECT * FROM workspace_input_history').get()).toEqual(originalInputRow);
       expect(db.query('SELECT * FROM workspace_receipts ORDER BY attempt_id,key').all()).toEqual(originalReceipts);
       expect(store.receipt({ ...lease, actorSid: lease.session }, 'coordinator', opKey)).toEqual(receipt);
@@ -351,12 +356,12 @@ test('an input upgrade verifies and copies retained source bytes from the active
   try {
     store.start('Input history with a retained object');
     const originalOwner = store.claimCoordinator('original-owner');
-    const baseline = prepareBaseline(root);
+    const baseline = prepareBaseline(root, { legacyCapture: true });
     store.setBaseline(baseline, originalOwner);
     store.releaseCoordinator(originalOwner);
     using state = new Database(controlFile(root), { strict: true });
     removeFixtureVersionRefs(state);
-    state.run('UPDATE goals SET format=?', [firstContentObjectsFormat]);
+    state.run('UPDATE goals SET goal_format=?', [firstContentObjectsFormat]);
     const original = inputGoal(state);
     const directory = join(root, '.omp', 'conductor');
     using catalogue = new Database(join(directory, 'objects.db'), { strict: true });
@@ -409,16 +414,30 @@ test.skipIf(!formatTenLauncher)('installed format 10 resumes a partial root impo
     .all(lease.goalId).map(row => row.revision);
   const originalTrees = revisions.map(revision => comparableVersionTree(
     fixture.versions.revisionTree(db, baseline, revision, lease.goalId), fixture.replay.baselineIdentities));
-  initializeVersionStore(db);
-  db.exec(`CREATE TRIGGER stop_ten_root BEFORE INSERT ON workspace_version_roots WHEN NEW.revision='${staged}'
-    BEGIN SELECT RAISE(ABORT,'interrupt staged root'); END;`);
-  const store = openWorkspaceStore(root);
   const oldReader = old.openWorkspaceStore(root, 'isolated');
   try {
+    const livePin = fixture.versions.acquireVersionPin(db, baseline, lease.goalId, fixture.detached,
+      { purpose: 'live predecessor reader', range: [fixture.draft] });
+    try {
+      const pinned = formatTenGraphRows(db);
+      expect(() => openWorkspaceStore(root)).toThrow(/Cannot upgrade the object catalog while workspace_version_pins may be active/);
+      expect(goalFormatColumn(db)).toBe('format');
+      expect(inputGoal(db)).toEqual(original);
+      expect(formatTenGraphRows(db)).toEqual(pinned);
+      expect(oldReader.view().workspace!.head).toBe(fixture.head);
+    } finally { fixture.versions.releaseVersionPin(db, livePin); }
+  } finally { oldReader.close(); }
+  expect(formatTenGraphRows(db)).toEqual(graph);
+  const store = openWorkspaceStore(root);
+  try {
+    initializeVersionStore(db);
+    db.exec(`CREATE TRIGGER stop_ten_root BEFORE INSERT ON workspace_version_roots WHEN NEW.revision='${staged}'
+      BEGIN SELECT RAISE(ABORT,'interrupt staged root'); END;`);
+    expect(goalFormatColumn(db)).toBe('goal_format');
+    expect(() => old.openWorkspaceStore(root, 'isolated')).toThrow(oldGoalColumnRefusal);
     expect(() => store.claimCoordinator('first-format-eleven-attempt')).toThrow('interrupt staged root');
     expect(inputGoal(db)).toEqual(original);
     expect(formatTenGraphRows(db)).toEqual(graph);
-    expect(oldReader.view().workspace!.head).toBe(fixture.head);
     const [abandoned] = upgrades(db);
     expect(abandoned?.state).toBe('abandoned');
     expect(JSON.parse(abandoned!.backup!)).toMatchObject({ auditDigest: expect.stringMatching(/^[a-f0-9]{64}$/) });
@@ -431,7 +450,7 @@ test.skipIf(!formatTenLauncher)('installed format 10 resumes a partial root impo
     expect(next.runEpoch).toBe(lease.runEpoch + 1);
     expect(formatTenGraphRows(db)).toEqual(graph);
     expect(store.receipt({ ...next, actorSid: next.session }, 'coordinator', receiptKey)).toEqual(receipt);
-    expect(() => oldReader.view()).toThrow(`Unsupported conductor state format: ${currentGoalFormat}`);
+    expect(() => old.assertWorkspaceProtocol(root)).toThrow(oldGoalColumnRefusal);
     expect(revisions.map(revision => comparableVersionTree(revisionTree(db, baseline, revision, lease.goalId)))).toEqual(originalTrees);
     expect(() => revisionTree(db, baseline, staged, lease.goalId)).toThrow(/No immutable tree/);
     assertVersionRoot(db, baseline, staged, lease.goalId, true);
@@ -452,7 +471,8 @@ test.skipIf(!formatTenLauncher)('installed format 10 resumes a partial root impo
     }).immediate();
     expect(revisionTree(db, baseline, staged, lease.goalId).get(fixture.draft)?.object).toBe(fixture.stagedObject);
     expect(revisionTree(db, baseline, fixture.stagedChild, lease.goalId).has(fixture.draft)).toBe(false);
-    fixture.versions.releaseVersionPin(db, fixture.pin);
+    expect(db.query('SELECT token FROM workspace_version_pins').all()).toEqual([{ token: fixture.pin }]);
+    expect(clearStoppedVersionPins(db)).toBe(1);
     store.mutate(board => { board.closed = true; }, next);
     store.releaseCoordinator(next);
     if (['linux', 'darwin'].includes(process.platform) || process.platform === 'win32' && process.arch === 'x64') {
@@ -460,7 +480,7 @@ test.skipIf(!formatTenLauncher)('installed format 10 resumes a partial root impo
       expect(collectWorkspaceObjects(store, preview.approval).merklePages).toEqual(preview.merklePages);
       expect(readContent(root, fixture.stagedObject)).toEqual(fixture.stagedBytes);
     }
-  } finally { oldReader.close(); store.close(); }
+  } finally { store.close(); }
 }, 20_000);
 
 test.skipIf(!formatTenLauncher)('a changed format-10 source cannot reuse a verified prefix or hide broken original evidence', async () => {
@@ -469,26 +489,18 @@ test.skipIf(!formatTenLauncher)('a changed format-10 source cannot reuse a verif
   const { lease, old, baseline, head, inputFile, detached } = await seedFormatTen(root, formatTenLauncher!);
   const { inputs, closeWorkspaceSnapshots } = await loadFormatTen(formatTenLauncher!);
   using db = new Database(controlFile(root), { strict: true });
-  db.exec(`CREATE TRIGGER stop_ten_activation BEFORE UPDATE OF format ON goals WHEN OLD.format=10 AND NEW.format=${currentGoalFormat}
-    BEGIN SELECT RAISE(ABORT,'interrupt format switch'); END;`);
-  const first = openWorkspaceStore(root);
-  const original = inputGoal(db);
-  try {
-    expect(() => first.claimCoordinator('first-attempt')).toThrow('interrupt format switch');
-    expect(inputGoal(db)).toEqual(original);
-  } finally { first.close(); }
-  const digestAtCursor = () => db.query<{ source_digest: string }, []>(`SELECT DISTINCT source_digest FROM ${merkleUpgradeTable}`).get()!.source_digest;
-  const before = digestAtCursor();
   const previous = old.openWorkspaceStore(root, 'isolated');
+  const originalReal = previous.view().workspace!.realRev;
+  const originalBytes = 'the original coordinator advanced both references before cutover\n';
   try {
     const owner = previous.claimCoordinator('old-coordinator-returned');
-    const other = openWorkspaceStore(root);
-    try { expect(() => other.claimCoordinator('competing-claim')).toThrow(/already has a coordinator/i); }
-    finally { other.close(); }
-    writeFileSync(join(root, inputFile), 'the original coordinator advanced both references before retry\n');
+    expect(() => openWorkspaceStore(root)).toThrow(/Cannot upgrade the object catalog while a workspace owner may be active/);
+    expect(goalFormatColumn(db)).toBe('format');
+    writeFileSync(join(root, inputFile), originalBytes);
     await inputs.settleRealInputs(previous, { lease: owner, paths: [inputFile] }, baseline);
     await closeWorkspaceSnapshots?.(root, baseline.rootIdentity);
     expect(previous.view().workspace!.head).not.toBe(head);
+    expect(previous.view().workspace!.realRev).not.toBe(originalReal);
     previous.applyPlan({ ...owner, actorSid: owner.session }, 'new-original-receipt', { decision: 'new prior decision' }, board => {
       board.decisions.push('new prior decision');
       return 'updated original decision';
@@ -498,6 +510,15 @@ test.skipIf(!formatTenLauncher)('a changed format-10 source cannot reuse a verif
   const updated = inputGoal(db);
   const next = openWorkspaceStore(root);
   try {
+    expect(() => old.openWorkspaceStore(root, 'isolated')).toThrow(oldGoalColumnRefusal);
+    db.exec(`CREATE TRIGGER stop_ten_activation BEFORE UPDATE OF goal_format ON goals WHEN OLD.goal_format=10 AND NEW.goal_format=${currentGoalFormat}
+      BEGIN SELECT RAISE(ABORT,'interrupt format switch'); END;`);
+    expect(() => next.claimCoordinator('first-attempt')).toThrow('interrupt format switch');
+    expect(inputGoal(db)).toEqual(updated);
+    const digestAtCursor = () => db.query<{ source_digest: string }, []>(`SELECT DISTINCT source_digest FROM ${merkleUpgradeTable}`).get()!.source_digest;
+    const before = digestAtCursor();
+    // After the physical cutover only current readers can legitimately alter the format-10 source graph.
+    const pin = acquireVersionPin(db, baseline, lease.goalId, detached, { purpose: 'reader after physical cutover' });
     expect(() => next.claimCoordinator('new-source-attempt')).toThrow('interrupt format switch');
     expect(digestAtCursor()).not.toBe(before);
     expect(inputGoal(db)).toEqual(updated);
@@ -521,9 +542,18 @@ test.skipIf(!formatTenLauncher)('a changed format-10 source cannot reuse a verif
     db.run('UPDATE workspace_versions SET seal=? WHERE goal_id=? AND revision=?', [oldSeal, lease.goalId, detached]);
     db.exec('DROP TRIGGER stop_ten_activation');
     const preserved = formatTenGraphRows(db);
-    next.releaseCoordinator(next.claimCoordinator('verified-after-repair'));
+    const owner = next.claimCoordinator('verified-after-repair');
     expect(inputGoal(db).format).toBe(currentGoalFormat);
     expect(formatTenGraphRows(db)).toEqual(preserved);
+    expect(next.receipt({ ...owner, actorSid: owner.session }, 'coordinator', 'new-original-receipt'))
+      .toMatchObject({ result: 'updated original decision' });
+    next.read((board, control) => {
+      const real = currentRealTree(control, board, baseline);
+      const shared = revisionTree(control, baseline, board.workspace!.head!, lease.goalId);
+      for (const tree of [real, shared]) expect(readContent(root, tree.get(inputFile)!.object!).toString()).toBe(originalBytes);
+    });
+    releaseVersionPin(db, pin);
+    next.releaseCoordinator(owner);
     expect(existsSync(incomplete)).toBe(false);
     expect(upgrades(db).find(row => row.batch === failed.batch)?.backup).toBe(failed.backup);
   } finally { next.close(); }
@@ -567,7 +597,8 @@ test.skipIf(!formatTenLauncher)('original scan seals reject a different physical
 test.skipIf(!formatTenLauncher)('format 10 retains an actual predecessor synthetic publication and neutral cutover', async () => {
   using project = temporaryInputProject();
   const { root } = project;
-  const { board, baseline, files, tree } = seedInputUpgrade(root);
+  const { old } = await loadFormatTen(formatTenLauncher!);
+  const { board, baseline, files, tree } = seedInputUpgrade(root, 2, 'isolated', root => old.openWorkspaceStore(root, 'isolated').close());
   const path = 'historical-virtual-file.txt';
   const image = { ...files[0]!.after!, path, fileId: 'legacy-virtual-file-id' };
   const virtual = 'legacy-virtual-head', neutral = 'legacy-neutral-cutover';
@@ -581,7 +612,6 @@ test.skipIf(!formatTenLauncher)('format 10 retains an actual predecessor synthet
   saveLegacyRevision(db, baseline, virtual, new Map(tree).set(path, image));
   saveLegacyRevision(db, baseline, neutral, tree);
   db.run('UPDATE goals SET snapshot=?', [JSON.stringify({ board })]);
-  const { old } = await loadFormatTen(formatTenLauncher!);
   const predecessor = old.openWorkspaceStore(root, 'isolated');
   try { predecessor.releaseCoordinator(predecessor.claimCoordinator('original-format-ten-migrator')); }
   finally { predecessor.close(); }
@@ -616,8 +646,10 @@ test.skipIf(!formatTenLauncher)('an empty format-10 goal activates without synth
     const lease = store.claimCoordinator('upgraded-empty-owner');
     expect(inputGoal(db).format).toBe(currentGoalFormat);
     expect(db.query('SELECT * FROM workspace_version_roots').all()).toEqual([]);
-    const baseline = migrationBaseline(root);
-    store.setBaseline(baseline, lease);
+    prepareMigrationRepository(root);
+    await captureProject(store, lease);
+    const baseline = store.baseline();
+    expect(baseline.gitBaseline).toBeDefined();
     expect(comparableVersionTree(revisionTree(db, baseline, baseline.tree, lease.goalId)))
       .toEqual(comparableVersionTree(overlayTree(baseline.entries, [])));
     store.releaseCoordinator(lease);
@@ -654,16 +686,25 @@ test.skipIf(!formatTenLauncher)('recovery retires an interrupted format-10 initi
   expect(stage).not.toBeNull();
   db.exec(`CREATE TRIGGER interrupt_baseline_cleanup BEFORE DELETE ON workspace_version_entries
     BEGIN SELECT RAISE(ABORT,'interrupt baseline cleanup'); END;`);
-  const store = openWorkspaceStore(root);
+  const original = inputGoal(db);
+  expect(() => openWorkspaceStore(root)).toThrow(/Cannot upgrade the object catalog while workspace_baseline_captures may be active/);
+  expect(goalFormatColumn(db)).toBe('format');
+  expect(inputGoal(db)).toEqual(original);
+  const old: typeof PriorStore = await import(installed('src/storage/workspace-store.ts'));
+  const predecessor = old.openWorkspaceStore(root, 'isolated');
   try {
-    expect(() => store.beginEpochRecovery(() => {})).toThrow('interrupt baseline cleanup');
-    expect(store.view().workspace!.baselineId).toBeUndefined();
+    expect(() => predecessor.beginEpochRecovery(() => {})).toThrow('interrupt baseline cleanup');
+    expect(predecessor.view().workspace!.baselineId).toBeUndefined();
     expect(db.query('SELECT revision FROM workspace_version_stages').get()).toEqual(stage);
     db.exec('DROP TRIGGER interrupt_baseline_cleanup');
-    const recovery = store.beginEpochRecovery(() => {});
+    const recovery = predecessor.beginEpochRecovery(() => {});
     expect(recovery).not.toBeNull();
-    expect(store.finishEpochRecovery(recovery!, () => {})).toBe(true);
+    expect(predecessor.finishEpochRecovery(recovery!, () => {})).toBe(true);
     expect(db.query('SELECT revision FROM workspace_version_stages').all()).toEqual([]);
+  } finally { predecessor.close(); }
+  const store = openWorkspaceStore(root);
+  try {
+    expect(() => old.openWorkspaceStore(root, 'isolated')).toThrow(oldGoalColumnRefusal);
     const owner = store.claimCoordinator('format-eleven-after-baseline-cleanup');
     expect(inputGoal(db).format).toBe(currentGoalFormat);
     expect(store.view().workspace!.baselineId).toBeUndefined();

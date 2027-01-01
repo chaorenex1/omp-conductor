@@ -1,7 +1,9 @@
 import type { Database } from 'bun:sqlite';
 import { isDeepStrictEqual } from 'node:util';
 import { baselinePayloadPrefix } from '../baseline/baseline-capture.ts';
-import { relatedPaths, type FileDelta } from '../collaboration/contribution-replay.ts';
+import { directoryMode } from '../baseline/baseline-files.ts';
+import { eligibleChanges } from '../baseline/git-ignore.ts';
+import { pathKey, relatedPaths, type FileDelta } from '../collaboration/contribution-replay.ts';
 import type { MergeConflict } from '../collaboration/merge.ts';
 import type { Board } from '../planning/model.ts';
 import type { WorkspaceLease, WorkspaceStore } from '../storage/workspace-store.ts';
@@ -12,8 +14,9 @@ import { assertWorktreePublicationClear } from './publication-input.ts';
 import { assertNoPendingPublication } from './publication-state.ts';
 import { DiskProtectionError, inspectDisk, inspectPublicationDisk, protectDisk, type DiskItem, type DiskPrecondition,
   type DiskReceipt, type DiskWindow, type ProtectedWorktree, type PublicationDiskInspection } from './protected-disk.ts';
-import { conflictAt, deliveryBase, deliveryIdentityMatches, deliveryInspection, independentDeliveryPaths, initializeDeliveryImages, planDiskDelivery,
-  recordDeliveryImage, sameDiskImage, selectDelivery, type AcceptedImage, type DiskSelection } from './team-delivery-plan.ts';
+import { checkDeliveryDeltaProofs, conflictAt, deliveryBase, deliveryIdentityMatches, deliveryInspection, eligibleDeliverySelection, independentDeliveryPaths,
+  initializeDeliveryImages, planDiskDelivery, readDeliveryCandidates, recordDeliveryImage, sameDiskImage, selectDelivery,
+  type AcceptedImage, type DiskSelection, type PendingDeliveryFile } from './team-delivery-plan.ts';
 
 export type TeamDeliveryResult = {
   id: string; opKey: string; teamId: string; revision: string;
@@ -30,13 +33,13 @@ declare module '../planning/model.ts' {
   }
 }
 
-type DeliveryBaseline = ProtectedWorktree & { tree: string; origin: string };
+type DeliveryBaseline = ProtectedWorktree & { tree: string; origin: string; commitBased: boolean; localOverlay?: string };
 type Window = Pick<DiskSelection, 'files' | 'accepted' | 'identities' | 'dependencies'> & { items: readonly DiskItem[] };
 type Step = { position: number; precondition: DiskPrecondition; receipt: DiskReceipt | null };
 type Journal = {
   id: string; opKey: string; teamId: string; revision: string; input: string; runEpoch: number;
-  pending: FileDelta[]; landed: AcceptedImage[]; written: string[]; conflicts: MergeConflict[];
-  state: Pending['state'] | 'done'; reason?: string; window?: Window;
+  pending: PendingDeliveryFile[]; landed: AcceptedImage[]; written: string[]; conflicts: MergeConflict[];
+  state: Pending['state'] | 'done'; reason?: string; window?: Window; deltaSeals?: Record<string, string>;
 };
 const journalTable = 'workspace_team_deliveries';
 const stepTable = 'workspace_team_delivery_steps';
@@ -97,6 +100,7 @@ export function readTeamDelivery(db: Database, teamId: string, opKey?: string): 
 export function teamDeliveryOutstanding(board: Board, db: Database): boolean {
   const ws = board.workspace;
   if (!ws?.baselineId || !ws.head) return false;
+  // Ignore rules exclude a write, not the saved work from cleanup protection.
   return selectDelivery(db, { rootIdentity: ws.rootIdentity, tree: ws.baselineId }, ws.goalId,
     ws.legacyMainline ?? ws.baselineId, ws.head).entries.length > 0;
 }
@@ -106,11 +110,14 @@ function deliveryBaseline(board: Board, db: Database): DeliveryBaseline {
   if (!ws?.baselineId || !ws.repository) throw new ContributionError('STALE_WORKSPACE', 'The worktree baseline is not fixed.');
   // Select only platform binding metadata; the original tree and physical
   // identities are fetched through their scoped indexes.
-  const row = db.query<{ capability: string | null }, [string]>(`
-    SELECT json_extract(payload,'$.worktreeCapabilities') AS capability FROM (${baselineSource})`).get(ws.goalId);
+  const row = db.query<{ capability: string | null; version: number | null; overlay: string | null }, [string]>(`
+    SELECT json_extract(payload,'$.worktreeCapabilities') AS capability,
+      json_extract(payload,'$.gitBaseline.version') AS version,
+      json_extract(payload,'$.gitBaseline.overlay.path') AS overlay FROM (${baselineSource})`).get(ws.goalId);
   const worktreeCapabilities = row?.capability ? JSON.parse(row.capability) as ProtectedWorktree['worktreeCapabilities'] : undefined;
   return { root: ws.root, rootIdentity: ws.rootIdentity, repository: ws.repository, tree: ws.baselineId,
-    origin: ws.legacyMainline ?? ws.baselineId, diskIdentities: Object.create(null), worktreeCapabilities };
+    origin: ws.legacyMainline ?? ws.baselineId, commitBased: row?.version === 1, localOverlay: row?.overlay ?? undefined,
+    diskIdentities: Object.create(null), worktreeCapabilities };
 }
 
 function steps(db: Database, journal: Journal): Step[] {
@@ -184,14 +191,27 @@ function finishWindow(db: Database, journal: Journal, receipts: readonly DiskRec
   if (!window) return;
   acceptWindow(db, journal, receipts);
   // A verified destination can already contain bytes carried from a move's source.
-  // Its unissued source retirement must be based on that exact captured source,
-  // not the original team bytes. A subsequent source edit remains a conflict.
+  // Its unissued source retirement must match both the captured bytes and the
+  // captured physical identity, not the original team image or a replacement.
   const pending = new Map(journal.pending.map(file => [file.path, file]));
   const net = new Map(window.files.map(file => [file.path, file]));
-  for (const receipt of receipts) for (const path of window.dependencies[receipt.path] ?? []) {
-    const file = pending.get(path);
-    const physical = net.get(path);
-    if (file && !file.after && physical?.before && !physical.after) file.before = { ...file.before, ...physical.before };
+  const items = new Map(window.items.map(item => [item.path, item]));
+  const destinations = new Map(window.accepted.map(image => [image.path, image.team]));
+  for (const receipt of receipts) {
+    if (receipt.operation !== 'create') continue;
+    const movedId = destinations.get(receipt.path)?.fileId;
+    if (!movedId) continue;
+    for (const path of window.dependencies[receipt.path] ?? []) {
+      const file = pending.get(path);
+      const physical = net.get(path);
+      const item = items.get(path);
+      if (file?.before?.fileId === movedId && !file.after && physical?.before && !physical.after &&
+          item?.beforeIdentity && item.beforeFingerprint) {
+        recordDeliveryImage(db, journal.teamId, {
+          path, team: file.before, disk: physical.before, identity: item.beforeIdentity, retirement: true,
+        });
+      }
+    }
   }
   db.run(`DELETE FROM ${stepTable} WHERE goal_id=? AND id=?`, [journal.teamId, journal.id]);
   delete journal.window;
@@ -231,6 +251,7 @@ async function executeDelivery(store: WorkspaceStore, lease: WorkspaceLease, bas
       // write window, which checks the now-sampled identities and contents.
       const sampleWindow = inspectPublicationDisk(baseline, [], []);
       let sampled: DiskSelection;
+      let freshRules: Map<string, FileDelta> | undefined;
       let blocked: string | undefined;
       try {
         assertWorktreePublicationClear(baseline);
@@ -243,7 +264,7 @@ async function executeDelivery(store: WorkspaceStore, lease: WorkspaceLease, bas
           });
           const { raw, prior, scope } = deliveryBase(db, baseline, lease.goalId, baseline.origin, eligible.map(file => file.path));
           const identities: Record<string, string | null> = Object.create(null);
-          if (scope.size) {
+          if (!baseline.commitBased && scope.size) {
             const rows = db.query<{ path: string; identity: string | null }, [string, string]>(`
               SELECT path.value AS path,json_extract(b.payload,'$.diskIdentities.' || json_quote(path.value)) AS identity
               FROM (${baselineSource}) b,json_each(?2) path`);
@@ -252,9 +273,52 @@ async function executeDelivery(store: WorkspaceStore, lease: WorkspaceLease, bas
           }
           return { eligible, raw, prior, identities };
         }, lease);
-        sampled = await planDiskDelivery(baseline, eligible, raw, prior, identities,
-          (path, previous, actual) => store.read((_board, db) => deliveryIdentityMatches(db, path, previous, actual), lease), signal);
+        // Resuming an original key does not grant permission to write a path
+        // newly excluded by the live rules. Filter linked changes together.
+        const live = eligibleChanges(eligible, () => undefined, baseline.repository, new Set(prior.keys()));
+        if (live.length !== eligible.length) {
+          const allowed = new Set(live);
+          const excluded = new Set(eligible.filter(file => !allowed.has(file)).map(file => file.path));
+          update((board, db, current) => {
+            current.pending = current.pending.filter(file => !excluded.has(file.path));
+            save(board, db, current);
+          });
+        }
+        for (const file of live) {
+          if (!file.before && file.after && !prior.has(pathKey(file.path))) {
+            (freshRules ??= new Map()).set(file.path, file);
+          }
+        }
+        sampled = await planDiskDelivery(baseline, live, raw, prior, identities,
+          (path, previous, actual) => store.read((_board, db) => deliveryIdentityMatches(db, path, previous, actual), lease), {
+            seals: journal.deltaSeals,
+            assertAuthority: activity,
+            record(proofs) {
+              update((board, db, current) => {
+                const seals = current.deltaSeals ??= {};
+                for (const { digest, seal } of proofs) {
+                  if (seals[digest] !== undefined && seals[digest] !== seal) throw new Error(`Delivery content delta changed: ${digest}`);
+                  seals[digest] = seal;
+                }
+                save(board, db, current);
+              });
+            },
+          }, signal);
       } finally { sampleWindow.close(); }
+      const assertLiveRules = (path: string) => {
+        const addition = freshRules?.get(path);
+        if (!addition) return;
+        const paths = [addition];
+        if (addition.after!.mode === directoryMode) {
+          for (const child of sampled.dependencies[path] ?? []) {
+            const file = freshRules!.get(child);
+            if (file && pathKey(child).startsWith(`${pathKey(path)}/`)) paths.push(file);
+          }
+        }
+        if (!eligibleChanges(paths, () => undefined, baseline.repository).includes(addition)) {
+          throw new DiskProtectionError('STALE', `The original worktree rules now exclude ${path}.`);
+        }
+      };
       update((board, db, current) => {
         applyConflicts(current, sampled.conflicts);
         save(board, db, current);
@@ -266,7 +330,9 @@ async function executeDelivery(store: WorkspaceStore, lease: WorkspaceLease, bas
           activity();
           assertWorktreePublicationClear(baseline);
           inspection.verify();
+          checkDeliveryDeltaProofs(baseline.root, sampled.deltaProofs, signal);
           const matches = sampled.identical.map(file => {
+            assertLiveRules(file.path);
             const expected = accepted.get(file.path)!;
             const seen = inspection.entries.get(file.path);
             if (!seen || seen.identity !== expected.identity || !sameDiskImage(seen.entry, expected.disk)) {
@@ -286,7 +352,8 @@ async function executeDelivery(store: WorkspaceStore, lease: WorkspaceLease, bas
         } finally { await inspection.close(); }
       }
       if (sampled.files.length) {
-        disk = await protectDisk(baseline, sampled.files, { identities: sampled.identities, createBeforeDelete: true });
+        disk = await protectDisk(baseline, sampled.files, { identities: sampled.identities, createBeforeDelete: true,
+          deltaProofs: sampled.deltaProofs });
         activity();
         assertWorktreePublicationClear(baseline);
         const written = new Set(sampled.files.map(file => file.path));
@@ -319,10 +386,17 @@ async function executeDelivery(store: WorkspaceStore, lease: WorkspaceLease, bas
               // second team can still recognize this identity after a crash.
               recordImage(db, journal.teamId, images.get(item.path)!, receipt, planned.get(item.path));
             }),
-            precondition => effect((board, db) => {
-              assertDeliveryOpen(board);
-              db.run(`INSERT INTO ${stepTable} VALUES (?,?,?,?,NULL)`, [journal.teamId, journal.id, item.index, JSON.stringify(precondition)]);
-            }), { signal, confirmWriters: async () => activity() });
+            precondition => {
+              // Source validation and staging have completed. The saved rule
+              // result belongs to this revision; real ignore rules may have changed.
+              activity();
+              assertWorktreePublicationClear(baseline);
+              assertLiveRules(item.path);
+              effect((board, db) => {
+                assertDeliveryOpen(board);
+                db.run(`INSERT INTO ${stepTable} VALUES (?,?,?,?,NULL)`, [journal.teamId, journal.id, item.index, JSON.stringify(precondition)]);
+              });
+            }, { signal, confirmWriters: async () => activity() });
         }
         disk.verify();
       }
@@ -373,6 +447,19 @@ function assertDeliveryOpen(board: Board) {
   }
 }
 
+function deliveryRequest(board: Board, db: Database, teamId: string, opKey: string, input: string): Journal | undefined {
+  const prior = readJournal(db, teamId, opKey);
+  if (prior && prior.input !== input) throw new ContributionError('KEY_REUSED', 'The delivery key has a different path selection.');
+  if (!prior || prior.state === 'resume') {
+    assertNoPendingPublication(board);
+    if (board.teamDeliveryPending && board.teamDeliveryPending.id !== prior?.id) {
+      throw new ContributionError('RECOVERY_REQUIRED', 'Finish or reconcile the original team delivery before starting another.');
+    }
+    assertDeliveryOpen(board);
+  }
+  return prior;
+}
+
 /** Only an explicit coordinator request can start or continue a physical write. */
 export async function deliverTeam(store: WorkspaceStore, lease: WorkspaceLease, paths: string[] | undefined, opKey: string,
   signal?: AbortSignal): Promise<TeamDeliveryResult> {
@@ -381,22 +468,32 @@ export async function deliverTeam(store: WorkspaceStore, lease: WorkspaceLease, 
   const selection = paths?.length ? normalizedPaths(paths) : paths;
   const input = JSON.stringify(selection ?? null);
   store.assertProduction(lease);
-  const baseline = store.read(deliveryBaseline, lease);
+  const { baseline, replay, prepared } = store.read((board, db) => {
+    const baseline = deliveryBaseline(board, db);
+    const prior = deliveryRequest(board, db, lease.goalId, opKey, input);
+    if (prior) return { baseline, replay: prior.state === 'resume' ? undefined : project(prior) };
+    const revision = readVersionRefs(db, board).shared.revision;
+    const candidates = readDeliveryCandidates(db, baseline, lease.goalId, baseline.origin, revision, selection);
+    return { baseline, prepared: { revision, candidates, deliveryId: board.teamDelivery?.id } };
+  }, lease);
+  if (replay) return replay;
+  // Resolve immutable rule objects and query the real worktree outside the
+  // control transaction. Resumes use the original pending set and receipts.
+  const scoped = prepared && eligibleDeliverySelection(baseline, prepared.candidates, selection);
+  signal?.throwIfAborted();
   const admission = store.mutate((board, db) => {
-    initialize(db);
-    const prior = readJournal(db, lease.goalId, opKey);
-    if (prior && prior.input !== input) throw new ContributionError('KEY_REUSED', 'The delivery key has a different path selection.');
-    if (prior && prior.state !== 'resume') return { replay: project(prior) };
-    assertNoPendingPublication(board);
-    if (board.teamDeliveryPending && board.teamDeliveryPending.id !== prior?.id) {
-      throw new ContributionError('RECOVERY_REQUIRED', 'Finish or reconcile the original team delivery before starting another.');
+    let journal = deliveryRequest(board, db, lease.goalId, opKey, input);
+    if (journal && journal.state !== 'resume') return { replay: project(journal) };
+    if (!journal) {
+      if (!prepared || !scoped || prepared.revision !== readVersionRefs(db, board).shared.revision ||
+          prepared.deliveryId !== board.teamDelivery?.id) {
+        throw new ContributionError('STALE_WORKSPACE', 'The saved revision or accepted delivery images changed before admission.');
+      }
+      journal = { id: crypto.randomUUID(), opKey, teamId: lease.goalId, revision: prepared.revision, input, runEpoch: lease.runEpoch,
+        pending: scoped.entries, landed: [], written: [], conflicts: [], state: 'applying' };
+      applyConflicts(journal, scoped.conflicts);
     }
-    assertDeliveryOpen(board);
-    const revision = prior?.revision ?? readVersionRefs(db, board).shared.revision;
-    const scoped = prior ? undefined : selectDelivery(db, baseline, lease.goalId, baseline.origin, revision, selection);
-    const journal = prior ?? { id: crypto.randomUUID(), opKey, teamId: lease.goalId, revision, input, runEpoch: lease.runEpoch,
-      pending: scoped!.entries, landed: [], written: [], conflicts: [], state: 'applying' } satisfies Journal;
-    if (scoped) applyConflicts(journal, scoped.conflicts);
+    initialize(db);
     journal.state = journal.pending.length ? 'applying' : 'done';
     journal.runEpoch = lease.runEpoch;
     delete journal.reason;

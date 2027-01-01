@@ -7,8 +7,11 @@ import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, rea
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
-import { nativeCaptureBatchSize, withNativeCollector, type NativeCaptureStats, type NativeResult } from '../src/baseline/native-collector.ts';
+import { nativeCaptureBatchSize, withNativeCollector, type NativeCaptureStats, type NativeCollector,
+  type NativeResult } from '../src/baseline/native-collector.ts';
 import { blobLimit, checkpointContentObjects, initializeContentObjects, listContentObjects, readContent, writeContent } from '../src/storage/content-objects.ts';
+import { openControlDb } from '../src/storage/control-db.ts';
+import { projectCatalogId } from '../src/storage/object-schema.ts';
 import { within } from './discovery-fixture.ts';
 import { rejectedOperation } from './p2-recovery-fixture.ts';
 import { hashFile, MiB, writeImage } from './scan-background-fixture.ts';
@@ -176,6 +179,85 @@ test('native catalog conflicts reject wrong lengths and corrupt or missing commi
   expect(existsSync(join(objects, keys[3]!))).toBeFalse();
 }));
 
+test('a concurrent delta wins native capture and is independently verified on capture and prior replay', () => fixture(async (root, objects, catalog) => {
+  const path = 'content', size = 2 * MiB;
+  const base = Buffer.alloc(size + 1, 71);
+  const baseDigest = writeContent(root, base);
+  const sampledBytes = base.subarray(0, size);
+  const object = digest(sampledBytes);
+  writeFileSync(join(root, path), sampledBytes);
+
+  const seal = digest(Buffer.from(`D1\n${[object, size, 0, baseDigest, base.length, size, '', '', ''].join('\n')}\n`, 'ascii'));
+  const sampled = Promise.withResolvers<void>();
+  let bytesRead = 0, stats: NativeCaptureStats | undefined;
+  using holder = new Database(catalog, { readwrite: true });
+  await withNativeCollector(root, { readers: 1, onStats(counters) { stats = counters; }, onReadBytes(bytes) {
+    bytesRead += bytes;
+    if (bytesRead === size) sampled.resolve();
+  } }, async collector => {
+    holder.exec('BEGIN IMMEDIATE');
+    let locked = true;
+    const capture = collector.read([{ path }]);
+    void capture.catch(() => {});
+    try {
+      await within(sampled.promise, 'native capture to sample the target while its catalog write is blocked');
+      holder.run(`INSERT INTO content_deltas(digest,size,version,base_kind,base_digest,base_size,visible,git_pin,git_commit,git_oid,ranges,seal)
+        VALUES(?,?,1,0,?,?,?,'','','',zeroblob(0),?)`, [object, size, baseDigest, base.length, size, seal]);
+      holder.exec('COMMIT');
+      locked = false;
+    } finally {
+      if (locked) holder.exec('ROLLBACK');
+    }
+    expect(value((await capture)[0]!)).toMatchObject({ object, size, reusedPrior: false });
+    const prior = { path, existing: { object, size } };
+    expect(value((await collector.read([prior]))[0]!)).toMatchObject({ object, size, reusedPrior: true });
+    expect(existsSync(join(objects, object))).toBeFalse();
+
+    // The real image still supplies the exact target. Damaging even the base
+    // byte outside the visible prefix must make both acquisition paths fail.
+    base[size] = 72;
+    writeFileSync(join(objects, baseDigest), base);
+    const damaged = await collector.read([{ path }, prior]);
+    for (const result of damaged) expect(result).toMatchObject({ path, ok: false, code: 'WORKSPACE_OBJECT_STORE' });
+    expect(readFileSync(join(root, path)).equals(sampledBytes)).toBeTrue();
+    expect(holder.query('SELECT seal FROM content_deltas WHERE digest=?').get(object)).toEqual({ seal });
+
+    // A lost prior cannot silently become a captured full object or a successful receipt.
+    holder.run('DELETE FROM content_deltas WHERE digest=?', [object]);
+    expect((await collector.read([prior]))[0]).toMatchObject({
+      path, ok: false, code: 'WORKSPACE_OBJECT_STORE', message: expect.stringMatching(/missing.*catalog entry/i),
+    });
+  });
+  expect(stats).toMatchObject({ objectsReused: 2, bytesReused: 2 * size, objectsWritten: 0, bytesVerifiedInCas: 3 * size });
+  expect(holder.query('SELECT digest FROM content_objects WHERE digest=?').get(object)).toBeNull();
+  expect(holder.query('SELECT seal FROM content_deltas WHERE digest=?').get(object)).toBeNull();
+  expect(existsSync(join(objects, object))).toBeFalse();
+}), 10_000);
+
+test('a managed capture refuses a standalone catalog, including when custody changes after spawn', async () => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'omp-native-capture-ownership-')));
+  try {
+    const control = openControlDb(root, () => {});
+    control.db.close();
+    initializeContentObjects(root);
+    using holder = new Database(join(root, '.omp', 'conductor', 'objects.db'), { readwrite: true });
+    writeFileSync(join(root, 'new-image'), 'must not install in a standalone catalog');
+    const capture = (collector: NativeCollector) => collector.read([{ path: 'new-image' }]);
+
+    holder.exec('PRAGMA application_id=0');
+    const mismatch = await rejectedOperation(withNativeCollector(root, {}, capture));
+    expect(mismatch).toMatchObject({ message: expect.stringMatching(/state\.db and objects\.db ownership mismatch/i) });
+
+    holder.exec(`PRAGMA application_id=${projectCatalogId}`);
+    const switched = await rejectedOperation(withNativeCollector(root, {
+      onSpawn() { holder.exec('PRAGMA application_id=0'); },
+    }, capture));
+    expect(switched).toMatchObject({ message: expect.stringMatching(/catalog does not match its project ownership/i) });
+    expect(holder.query('SELECT digest FROM content_objects').all()).toEqual([]);
+    expect(readdirSync(join(root, '.omp', 'conductor', 'objects'))).toEqual([]);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}, 10_000);
+
 test('native capture verifies an installed loose orphan before registering it', () => fixture(async (root, objects) => {
   const paths = ['valid-orphan', 'invalid-orphan'];
   const bytes = [Buffer.alloc(blobLimit + 17, 45), Buffer.alloc(blobLimit + 17, 46)];
@@ -251,7 +333,7 @@ test('native lookup and insert both refuse catalog row IDs outside the exact int
   writeFileSync(join(root, 'conflict'), existing);
   writeFileSync(join(root, 'insert'), fresh);
   using db = new Database(catalog, { readwrite: true });
-  db.run('INSERT INTO content_objects(id,digest,size,kind,body) VALUES(9007199254740992,?,?,1,?)',
+  db.run('INSERT INTO content_objects(id,digest,size,full_kind,body) VALUES(9007199254740992,?,?,1,?)',
     [object, existing.length, existing]);
   await withNativeCollector(root, {}, async collector => {
     for (const [path, cause] of [['conflict', /unexpected type or size/i], ['insert', /unsafe object row ID/i]] as const) {

@@ -1,18 +1,23 @@
 #include "winfsp.hpp"
+#include "core-budget.hpp"
 
 #include <winfsp/winfsp.h>
 #include <sddl.h>
 #include <bcrypt.h>
+#include <shellapi.h>
+#include <objbase.h>
 #include <winternl.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <charconv>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <thread>
 #include <type_traits>
@@ -20,9 +25,11 @@
 namespace workspace::mount {
 class BranchHealth {
 public:
-    void record(IoOperation operation, NTSTATUS status, uint64_t fileId, uint64_t offset = 0, uint32_t length = 0) noexcept {
+    void record(IoOperation operation, NTSTATUS status, uint64_t fileId, uint64_t offset = 0, uint32_t length = 0,
+                bool writeback = false) noexcept {
         AcquireSRWLockExclusive(&lock_);
         last_ = {last_.seq + 1, operation, static_cast<uint32_t>(status), fileId, offset, length};
+        if (writeback && NT_SUCCESS(writebackFailure_)) writebackFailure_ = status;
         ReleaseSRWLockExclusive(&lock_);
     }
 
@@ -33,12 +40,22 @@ public:
         return result;
     }
 
+    NTSTATUS writebackFailure() const noexcept {
+        AcquireSRWLockShared(&lock_);
+        const auto result = writebackFailure_;
+        ReleaseSRWLockShared(&lock_);
+        return result;
+    }
+
+    std::atomic_uint64_t readRefusals{0};
 private:
     mutable SRWLOCK lock_ = SRWLOCK_INIT;
     IoFault last_;
+    NTSTATUS writebackFailure_ = STATUS_SUCCESS;
 };
 
 IoFault Root::fault() const noexcept { return health ? health->fault() : IoFault{}; }
+uint64_t Root::readRefusals() const noexcept { return health ? health->readRefusals.load() : 0; }
 
 namespace {
 
@@ -93,6 +110,14 @@ void check(NTSTATUS status, const char* code, const char* action) {
 
 struct WinHandle {
     HANDLE handle;
+    explicit WinHandle(HANDLE value = INVALID_HANDLE_VALUE) noexcept : handle(value ? value : INVALID_HANDLE_VALUE) {}
+    WinHandle(WinHandle&& other) noexcept : handle(std::exchange(other.handle, INVALID_HANDLE_VALUE)) {}
+    WinHandle& operator=(WinHandle&& other) noexcept {
+        close();
+        handle = std::exchange(other.handle, INVALID_HANDLE_VALUE);
+        return *this;
+    }
+    explicit operator bool() const noexcept { return handle != INVALID_HANDLE_VALUE; }
     ~WinHandle() { close(); }
     void close() noexcept {
         if (handle == INVALID_HANDLE_VALUE) return;
@@ -105,18 +130,28 @@ struct LocalMemory {
     ~LocalMemory() { if (address) LocalFree(address); }
 };
 
-LocalMemory securityDescriptor() {
-    HANDLE raw;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw))
+WinHandle processToken(HANDLE process) {
+    HANDLE token;
+    if (!OpenProcessToken(process, TOKEN_QUERY, &token))
         throw Failure("WINFSP_SECURITY", "Could not open provider identity token.");
-    WinHandle token{raw};
+    return WinHandle{token};
+}
+
+std::vector<std::byte> tokenUser(HANDLE token) {
     DWORD size = 0;
-    GetTokenInformation(raw, TokenUser, nullptr, 0, &size);
+    GetTokenInformation(token, TokenUser, nullptr, 0, &size);
     std::vector<std::byte> bytes(size);
-    LPWSTR sid = nullptr;
-    if (!size || !GetTokenInformation(raw, TokenUser, bytes.data(), size, &size) ||
-        !ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(bytes.data())->User.Sid, &sid))
+    if (!size || !GetTokenInformation(token, TokenUser, bytes.data(), size, &size))
         throw Failure("WINFSP_SECURITY", "Could not read provider user SID.");
+    return bytes;
+}
+
+LocalMemory securityDescriptor() {
+    const auto token = processToken(GetCurrentProcess());
+    const auto user = tokenUser(token.handle);
+    LPWSTR sid = nullptr;
+    if (!ConvertSidToStringSidW(reinterpret_cast<const TOKEN_USER*>(user.data())->User.Sid, &sid))
+        throw Failure("WINFSP_SECURITY", "Could not convert provider user SID.");
     LocalMemory sidMemory{sid};
     std::wstring sddl = L"O:" + std::wstring(sid) + L"G:" + sid + L"D:P(A;;FA;;;SY)(A;;FA;;;" + sid + L")";
     PSECURITY_DESCRIPTOR descriptor;
@@ -139,17 +174,24 @@ NTSTATUS errorStatus(const Error& error) {
     case Code::readOnly: return STATUS_MEDIA_WRITE_PROTECTED;
     case Code::corrupt: return STATUS_FILE_CORRUPT_ERROR;
     case Code::resource: return STATUS_INSUFFICIENT_RESOURCES;
+    case Code::noSpace: return STATUS_DISK_FULL;
+    case Code::cancelled: return STATUS_CANCELLED;
     case Code::staleGeneration: return STATUS_VOLUME_DISMOUNTED;
+    case Code::ephemeralConflict:
     case Code::writersPending: return STATUS_SHARING_VIOLATION;
     case Code::unconfirmed:
+    case Code::temporaryWrite:
     case Code::io: return STATUS_IO_DEVICE_ERROR;
     }
     return STATUS_INTERNAL_ERROR;
 }
 
-template<class F> NTSTATUS attempt(F run) noexcept {
+template<class F> NTSTATUS attempt(F run, Code* code = nullptr) noexcept {
     try { return run(); }
-    catch (const Error& error) { return errorStatus(error); }
+    catch (const Error& error) {
+        if (code) *code = error.code;
+        return errorStatus(error);
+    }
     catch (const std::bad_alloc&) { return STATUS_INSUFFICIENT_RESOURCES; }
     catch (...) { return STATUS_INTERNAL_ERROR; }
 }
@@ -226,6 +268,8 @@ bool same(std::wstring_view left, std::wstring_view right) {
         == CSTR_EQUAL;
 }
 
+#include "winfsp-mount-manager.hpp"
+
 } // namespace
 
 std::wstring widen(std::string_view text) {
@@ -255,12 +299,21 @@ static uint32_t preflight() {
     return version;
 }
 
+int runMountManager(int argc, char** argv) {
+    try { return mountManagerChild(argc, argv); }
+    catch (const Failure& error) { return std::strcmp(error.code, mountPathFailed) == 0 ? helperBadTemp : helperRejected; }
+    catch (const std::exception&) { return helperRejected; }
+}
+
 struct Mount::State {
     FSP_FILE_SYSTEM* fs = nullptr;
+    MountManagerHelper mountManager;
+    std::optional<PinnedTemp> directMount;
     bool started = false;
     std::atomic_bool stopped{false};
-    detail::MemoryCounter handles, probeBuffers;
-    detail::MemoryCounter& buffers;
+    detail::MemoryCounter handles;
+    std::unique_ptr<detail::Budget> probeBudget;
+    detail::Budget& budget;
     std::mutex releaseLock;
     Open* firstOpen = nullptr;
     std::function<void()> onIdle;
@@ -280,8 +333,9 @@ struct Mount::State {
     uint64_t time;
     LocalMemory acl{securityDescriptor()};
 
-    State(std::string instance, detail::MemoryCounter* buffers)
-        : buffers(buffers ? *buffers : probeBuffers), driverVersion(preflight()), instance(std::move(instance)) {
+    State(std::string instance, detail::Budget* budget)
+        : probeBudget(budget ? nullptr : std::make_unique<detail::Budget>(detail::defaultBudgetBytes)),
+          budget(budget ? *budget : *probeBudget), driverVersion(preflight()), instance(std::move(instance)) {
         serial = static_cast<uint32_t>(std::hash<std::string>{}(this->instance));
         if (!serial) serial = 1;
         FILETIME now;
@@ -329,8 +383,8 @@ struct Mount::State {
     }
 
     ~State() { unmount(); }
-    void unmount() noexcept {
-        if (!fs) return;
+    bool unmount() noexcept {
+        if (!fs) return true;
         if (purgeWorker.joinable()) {
             {
                 std::lock_guard guard(releaseLock);
@@ -339,12 +393,14 @@ struct Mount::State {
             released.notify_all();
             purgeWorker.join();
         }
-        // WinFsp created the junction with a delete-on-close handle. Remove
-        // only that handle, never resolve or recursively delete its pathname.
+        const auto removed = mountManager.stop();
+        // WinFsp releases its own delete-on-close junction handle.
         api().FspFileSystemRemoveMountPoint(fs);
+        directMount.reset();
         if (started) api().FspFileSystemStopDispatcher(fs);
         api().FspFileSystemDelete(fs);
         fs = nullptr;
+        return removed;
     }
     static State& get(FSP_FILE_SYSTEM* fs) { return *static_cast<State*>(fs->UserContext); }
     static const FSP_FILE_SYSTEM_INTERFACE& callbacks();
@@ -352,6 +408,8 @@ struct Mount::State {
     void operational() const {
         if (!fs || stopped)
             throw Failure("PROVIDER_LOST", "WinFsp dispatcher stopped; workspace results are unconfirmed.");
+        if (!mountManager.running())
+            throw Failure("PROVIDER_LOST", "WinFsp Mount Manager helper exited; workspace results are unconfirmed.");
     }
 
     Path path(std::wstring_view name) const {
@@ -395,7 +453,7 @@ struct Mount::State {
         if (info.fileId >> viewBits) throw Error(Code::resource, "Workspace file identity exceeds the volume's address space.");
         *out = {};
         out->FileAttributes = info.mode == directoryMode ? FILE_ATTRIBUTE_DIRECTORY : 0;
-        if (readOnly) out->FileAttributes |= FILE_ATTRIBUTE_READONLY;
+        if (readOnly || info.readOnlyAttribute) out->FileAttributes |= FILE_ATTRIBUTE_READONLY;
         if (!out->FileAttributes) out->FileAttributes = FILE_ATTRIBUTE_NORMAL;
         out->FileSize = info.size;
         out->AllocationSize = (info.size + blockSize - 1) & ~(uint64_t(blockSize) - 1);
@@ -415,7 +473,7 @@ struct Mount::State {
         if (result) std::memcpy(result, acl.address, needed);
         return STATUS_SUCCESS;
     }
-    std::string identity(const std::wstring& path, uint64_t expected = 0) const {
+    std::string identity(const std::wstring& path, uint64_t expected = 0, bool verifyDosPath = false) const {
         operational();
         WinHandle root{CreateFileW(path.c_str(), 0,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr)};
@@ -429,6 +487,8 @@ struct Mount::State {
         const auto id = (uint64_t(actual.nFileIndexHigh) << 32) | actual.nFileIndexLow;
         if (!id || (expected && id != expected))
             throw Failure("PROVIDER_LOST", "Mounted workspace directory has an unexpected file identity.");
+        if (verifyDosPath && !same(dosPath(root.handle), path))
+            throw Failure("WINFSP_REALPATH", "WinFsp did not resolve the mounted workspace directory to its ordinary DOS path.");
         return instance + ":" + std::to_string(serial) + ":" + std::to_string(id);
     }
 
@@ -480,23 +540,29 @@ struct Mount::State {
             }
             state.attributes(*handle, out);
             const auto directory = (out->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            const auto disposition = options >> 24;
+            const bool replacing = disposition == FILE_SUPERSEDE || disposition == FILE_OVERWRITE || disposition == FILE_OVERWRITE_IF;
+            // GetSecurityByName supplies WinFsp's access check. Recheck on the
+            // opened identity in case its attributes changed since that check.
+            if (!create && !directory && (out->FileAttributes & FILE_ATTRIBUTE_READONLY)) {
+                if (options & FILE_DELETE_ON_CLOSE) return STATUS_CANNOT_DELETE;
+                if ((access & (FILE_WRITE_DATA | FILE_APPEND_DATA)) || replacing) return STATUS_ACCESS_DENIED;
+            }
             handle->dataAccess = !directory && (access & (FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_EXECUTE));
             if ((options & FILE_DIRECTORY_FILE) && !directory) return STATUS_NOT_A_DIRECTORY;
             if ((options & FILE_NON_DIRECTORY_FILE) && directory) return STATUS_FILE_IS_A_DIRECTORY;
             const auto normalized = normalizedName(path, *handle, openInfo);
             if (!NT_SUCCESS(normalized)) return normalized;
             handle->fileId = out->IndexNumber & ((uint64_t(1) << viewBits) - 1);
-            const auto disposition = options >> 24;
-            if (!create && !directory && !out->FileSize && (access & FILE_READ_DATA) &&
-                disposition != FILE_SUPERSEDE && disposition != FILE_OVERWRITE && disposition != FILE_OVERWRITE_IF) {
+            if (!create && !directory && !out->FileSize && (access & FILE_READ_DATA) && !replacing) {
                 // WinFsp may complete EOF before dispatching a read. A separate
                 // overwrite callback replaces the file without consuming it.
+                auto code = Code::io;
                 const auto status = attempt([&]() -> NTSTATUS {
                     handle->view->verifyEmpty(handle->file);
                     return STATUS_SUCCESS;
-                });
-                if (ioError(status) || status == STATUS_INSUFFICIENT_RESOURCES)
-                    handle->branch->health.record(IoOperation::read, status, handle->fileId);
+                }, &code);
+                observeRead(*handle, status, code);
                 if (!NT_SUCCESS(status)) return status;
             }
             if (options & FILE_DELETE_ON_CLOSE) handle->view->prepareDelete(handle->file, path.inner, true);
@@ -559,34 +625,54 @@ struct Mount::State {
         }
         state.released.notify_all();
     }
+    static void observeRead(Open& open, NTSTATUS status, Code code, uint64_t offset = 0, uint32_t length = 0) noexcept {
+        if (!open.branch) return;
+        if (code == Code::resource || code == Code::cancelled) ++open.branch->health.readRefusals;
+        else if (ioError(status) || status == STATUS_INSUFFICIENT_RESOURCES)
+            open.branch->health.record(IoOperation::read, status, open.fileId, offset, length);
+    }
     static NTSTATUS read(FSP_FILE_SYSTEM*, PVOID context, PVOID bytes, UINT64 offset, ULONG length, PULONG count) noexcept {
         *count = 0;
         auto& open = opened(context);
         if (!open.branch) return STATUS_FILE_IS_A_DIRECTORY;
+        auto code = Code::io;
         const auto status = attempt([&]() -> NTSTATUS {
             *count = static_cast<ULONG>(open.view->read(open.file, offset, bytes, length));
             return !*count && length ? STATUS_END_OF_FILE : STATUS_SUCCESS;
-        });
-        if (ioError(status) || status == STATUS_INSUFFICIENT_RESOURCES)
-            open.branch->health.record(IoOperation::read, status, open.fileId, offset, length);
+        }, &code);
+        observeRead(open, status, code, offset, length);
         return status;
     }
+    template<class F> static NTSTATUS writeJournal(Open& open, bool deferred, uint64_t offset, uint32_t length, F run) noexcept {
+        auto code = Code::io;
+        const auto status = attempt(run, &code);
+        if ((ioError(status) && code != Code::temporaryWrite) || (deferred && !NT_SUCCESS(status)))
+            open.branch->health.record(IoOperation::write, status, open.fileId, offset, length, deferred);
+        return status;
+    }
+
     static NTSTATUS write(FSP_FILE_SYSTEM* fs, PVOID context, PVOID bytes, UINT64 offset, ULONG length,
             BOOLEAN append, BOOLEAN constrained, PULONG count, FSP_FSCTL_FILE_INFO* out) noexcept {
         *count = 0;
         auto& open = opened(context);
         if (!open.branch) return STATUS_FILE_IS_A_DIRECTORY;
-        const auto status = attempt([&]() -> NTSTATUS {
+        return writeJournal(open, constrained, offset, length, [&]() -> NTSTATUS {
             *count = static_cast<ULONG>(open.view->write(open.file, offset, bytes, length, append, constrained));
             get(fs).attributes(open, out);
             return STATUS_SUCCESS;
         });
-        if (ioError(status)) open.branch->health.record(IoOperation::write, status, open.fileId, offset, length);
-        return status;
     }
-    static NTSTATUS flushBranch(BranchRoot& branch, View& view, uint64_t fileId) noexcept {
-        const auto status = attempt([&]() -> NTSTATUS { view.flush(); return STATUS_SUCCESS; });
-        if (!NT_SUCCESS(status)) branch.health.record(IoOperation::flush, status, fileId);
+    static NTSTATUS flushBranch(BranchRoot& branch, View& view, uint64_t fileId, Code* failure = nullptr) noexcept {
+        // Flushing the current bytes cannot prove that a failed kernel writeback arrived.
+        const auto writeback = branch.health.writebackFailure();
+        if (!NT_SUCCESS(writeback)) return writeback;
+        auto code = Code::io;
+        const auto status = attempt([&]() -> NTSTATUS { view.flush(); return STATUS_SUCCESS; }, &code);
+        if (!NT_SUCCESS(status)) {
+            if (failure) *failure = code;
+            if (code != Code::writersPending && code != Code::resource && code != Code::cancelled)
+                branch.health.record(IoOperation::flush, status, fileId);
+        }
         return status;
     }
     static NTSTATUS flush(FSP_FILE_SYSTEM* fs, PVOID context, FSP_FSCTL_FILE_INFO* out) noexcept {
@@ -617,16 +703,24 @@ struct Mount::State {
             UINT64 access, UINT64 write, UINT64 change, FSP_FSCTL_FILE_INFO* out) noexcept {
         const auto result = getInfo(fs, context, out);
         if (!NT_SUCCESS(result)) return result;
-        // The branch model preserves content, type and executable mode, not Windows metadata.
-        return (create && create != out->CreationTime) || (access && access != out->LastAccessTime) ||
-            (write && write != out->LastWriteTime) || (change && change != out->ChangeTime) ||
-            (attr != INVALID_FILE_ATTRIBUTES && attr != out->FileAttributes)
-            ? STATUS_NOT_SUPPORTED : STATUS_SUCCESS;
+        if ((create && create != out->CreationTime) || (access && access != out->LastAccessTime) ||
+            (write && write != out->LastWriteTime) || (change && change != out->ChangeTime))
+            return STATUS_NOT_SUPPORTED;
+        if (attr == INVALID_FILE_ATTRIBUTES || attr == out->FileAttributes) return STATUS_SUCCESS;
+        if ((out->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (attr & ~FILE_ATTRIBUTE_READONLY))
+            return STATUS_NOT_SUPPORTED;
+        // WinFsp strips NORMAL before dispatch; zero clears READONLY.
+        auto& open = opened(context);
+        return attempt([&]() -> NTSTATUS {
+            open.view->setReadOnlyAttribute(open.file, attr == FILE_ATTRIBUTE_READONLY);
+            out->FileAttributes = attr ? attr : FILE_ATTRIBUTE_NORMAL;
+            return STATUS_SUCCESS;
+        });
     }
     static NTSTATUS setSize(FSP_FILE_SYSTEM* fs, PVOID context, UINT64 size, BOOLEAN allocation, FSP_FSCTL_FILE_INFO* out) noexcept {
-        return attempt([&]() -> NTSTATUS {
-            auto& open = opened(context);
-            if (!open.branch) return STATUS_FILE_IS_A_DIRECTORY;
+        auto& open = opened(context);
+        if (!open.branch) return STATUS_FILE_IS_A_DIRECTORY;
+        return writeJournal(open, false, size, 0, [&]() -> NTSTATUS {
             if (!allocation || size < info(open).size) open.view->truncate(open.file, size);
             get(fs).attributes(open, out);
             return STATUS_SUCCESS;
@@ -670,12 +764,15 @@ struct Mount::State {
     static NTSTATUS readDirectory(FSP_FILE_SYSTEM* fs, PVOID context, PWSTR pattern, PWSTR marker,
             PVOID buffer, ULONG length, PULONG count) noexcept {
         *count = 0;
-        return attempt([&]() -> NTSTATUS {
+        auto& open = opened(context);
+        auto code = Code::io;
+        const auto status = attempt([&]() -> NTSTATUS {
             auto& state = get(fs);
-            auto& open = opened(context);
-            const detail::MemoryCharge charge(state.buffers, directoryInfoBytes);
+            auto charge = state.budget.reserve(detail::BudgetClass::io, directoryInfoBytes);
+            alignas(FSP_FSCTL_DIR_INFO) std::byte bytes[directoryInfoBytes]{};
+            charge.commit();
+            charge.setPinned(true);
             const auto emit = [&](const auto& name, const Info& info, uint64_t prefix, bool readonly) {
-                alignas(FSP_FSCTL_DIR_INFO) std::byte bytes[directoryInfoBytes]{};
                 auto* entry = reinterpret_cast<FSP_FSCTL_DIR_INFO*>(bytes);
                 size_t chars;
                 if constexpr (std::is_same_v<std::decay_t<decltype(name)>, std::string_view>) {
@@ -729,7 +826,10 @@ struct Mount::State {
             }
             api().FspFileSystemAddDirInfo(nullptr, buffer, length, count);
             return STATUS_SUCCESS;
-        });
+        }, &code);
+        if (!NT_SUCCESS(status)) *count = 0;
+        observeRead(open, status, code, 0, length);
+        return status;
     }
     static VOID dispatcherStopped(FSP_FILE_SYSTEM* fs, BOOLEAN normal) noexcept {
         if (!normal) get(fs).stopped = true;
@@ -762,11 +862,22 @@ const FSP_FILE_SYSTEM_INTERFACE& Mount::State::callbacks() {
     return table;
 }
 
-Mount::Mount(std::string instance, const std::filesystem::path& parent, detail::MemoryCounter* buffers)
-    : state_(std::make_unique<State>(std::move(instance), buffers)) {
+Mount::Mount(std::string instance, const std::filesystem::path& parent, detail::Budget* budget)
+    : state_(std::make_unique<State>(std::move(instance), budget)) {
     auto& state = *state_;
-    state.directory = (parent / privateName(L"omp-workspace-")).lexically_normal().make_preferred().wstring();
-    check(api().FspFileSystemPreflight(device, state.directory.data()), "WINFSP_UNAVAILABLE",
+    // "probe" cannot be a hello instance ID. Only --probe uses an ordinary,
+    // disposable directory mount; a real workspace never falls back to it.
+    const bool probeOnly = state.instance == "probe";
+    const auto nonce = privateName(L"");
+    WinHandle temp;
+    if (probeOnly) {
+        state.directory = (parent / (L"omp-workspace-" + nonce)).lexically_normal().make_preferred().wstring();
+    } else {
+        temp = openMountTemp(parent);
+        state.directory = mountPath(dosPath(temp.handle), nonce);
+    }
+    auto attachPath = probeOnly ? state.directory : L"\\\\.\\" + state.directory;
+    check(api().FspFileSystemPreflight(device, attachPath.data()), "WINFSP_UNAVAILABLE",
         "WinFsp driver or the private directory mount point is unavailable");
     FSP_FSCTL_VOLUME_PARAMS params{};
     params.Version = sizeof params;
@@ -786,9 +897,20 @@ Mount::Mount(std::string instance, const std::filesystem::path& parent, detail::
     state.fs->UserContext = &state;
     check(api().FspFileSystemStartDispatcher(state.fs, 0), "WINFSP_MOUNT", "Cannot start WinFsp dispatcher");
     state.started = true;
-    check(api().FspFileSystemSetMountPointEx(state.fs, state.directory.data(), state.acl.address),
-        "WINFSP_MOUNT", "Cannot attach WinFsp to the private directory mount point");
-    state.mounted = {narrow(state.directory), state.identity(state.directory, volumeRootId), nullptr};
+    if (probeOnly || isElevated(GetCurrentProcess())) {
+        if (!probeOnly) {
+            state.directMount.emplace(temp.handle, nonce, state.acl.address);
+            requireWin(same(mountPath(state.directMount->path, nonce), state.directory), mountPathFailed,
+                "The provider's TEMP path changed before the WinFsp mount.");
+        }
+        check(api().FspFileSystemSetMountPointEx(state.fs, attachPath.data(), state.acl.address),
+            "WINFSP_MOUNT", "Cannot attach WinFsp to the private directory mount point");
+    } else {
+        const auto pins = pinDirectories(state.directory.substr(0, state.directory.rfind(L'\\')));
+        requireWin(sameFile(temp.handle, pins.back().handle), mountPathFailed, "The provider's TEMP directory was replaced.");
+        state.mountManager.start(state.fs->VolumeHandle, temp.handle, nonce);
+    }
+    state.mounted = {narrow(state.directory), state.identity(state.directory, volumeRootId, !probeOnly), nullptr};
 }
 
 Mount::~Mount() = default;
@@ -840,7 +962,7 @@ Root Mount::add(std::shared_ptr<View> view, std::string group) {
     const auto inserted = state.branches.emplace(std::move(label), branch);
     if (!inserted.second) throw Failure("WORKSPACE_RESOURCE", "Cannot assign a unique workspace root name.");
     lock.unlock();
-    try { return {narrow(path), state.identity(path, prefix | rootFileId), {branch, &branch->health}}; }
+    try { return {narrow(path), state.identity(path, prefix | rootFileId, state.instance != "probe"), {branch, &branch->health}}; }
     catch (...) {
         lock.lock();
         state.branches.erase(inserted.first);
@@ -898,11 +1020,16 @@ void Mount::close(std::function<void()> onIdle) {
         // Admission is closed and Close cannot pass between the check and arming the wakeup.
         const auto busy = watchHandles(std::move(onIdle));
         if (!busy.empty()) throw Failure("VIEWS_BUSY", busy);
-        for (const auto& [_, branch] : state.branches)
-            check(State::flushBranch(*branch, *branch->current(), 0), "WORKSPACE_IO_FAULT", "Cannot flush workspace before unmount");
+        for (const auto& [_, branch] : state.branches) {
+            auto code = Code::io;
+            const auto status = State::flushBranch(*branch, *branch->current(), 0, &code);
+            if (code == Code::resource || code == Code::cancelled)
+                throw Error(code, "Workspace flush could not obtain memory before unmount.");
+            check(status, "WORKSPACE_IO_FAULT", "Cannot flush workspace before unmount");
+        }
         state.closing = true;
     }
-    state.unmount();
+    if (!state.unmount()) throw Failure("PROVIDER_LOST", "WinFsp Mount Manager helper did not confirm mount cleanup.");
 }
 
 uint32_t probe() {

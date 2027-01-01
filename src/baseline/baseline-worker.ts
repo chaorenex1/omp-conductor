@@ -1,13 +1,15 @@
 import { Database } from 'bun:sqlite';
 import { firstContentObjectsFormat, firstVersionGraphFormat, controlGoal, readControlBoard, controlLocation } from '../storage/control-db.ts';
 import { stageVersionBaseline } from '../storage/version-store.ts';
+import { protectGitCapture } from '../storage/git-protection.ts';
+import { encodeBaselineRecord } from './git-manifest.ts';
 import type { WorkspaceReceipt } from '../storage/workspace-store.ts';
 import { serveBackground } from '../workspace/background.ts';
 import { baselineSummary, type CaptureRequest, type CaptureResult, type StagedReview } from './baseline-capture.ts';
 import type { CaptureControl } from './baseline-files.ts';
-import { directoryIdentity, identity, inspectRepository, stat } from './baseline-git.ts';
+import { digest, directoryIdentity, identity, inspectRepository, stat } from './baseline-git.ts';
 import { initializationJournal } from './baseline-legacy.ts';
-import { captureWorkerBaseline } from './baseline.ts';
+import { captureWorkerBaseline, type Baseline } from './baseline.ts';
 
 serveBackground<CaptureRequest, CaptureResult>(async ({ authority, legacyDigest }, { signal, progress }) => {
   const { root, rootIdentity, goalId, runEpoch, session, database, databaseIdentity, coordinatorPid, recoveryToken, id, revision, intent } = authority;
@@ -76,19 +78,20 @@ serveBackground<CaptureRequest, CaptureResult>(async ({ authority, legacyDigest 
       report();
     }
     report();
-    const control = { signal, assertAuthority, legacyLooseObjects, scan(name) {
+    const control = { signal, assertAuthority, legacyLooseObjects, legacyCapture: legacyDigest !== undefined ? true : undefined, scan(name) {
       setStage(name);
       return { onEntry() { files++; batch(); }, onBytes(count) { bytes += count; batch(); } };
     } } satisfies CaptureControl;
-    function stageResult(encoded: string, review: Extract<StagedReview, { kind: 'baseline' }>): CaptureResult {
+    function stageResult(baseline: Baseline, review: Extract<StagedReview, { kind: 'baseline' }>): CaptureResult {
       db.transaction(() => {
         assertAuthority();
-        const metadata = JSON.stringify(review);
         if (format >= firstVersionGraphFormat) {
-          db.run('INSERT INTO workspace_baseline_payloads (id,goal_id,payload) VALUES (?,?,?)', [id, goalId, encoded]);
-          db.run('UPDATE workspace_baseline_captures SET metadata=? WHERE id=?', [metadata, id]);
+          const payload = encodeBaselineRecord(db, baseline, goalId);
+          if (baseline.gitBaseline) review.bindingDigest = digest(payload);
+          db.run('INSERT INTO workspace_baseline_payloads (id,goal_id,payload) VALUES (?,?,?)', [id, goalId, payload]);
+          db.run('UPDATE workspace_baseline_captures SET metadata=? WHERE id=?', [JSON.stringify(review), id]);
         } else {
-          db.run('UPDATE workspace_baseline_captures SET payload=?,metadata=? WHERE id=?', [encoded, metadata, id]);
+          db.run('UPDATE workspace_baseline_captures SET payload=?,metadata=? WHERE id=?', [JSON.stringify(baseline), JSON.stringify(review), id]);
         }
       }).immediate();
       setStage('baseline-staged');
@@ -105,7 +108,11 @@ serveBackground<CaptureRequest, CaptureResult>(async ({ authority, legacyDigest 
             receipt.targetRef !== repository.targetRef || receipt.head !== repository.head ||
             receipt.head !== candidate.head || receipt.tree !== candidate.tree) return { state: 'unsealed' };
       }
-      const { baseline, gitStamp, catalogIdentity } = await captureWorkerBaseline(repository, control, id);
+      if (legacyDigest === undefined) {
+        protectGitCapture(db, authority, repository, assertAuthority);
+        if (repository.kind === 'existing') setStage('baseline-protected');
+      }
+      const { baseline, gitStamp, catalogIdentity, ignoreStamp } = await captureWorkerBaseline(repository, control, id);
       if (baseline.root !== root || baseline.rootIdentity !== rootIdentity) throw new Error('Baseline root changed.');
       if (journal?.receipt && journal.candidate) {
         if (baseline.index.fingerprint !== journal.candidate.index || baseline.headTree.tree !== journal.receipt.tree) {
@@ -124,13 +131,12 @@ serveBackground<CaptureRequest, CaptureResult>(async ({ authority, legacyDigest 
         metadata = marker;
         version = stageVersionBaseline(db, baseline, goalId, signal, assertAuthority);
       }
-      const encoded = JSON.stringify(baseline);
       const review: StagedReview = { kind: 'baseline', summary: baselineSummary(baseline), catalogIdentity,
         ...(version?.proof && { version }), baseline: {
           root: baseline.root, rootIdentity, targetRef: baseline.targetRef, head: baseline.head, tree: baseline.tree,
-          repository: baseline.repository, initialization: baseline.initialization, headTree: baseline.headTree.tree, gitStamp,
+          repository: baseline.repository, initialization: baseline.initialization, headTree: baseline.headTree.tree, gitStamp, ignoreStamp,
         } };
-      return stageResult(encoded, review);
+      return stageResult(baseline, review);
     } catch (error) {
       report(1);
       throw error;

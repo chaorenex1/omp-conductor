@@ -9,6 +9,8 @@ import { prepareBaseline } from '../src/baseline/baseline.ts';
 import { contributionObjects, overlayTree } from '../src/collaboration/contribution-replay.ts';
 import { createPlanGroup } from '../src/planning/plan.ts';
 import { PosixWorktree } from '../src/publication/posix-worktree.ts';
+import { deliverTeam, readTeamDelivery } from '../src/publication/team-delivery.ts';
+import { deliveryRepository, gitDeliveryTeam, saveMainline } from './fixtures/team-delivery.ts';
 import { listContentObjects, readContent } from '../src/storage/content-objects.ts';
 import { processIdentity } from '../src/storage/process-identity.ts';
 import { collectWorkspaceObjects, reclaimWorkspaceCheckpoints } from '../src/storage/workspace-collection.ts';
@@ -60,6 +62,13 @@ test.skipIf(!supported)('batch cleanup leaves active teams writable and releases
     const base = prepareBaseline(root);
     first.setBaseline(base, a);
     second.setBaseline(base, b);
+    const refs = () => git(root, ['for-each-ref', '--format=%(refname)', 'refs/omp-conductor/baselines']).text().split('\n').filter(Boolean);
+    const firstRef = refs().find(name => name.endsWith(`/${first.view().workspace!.gitProtection}`));
+    const secondRef = refs().find(name => name.endsWith(`/${second.view().workspace!.gitProtection}`));
+    expect(firstRef).toBeDefined();
+    expect(secondRef).toBeDefined();
+    expect(firstRef).not.toBe(secondRef);
+    git(root, ['pack-refs', '--all']).check();
     const bytes = Buffer.from('team content in both private version graphs');
     const object = contributionObjects(root).write(bytes);
     const history = Buffer.from('recorded content with a surviving historical receipt');
@@ -89,6 +98,8 @@ test.skipIf(!supported)('batch cleanup leaves active teams writable and releases
       expect.objectContaining({ id: a.goalId, state: 'removed' }), expect.objectContaining({ id: b.goalId, state: 'skipped' }),
     ]));
     expect(() => openWorkspaceStore(root, a.goalId)).toThrow('not found');
+    expect(refs()).toEqual([secondRef!]);
+    second.verifyBaselineSources(b);
     expect(() => collectWorkspaceObjects(root)).toThrow('all writers');
     using db = new Database(state, { strict: true });
     expect(revisionEntry(db, base, version, 'result.txt', b.goalId)?.object).toBe(object);
@@ -97,9 +108,14 @@ test.skipIf(!supported)('batch cleanup leaves active teams writable and releases
     expect(resumed.view().workspace?.goalId).toBe(b.goalId);
     second.mutate(board => { board.closed = true; }, b);
     second.releaseCoordinator(b);
+    const partial = collectWorkspaceObjects(root);
+    collectWorkspaceObjects(root, partial.approval);
+    expect(readContent(root, digest('operator data\n')).toString()).toBe('operator data\n');
+    expect(resumed.baseline().head).toBe(head);
     const last = previewWorkspaceCleanup(root, { id: b.goalId });
     expect(last.estimatedBytes).toBeGreaterThanOrEqual(bytes.length);
     expect(removeWorkspaces(last, new Set([b.goalId]), new Set())[0]?.state).toBe('removed');
+    expect(refs()).toEqual([]);
     const collection = collectWorkspaceObjects(root);
     expect(collectWorkspaceObjects(root, collection.approval).collected).toBeGreaterThan(0);
     expect(listContentObjects(root).some(item => item.digest === object)).toBe(false);
@@ -110,6 +126,66 @@ test.skipIf(!supported)('batch cleanup leaves active teams writable and releases
     expect(readFileSync(join(root, 'user.txt'), 'utf8')).toBe('operator data\n');
     expect(readFileSync(join(root, '.git', 'index'))).toEqual(index);
     expect(git(root, ['rev-parse', 'HEAD']).text()).toBe(head);
+  }), 15_000);
+
+test.skipIf(!supported)('a retained delivery conflict keeps its Git-only base after cleanup, branch rewrite and Git GC', async () => {
+  const root = deliveryRepository({ 'same.txt': 'original line\n' });
+  try {
+    const team = await gitDeliveryTeam(root, 'Conflicted');
+    const { store, lease, baseline } = team;
+    const id = lease.goalId;
+    const original = baseline.entries.find(entry => entry.path === 'same.txt')!.object!;
+    try {
+      saveMainline(team, { 'same.txt': 'team edit\n' });
+      writeFileSync(join(root, 'same.txt'), 'operator edit\n');
+      expect(await deliverTeam(store, lease, undefined, 'overlap')).toMatchObject({
+        state: 'conflict', conflicts: [{ base: { path: 'same.txt', object: original } }],
+      });
+      expect(listContentObjects(root).find(item => item.digest === original)?.kind).toBe('git');
+      store.releaseCoordinator(lease);
+    } finally { store.close(); }
+    const preview = previewWorkspaceCleanup(root, { id });
+    expect(removeWorkspaces(preview, new Set([id]), new Set([id]))[0]).toMatchObject({ state: 'removed' });
+    expect(reclaimWorkspaceCheckpoints(root).pending).toEqual([]);
+    git(root, ['update-ref', '-d', 'refs/heads/fixture', baseline.head!]).check();
+    git(root, ['add', '--', 'same.txt']).check();
+    git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', '-c', 'commit.gpgsign=false', 'commit', '-m', 'rewrite']).check();
+    git(root, ['reflog', 'expire', '--expire=now', '--all']).check();
+    git(root, ['gc', '--prune=now']).check();
+    const sweep = collectWorkspaceObjects(root);
+    collectWorkspaceObjects(root, sweep.approval);
+    using db = new Database(join(root, '.omp', 'conductor', 'state.db'), { readonly: true, strict: true });
+    expect(readTeamDelivery(db, id, 'overlap')?.conflicts[0]?.base?.object).toBe(original);
+    expect(readContent(root, original).toString()).toBe('original line\n');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}, 15_000);
+
+test.skipIf(!supported)('cleanup refuses a substituted symbolic Git pin and retries retirement from the committed archive', () =>
+  withProject(({ root, state, named }) => {
+    const team = named('Atlas');
+    const lease = team.claimCoordinator('atlas');
+    const baseline = prepareBaseline(root);
+    team.setBaseline(baseline, lease);
+    team.releaseCoordinator(lease);
+    const ref = git(root, ['for-each-ref', '--format=%(refname)', 'refs/omp-conductor/baselines']).text();
+    const preview = previewWorkspaceCleanup(root, { id: lease.goalId });
+    git(root, ['symbolic-ref', ref, baseline.targetRef]).check();
+    expect(removeWorkspaces(preview, new Set([lease.goalId]), new Set())[0]).toMatchObject({
+      state: 'removed', reason: expect.stringContaining('protection retirement pending'),
+    });
+    expect(git(root, ['symbolic-ref', ref]).text()).toBe(baseline.targetRef);
+    expect(reclaimWorkspaceCheckpoints(root).pending[0]?.reason).toContain(ref);
+    git(root, ['symbolic-ref', '--delete', ref]).check();
+    git(root, ['update-ref', ref, baseline.head!]).check();
+    using db = new Database(state, { strict: true });
+    db.exec(`CREATE TRIGGER interrupt_git_retirement BEFORE DELETE ON workspace_git_protections
+      BEGIN SELECT RAISE(ABORT, 'retirement interrupted'); END`);
+    expect(reclaimWorkspaceCheckpoints(root).pending[0]?.reason).toContain('retirement interrupted');
+    expect(git(root, ['show-ref', '--exists', ref]).code).toBe(2);
+    db.exec('DROP TRIGGER interrupt_git_retirement');
+    expect(reclaimWorkspaceCheckpoints(root).pending).toEqual([]);
+    expect(db.query('SELECT id FROM workspace_git_protections').all()).toEqual([]);
+    expect(git(root, ['rev-parse', 'HEAD']).text()).toBe(baseline.head!);
   }));
 
 test.skipIf(!supported)('cleanup previews without interaction, pins approvals, and skips unsettled delivery', () =>

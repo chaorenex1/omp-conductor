@@ -11,6 +11,7 @@ import { advanceBranch, insertRevision, prepareRevision, revisionTree } from '..
 import { advanceVersionRefs, readVersionRefs } from '../src/storage/version-refs.ts';
 import { ledger, recoverGroup, writeState, type OperationRecord } from '../src/workspace/checkpoints.ts';
 import { WorkspaceError, WorkspaceTransportError } from '../src/workspace/workspace.ts';
+import { looseDelta } from './fixtures/loose-delta.ts';
 import { waitForReleasedWriters } from './p2-recovery-fixture.ts';
 
 export const branch = 'team';
@@ -20,7 +21,7 @@ export const publishedText = 'published while offline\n';
 export const publishedRevision = 'published-input';
 export const earlierTailPath = (root: string) => join(root, '.omp', 'conductor', 'fixture-earlier-tail');
 export type Interruption = 'draft' | 'installed' | 'installed-loose' | 'installed-unknown' | 'superseded' |
-  'root-mismatch' | 'missing-source' | 'scoped-discard';
+  'root-mismatch' | 'missing-source' | 'scoped-discard' | 'delta-draft';
 
 export function initialize(root: string) {
   git(root, ['init', '--initial-branch=main', '--template=']).check();
@@ -30,10 +31,10 @@ export function initialize(root: string) {
   git(root, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-m', 'initial']).check();
 }
 
-export function startOwner(store: WorkspaceStore, root: string, session: string) {
+export function startOwner(store: WorkspaceStore, root: string, session: string, explicitBranch = false) {
   const lease = store.claimCoordinator(session);
   store.setBaseline(prepareBaseline(root), lease);
-  store.mutate(board => { createPlanGroup(board, branch).state = 'active'; }, lease);
+  store.mutate(board => { createPlanGroup(board, branch, explicitBranch ? { memberNames: [] } : {}).state = 'active'; }, lease);
   return new WorkspaceOwner(store, root, lease, teamNameOf(store.view()) ?? 'RecoveryLead', 'Main');
 }
 
@@ -63,14 +64,14 @@ if (import.meta.main) {
   if (!root ||
       (scenario !== 'draft' && scenario !== 'installed' && scenario !== 'installed-loose' && scenario !== 'installed-unknown' &&
         scenario !== 'superseded' && scenario !== 'root-mismatch' && scenario !== 'missing-source' &&
-        scenario !== 'scoped-discard')) throw new Error('Invalid fixture arguments.');
+        scenario !== 'scoped-discard' && scenario !== 'delta-draft')) throw new Error('Invalid fixture arguments.');
   // This child is shared by single-team restore tests. Do not silently act on
   // a newer workspace if the fixture setup ever creates more than one.
   const teams = listTeams(root);
   if (teams.length !== 1) throw new Error(`Expected one restore workspace, found ${teams.length}.`);
   const store = openWorkspaceStore(root, teams[0]!.workspace!.goalId);
   try {
-    const owner = startOwner(store, root, 'departed');
+    const owner = startOwner(store, root, 'departed', scenario === 'delta-draft');
     const provider = await owner.ensureProvider();
     try {
       if (scenario === 'draft') {
@@ -81,6 +82,15 @@ if (import.meta.main) {
         writeFileSync(earlierTailPath(root), readFileSync(tailPath(root)));
         writeFileSync(join(view.cwd, tracked), 'second unconfirmed change\n');
         await waitForReleasedWriters(provider, branch);
+      } else if (scenario === 'delta-draft') {
+        const delta = looseDelta(root, Buffer.alloc(768 * 1024, 0x61), 512 * 1024, Buffer.from('stopped fragment'));
+        await recoverGroup(store, provider, branch);
+        const current = (await provider.status()).views[branch]!;
+        const [original] = await provider.inspect(branch, [tracked]);
+        const installed = await provider.switchView!(branch, current.generation, current.seq, [{
+          path: tracked, mode: 0o100644, size: delta.bytes.length, object: delta.object, fileId: original!.fileId,
+        }]);
+        console.log(JSON.stringify({ id: installed.id, object: delta.object, size: delta.bytes.length, fragment: delta.fragment }));
       } else if (scenario === 'missing-source') {
         seedPublishedInput(store, owner.lease);
         await recoverGroup(store, provider, branch);

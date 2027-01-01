@@ -268,17 +268,22 @@ function workspaceSelection(cwd: string, input: string): CleanupSelection {
 
 function workspaceCollectionResult(cwd: string, before = workspaceControlSpace(cwd)) {
   const checkpoints = reclaimWorkspaceCheckpoints(cwd);
-  const lines = checkpoints.pending.map(item => `${quoteScope(item.id)}: checkpoint reclamation pending — ${clean(item.reason)}`);
+  const lines = checkpoints.pending.map(item => `${quoteScope(item.id)}: reclamation pending — ${clean(item.reason)}`);
   let released = checkpoints.released, deferred = checkpoints.pending.length > 0;
   if (checkpoints.released) lines.push(`Native checkpoint storage released: ${checkpoints.released} bytes.`);
   if (before.hasCatalogue) try {
     const preview = collectWorkspaceObjects(cwd);
     const result = collectWorkspaceObjects(cwd, preview.approval);
     released += result.releasedFileBytes.total;
-    lines.push(`Collected ${result.collected} objects (${result.bytes} logical bytes), ${result.merklePages.candidates} Merkle pages (${result.merklePages.bytes} logical bytes), ` +
+    const { delta, git } = result.byKind;
+    lines.push(`Collected ${result.collected} objects (${result.bytes} stored payload bytes, including ${delta.candidates} delta descriptors / ${delta.bytes} bytes; ` +
+      `${git.candidates} Git-only records, no Git blob bytes), ${result.merklePages.candidates} Merkle pages (${result.merklePages.bytes} logical bytes), ` +
       `and ${result.inputDeltaSets.candidates} input delta sets (${result.inputDeltaSets.bytes} logical bytes).`,
       `Object SQLite space reusable: ${result.reusableBytes} bytes; measured catalogue/WAL/loose file reduction: ${result.releasedFileBytes.total} bytes.`);
-    if (Math.max(result.collected, result.merklePages.candidates, result.inputDeltaSets.candidates) >= 128) {
+    if (delta.candidates || preview.recovering) {
+      deferred = true;
+      lines.push('Repeat /workspace reclaim to check for newly unreferenced sources, fragments and private Git refs.');
+    } else if (Math.max(result.collected, result.merklePages.candidates, result.inputDeltaSets.candidates) >= 128) {
       deferred = true;
       lines.push('More unreferenced data may remain; repeat /workspace reclaim or /collect-team.');
     }
@@ -329,7 +334,7 @@ export function registerRecoveryCommands(pi: ExtensionAPI, main: (ctx: Extension
         main(ctx);
         const command = args.trim();
         if (command === 'reclaim') {
-          const notice = 'Retry approved native checkpoint cleanup and sweep unreferenced project storage. This does not remove any team workspace.';
+          const notice = 'Retry approved cleanup of native checkpoints and private Git refs, and sweep unreferenced project storage. This does not remove any team workspace.';
           ctx.ui.notify(notice, 'info');
           if (!ctx.hasUI || await ctx.ui.confirm('Reclaim unreferenced workspace storage?', notice) !== true) return;
           ctx.ui.notify(workspaceCollectionResult(ctx.cwd).lines.join('\n'), 'info');
@@ -340,14 +345,16 @@ export function registerRecoveryCommands(pi: ExtensionAPI, main: (ctx: Extension
         const views = preview.workspaces.map(item => [
           `${item.name ? `team ${quoteScope(item.name)}` : 'historical team without a verified short name'} · ${quoteScope(item.id)} · ${item.state} · ${
             item.updatedAt === undefined ? 'last activity unknown' : new Date(item.updatedAt).toISOString()} · ${clean(item.goal)}`,
-          `  Referenced disk data: ${item.privateBytes} private + ${item.sharedBytes} shared logical bytes; ${item.checkpointBytes} native checkpoint bytes included.`,
+          `  Referenced disk data: ${item.privateBytes} private + ${item.sharedBytes} shared payload bytes; ${item.checkpointBytes} native checkpoint bytes included.`,
+          item.deltaTargetBytes && `  ${item.deltaTargetBytes} logical delta bytes use ${item.descriptorBytes} descriptor bytes and ${item.fragmentBytes} unique fragment bytes plus their bases.`,
+          item.gitBytes && `  Git owns ${item.gitBytes} source bytes, excluded from reclaim estimates.`,
           ...item.losses.map(loss => `  Undelivered: ${clean(loss)}`),
           ...item.blockers.map(reason => `  Skipped: ${clean(reason)}`),
           !listing && `  Recovery removed: ${item.branches.length ? item.branches.map(branch =>
             `${quoteScope(branch.id)} @ ${quoteScope(branch.revision)}${branch.checkpoint ? ` checkpoint ${quoteScope(branch.checkpoint)}` : ''}`).join(', ')
-            : 'no saved mainline or branches'}. Archived reports and delivery receipts are kept; real project and Git are unchanged.`,
+            : 'no saved mainline or branches'}. Archived reports and delivery receipts are kept. Project files, HEAD, user branches and the Git index are unchanged; private Git refs used to keep the team’s baseline available may be released.`,
         ].filter(Boolean).join('\n'));
-        if (preview.pendingCheckpoints.length) views.push(`Checkpoint reclamation pending for ${preview.pendingCheckpoints.map(quoteScope).join(', ')}; use /workspace reclaim.`);
+        if (preview.pendingCheckpoints.length) views.push(`Reclamation pending for ${preview.pendingCheckpoints.map(quoteScope).join(', ')}; use /workspace reclaim.`);
         if (!preview.workspaces.length) { ctx.ui.notify(['No matching team workspace.', ...views].join('\n'), 'info'); return; }
         const scope = [...views, !listing && `Estimated releasable storage: ${preview.estimatedBytes} logical bytes across this selection; shared objects are counted once.`,
           !listing && 'Object reclamation is separate and only runs when safe; reusable SQLite pages are not freed file bytes.'].filter(Boolean).join('\n');
@@ -381,9 +388,10 @@ ${item.losses.map(quoteScope).join('\n')}`) === true) discard.add(item.id);
         if (args.trim()) throw new Error(guidance.collectUsage);
         main(ctx);
         const preview = collectWorkspaceObjects(ctx.cwd);
-        const { blob, loose, retained } = preview.byKind;
+        const { blob, loose, retained, delta, git } = preview.byKind;
         const scope = `BLOB ${blob.candidates} 个 / ${blob.bytes} 字节，散文件 ${loose.candidates} 个 / ${loose.bytes} 字节，` +
-          `保留来源 ${retained.candidates} 个 / ${retained.bytes} 字节`;
+          `保留来源 ${retained.candidates} 个 / ${retained.bytes} 字节，仅 Git 来源的记录 ${git.candidates} 个（不删除 Git 对象），` +
+          `增量描述 ${delta.candidates} 个 / ${delta.bytes} 字节（目标 ${delta.targetBytes} 字节不计入可回收量）`;
         const pages = `Merkle 页 ${preview.merklePages.candidates} 个 / ${preview.merklePages.bytes} 字节；` +
           `input deltas ${preview.inputDeltaSets.candidates} / ${preview.inputDeltaSets.bytes} bytes`;
         const cutovers = preview.abandonedMerkleCutovers ? `；已归档目标的未完成迁移 ${preview.abandonedMerkleCutovers} 个` : '';
@@ -399,7 +407,9 @@ ${item.losses.map(quoteScope).join('\n')}`) === true) discard.add(item.id);
         const result = collectWorkspaceObjects(ctx.cwd, preview.approval);
         const released = result.releasedFileBytes;
         ctx.ui.notify(`已清理 ${result.collected} 个对象：BLOB ${result.byKind.blob.candidates} 个，散文件 ${result.byKind.loose.candidates} 个，` +
-          `保留来源 ${result.byKind.retained.candidates} 个。` +
+          `保留来源 ${result.byKind.retained.candidates} 个，仅 Git 来源的记录 ${result.byKind.git.candidates} 个，` +
+          `增量描述 ${result.byKind.delta.candidates} 个（${result.byKind.delta.bytes} 字节）。` +
+          (result.byKind.delta.candidates || preview.recovering ? '请另行执行 /workspace reclaim 复查不再引用的基础、片段和私有 Git 引用。' : '') +
           `对象逻辑数据 ${result.bytes} 字节。另已清理 Merkle 页 ${result.merklePages.candidates} 个（${result.merklePages.bytes} 字节）。` +
           `Input delta sets collected: ${result.inputDeltaSets.candidates} (${result.inputDeltaSets.bytes} logical bytes). ` +
           (result.abandonedMerkleCutovers ? `已清理 ${result.abandonedMerkleCutovers} 个已归档目标的未完成迁移，保留原始历史和备份。` : '') +

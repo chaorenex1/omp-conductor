@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSyn
 import { writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
-import { git } from '../src/baseline/baseline-git.ts';
+import { digest, git } from '../src/baseline/baseline-git.ts';
 import { bindPreparedExpert, WorkspaceOwner } from '../src/host/dispatch.ts';
 import { mainBranchId } from '../src/planning/names.ts';
 import { createPlanGroup, logicalGroup, type SharedAssignment } from '../src/planning/plan.ts';
@@ -37,16 +37,15 @@ type Run = { owner: WorkspaceOwner; grants: Grant[]; closed?: true };
 type Expert = { name: string; grant: Grant; attempt: SharedAssignment; cwd: string; rootIdentity: string };
 
 function checkFiles(cwd: string, expected: Buffer) {
-  expect(readdirSync(cwd).sort(), cwd).toEqual([path, untracked]);
+  expect(readdirSync(cwd), cwd).toEqual([path]);
   expect<Buffer>(readFileSync(join(cwd, path)), cwd).toEqual(expected);
-  expect(readFileSync(join(cwd, untracked)), cwd).toEqual(userBytes);
 }
 
 function snapshotGit(root: string) {
   return {
     head: git(root, ['rev-parse', 'HEAD']).text(),
     ref: git(root, ['symbolic-ref', 'HEAD']).text(),
-    refs: git(root, ['for-each-ref', '--format=%(refname) %(objectname)']).text(),
+    refs: git(root, ['for-each-ref', '--format=%(refname) %(objectname)']).text().split('\n').sort(),
     index: readFileSync(join(root, '.git', 'index')),
   };
 }
@@ -74,6 +73,7 @@ function fixture() {
     expect(git(root, ['show', `HEAD:${path}`]).check()).toEqual(headBytes);
     expect(git(root, ['show', `:${path}`]).check()).toEqual(stagedBytes);
     const original = snapshotGit(root);
+    const pins = new Map<string, string>();
     const stores = new Set<WorkspaceStore>();
     const runs: Run[] = [];
 
@@ -93,6 +93,11 @@ function fixture() {
       const run: Run = { owner, grants: [] };
       runs.push(run);
       await prepareStartupBaseline(owner);
+      const { rootIdentity, repository, gitProtection } = store.view().workspace!;
+      const project = digest(JSON.stringify([rootIdentity, repository!.commonIdentity, lease.goalId]));
+      const pin = `refs/omp-conductor/baselines/${project}/${gitProtection} ${original.head}`;
+      if (pins.has(lease.goalId)) expect(pin).toBe(pins.get(lease.goalId)!);
+      pins.set(lease.goalId, pin);
       const main = await owner.prepareCoordinator();
       const { mountRoot } = await owner.provider!.status();
       expect(dirname(mountRoot)).not.toBe(mountRoot);
@@ -107,7 +112,7 @@ function fixture() {
         if (existsSync(join(root, '.omp'))) expect(readdirSync(join(root, '.omp'))).toEqual(['conductor']);
         expect(readFileSync(join(root, path))).toEqual(diskBytes);
         expect(readFileSync(join(root, untracked))).toEqual(userBytes);
-        expect(snapshotGit(root)).toEqual(original);
+        expect(snapshotGit(root)).toEqual({ ...original, refs: [...original.refs, ...pins.values()].sort() });
       },
       async [Symbol.asyncDispose]() {
         try {
@@ -151,12 +156,10 @@ function checkMounts(root: string, ...mounts: Array<{ cwd: string; rootIdentity?
 function checkCommitted(store: WorkspaceStore, revision: string, expected: Buffer) {
   const baseline = store.baseline();
   const tree = store.read((board, db) => revisionTree(db, baseline, revision, board.workspace!.goalId));
-  expect([...tree.keys()].sort()).toEqual([path, untracked]);
+  expect([...tree.keys()]).toEqual([path]);
   withContentReader(baseline.root, reader => {
     const file = tree.get(path)!;
-    const extra = tree.get(untracked)!;
     expect(reader.read(file.object!, file.size)).toEqual(expected);
-    expect(reader.read(extra.object!, extra.size)).toEqual(userBytes);
   });
 }
 
@@ -178,7 +181,7 @@ live('two named teams remount independent mainlines, private saves and drafts wi
   }
   const startingHeads = await Promise.all(teams.map(async ({ owner, main }, i) => {
     expect(owner.store.baseline()).toMatchObject({ head: repo.original.head, targetRef: repo.original.ref, root: repo.root });
-    checkFiles(main.cwd, diskBytes);
+    checkFiles(main.cwd, headBytes);
     const head = owner.store.view().workspace!.head!;
     expect(await saveBranch(owner.store, owner.provider!, owner.lease, mainBranchId(owner.store.view()), owner.member, undefined, 'initial-net-diff'))
       .toEqual({ state: 'no_change', head, paths: [] });
@@ -198,7 +201,7 @@ live('two named teams remount independent mainlines, private saves and drafts wi
   checkMounts(repo.root, a.main, b.main, ...experts);
   const draft = (i: number) => image(`expert ${i} private branch\n`);
   await Promise.all(experts.map(async (expert, i) => {
-    checkFiles(expert.cwd, diskBytes);
+    checkFiles(expert.cwd, headBytes);
     const { store } = teams[Math.floor(i / 2)]!.owner;
     expect(logicalGroup(store.view(), expert.attempt.group).fork).toBe(startingHeads[Math.floor(i / 2)]!);
     await writeFile(join(expert.cwd, path), draft(i));
@@ -331,7 +334,7 @@ live('named recovery imports a stopped native tail newer than the host checkpoin
   expect(resumed.owner.lease.goalId).toBe(ws.goalId);
   expect(resumedExpert.attempt).toMatchObject({ id: execution.id, group: execution.groupId });
   expect(resumedExpert.attempt.attemptId).not.toBe(execution.active!.attemptId);
-  checkFiles(resumed.main.cwd, diskBytes);
+  checkFiles(resumed.main.cwd, headBytes);
   checkFiles(resumedExpert.cwd, draft);
   await stop(resumed);
   repo.unchanged();

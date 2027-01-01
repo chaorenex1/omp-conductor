@@ -51,7 +51,7 @@ test('a dependency prefix reinstalled during a point scan cannot confirm a subtr
   packageFiles(join(root, dep), 1);
   const store = openWorkspaceStore(root);
   try {
-    const baseline = prepareBaseline(root);
+    const baseline = prepareBaseline(root, { legacyCapture: true });
     store.start('Verify concurrent dependency prefix recreation');
     const lease = store.claimCoordinator('dependency-prefix');
     store.setBaseline(baseline, lease);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "capture-writer-files.hpp"
+#include "core-delta-schema.hpp"
 
 #include <chrono>
 #include <functional>
@@ -26,9 +27,8 @@ class CaptureWriter {
     static constexpr uint64_t maxSafeInteger = 9'007'199'254'740'991;
     static constexpr auto filename = "objects.db";
     static constexpr auto walName = "objects.db-wal";
-    static constexpr auto schema = "CREATE TABLE content_objects("
-        "id INTEGER PRIMARY KEY, digest TEXT NOT NULL UNIQUE, size INTEGER NOT NULL, kind INTEGER NOT NULL, body BLOB, "
-        "CHECK(size>=0 AND ((kind=0 AND body IS NULL) OR (kind=1 AND typeof(body)='blob' AND length(body)=size))))";
+    static constexpr auto registered = "SELECT 1 FROM content_objects WHERE digest=?1 "
+        "UNION ALL SELECT 1 FROM content_deltas WHERE digest=?1 LIMIT 1";
     static constexpr size_t rowLimit = 4096, rowWeight = 128;
     static constexpr size_t normalBytes = 4 * 1024 * 1024, contendedBytes = 1024 * 1024;
     static constexpr int checkpointPages = 8192;
@@ -186,7 +186,8 @@ class CaptureWriter {
     void emptyPrivateCatalog() {
         using namespace detail;
         if (!privateUnchecked_) return;
-        const auto stmt = prepare("SELECT 1 FROM content_objects LIMIT 1", "checking fresh catalog is empty");
+        const auto stmt = prepare("SELECT 1 FROM content_objects UNION ALL SELECT 1 FROM content_deltas LIMIT 1",
+            "checking fresh catalog is empty");
         const auto step = sqlite().step(stmt.get());
         if (step == SQLITE_ROW) fail(Code::corrupt, "native capture private catalog is not empty");
         if (step != SQLITE_DONE) failure(step, "checking fresh catalog is empty");
@@ -205,34 +206,32 @@ class CaptureWriter {
             active_ = false;
         }
     };
-    std::optional<writer_detail::LooseProof> openWinner(const CapturePayload& input, bool unregistered = false) {
+    int stepRegistered(detail::sqlite3_stmt* statement) const {
+        using namespace detail;
+        const auto rc = sqlite().step(statement);
+        sqlite().reset(statement);
+        if (rc != SQLITE_ROW && rc != SQLITE_DONE && !busy(rc)) failure(rc, "rechecking loose winner");
+        return rc;
+    }
+    std::optional<writer_detail::LooseProof> openWinner(const CapturePayload& input, detail::sqlite3_stmt* recheck = nullptr) {
         const auto& objects = store_.objects_.directory;
 #ifdef _WIN32
         using namespace detail;
         std::optional<writer_detail::LooseProof> proof;
-        std::optional<Statement> lookup;
         const auto result = retryBusy([&] {
-            proof = writer_detail::tryOpenLooseProof(objects, input.digest, input.size, unregistered);
-            if (proof) return SQLITE_OK;
-            if (unregistered) {
-                // Another collector can be flushing this orphan. As soon as
-                // it commits, go through the normal catalog conflict path.
-                if (!lookup) {
-                    lookup = prepare("SELECT 1 FROM content_objects WHERE digest=?1", "preparing loose winner recheck");
-                    check(sqlite().bind_text(lookup->get(), 1, input.digest.data(), static_cast<int>(input.digest.size()), nullptr),
-                        "binding loose winner recheck");
-                }
-                const auto step = sqlite().step(lookup->get());
-                sqlite().reset(lookup->get());
+            // A committed full or D1 object is authoritative over an unregistered file.
+            if (recheck) {
+                const auto step = stepRegistered(recheck);
                 if (step == SQLITE_ROW) return SQLITE_DONE;
-                if (step != SQLITE_DONE && !busy(step)) failure(step, "rechecking loose winner");
+                if (busy(step)) return step;
             }
-            return SQLITE_BUSY;
+            proof = writer_detail::tryOpenLooseProof(objects, input.digest, input.size, recheck != nullptr);
+            return proof ? SQLITE_OK : SQLITE_BUSY;
         }, false);
         if (busy(result)) fail(Code::io, "native capture loose winner remained busy: " + input.digest);
         return proof;
 #else
-        return writer_detail::tryOpenLooseProof(objects, input.digest, input.size, unregistered);
+        return writer_detail::tryOpenLooseProof(objects, input.digest, input.size, recheck != nullptr);
 #endif
     }
 
@@ -299,6 +298,28 @@ class CaptureWriter {
             fail(Code::corrupt, "native capture catalog BLOB winner has incorrect digest: " + input.digest);
         return true;
     }
+    std::string deltaWinner(detail::sqlite3_stmt* statement, const CapturePayload& input) {
+        using namespace detail;
+        check(sqlite().bind_text(statement, 1, input.digest.data(), static_cast<int>(input.digest.size()), nullptr),
+            "binding delta winner lookup");
+        std::string seal;
+        const auto rc = sqlite().step(statement);
+        if (rc == SQLITE_ROW) {
+            if (store_.private_ || store_.legacyLoose || sqlite().column_type(statement, 0) != SQLITE_INTEGER ||
+                sqlite().column_int64(statement, 0) != static_cast<sqlite3_int64>(input.size) || input.size <= blobLimit ||
+                sqlite().column_type(statement, 1) != SQLITE_INTEGER || sqlite().column_int64(statement, 1) != 1 ||
+                sqlite().column_type(statement, 2) != SQLITE_TEXT || sqlite().column_int64(statement, 3) != 0)
+                fail(Code::corrupt, "native capture catalog has an invalid delta winner: " + input.digest);
+            const auto* text = reinterpret_cast<const char*>(sqlite().column_text(statement, 2));
+            if (!text || sqlite().column_bytes(statement, 2) != 64 || !isHash(std::string_view(text, 64)))
+                fail(Code::corrupt, "native capture catalog has an invalid delta winner seal: " + input.digest);
+            seal.assign(text, 64);
+            const auto end = sqlite().step(statement);
+            if (end != SQLITE_DONE) failure(end, "finishing delta winner lookup");
+        } else if (rc != SQLITE_DONE) failure(rc, "reading delta winner");
+        check(sqlite().reset(statement), "resetting delta winner lookup");
+        return seal;
+    }
     bool insert(detail::sqlite3_stmt* statement, const CapturePayload& input) {
         using namespace detail;
         const auto size = static_cast<sqlite3_int64>(input.size);
@@ -340,16 +361,28 @@ class CaptureWriter {
                 Transaction transaction(*this);
                 emptyPrivateCatalog();
                 {
-                    const auto statement = prepare("INSERT INTO content_objects(digest,size,kind,body) VALUES(?1,?2,?3,?4) "
+                    // Arbitrate under the same write lock that covers loose installation.
+                    const auto statement = prepare("INSERT INTO content_objects(digest,size,full_kind,body) "
+                        "SELECT ?1,?2,?3,?4 WHERE NOT EXISTS(SELECT 1 FROM content_deltas WHERE digest=?1) "
                         "ON CONFLICT(digest) DO NOTHING", "preparing capture insert");
+                    Statement delta(nullptr, [](auto* value) { detail::sqlite().finalize(value); });
                     for (auto* item = first; item != last; ++item) {
                         checkCancelled();
-                        const auto& input = *item->payload;
+                        auto& input = *item->payload;
                         if (!insert(statement.get(), input)) {
-                            conflicts.push_back(item);
+                            if (!delta) delta = prepare("SELECT size,version,CASE WHEN length(CAST(seal AS BLOB))=64 THEN seal END,"
+                                "EXISTS(SELECT 1 FROM content_objects WHERE digest=?1) FROM content_deltas WHERE digest=?1",
+                                "preparing delta winner lookup");
+                            input.deltaSeal = deltaWinner(delta.get(), input);
+                            if (input.deltaSeal.empty()) conflicts.push_back(item);
+                            else {
+                                ++objectsReused;
+                                bytesReused += input.size;
+                            }
                             if (progress) progress();
                             continue;
                         }
+                        input.deltaSeal.clear();
                         if (input.temp) {
                             // A previously committed row with a missing loose file
                             // never takes this branch; verify that winner as-is.
@@ -382,12 +415,26 @@ class CaptureWriter {
             // An installed digest with no row can be the residue of a prior crash.
             // End the write lock before hashing an arbitrarily large winning file.
             const auto& input = *orphan->payload;
-            auto proof = openWinner(input, true);
-            if (!proof) continue;
-            verifyLoose(input.digest, input.size, *proof, progress);
-            proof->file.sync();
-            writer_detail::durableLooseDirectory(objects, proof->file);
-            orphan->loose = std::move(proof);
+            const auto lookup = prepare(registered, "preparing loose winner recheck");
+            check(sqlite().bind_text(lookup.get(), 1, input.digest.data(), static_cast<int>(input.digest.size()), nullptr),
+                "binding loose winner recheck");
+            const auto appeared = [&] {
+                const auto step = retryBusy([&] { return stepRegistered(lookup.get()); });
+                if (step != SQLITE_ROW && step != SQLITE_DONE) failure(step, "rechecking loose winner");
+                return step == SQLITE_ROW;
+            };
+            if (appeared()) continue;
+            try {
+                auto proof = openWinner(input, lookup.get());
+                if (!proof) continue;
+                verifyLoose(input.digest, input.size, *proof, progress);
+                proof->file.sync();
+                writer_detail::durableLooseDirectory(objects, proof->file);
+                orphan->loose = std::move(proof);
+            } catch (const workspace::Error&) {
+                // Another writer may have won while we inspected crash residue.
+                if (stopped() || !appeared()) throw;
+            }
         }
         sampleWal();
         if (checkpointError_) failure(checkpointError_, "running automatic passive checkpoint");
@@ -398,7 +445,7 @@ class CaptureWriter {
             {
                 Transaction transaction(*this, false);
                 {
-                    const auto lookup = prepare("SELECT id,size,kind,CASE WHEN body IS NULL THEN 0 WHEN typeof(body)='blob' THEN 1 ELSE -1 END "
+                    const auto lookup = prepare("SELECT id,size,full_kind,CASE WHEN body IS NULL THEN 0 WHEN typeof(body)='blob' THEN 1 ELSE -1 END "
                         "FROM content_objects WHERE digest=?1", "preparing catalog conflict lookup");
                     for (auto* item : conflicts) {
                         checkCancelled();
@@ -473,7 +520,10 @@ public:
         if (store_.private_) {
             requireMode("PRAGMA journal_mode=DELETE", "delete");
             command("PRAGMA synchronous=EXTRA");
-            command(schema);
+            Transaction transaction(*this);
+            createContentCatalogSchema([&](const char* sql) { command(sql); });
+            command("PRAGMA application_id=0x4f4d5044");
+            transaction.commit();
         } else {
             requireMode("PRAGMA journal_mode", "wal");
             command("PRAGMA synchronous=FULL");
@@ -481,8 +531,7 @@ public:
                 "preventing implicit active WAL truncation");
             captureSqlite().wal_hook(db_.get(), onWal, this);
         }
-        const auto valid = prepare("SELECT id,digest,size,kind,body FROM content_objects LIMIT 0", "opening content_objects");
-        if (const auto step = sqlite().step(valid.get()); step != SQLITE_DONE) failure(step, "opening content_objects");
+        assertContentCatalogSchema(db_.get(), store_.private_ ? managedContentCatalogId : activeContentCatalogApplicationId(directory_));
         sampleWal();
     }
 
@@ -494,22 +543,20 @@ public:
         std::vector<Pending> items;
         items.reserve(batch.size());
         uint64_t duplicates = 0, duplicateBytes = 0;
-        {
-            std::unordered_map<std::string_view, uint64_t> seen;
-            seen.reserve(batch.size());
-            for (auto& input : batch) {
-                const bool loose = store_.legacyLoose || input.size > blobLimit;
-                if (!isHash(input.digest) || input.size > maxSafeInteger || bool(input.temp) != loose ||
-                    (loose && (input.bytes || &input.temp->store_ != &store_)) || (!loose && input.size && !input.bytes))
-                    fail(Code::corrupt, "invalid native capture payload: " + input.digest);
-                const auto [same, inserted] = seen.emplace(input.digest, input.size);
-                if (inserted) items.push_back(Pending{&input, std::nullopt});
-                else {
-                    if (same->second != input.size)
-                        fail(Code::corrupt, "native capture batch contains conflicting object sizes: " + input.digest);
-                    ++duplicates;
-                    duplicateBytes += input.size;
-                }
+        std::unordered_map<std::string_view, CapturePayload*> seen;
+        seen.reserve(batch.size());
+        for (auto& input : batch) {
+            const bool loose = store_.legacyLoose || input.size > blobLimit;
+            if (!isHash(input.digest) || input.size > maxSafeInteger || bool(input.temp) != loose ||
+                (loose && (input.bytes || &input.temp->store_ != &store_)) || (!loose && input.size && !input.bytes))
+                fail(Code::corrupt, "invalid native capture payload: " + input.digest);
+            const auto [same, inserted] = seen.emplace(input.digest, &input);
+            if (inserted) items.push_back(Pending{&input, std::nullopt});
+            else {
+                if (same->second->size != input.size)
+                    fail(Code::corrupt, "native capture batch contains conflicting object sizes: " + input.digest);
+                ++duplicates;
+                duplicateBytes += input.size;
             }
         }
         auto* first = items.data();
@@ -530,6 +577,10 @@ public:
             if (first != end) std::this_thread::yield();
         }
         checkCancelled();
+        if (duplicates) for (auto& input : batch) if (input.size > blobLimit) {
+            const auto* winner = seen.find(input.digest)->second;
+            if (winner != &input) input.deltaSeal = winner->deltaSeal;
+        }
         stats_.objectsReused += duplicates;
         stats_.bytesReused += duplicateBytes;
     }

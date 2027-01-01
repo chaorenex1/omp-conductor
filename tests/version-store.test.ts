@@ -5,7 +5,8 @@ import { digest } from '../src/baseline/baseline-git.ts';
 import { directoryMode } from '../src/baseline/baseline-files.ts';
 import { baselineIdentities, overlayTree, setBaselineIdentities, type Tree, type TreeEntry } from '../src/collaboration/contribution-replay.ts';
 import { acquireVersionPin, clearStoppedVersionPins, initializeVersionBaseline, prepareRevisionDelta, prepareRevisionDeltas,
-  prepareVersionStart, releaseVersionPin, versionPins, visitVersionObjects } from '../src/storage/version-store.ts';
+  confirmVersionBaseline, prepareVersionStart, releaseVersionPin, stageVersionBaseline, versionPins, visitVersionObjects,
+  visitVersionSources } from '../src/storage/version-store.ts';
 import { legacyRevisionTree, saveLegacyRevision } from '../src/storage/version-legacy.ts';
 import { confirmStagedRevision, discardStagedRevision, insertRevision, prepareRevision, revisionChanges, revisionChildren,
   revisionEntries, revisionEntry, revisionTree, stageRevision, versionChangesSince, type RevisionReference } from '../src/workspace/branch-state.ts';
@@ -177,6 +178,39 @@ test('valid pages cannot be transplanted between revisions or goals, and missing
 
   db.run('DELETE FROM workspace_version_roots WHERE goal_id=? AND revision=?', [otherGoal, baseline.tree]);
   expect(() => revisionTree(db, baseline, baseline.tree, otherGoal)).toThrow('missing immutable page root');
+});
+
+test('compact Git stages protect shared pages, reject changed retries and remain independently collectible', () => {
+  using db = new Database(':memory:');
+  const original = file('shared'), next = file('shared', 'changed');
+  const baseline = { ...fixture([original]).baseline, gitBaseline: { version: 1 as const } };
+  const first = stageVersionBaseline(db, baseline, goalId);
+  const second = stageVersionBaseline(db, baseline, 'other');
+  expect(first.root!.mapping).toBe(second.root!.mapping);
+  expect(first.root!.seal).not.toBe(second.root!.seal);
+  expect(stageVersionBaseline(db, baseline, goalId)).toEqual(first);
+  expect(() => stageVersionBaseline(db, { ...baseline, entries: [next] }, goalId)).toThrow('REVISION_REUSED');
+  const confirm = db.transaction((receipt: RevisionReference) => confirmVersionBaseline(db, baseline, goalId, receipt));
+  expect(() => confirm.immediate({ ...first, root: second.root })).toThrow('missing authenticated stage receipt');
+  discardStagedRevision(db, baseline.tree, 'other');
+  expect(() => db.run('DELETE FROM workspace_merkle_pages WHERE digest=?', [first.root!.mapping])).toThrow(/sealed/i);
+  const staged = new Set<string>();
+  visitVersionObjects(db, object => staged.add(object));
+  expect(staged).toEqual(new Set([original.object!]));
+  confirm.immediate(first);
+  expect(() => stageVersionBaseline(db, { ...baseline, entries: [next] }, goalId)).toThrow('REVISION_REUSED');
+  expect(revisionEntry(db, baseline, baseline.tree, original.path, goalId)).toEqual(original);
+  const inherited = new Map([[original.path, original]]);
+  const origins = new Map([['retired', 'private-id']]);
+  setBaselineIdentities(inherited, origins);
+  const source = { kind: 'fork', id: 'independent' };
+  insertRevision(db, prepareVersionStart(baseline, 'branch', inherited, goalId, source));
+  expect(baselineIdentities(revisionTree(db, baseline, 'branch', goalId))).toEqual(origins);
+  expect(() => insertRevision(db, prepareVersionStart(baseline, 'branch', new Map(inherited), goalId, source))).toThrow('REVISION_REUSED');
+  expect(db.query('SELECT path FROM workspace_version_entries').all()).toEqual([]);
+  const sources: string[] = [];
+  visitVersionSources(db, baseline, goalId, 'branch', (_, source) => { sources.push(source.id); return true; });
+  expect(sources).toEqual(['independent']);
 });
 
 test('a scoped candidate cannot stage against a different authenticated parent with the same revision and entries', () => {

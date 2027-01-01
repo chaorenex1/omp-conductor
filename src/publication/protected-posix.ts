@@ -1,19 +1,20 @@
-import { constants as buffer } from 'node:buffer';
-import { accessSync, closeSync, constants, fchmodSync, fstatSync, fsyncSync, ftruncateSync, openSync, readFileSync,
-  statfsSync, unlinkSync, writeFileSync, writeSync, type BigIntStats } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { accessSync, closeSync, constants, fchmodSync, fstatSync, fsyncSync, ftruncateSync, readSync,
+  statfsSync, writeSync, type BigIntStats } from 'node:fs';
 import { constants as os } from 'node:os';
 import { join } from 'node:path';
 import { directoryMode, executableMode, fileMode } from '../baseline/baseline-files.ts';
-import { digest, identity, stat } from '../baseline/baseline-git.ts';
-import { readContentAsync, withContentReader, writeContent, type ContentLocation } from '../storage/content-objects.ts';
+import { identity, stat } from '../baseline/baseline-git.ts';
+import { readContentAsync, withContentReader, type ContentLocation } from '../storage/content-objects.ts';
 import { PosixProbeError, PosixWorktree, posixProtection } from './posix-worktree.ts';
-import { diskFingerprint, type DiskInspection, type DiskItem, type DiskOptions, type DiskReceipt, type DiskWindow,
-  type Plan, type ProtectedWorktree, type PublicationDiskInspection, type PublicationDiskObservation } from './protected-disk.ts';
+import { assertDeltaOutputSeal, assertOriginalParents, assertOutputSource, captureBoundContent, diskFingerprint, type DiskInspection, type DiskItem,
+  type DiskOptions, type DiskReceipt, type DiskWindow, type Plan, type ProtectedWorktree, type PublicationDiskInspection,
+  type PublicationDiskObservation } from './protected-disk.ts';
 import { DiskProtectionError } from './worktree-capabilities.ts';
 
 type Entry = NonNullable<Plan['delta']['before']>;
 type Directory = { fd: number; path: string; id: string };
-type Image = { identity: string; stamp: string; fingerprint: string; mode: number; permissions: number; bytes?: Buffer };
+type Image = { identity: string; stamp: string; fingerprint: string; mode: number; permissions: number; size: number; digest: string };
 const control = '.omp/conductor';
 const stamp = (info: BigIntStats) => `${info.ctimeNs}:${info.mtimeNs}:${info.size}`;
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
@@ -22,22 +23,21 @@ const leafOf = (path: string) => path.slice(path.lastIndexOf('/') + 1);
 const parentOf = (path: string) => path.slice(0, Math.max(0, path.lastIndexOf('/')));
 const flags = constants.W_OK | constants.X_OK;
 
-function image(fd: number, path: string, directory: boolean, device: bigint, keep = false): Image {
-  const info = fstatSync(fd, { bigint: true });
-  if (!info.ino || info.dev !== device || (directory ? !info.isDirectory() :
-    !info.isFile() || info.nlink !== 1n || (info.mode & 0o7000n) !== 0n)) {
-    throw new DiskProtectionError('UNSUPPORTED', `Expected a same-volume directory or single-link regular file without special bits: ${path}`);
+function readWindows(fd: number, path: string, size: number, chunk: Buffer, visit: (bytes: Buffer) => void) {
+  for (let offset = 0; offset < size;) {
+    const count = readSync(fd, chunk, 0, Math.min(chunk.length, size - offset), offset);
+    if (!count) return stale(`File changed during inspection: ${path}`);
+    visit(count === chunk.length ? chunk : chunk.subarray(0, count));
+    offset += count;
   }
-  if (!directory && info.size > BigInt(buffer.MAX_LENGTH)) {
-    throw new DiskProtectionError('UNSUPPORTED', `Original file exceeds the runtime buffer limit: ${path}`);
+}
+
+function writeWindow(fd: number, path: string, bytes: Buffer, offset: number) {
+  for (let written = 0; written < bytes.length;) {
+    const count = writeSync(fd, bytes, written, bytes.length - written, offset + written);
+    if (!count) throw new Error(`Short write to protected file: ${path}`);
+    written += count;
   }
-  const mode = directory ? directoryMode : info.mode & 0o100n ? executableMode : fileMode;
-  const bytes = directory ? undefined : readFileSync(fd);
-  if (bytes && (BigInt(bytes.length) !== info.size || stamp(fstatSync(fd, { bigint: true })) !== stamp(info))) {
-    stale(`File changed during inspection: ${path}`);
-  }
-  return { identity: identity(info), stamp: stamp(info), mode, permissions: Number(info.mode & 0o777n),
-    fingerprint: `${mode}:${bytes?.length ?? 0}:${bytes ? digest(bytes) : ''}`, ...(keep && { bytes }) };
 }
 
 function assertImage(path: string, actual: Image | null, id: string | null, fingerprint: string | null) {
@@ -55,6 +55,7 @@ class Tree {
   readonly repository: PosixWorktree;
   private closed = false;
   private catalogueIdentity?: string;
+  private buffer?: Buffer;
 
   constructor(readonly baseline: ProtectedWorktree, readonly options: DiskOptions) {
     const cap = baseline.worktreeCapabilities;
@@ -92,7 +93,7 @@ class Tree {
     const fd = this.root.child(parent.fd, leafOf(path), 'directory');
     if (fd === undefined) return stale(`Missing original parent: ${path}`);
     try {
-      const id = image(fd, path, true, this.device).identity;
+      const id = this.image(fd, path, true).identity;
       if (id !== expected && !(path === '.omp' || path === control || path === `${control}/objects`)) {
         stale(`Original parent identity changed: ${path}`);
       }
@@ -102,11 +103,32 @@ class Tree {
     } catch (error) { closeSync(fd); throw error; }
   }
 
-  read(path: string, directory = false, keep = false): Image | null {
+  image(fd: number, path: string, directory: boolean): Image {
+    const info = fstatSync(fd, { bigint: true });
+    if (!info.ino || info.dev !== this.device || (directory ? !info.isDirectory() :
+      !info.isFile() || info.nlink !== 1n || (info.mode & 0o7000n) !== 0n)) {
+      throw new DiskProtectionError('UNSUPPORTED', `Expected a same-volume directory or single-link regular file without special bits: ${path}`);
+    }
+    const mode = directory ? directoryMode : info.mode & 0o100n ? executableMode : fileMode;
+    const size = directory ? 0 : Number(info.size);
+    if (!Number.isSafeInteger(size) || size < 0) throw new DiskProtectionError('UNSUPPORTED', `Original file size is not representable: ${path}`);
+    const version = stamp(info);
+    let digest = '';
+    if (!directory) {
+      const hash = createHash('sha256');
+      if (size) readWindows(fd, path, size, this.buffer ??= Buffer.allocUnsafe(256 * 1024), bytes => hash.update(bytes));
+      if (stamp(fstatSync(fd, { bigint: true })) !== version) stale(`File changed during inspection: ${path}`);
+      digest = hash.digest('hex');
+    }
+    return { identity: identity(info), stamp: version, mode, permissions: Number(info.mode & 0o777n),
+      fingerprint: `${mode}:${size}:${digest}`, size, digest };
+  }
+
+  read(path: string, directory = false): Image | null {
     const parent = this.directory(parentOf(path));
     const fd = this.root.child(parent.fd, leafOf(path), directory ? 'directory' : 'file');
     if (fd === undefined) return null;
-    try { return image(fd, path, directory, this.device, keep); }
+    try { return this.image(fd, path, directory); }
     finally { closeSync(fd); }
   }
 
@@ -124,51 +146,57 @@ class Tree {
     if (id !== this.catalogueIdentity) stale(`Content catalog changed for ${entry.path}`);
   }
 
-  private checkedLoose(entry: Entry, keep: boolean) {
-    const source = this.read(`${control}/objects/${entry.object!}`, false, keep);
-    if (!source || source.fingerprint !== `${fileMode}:${entry.size}:${entry.object!}`) {
-      return stale(`Content object is missing or invalid: ${entry.path}`);
-    }
-    return source;
-  }
-
-  verifyContent(entry: Entry): ContentLocation['kind'] {
+  verifyContent(entry: Entry): ContentLocation {
     const oid = entry.object!;
     try {
       this.checkContentBinding(entry);
-      const kind = withContentReader(this.baseline.root, reader => {
-        const { kind } = reader.locate(oid, entry.size);
-        if (kind === 'loose') this.checkedLoose(entry, false);
-        else if (kind === 'blob') reader.readBlob(oid, entry.size, 'materialized');
-        else reader.verify(oid, entry.size);
-        return kind;
+      const location = withContentReader(this.baseline.root, reader => {
+        const source = reader.locate(oid, entry.size);
+        assertDeltaOutputSeal(source, entry, this.options.deltaProofs);
+        if (source.kind === 'loose') {
+          const image = this.read(`${control}/objects/${oid}`);
+          if (image?.fingerprint !== `${fileMode}:${entry.size}:${oid}`) return stale(`Content object is missing or invalid: ${entry.path}`);
+        } else reader.verify(oid, entry.size);
+        return source;
       });
       this.checkContentBinding(entry);
-      return kind;
+      return location;
     } catch (error) {
       if (error instanceof DiskProtectionError) throw error;
       throw new DiskProtectionError('STALE', `Cannot verify content object ${oid}: ${message(error)}`, { cause: error });
     }
   }
 
-  content(entry: Entry, loose: boolean, keep: boolean) {
+  consumeContent(entry: Entry, source: ContentLocation, signal: AbortSignal | undefined, visit?: (bytes: Buffer) => void) {
     const oid = entry.object!;
     this.checkContentBinding(entry);
-    const bytes = withContentReader(this.baseline.root, reader => {
-      if (!loose) return reader.readBlob(oid, entry.size, 'materialized');
-      if (reader.locate(oid, entry.size).kind !== 'loose') return stale(`Content object storage changed: ${oid}`);
-      return this.checkedLoose(entry, keep).bytes;
+    withContentReader(this.baseline.root, reader => {
+      assertOutputSource(reader, entry, source);
+      if (visit) reader.stream(oid, entry.size, visit, { signal });
+      else reader.verify(oid, entry.size, { signal });
     });
     this.checkContentBinding(entry);
-    return bytes;
   }
 
   capture(entry: Entry, live: Image) {
     if (diskFingerprint(entry) === live.fingerprint) return entry;
-    if (!live.bytes || live.mode !== entry.mode) {
+    if (!live.digest || live.mode !== entry.mode) {
       throw new DiskProtectionError('UNSUPPORTED', `Cannot capture changed mode or directory: ${entry.path}`);
     }
-    return { ...entry, size: live.bytes.length, object: writeContent(this.baseline.root, live.bytes) };
+    const { path } = entry;
+    const { size, digest, stamp: version } = live;
+    const parent = this.directory(parentOf(path));
+    const fd = this.root.child(parent.fd, leafOf(path), 'file');
+    if (fd === undefined) return stale(`Original file disappeared during capture: ${path}`);
+    try {
+      const info = fstatSync(fd, { bigint: true });
+      if (identity(info) !== live.identity || stamp(info) !== version) return stale(`Original file changed during capture: ${path}`);
+      captureBoundContent(this.baseline.root, digest, size, visit => {
+        if (size) readWindows(fd, path, size, this.buffer ??= Buffer.allocUnsafe(256 * 1024), visit);
+        if (stamp(fstatSync(fd, { bigint: true })) !== version) stale(`Original file changed during capture: ${path}`);
+      });
+      return { ...entry, size, object: digest };
+    } finally { closeSync(fd); }
   }
 
   verify() {
@@ -216,7 +244,7 @@ export function inspectPosix(baseline: ProtectedWorktree, plans: Map<string, Pla
         entries.set(path, { entry: null, identity: null });
         continue;
       }
-      const live = tree.read(path, directory, true);
+      const live = tree.read(path, directory);
       if ((live?.identity ?? null) !== id) stale(`Original object identity changed: ${path}`);
       const entry = live && before ? tree.capture(before, live) : null;
       const fingerprint = diskFingerprint(entry);
@@ -245,8 +273,8 @@ export function observePosix(baseline: ProtectedWorktree, plans: Map<string, Pla
     if (plans.size !== items.length) stale('Publication write set does not match its journal');
     const absent = new Set<string>();
     const checks: (() => void)[] = [];
-    function observe(path: string, dir: boolean, keep = false) {
-      const actual = tree.read(path, dir, keep);
+    function observe(path: string, dir: boolean) {
+      const actual = tree.read(path, dir);
       const id = actual?.identity ?? null, fingerprint = actual?.fingerprint ?? null;
       checks.push(() => assertImage(path, tree.read(path, dir), id, fingerprint));
       return actual;
@@ -260,7 +288,7 @@ export function observePosix(baseline: ProtectedWorktree, plans: Map<string, Pla
       plans.delete(path);
       try {
         const parent = absent.has(parentPath) ? null : tree.directory(parentPath);
-        const live = parent ? observe(path, plan.directory, true) : null;
+        const live = parent ? observe(path, plan.directory) : null;
         if (plan.directory) {
           if (live) tree.directory(path, live.identity);
           else absent.add(path);
@@ -280,50 +308,103 @@ export function observePosix(baseline: ProtectedWorktree, plans: Map<string, Pla
   });
 }
 
-function install(tree: Tree, parent: Directory, plan: Plan, original: Image | null, bytes: Buffer) {
+type StagedOutput = { fd: number; storage: Directory; name: string; image: Image; installed: boolean };
+
+function withStagedOutput<T>(tree: Tree, entry: Entry, source: ContentLocation, signal: AbortSignal | undefined, install: (stage: StagedOutput) => T): T {
   const storage = tree.directory(control);
-  const entry = plan.delta.after!;
   const name = `install-${crypto.randomUUID()}`;
-  const path = join(tree.baseline.root, control, name);
-  const fd = openSync(path, 'wx', 0o600);
-  let moved = false;
+  const fd = tree.root.createFile(storage.fd, name);
+  const id = identity(fstatSync(fd, { bigint: true }));
+  let stage: StagedOutput | undefined;
   try {
-    writeFileSync(fd, bytes);
-    const executable = entry.mode === executableMode;
-    let permissions = original?.permissions ?? (0o666 & ~process.umask());
-    if (executable !== !!(permissions & 0o100)) permissions = executable ? permissions | ((permissions & 0o444) >> 2) | 0o100 : permissions & ~0o111;
-    fchmodSync(fd, permissions);
-    fsyncSync(fd);
-    const id = identity(fstatSync(fd, { bigint: true }));
-    if (original) assertImage(plan.path, tree.read(plan.path), original.identity, original.fingerprint);
-    tree.root.rename(storage.fd, name, parent.fd, plan.leaf, !!original);
-    moved = true;
-    fsyncSync(storage.fd);
-    return id;
+    let length = 0;
+    tree.consumeContent(entry, source, signal, bytes => {
+      if (bytes.length > entry.size - length) throw new Error(`Staged output exceeds planned size: ${entry.path}`);
+      writeWindow(fd, entry.path, bytes, length);
+      length += bytes.length;
+    });
+    const image = tree.image(fd, name, false);
+    if (length !== entry.size || image.identity !== id || image.size !== entry.size || image.digest !== entry.object) {
+      throw new Error(`Staged output verification failed: ${entry.path}`);
+    }
+    signal?.throwIfAborted();
+    stage = { fd, storage, name, image, installed: false };
+    return install(stage);
   } finally {
-    try { closeSync(fd); } finally { if (!moved) unlinkSync(path); }
+    try {
+      if (!stage?.installed) {
+        const current = tree.root.child(storage.fd, name, 'file');
+        if (current !== undefined) try {
+          if (identity(fstatSync(current, { bigint: true })) !== id) stale(`Private staging name changed: ${name}`);
+          tree.root.unlinkFile(storage.fd, name);
+        } finally { closeSync(current); }
+      }
+    } finally { closeSync(fd); }
   }
 }
 
-function moveRetired(tree: Tree, parent: Directory, plan: Plan, source: DiskItem, bytes: Buffer | undefined) {
+function assertStage(tree: Tree, stage: StagedOutput, version = stage.image.stamp) {
+  const { fd, storage, name, image } = stage;
+  const actual = fstatSync(fd, { bigint: true });
+  const named = tree.root.child(storage.fd, name, 'file');
+  if (named === undefined) return stale(`Private staging file disappeared: ${name}`);
+  try {
+    if (actual.nlink !== 1n || stamp(actual) !== version || identity(fstatSync(named, { bigint: true })) !== image.identity) {
+      return stale(`Private staging file changed: ${name}`);
+    }
+  } finally { closeSync(named); }
+}
+
+function install(tree: Tree, parent: Directory, plan: Plan, original: Image | null, stage: StagedOutput, beforeWrite: () => void) {
+  const { fd, storage, name } = stage;
+  assertStage(tree, stage);
+  const before = fstatSync(fd, { bigint: true });
+  const executable = plan.delta.after!.mode === executableMode;
+  let permissions = original?.permissions ?? (0o666 & ~process.umask());
+  if (executable !== !!(permissions & 0o100)) permissions = executable ? permissions | ((permissions & 0o444) >> 2) | 0o100 : permissions & ~0o111;
+  fchmodSync(fd, permissions);
+  const after = fstatSync(fd, { bigint: true });
+  if (before.size !== after.size || before.mtimeNs !== after.mtimeNs) return stale(`Private staging bytes changed: ${name}`);
+  fsyncSync(fd);
+  if (original) {
+    const current = tree.root.child(parent.fd, plan.leaf, 'file');
+    if (current === undefined) return stale(`Original file disappeared before installation: ${plan.path}`);
+    try {
+      const info = fstatSync(current, { bigint: true });
+      if (identity(info) !== original.identity || stamp(info) !== original.stamp) return stale(`Original file changed before installation: ${plan.path}`);
+    } finally { closeSync(current); }
+  }
+  beforeWrite();
+  assertStage(tree, stage, stamp(after));
+  tree.root.rename(storage.fd, name, parent.fd, plan.leaf, !!original);
+  stage.installed = true;
+  fsyncSync(storage.fd);
+  return stage.image.identity;
+}
+
+function moveRetired(tree: Tree, parent: Directory, plan: Plan, source: DiskItem, stage: StagedOutput | undefined,
+  beforeWrite: () => void) {
   const storage = tree.directory(control);
   const temp = retirement(source.temporary);
-  const fd = tree.root.child(storage.fd, leafOf(temp), bytes ? 'update' : 'file');
+  const fd = tree.root.child(storage.fd, leafOf(temp), stage ? 'update' : 'file');
   if (fd === undefined) return stale(`Missing retired move source: ${source.path}`);
   try {
-    const old = image(fd, temp, false, tree.device);
+    const old = tree.image(fd, temp, false);
     assertImage(temp, old, source.beforeIdentity, source.beforeFingerprint);
-    // Keep the source inode, including for a move carrying an edit. A crash during
-    // that edit is not evidence of either image; recovery must classify it as unknown.
+    if (stage) assertStage(tree, stage);
+    beforeWrite();
+    if (stage) assertStage(tree, stage);
+    // Keep the source inode. Recovery never treats a partly written move as
+    // either the original image or the intended effect.
     tree.root.rename(storage.fd, leafOf(temp), parent.fd, plan.leaf);
-    if (bytes) {
-      ftruncateSync(fd, 0);
+    if (stage) {
+      ftruncateSync(fd, stage.image.size);
+      const chunk = Buffer.allocUnsafe(Math.min(stage.image.size, 256 * 1024));
       let offset = 0;
-      while (offset < bytes.length) {
-        const n = writeSync(fd, bytes, offset, bytes.length - offset, offset);
-        if (!n) throw new Error(`Short write while moving ${plan.path}`);
-        offset += n;
-      }
+      readWindows(stage.fd, plan.path, stage.image.size, chunk, bytes => {
+        writeWindow(fd, plan.path, bytes, offset);
+        offset += bytes.length;
+      });
       fsyncSync(fd);
     }
     fsyncSync(storage.fd);
@@ -348,7 +429,7 @@ export function protectPosix(baseline: ProtectedWorktree, plans: Plan[], options
         assertImage(temp, tree.read(temp), moved ? null : receipt.beforeIdentity, moved ? null : receipt.beforeFingerprint);
       }
     }
-    const sources = new Map<number, ContentLocation['kind']>();
+    const sources = new Map<number, ContentLocation>();
     const items = Object.freeze(plans.map((plan, index): DiskItem => {
       const { path, operation, parentPath, directory, delta, movePeer } = plan;
       const journal = options.continuation?.items[index];
@@ -407,48 +488,54 @@ export function protectPosix(baseline: ProtectedWorktree, plans: Plan[], options
           const move = plan.movePeer ? completed.get(plan.movePeer)! : undefined;
           const source = sources.get(index);
           const after = plan.delta.after;
-          if (source === 'retained') {
+          if (source?.kind === 'retained') {
             tree.checkContentBinding(after!);
             await readContentAsync(baseline.root, after!.object!, after!.size, { requireBlob: true, signal: scope?.signal });
           }
           if (scope?.confirmWriters) await scope.confirmWriters();
-          if (source === 'retained' || scope?.confirmWriters) {
-            scope?.signal?.throwIfAborted();
+          scope?.signal?.throwIfAborted();
+          valid();
+
+          const applyEffect = (stage?: StagedOutput) => {
             valid();
+            const parent = tree.directory(plan.parentPath);
+            assertOriginalParents(baseline.root, plan.path);
+            const original = tree.read(plan.path, plan.directory);
+            assertImage(plan.path, original, item.beforeIdentity, item.beforeFingerprint);
+            const issue = () => {
+              scope?.signal?.throwIfAborted();
+              beforeWrite?.({ parentStamp: stamp(fstatSync(parent.fd, { bigint: true })), beforeStamp: original?.stamp ?? null });
+            };
+            let afterIdentity: string | null;
+            if (move && plan.operation === 'create') {
+              afterIdentity = moveRetired(tree, parent, plan, move, stage, issue);
+            } else if (plan.operation === 'delete') {
+              const storage = tree.directory(control);
+              const temp = retirement(item.temporary);
+              issue();
+              tree.root.rename(parent.fd, plan.leaf, storage.fd, leafOf(temp));
+              fsyncSync(storage.fd);
+              afterIdentity = null;
+            } else if (plan.directory) {
+              issue();
+              tree.root.mkdir(parent.fd, plan.leaf);
+              afterIdentity = tree.read(plan.path, true)!.identity;
+              tree.directory(plan.path, afterIdentity);
+            } else afterIdentity = install(tree, parent, plan, original, stage!, issue);
+            fsyncSync(parent.fd);
+            const receipt = Object.freeze({ ...item, parentIdentity: parent.id, afterIdentity });
+            checkEffect(receipt, plan);
+            witness?.(receipt);
+            receipts.push(receipt);
+            completed.set(item.path, receipt);
+            return receipt;
+          };
+          if (!source) return applyEffect();
+          if (move?.beforeFingerprint === item.afterFingerprint) {
+            tree.consumeContent(after!, source, scope?.signal);
+            return applyEffect();
           }
-          const parent = tree.directory(plan.parentPath);
-          const original = tree.read(plan.path, plan.directory);
-          assertImage(plan.path, original, item.beforeIdentity, item.beforeFingerprint);
-          // Materialization and writer confirmation may have yielded; require the
-          // original catalog and authoritative bytes again before issuing anything.
-          let bytes: Buffer | undefined;
-          if (source) {
-            const changed = !move || move.beforeFingerprint !== item.afterFingerprint;
-            const contents = tree.content(after!, source === 'loose', changed);
-            if (changed) bytes = contents;
-          }
-          beforeWrite?.({ parentStamp: stamp(fstatSync(parent.fd, { bigint: true })), beforeStamp: original?.stamp ?? null });
-          let afterIdentity: string | null;
-          if (plan.operation === 'delete') {
-            const storage = tree.directory(control);
-            const temp = retirement(item.temporary);
-            tree.root.rename(parent.fd, plan.leaf, storage.fd, leafOf(temp));
-            fsyncSync(storage.fd);
-            afterIdentity = null;
-          } else if (plan.directory) {
-            tree.root.mkdir(parent.fd, plan.leaf);
-            afterIdentity = tree.read(plan.path, true)!.identity;
-            tree.directory(plan.path, afterIdentity);
-          } else if (move) {
-            afterIdentity = moveRetired(tree, parent, plan, move, bytes);
-          } else afterIdentity = install(tree, parent, plan, original, bytes!);
-          fsyncSync(parent.fd);
-          const receipt = Object.freeze({ ...item, parentIdentity: parent.id, afterIdentity });
-          checkEffect(receipt, plan);
-          witness?.(receipt);
-          receipts.push(receipt);
-          completed.set(item.path, receipt);
-          return receipt;
+          return withStagedOutput(tree, after!, source, scope?.signal, applyEffect);
         } catch (error) {
           if (scope?.signal?.aborted && error === scope.signal.reason) throw error;
           failed = true;

@@ -3,7 +3,8 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { prepareBaseline, type Baseline } from '../src/baseline/baseline.ts';
+import type { Baseline } from '../src/baseline/baseline.ts';
+import { captureProject } from '../src/baseline/baseline-capture.ts';
 import { git } from '../src/baseline/baseline-git.ts';
 import { WorkspaceOwner } from '../src/host/dispatch.ts';
 import { assertWorkspaceAvailable, mountWorkspace, type Workspace, type WorkspaceStatus } from '../src/workspace/workspace.ts';
@@ -25,9 +26,9 @@ export function command(argv: string[], cwd: string) {
   return result.stdout;
 }
 
-export function mountedType(root: string) {
+export function mountedType(root: string, pid: number | 'self' = 'self') {
   if (process.platform === 'linux') {
-    for (const line of readFileSync('/proc/self/mountinfo', 'utf8').split('\n')) {
+    for (const line of readFileSync(`/proc/${pid}/mountinfo`, 'utf8').split('\n')) {
       const [mount, fs] = line.split(' - ');
       const point = mount.split(' ')[4]?.replace(/\\([0-7]{3})/g, (_, digits: string) => String.fromCharCode(parseInt(digits, 8)));
       if (point === root) return fs?.split(' ')[0];
@@ -92,18 +93,18 @@ export async function withUnixWorkspace(seed: (root: string) => void, run: (fixt
     git(root, ['add', '--force', '.']).check();
     git(root, ['-c', 'user.name=Workspace Test', '-c', 'user.email=workspace@example.test',
       '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'fixture']).check();
-    const baseline = prepareBaseline(root);
-    store = openWorkspaceStore(root);
-    store.start('Verify a real POSIX workspace');
-    const lease = store.claimCoordinator('fixture-coordinator');
-    store.setBaseline(baseline, lease);
-    const owner = new WorkspaceOwner(store, root, lease, 'Coordinator', 'fixture-coordinator');
+    const team = store = openWorkspaceStore(root);
+    team.start('Verify a real POSIX workspace');
+    const lease = team.claimCoordinator('fixture-coordinator');
+    await captureProject(team, lease);
+    const baseline = team.baseline();
+    const owner = new WorkspaceOwner(team, root, lease, 'Coordinator', 'fixture-coordinator');
     const workspace = await owner.ensureProvider();
     providers.add(workspace);
-    const teamId = store.view().workspace!.nativeScope!;
+    const teamId = team.view().workspace!.nativeScope!;
     await run({ folder, baseline, workspace, teamId,
       async mount(epoch) {
-        const provider = await mountWorkspace(baseline, epoch, {
+        const provider = await mountWorkspace(team.baseline(), epoch, {
           instance: crypto.randomUUID(), teamId, onSpawn: ({ pid }) => expect(pid).toBeGreaterThan(0),
         });
         providers.add(provider);

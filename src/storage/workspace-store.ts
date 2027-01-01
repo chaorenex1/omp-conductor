@@ -2,9 +2,11 @@ import guidance from '../../prompts/guidance.json';
 import type { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
 import { lstatSync, statSync } from 'node:fs';
-import { isAbsolute, parse, resolve } from 'node:path';
+import { isAbsolute, join, parse, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { directoryIdentity, identity, inspectRepository } from '../baseline/baseline-git.ts';
+import { digest, directoryIdentity, fold, identity, inspectRepository, stat } from '../baseline/baseline-git.ts';
+import { gitignoreStamp, hashStable } from '../baseline/baseline-files.ts';
+import { encodeBaselineRecord, verifyBaselineBinding } from '../baseline/git-manifest.ts';
 import type { GitRepository } from '../baseline/baseline-git.ts';
 import type { Baseline, BaseEntry, Exclusion } from '../baseline/baseline.ts';
 import { baselinePayloadPrefix, baselineSummary, gitBaselineStamp, initializationSummary, readBaselineRecord,
@@ -22,7 +24,9 @@ import { nativeWorkspaceGroup, stoppedWorkspaceTail, WorkspaceError } from '../w
 import { assertWorktreePublicationClear } from '../publication/publication-input.ts';
 import { assertNoPendingPublication, readPublicationPlan, type PublicationSync } from '../publication/publication-state.ts';
 import { processIdentity, processStopped } from './process-identity.ts';
-import { adoptLegacyObjects, initializeContentObjects, requireContentObjects } from './content-objects.ts';
+import { discardGitProtection, gitProtectionSchema, prepareGitAcceptance, protectGitCapture, verifyBaselineGit } from './git-protection.ts';
+import { verifyGitSources } from './git-blob-sources.ts';
+import { adoptLegacyObjects, initializeContentObjects, requireContentObjects, verifyContent } from './content-objects.ts';
 import { canDeferFirstObjectCatalog, deferFirstObjectCatalog, ensureBaselineObjectCatalog, finishFirstObjectCatalog, isFirstObjectCatalogDeferred,
   recoverObjectBootstrap } from './object-bootstrap.ts';
 import { controlGoal, controlLocation, currentGoalFormat, firstContentObjectsFormat, firstExecutionFormat, firstFullWorkspaceFormat, firstGoalIntentFormat,
@@ -80,6 +84,7 @@ export interface WorkspaceState {
   epochDiscards?: Record<string, { epoch: number; tail: string | null; head: string; workRev: number; generation: number }>;
   repository?: GitRepository;
   baselineId?: string;
+  gitProtection?: string;
   head?: string;
   targetRef?: string;
 }
@@ -141,6 +146,7 @@ export interface WorkspaceStore {
   assertLease(lease: WorkspaceLease): void;
   assertProduction(lease: WorkspaceLease): void;
   assertTarget(lease?: WorkspaceLease): void;
+  verifyBaselineSources(lease: WorkspaceLease, signal?: AbortSignal): void;
   setBaseline(baseline: Baseline, lease?: WorkspaceLease, intent?: WorkspaceIntent): void;
   reserveBaselineCapture(lease: WorkspaceLease, intent?: WorkspaceIntent, watermark?: number): CaptureAuthority;
   assertBaselineCapture(authority: CaptureAuthority): void;
@@ -605,6 +611,7 @@ function openStore(cwd: string, teamId?: string, named?: { name: TeamName; assig
         ensureExecutionReports(db);
       }
       initializeWorkspaceSignals(db);
+      db.exec(gitProtectionSchema);
       db.exec(`CREATE TABLE IF NOT EXISTS workspace_baselines (
         goal_id TEXT PRIMARY KEY, payload TEXT NOT NULL
       );
@@ -624,8 +631,8 @@ function openStore(cwd: string, teamId?: string, named?: { name: TeamName; assig
         PRIMARY KEY(goal_id, attempt_id, key)
       );`);
     }).immediate();
-    const insert = db.query('INSERT INTO goals (format, snapshot) VALUES (?, ?)');
-    const save = db.query('UPDATE goals SET format = ?, snapshot = ? WHERE id = ?');
+    const insert = db.query('INSERT INTO goals (goal_format, snapshot) VALUES (?, ?)');
+    const save = db.query('UPDATE goals SET goal_format = ?, snapshot = ? WHERE id = ?');
     const saveField = (field: string) => db.query(`UPDATE goals SET snapshot = json_set(
       json_remove(snapshot, '$.board.workspace.mode'), '$.board.${field}', json(?), '$.board.workspace.updatedAt',
       MAX(COALESCE(json_extract(snapshot,'$.board.workspace.updatedAt'),0),?)) WHERE id = ?`);
@@ -748,17 +755,79 @@ function openStore(cwd: string, teamId?: string, named?: { name: TeamName; assig
       return review.kind === 'baseline' ? review.baseline.tree : review.kind === 'version-stage' ? review.tree : undefined;
     }
 
+    function requireCaptureOwner(ws: WorkspaceState, authority: CaptureAuthority) {
+      if (authority.bootstrapIdentity) {
+        if (ws.goalId !== authority.goalId || ws.coordinator || ws.runEpoch || authority.runEpoch ||
+            authority.coordinatorPid !== process.pid || authority.bootstrapIdentity !== processIdentity(process.pid)) {
+          throw new Error('Initial baseline reservation is no longer owned by this process.');
+        }
+      } else {
+        assertLeaseAccess(ws, authority);
+        if (ws.coordinator?.pid !== authority.coordinatorPid || ws.recovery?.owner?.token !== authority.recoveryToken) {
+          throw new Error('Baseline capture owner changed.');
+        }
+      }
+    }
+
     function requireBaselineCapture(board: Board, authority: CaptureAuthority) {
       const ws = board.workspace!;
-      assertLeaseAccess(ws, authority);
+      requireCaptureOwner(ws, authority);
       const pending = stagedCapture.get(authority.id, JSON.stringify(authority));
       if (!pending || board.closed || ws.goalRev !== authority.revision || ws.baselineId ||
           ws.head !== authority.head || ws.realRev !== authority.realRev ||
-          ws.root !== authority.root || ws.rootIdentity !== authority.rootIdentity || ws.coordinator?.pid !== authority.coordinatorPid ||
-          ws.recovery?.owner?.token !== authority.recoveryToken || databaseIdentity !== authority.databaseIdentity) {
+          ws.root !== authority.root || ws.rootIdentity !== authority.rootIdentity || databaseIdentity !== authority.databaseIdentity) {
         throw new Error('Baseline capture authorization or reservation changed.');
       }
       return pending;
+    }
+
+    function reserveCapture(lease?: WorkspaceLease, intent?: WorkspaceIntent, watermark = 0) {
+      if (db.inTransaction) throw new Error('A baseline capture requires a durable reservation.');
+      return db.transaction(() => {
+        const { board, workspace: ws } = current();
+        assertObjectMaintenanceClear(db);
+        if (lease) assertLeaseAccess(ws, lease);
+        else if (ws.runEpoch || ws.coordinator || intent) throw new Error('A current coordinator lease is required.');
+        assertBaselineCaptureSettled(db, ws.goalId);
+        if (!intent && readPendingInitialization.get(ws.goalId)) {
+          throw new Error('The pending initialization receipt must be published with the baseline.');
+        }
+        if (board.closed || ws.baselineId || (ws.recovery && !intent) ||
+            (intent && (intent.goalId !== ws.goalId || intent.kind !== 'initialization' || intent.attemptId !== 'coordinator' ||
+              (!ws.recovery && (intent.runEpoch !== ws.runEpoch || intent.actorSid !== lease!.session || intent.expectedRevision !== ws.goalRev)) ||
+              resolveIntent(intent).state !== 'pending'))) {
+          throw new Error('Baseline capture requires its active coordinator and initialization intent.');
+        }
+        const id = crypto.randomUUID();
+        const authority: CaptureAuthority = { goalId: ws.goalId, runEpoch: ws.runEpoch, session: lease?.session ?? id, id, root,
+          rootIdentity, database: file, databaseIdentity, revision: ws.goalRev, watermark, head: ws.head, realRev: ws.realRev,
+          coordinatorPid: ws.coordinator?.pid ?? process.pid, bootstrapIdentity: lease ? undefined : processIdentity(process.pid),
+          recoveryToken: ws.recovery?.owner?.token, intent };
+        db.run('INSERT INTO workspace_baseline_captures (id,goal_id,owner,authority) VALUES (?,?,?,?)',
+          [authority.id, authority.goalId, authority.recoveryToken ?? authority.session, JSON.stringify(authority)]);
+        return authority;
+      }).immediate();
+    }
+
+    // A direct pre-launch install can stop before the first coordinator ever exists.
+    function recoverInitialCapture() {
+      const { workspace: ws } = current();
+      if (ws.runEpoch || ws.coordinator || ws.baselineId) return;
+      const record = db.query<{ authority: string }, [string]>(
+        'SELECT authority FROM workspace_baseline_captures WHERE goal_id=?').get(ws.goalId);
+      if (!record) return;
+      const owner = JSON.parse(record.authority) as CaptureAuthority;
+      const stopped = () => {
+        const { workspace } = current();
+        if (workspace.goalId !== owner.goalId || workspace.runEpoch || workspace.coordinator || workspace.baselineId ||
+            !owner.bootstrapIdentity || !processStopped(owner.coordinatorPid, owner.bootstrapIdentity) ||
+            !stagedCapture.get(owner.id, record.authority)) throw new Error('Initial baseline capture is not proven stopped.');
+      };
+      discardGitProtection(db, ws.goalId, owner.id, stopped);
+      db.transaction(() => {
+        stopped();
+        db.run('DELETE FROM workspace_baseline_captures WHERE id=? AND authority=?', [owner.id, record.authority]);
+      }).immediate();
     }
 
     function acceptBaseline(board: Board, baseline: Omit<StagedBaseline, 'gitStamp'>, previous: boolean,
@@ -991,6 +1060,7 @@ function openStore(cwd: string, teamId?: string, named?: { name: TeamName; assig
           } else {
             if (format !== currentGoalFormat) throw new Error('The source changed; request a new coordinator claim.');
             assertAdmission(board, workspace, format);
+            assertBaselineCaptureSettled(db, workspace.goalId);
             if (workspace.baselineId || !isFirstObjectCatalogDeferred(db, workspace.goalId)) requireContentObjects(root);
           }
           if (workspace.nativeScope === undefined && workspace.legacyReceiptRevision === undefined) {
@@ -1166,6 +1236,7 @@ function openStore(cwd: string, teamId?: string, named?: { name: TeamName; assig
 
     function claim(session: string, bind?: (board: Board) => void, options?: { preparation: true }): WorkspaceLease {
       if (!session.trim()) throw new Error('A coordinator session is required.');
+      recoverInitialCapture();
       const prepared = prepareClaim();
       let workspace: WorkspaceState;
       try {
@@ -1207,7 +1278,7 @@ function openStore(cwd: string, teamId?: string, named?: { name: TeamName; assig
     function retainedTeam(name: string) {
       let match: { row: ControlGoal; workspace: WorkspaceState } | undefined;
       // Closed teams retain their name for history, but don't reserve it for new work.
-      const rows = db.query<ControlGoal, [string, string]>(`SELECT id,format,snapshot FROM goals
+      const rows = db.query<ControlGoal, [string, string]>(`SELECT id,goal_format AS format,snapshot FROM goals
         WHERE json_valid(snapshot) AND json_extract(snapshot,'$.board.closed')=0 AND
           (json_extract(snapshot,'$.board.workspace.teamName')=? OR json_type(snapshot,'$.board.workspace.teamName') IS NULL
           OR coalesce(json_extract(snapshot,'$.board.workspace.coordinatorMember'),
@@ -1280,7 +1351,7 @@ function openStore(cwd: string, teamId?: string, named?: { name: TeamName; assig
         } else if (pending) assertObjectMaintenanceClear(db);
         if (!row) {
           // This row and its first-catalogue reservation must become visible at once.
-          if (canDeferFirstObjectCatalog(root)) return { workspace: publish(true) };
+          if (canDeferFirstObjectCatalog(root, db)) return { workspace: publish(true) };
           return { empty: true };
         }
         if (row.format >= firstContentObjectsFormat) return {};
@@ -1561,6 +1632,7 @@ function openStore(cwd: string, teamId?: string, named?: { name: TeamName; assig
         }, undefined, shutdownDeadline);
       },
       beginEpochRecovery(verify) {
+        recoverInitialCapture();
         const token = crypto.randomUUID();
         const lease = edit((board, workspace, format) => {
           const coordinator = workspace.coordinator;
@@ -1602,6 +1674,9 @@ function openStore(cwd: string, teamId?: string, named?: { name: TeamName; assig
                 const revision = baselineCaptureVersion(metadata);
                 if (revision) discardStagedRevision(db, revision, lease.goalId);
               }
+              for (const { id } of captures) {
+                discardGitProtection(db, lease.goalId, id, () => requireRecovery(current().workspace, lease));
+              }
               db.transaction(() => {
                 requireRecovery(current().workspace, lease);
                 for (const { id } of captures) discardBaselinePayload.run(id, lease.goalId);
@@ -1611,6 +1686,7 @@ function openStore(cwd: string, teamId?: string, named?: { name: TeamName; assig
             if (format < firstContentObjectsFormat) {
               adoptLegacyObjects(root);
             } else if (workspace.baselineId || !isFirstObjectCatalogDeferred(db, workspace.goalId)) requireContentObjects(root);
+            if (workspace.baselineId && format >= firstContentObjectsFormat) this.verifyBaselineSources(lease);
           } catch (error) {
             this.suspendEpochRecovery(lease);
             throw error;
@@ -1661,68 +1737,112 @@ function openStore(cwd: string, teamId?: string, named?: { name: TeamName; assig
         if (lease) assertLeaseAccess(workspace, lease);
         checkTarget(workspace, store);
       },
+      verifyBaselineSources(lease, signal) {
+        signal?.throwIfAborted();
+        const { workspace } = current();
+        assertLeaseAccess(workspace, lease);
+        const baseline = this.baseline();
+        verifyBaselineGit(db, workspace, baseline, () => {
+          const overlay = baseline.gitBaseline?.overlay;
+          if (overlay?.object) verifyContent(root, overlay.object, overlay.size, { signal });
+          verifyGitSources(root, baseline.repository, baseline.headTree.entries, signal);
+        }, () => {
+          signal?.throwIfAborted();
+          assertLeaseAccess(current().workspace, lease);
+        });
+      },
       mutate,
       setBaseline(baseline, lease, intent) {
-        const payload = JSON.stringify(baseline);
-        mutate(board => {
-          const goalId = board.workspace!.goalId;
-          assertBaselineCaptureSettled(db, goalId);
-          const previous = readBaselineRecord(db, goalId);
-          if (previous && previous.payload !== payload && !isDeepStrictEqual(JSON.parse(previous.payload), JSON.parse(payload))) {
-            throw new Error('The workspace baseline is already fixed.');
-          }
-          acceptBaseline(board, { ...baseline, headTree: baseline.headTree.tree }, !!previous, () => {
-            if (currentRow()!.format < firstVersionGraphFormat) writeBaseline.run(goalId, payload);
-            else {
-              const id = crypto.randomUUID();
-              db.run('INSERT INTO workspace_baseline_payloads (id,goal_id,payload) VALUES (?,?,?)', [id, goalId, payload]);
-              writeBaseline.run(goalId, baselinePayloadPrefix + id);
-              db.run('INSERT INTO workspace_baseline_reviews (goal_id,kind,summary) VALUES (?,?,?)',
-                [goalId, 'baseline', JSON.stringify(baselineSummary(baseline))]);
+        if (baseline.gitBaseline && !lease) recoverInitialCapture();
+        const authority = baseline.gitBaseline && !current().workspace.baselineId ? reserveCapture(lease, intent) : undefined;
+        try {
+          let confirm: ((workspace: WorkspaceState) => void) | undefined;
+          let gitStamp: string | undefined, ignoreStamp: string | undefined;
+          if (authority) {
+            const state = inspectRepository(root);
+            if (state.kind === 'unmanaged' || state.head !== baseline.head || state.targetRef !== baseline.targetRef ||
+                !isDeepStrictEqual(state.repository, baseline.repository)) throw new Error('Git repository or reference changed before baseline confirmation.');
+            protectGitCapture(db, authority, state, () => this.assertBaselineCapture(authority));
+            gitStamp = gitBaselineStamp(state.repository, state.targetRef);
+            const index = stat(state.repository.indexPath);
+            if (index && !index.isFile() || (index ? hashStable(state.repository.indexPath, index).object : null) !== baseline.index.fingerprint) {
+              throw new Error('Git index changed before baseline confirmation.');
             }
-          }, () => initializeVersionBaseline(db, baseline, goalId), lease, intent);
-        }, lease, { initializationRecovery: true });
-      },
-      reserveBaselineCapture(lease, intent, watermark = 0) {
-        return db.transaction(() => {
-          const { board, workspace: ws } = current();
-          assertObjectMaintenanceClear(db);
-          assertLeaseAccess(ws, lease);
-          assertBaselineCaptureSettled(db, ws.goalId);
-          if (board.closed || ws.baselineId || (ws.recovery && !intent) ||
-              Boolean(readPendingInitialization.get(ws.goalId)) !== Boolean(intent) ||
-              (intent && (intent.goalId !== ws.goalId || intent.kind !== 'initialization' || intent.attemptId !== 'coordinator' ||
-                (!ws.recovery && (intent.runEpoch !== ws.runEpoch || intent.actorSid !== lease.session || intent.expectedRevision !== ws.goalRev)) ||
-                resolveIntent(intent).state !== 'pending'))) {
-            throw new Error('Baseline capture requires its active coordinator and initialization intent.');
+            ignoreStamp = gitignoreStamp(root);
+            const path = join(root, '.gitignore'), info = stat(path);
+            if (info) {
+              if (!info.isFile() || hashStable(path, info).object !== baseline.entries.find(entry => fold(entry.path) === '.gitignore')?.object) {
+                throw new Error('.gitignore changed before baseline confirmation.');
+              }
+            } else if (baseline.gitBaseline?.overlay) throw new Error('.gitignore disappeared before baseline confirmation.');
+            const overlay = baseline.gitBaseline?.overlay;
+            if (overlay?.object) verifyContent(root, overlay.object, overlay.size);
+            verifyGitSources(root, state.repository, baseline.headTree.entries);
+            // A branch can advance while the private ref is being created, before the first stamp.
+            if (!isDeepStrictEqual(inspectRepository(root), state)) {
+              throw new Error('Git repository or reference changed before baseline confirmation.');
+            }
+            confirm = prepareGitAcceptance(db, authority, baseline);
           }
-          const authority: CaptureAuthority = { ...lease, id: crypto.randomUUID(), root, rootIdentity, database: file,
-            databaseIdentity, revision: ws.goalRev, watermark, head: ws.head, realRev: ws.realRev, coordinatorPid: ws.coordinator!.pid,
-            recoveryToken: ws.recovery?.owner?.token, intent };
-          db.run('INSERT INTO workspace_baseline_captures (id,goal_id,owner,authority) VALUES (?,?,?,?)',
-            [authority.id, authority.goalId, authority.recoveryToken ?? authority.session, JSON.stringify(authority)]);
-          return authority;
-        }).immediate();
+          mutate(board => {
+            const ws = board.workspace!, goalId = ws.goalId;
+            if (authority) {
+              requireBaselineCapture(board, authority);
+              if (gitBaselineStamp(baseline.repository, baseline.targetRef) !== gitStamp || gitignoreStamp(root) !== ignoreStamp) {
+                throw new Error('Git index, reference or .gitignore changed before baseline confirmation.');
+              }
+            } else assertBaselineCaptureSettled(db, goalId);
+            const previous = readBaselineRecord(db, goalId);
+            if (previous && !isDeepStrictEqual(JSON.parse(previous.payload), JSON.parse(JSON.stringify(baseline)))) {
+              throw new Error('The workspace baseline is already fixed.');
+            }
+            acceptBaseline(board, { ...baseline, headTree: baseline.headTree.tree }, !!previous, () => {
+              if (baseline.gitBaseline && !authority) throw new Error('The baseline reservation changed.');
+              confirm?.(ws);
+              if (currentRow()!.format < firstVersionGraphFormat) writeBaseline.run(goalId, JSON.stringify(baseline));
+              else {
+                const id = authority?.id ?? crypto.randomUUID();
+                db.run('INSERT INTO workspace_baseline_payloads (id,goal_id,payload) VALUES (?,?,?)', [id, goalId, encodeBaselineRecord(db, baseline, goalId)]);
+                writeBaseline.run(goalId, baselinePayloadPrefix + id);
+                db.run('INSERT INTO workspace_baseline_reviews (goal_id,kind,summary) VALUES (?,?,?)',
+                  [goalId, 'baseline', JSON.stringify(baselineSummary(baseline))]);
+              }
+            }, () => initializeVersionBaseline(db, baseline, goalId), lease, intent);
+            if (authority) db.run('DELETE FROM workspace_baseline_captures WHERE id=?', [authority.id]);
+          }, lease, { initializationRecovery: true });
+        } finally {
+          if (authority) this.discardBaselineCapture(authority);
+        }
       },
+      reserveBaselineCapture: reserveCapture,
       assertBaselineCapture(authority) { requireBaselineCapture(current().board, authority); },
       acceptBaselineCapture(authority) {
+        const staged = requireBaselineCapture(current().board, authority);
+        if (!staged.metadata) throw new Error('Baseline capture was not staged.');
+        const review = JSON.parse(staged.metadata) as StagedReview;
+        if (review.kind === 'version-stage') throw new Error('Baseline capture was not staged.');
+        const baseline = review.baseline;
+        const confirm = authority.intent ? undefined : prepareGitAcceptance(db, authority, baseline);
         return mutate<AcceptedCapture>(board => {
-          const staged = requireBaselineCapture(board, authority);
-          if (!staged.metadata) throw new Error('Baseline capture was not staged.');
-          const review = JSON.parse(staged.metadata) as StagedReview;
-          if (review.kind === 'version-stage') throw new Error('Baseline capture was not staged.');
-          const baseline = review.baseline;
+          if (requireBaselineCapture(board, authority).metadata !== staged.metadata) throw new Error('Baseline capture changed before confirmation.');
+          if (!authority.intent && (baseline.ignoreStamp === undefined || gitignoreStamp(root) !== baseline.ignoreStamp)) {
+            throw new Error('.gitignore changed before baseline confirmation.');
+          }
           if (hasBaseline.get(authority.goalId) || gitBaselineStamp(baseline.repository, baseline.targetRef) !== baseline.gitStamp) {
             throw new Error('Git index or reference changed before baseline confirmation.');
           }
           acceptBaseline(board, baseline, false, () => {
+            confirm?.(board.workspace!);
             if (currentRow()!.format < firstVersionGraphFormat) {
               db.run(`INSERT INTO workspace_baselines (goal_id,payload)
                 SELECT goal_id,payload FROM workspace_baseline_captures WHERE id=?`, [authority.id]);
             } else {
-              if (!db.query('SELECT 1 FROM workspace_baseline_payloads WHERE id=? AND goal_id=?').get(authority.id, authority.goalId)) {
-                throw new Error('The staged baseline payload is missing.');
+              const binding = db.query<{ payload: string }, [string, string]>(`SELECT ${authority.intent ? "''" : 'payload'} AS payload
+                FROM workspace_baseline_payloads WHERE id=? AND goal_id=?`).get(authority.id, authority.goalId);
+              if (!binding || (!authority.intent && digest(binding.payload) !== review.bindingDigest)) {
+                throw new Error('The staged baseline payload is missing or changed.');
               }
+              if (!authority.intent) verifyBaselineBinding(db, binding.payload, authority.goalId);
               writeBaseline.run(authority.goalId, baselinePayloadPrefix + authority.id);
             }
             db.run('INSERT INTO workspace_baseline_reviews (goal_id,kind,summary) VALUES (?,?,?)',
@@ -1740,13 +1860,17 @@ function openStore(cwd: string, teamId?: string, named?: { name: TeamName; assig
         if (authority.goalId !== workspace.goalId) return;
         const request = JSON.stringify(authority);
         const staged = stagedCapture.get(authority.id, request);
-        if (!staged || !recoverContentSpools(root, db, authority.id) || !recoverObjectBootstrap(root, db, authority.id)) return;
+        if (!staged) return;
+        requireCaptureOwner(workspace, authority);
+        if (!recoverContentSpools(root, db, authority.id) || !recoverObjectBootstrap(root, db, authority.id)) return;
+        discardGitProtection(db, authority.goalId, authority.id, () => requireCaptureOwner(current().workspace, authority));
         if (row.format >= firstVersionGraphFormat) {
           const version = baselineCaptureVersion(staged.metadata);
           if (version) discardStagedRevision(db, version, authority.goalId);
         }
         db.transaction(() => {
           if (!stagedCapture.get(authority.id, request)) return;
+          requireCaptureOwner(current().workspace, authority);
           // Discard only the unaccepted stage. Sources are content-addressed and
           // can already belong to older revisions; collection decides reachability.
           discardBaselinePayload.run(authority.id, authority.goalId);

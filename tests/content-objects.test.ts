@@ -33,7 +33,7 @@ test('writes zero, cross-page, threshold and loose bytes to exactly one authorit
     for (const [i, bytes] of inputs.entries()) {
       const oid = oids[i]!;
       const row = db.query<{ kind: number; size: number; body: Uint8Array | null }, [string]>(
-        'SELECT kind,size,body FROM content_objects WHERE digest=?',
+        'SELECT full_kind AS kind,size,body FROM content_objects WHERE digest=?',
       ).get(oid)!;
       expect(row.size).toBe(bytes.length);
       expect(catalog.read(oid, bytes.length).equals(bytes)).toBeTrue();
@@ -314,7 +314,7 @@ test('an initializer lost before schema creation cannot strand or publish an inc
     import { initializeContentObjects } from ${JSON.stringify(content)};
     const original = Database.prototype.exec;
     Database.prototype.exec = function (sql, ...bindings) {
-      if (sql.includes('CREATE TABLE IF NOT EXISTS content_objects')) process.exit(79);
+      if (sql.includes('CREATE TABLE content_objects')) process.exit(79);
       return original.call(this, sql, ...bindings);
     };
     initializeContentObjects(process.cwd());

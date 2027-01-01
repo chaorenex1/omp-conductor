@@ -2,7 +2,7 @@ import { directoryMode } from '../baseline/baseline-files.ts';
 import { checkPath, isControl } from '../baseline/baseline-git.ts';
 import { openWindowsNameOrder } from '../workspace/windows-names.ts';
 import { baselineIdentities, clipSpan, composeSpans, diffSpans, fragmentPrerequisites, inheritBaselineIdentities,
-  inheritBaselineIdentitiesFrom, inserted, mergeContent, pathKey, provenSpans, refineSpans, treeDeltas, width,
+  inheritBaselineIdentitiesFrom, inserted, mergeContent, pathKey, provenSpans, refineSpans, textComparisonLimit, treeDeltas, width,
   type ContributionObjects, type FileDelta, type Fragment, type Span, type Tree,
   type TreeEntry } from './contribution-replay.ts';
 
@@ -160,7 +160,7 @@ function trace(side: Side, changes: readonly Change[], query?: Interval[], objec
     let before: Buffer | undefined, after: Buffer | undefined;
     if (ranges && !hits && file.before && file.after && file.before.path === file.after.path) {
       if (equalBytes(file.before, file.after)) continue;
-      if (!objects || !file.before.object || !file.after.object || Math.max(file.before.size, file.after.size) > 2 * 1024 * 1024 ||
+      if (!objects || !file.before.object || !file.after.object || Math.max(file.before.size, file.after.size) > textComparisonLimit ||
           (budget -= file.before.size + file.after.size) < 0) break;
       before = objects.read(file.before);
       after = objects.read(file.after);
@@ -192,7 +192,8 @@ function trace(side: Side, changes: readonly Change[], query?: Interval[], objec
               objects && file.before?.object && file.after?.object) {
             if (!attemptedRefinement) {
               attemptedRefinement = true;
-              if (!before && (budget -= file.before.size + file.after.size) >= 0) {
+              if (!before && Math.max(file.before.size, file.after.size) <= textComparisonLimit &&
+                  (budget -= file.before.size + file.after.size) >= 0) {
                 before = objects.read(file.before);
                 after = objects.read(file.after);
               }
@@ -285,7 +286,7 @@ function recordedSpans(before: TreeEntry, after: TreeEntry, changes: readonly Ch
   for (let i = first; i < changes.length; i++) {
     const { file } = changes[i]!;
     if (!file.before || !file.after?.object || !matchesImage(previous, file.before) || file.after.path !== before.path ||
-        file.before.fileId !== id || file.after.fileId !== id || file.after.size > 2 * 1024 * 1024 || (budget -= file.after.size) < 0) return;
+        file.before.fileId !== id || file.after.fileId !== id || file.after.size > textComparisonLimit || (budget -= file.after.size) < 0) return;
     if (!equalBytes(file.before, file.after)) {
       if (!file.spans?.length) return;
       const output = equalBytes(file.after, after) ? final : objects.read(file.after);
@@ -612,7 +613,7 @@ function compareTrees(base: Tree, ours: Tree, theirs: Tree, objects: Contributio
     let data = t.entry;
     if (equalBytes(b.entry, t.entry)) data = o.entry;
     else if (!equalBytes(o.entry, t.entry) && !equalBytes(b.entry, o.entry)) {
-      if (Math.max(b.entry.size, o.entry.size, t.entry.size) > 2 * 1024 * 1024) {
+      if (Math.max(b.entry.size, o.entry.size, t.entry.size) > textComparisonLimit) {
         conflict('budget', 'Text comparison exceeds its proof budget.', slots);
         continue;
       }
@@ -843,7 +844,8 @@ function maskedCoordinate(point: number, masks: readonly Mask[], after: boolean)
 // effects that belonged to an earlier author.
 function projectDrafts(start: TreeEntry, net: readonly Span[], files: readonly FileDelta[],
   objects: ContributionObjects): Map<FileDelta, FileDelta | null> | undefined {
-  if (!start.object || files.some(file => !file.spans?.length || !file.before || !file.after ||
+  if (!start.object || start.size > textComparisonLimit || files.some(file => !file.spans?.length || !file.before || !file.after ||
+      Math.max(file.before.size, file.after.size) > textComparisonLimit ||
       file.before.fileId !== start.fileId || file.after.fileId !== start.fileId ||
       file.before.mode !== start.mode || file.after.mode !== start.mode)) return;
   const base = objects.read(start);

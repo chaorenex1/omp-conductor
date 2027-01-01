@@ -231,7 +231,7 @@ function versionAcceptance(count: number, meter: RangeMeter) {
     store.start('Logical paired version acceptance');
     const lease = store.claimCoordinator('version-acceptance');
     const baseline = (() => {
-      const source = prepareBaseline(repo.root);
+      const source = prepareBaseline(repo.root, { legacyCapture: true });
       const tree = sha256(`logical range benchmark baseline ${count}`);
       const seed = rangeImage(count);
       saveBodies(repo.root, seed.values());

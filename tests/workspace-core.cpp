@@ -1,10 +1,16 @@
 // MSVC x64: cl /std:c++17 /EHsc /utf-8 /DNOMINMAX tests\workspace-core.cpp native\workspace\core.cpp /link bcrypt.lib
 #include "../native/workspace/core-storage.hpp"
+#ifdef OMP_WORKSPACE_TEMPORARY_TEST
+#include "../native/workspace/core-temporary.hpp"
+#endif
 
+#include <chrono>
+#include <cstdlib>
 #include <fstream>
 #include <future>
 #include <iostream>
 #include <thread>
+#include <tuple>
 
 using namespace workspace;
 namespace fs = std::filesystem;
@@ -25,8 +31,24 @@ static void rejects(Code code, F call, std::string_view scope = {}) {
     throw std::runtime_error("expected workspace operation to fail");
 }
 
+static fs::path fixtureRoot() {
+#ifdef _WIN32
+    wchar_t* variable = nullptr;
+    if (_wdupenv_s(&variable, nullptr, L"OMP_WORKSPACE_CLONE_TEST_DIR") != 0)
+        throw std::runtime_error("could not read clone fixture volume");
+    const std::unique_ptr<wchar_t, decltype(&std::free)> selected(variable, std::free);
+    const auto parent = selected ? fs::path(selected.get()) : fs::temp_directory_path();
+    const auto pid = GetCurrentProcessId();
+#else
+    const auto* selected = std::getenv("OMP_WORKSPACE_CLONE_TEST_DIR");
+    const auto parent = selected ? fs::path(selected) : fs::temp_directory_path();
+    const auto pid = getpid();
+#endif
+    return parent / ("conductor-core-" + std::to_string(pid));
+}
+
 struct Fixture {
-    fs::path root = fs::temp_directory_path() / ("conductor-core-" + std::to_string(GetCurrentProcessId()));
+    fs::path root = fixtureRoot();
     fs::path objects = root / "objects";
     fs::path journal = root / "checkpoints";
     std::string baseline = detail::hashOf("core test baseline");
@@ -57,14 +79,22 @@ struct Fixture {
     Engine engine() const { return Engine(objects, journal, baseline, entries); }
 };
 
-static void editCatalog(const Fixture& fixture, const std::string& statement, int changes = 1) {
+static void editCatalog(const fs::path& storage, const std::string& statement, int changes = 1) {
+#ifdef _WIN32
+    using detail::SQLITE_OK;
+    using detail::SQLITE_OPEN_READWRITE;
+#endif
     const auto& sql = detail::sqlite();
     detail::sqlite3* raw = nullptr;
-    const auto opened = sql.open_v2((fixture.root / "objects.db").u8string().c_str(), &raw, detail::SQLITE_OPEN_READWRITE, nullptr);
+    const auto opened = sql.open_v2((storage / "objects.db").u8string().c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr);
     std::unique_ptr<detail::sqlite3, decltype(sql.close)> db(raw, sql.close);
-    check(opened == detail::SQLITE_OK, "could not open fixture catalog for edit");
-    check(sql.exec(db.get(), statement.c_str(), nullptr, nullptr, nullptr) == detail::SQLITE_OK && sql.changes(db.get()) == changes,
+    check(opened == SQLITE_OK, "could not open fixture catalog for edit");
+    check(sql.exec(db.get(), statement.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK && sql.changes(db.get()) == changes,
           "fixture catalog statement failed or changed the wrong number of rows");
+}
+
+static void editCatalog(const Fixture& fixture, const std::string& statement, int changes = 1) {
+    editCatalog(fixture.root, statement, changes);
 }
 
 static std::string read(View& view, Handle& handle, size_t length = 64, uint64_t offset = 0) {
@@ -79,10 +109,1401 @@ static std::string read(View& view, std::string_view path, size_t size = 64, uin
 static void put(View& view, Handle& handle, uint64_t offset, std::string_view bytes) {
     check(view.write(handle, offset, bytes.data(), bytes.size()) == bytes.size(), "short workspace write");
 }
+
 static const Entry& changed(const Checkpoint& checkpoint, std::string_view path) {
     for (const auto& entry : checkpoint.changes) if (entry.path == path) return entry;
     throw std::runtime_error("checkpoint did not contain " + std::string(path));
 }
+
+static void checkSameInfo(const Info& before, const Info& after) {
+    check(before.fileId == after.fileId && before.revision == after.revision &&
+          before.size == after.size && before.mode == after.mode,
+          "temporary sharing changed a file identity, revision, size, or mode");
+}
+
+static void removeAt(View& view, std::string_view path) {
+    auto handle = view.open(path);
+    view.remove(handle, path);
+}
+
+static CacheStats waitForSharing(Engine& engine, size_t pending, const char* reason) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    for (;;) {
+        const auto stats = engine.stats();
+        // The sample that first observes quiescence may have read payload and hits before completion.
+        if (stats.dedupPending == pending && stats.dedupInFlight == 0) return engine.stats();
+        check(std::chrono::steady_clock::now() < deadline, reason);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+}
+
+static void temporarySharingLifecycle() {
+    constexpr auto first = "deps/pkg.bin", second = "deps/nested/other.bin", tracked = "tracked.bin";
+    constexpr size_t boundary = 256 * 1024;
+    std::string body(boundary + 37, '\0');
+    for (size_t i = 0; i < body.size(); ++i) body[i] = static_cast<char>((i * 17 + i / blockSize) % 251);
+
+    Fixture f;
+    f.add(".gitignore", "deps/\ntracked.bin\n");
+    f.add(tracked, "protected source");
+    auto engine = f.engine();
+    auto a = engine.openView("sharing-a", 1);
+    auto b = engine.openView("sharing-b", 1);
+    a->create("deps", directoryMode);
+    b->create("deps", directoryMode);
+    b->create("deps/nested", directoryMode);
+    const auto base = engine.stats();
+
+    auto aWriter = a->create(first, fileMode);
+    put(*a, aWriter, 0, body);
+    const auto firstAllocation = engine.stats().privatePayloadBytes;
+    auto bWriter = b->create(second, fileMode);
+    const std::string_view bytes(body);
+    size_t start = 0;
+    for (const auto end : {blockSize - 1, blockSize + 1, boundary - 1, boundary + 1, body.size()}) {
+        put(*b, bWriter, start, bytes.substr(start, end - start));
+        start = end;
+    }
+    const auto aInfo = a->stat(aWriter), bInfo = b->stat(bWriter);
+    const auto aSeq = a->sequence(), bSeq = b->sequence();
+    check(aInfo.fileId != bInfo.fileId, "fixture did not allocate distinct file identities");
+    a->flush();
+    b->flush();
+    const auto before = engine.stats();
+    check(!a->checkpointStatus().dirty && !b->checkpointStatus().dirty,
+          "fsync did not take both tails to the already-synchronized state");
+    check(before.dedupHits == base.dedupHits && before.dedupIndexEntries == base.dedupIndexEntries &&
+          before.privatePayloadBytes >= firstAllocation + body.size(),
+          "fsync shared an outstanding writer or failed to start with two real allocations");
+    rejects(Code::writersPending, [&] { b->checkpoint(); }, second);
+    rejects(Code::writersPending, [&] { engine.switchView("sharing-b", 1, bSeq, {}); }, second);
+
+    aWriter = Handle{};
+    a->flushReleasedWriters();
+    const auto one = waitForSharing(engine, 1, "idle work did not seal A while B still had a writer");
+    check(one.dedupIndexEntries == base.dedupIndexEntries + 1 && one.dedupHits == base.dedupHits &&
+          b->writableHandles() == 1 && one.privatePayloadBytes == before.privatePayloadBytes,
+          "one idle branch did not seal independently of the other branch's outstanding writer");
+    bWriter = Handle{};
+    b->flushReleasedWriters();
+    const auto shared = waitForSharing(engine, 0, "idle work skipped the already-synchronized tail after final release");
+    check(shared.dedupIndexEntries == one.dedupIndexEntries && shared.dedupHits == one.dedupHits + 1 &&
+          shared.dedupMatchedBytes == one.dedupMatchedBytes + body.size() &&
+          shared.privatePayloadBytes == firstAllocation && shared.dedupCompareBytes > one.dedupCompareBytes &&
+          shared.dedupPending == 0 && shared.dedupInFlight == 0,
+          "idle release after fsync failed to consolidate the actual differently segmented allocations");
+    check(a->sequence() == aSeq && b->sequence() == bSeq, "sharing emitted a logical edit");
+    checkSameInfo(aInfo, a->stat(first));
+    checkSameInfo(bInfo, b->stat(second));
+    check(read(*a, first, body.size() + 1) == body && read(*b, second, body.size() + 1) == body,
+          "sharing changed a cross-boundary body or EOF");
+
+    {
+        auto writer = b->open(tracked, true);
+        b->truncate(writer, 0);
+        put(*b, writer, 0, body);
+    }
+    const auto trackedSave = b->checkpoint();
+    check(changed(trackedSave, tracked).object == detail::hashOf(body) &&
+          std::none_of(trackedSave.changes.begin(), trackedSave.changes.end(),
+                       [](const auto& entry) { return entry.path.compare(0, 4, "deps") == 0; }) &&
+          engine.stats().dedupHits == shared.dedupHits && engine.stats().privatePayloadBytes == firstAllocation,
+          "a protected path was treated as temporary or an ignored path was persisted");
+
+    {
+        auto file = a->open(first);
+        a->chmod(file, executableMode);
+    }
+    a->flushReleasedWriters();
+    const auto chmod = waitForSharing(engine, 0, "mode change left a pending body");
+    check(a->stat(first).mode == executableMode && b->stat(second).mode == fileMode &&
+          chmod.dedupHits == shared.dedupHits, "mode changes crossed a branch or resealed content");
+    auto edited = body;
+    for (const auto patch : {"xyz", "123", "ABC"}) {
+        {
+            auto writer = a->open(first, true);
+            auto stale = a->open(first, true);
+            put(*a, writer, boundary - 1, patch);
+            rejects(Code::stale, [&] { put(*a, stale, boundary - 1, "!"); });
+        }
+        edited.replace(boundary - 1, 3, patch);
+        a->checkpoint();
+        const auto now = engine.stats();
+        const auto current = a->stat(first);
+        check(current.fileId == aInfo.fileId && current.mode == executableMode &&
+              read(*a, first, edited.size()) == edited && read(*b, second, body.size()) == body,
+              "repeated boundary-crossing COW changed the peer body or local identity");
+        check(now.dedupIndexEntries == shared.dedupIndexEntries + 1 &&
+              now.privatePayloadBytes > firstAllocation && now.privatePayloadBytes <= firstAllocation + 2 * blockSize,
+              "repeated COW retained obsolete edits or duplicated unmodified blocks");
+    }
+
+    removeAt(*a, first);
+    a->checkpoint();
+    check(engine.stats().privatePayloadBytes == firstAllocation &&
+          engine.stats().dedupIndexEntries == shared.dedupIndexEntries,
+          "deleting the original winner retired the still-live peer or kept edited payloads");
+
+    b = engine.switchView("sharing-b", 1, b->sequence(), trackedSave.changes).first;
+    check(b->usage().privateBlocks == 0 &&
+          engine.stats().dedupIndexEntries == shared.dedupIndexEntries,
+          "unrelated switch did not keep the body solely in its carried pages");
+    auto c = engine.openView("sharing-c", 1);
+    c->create("deps", directoryMode);
+    {
+        auto writer = c->create(first, fileMode);
+        put(*c, writer, 0, body);
+    }
+    c->checkpoint();
+    const auto fromPage = engine.stats();
+    check(fromPage.dedupHits == shared.dedupHits + 1 && fromPage.privatePayloadBytes == firstAllocation &&
+          fromPage.dedupIndexEntries == shared.dedupIndexEntries,
+          "a pruned surviving page stopped providing candidates after the original file disappeared");
+    removeAt(*c, first);
+    c->checkpoint();
+
+    {
+        auto previous = b;
+        auto old = previous->open(second);
+        b = engine.switchView("sharing-b", 1, previous->sequence(), trackedSave.changes).first;
+        checkSameInfo(bInfo, previous->stat(old));
+        removeAt(*b, second);
+        rejects(Code::notFound, [&] { b->open(second); });
+        {
+            auto replacement = b->create(second, executableMode);
+            put(*b, replacement, 0, "replacement");
+        }
+        b->checkpoint();
+        check(b->stat(second).fileId != bInfo.fileId && b->stat(second).mode == executableMode &&
+              read(*b, second) == "replacement" && read(*previous, old, body.size()) == body,
+              "a same-path replacement retargeted an old reader or retained the old file identity");
+        removeAt(*b, second);
+        b->checkpoint();
+        check(read(*previous, old, body.size()) == body &&
+              engine.stats().privatePayloadBytes == firstAllocation &&
+              engine.stats().dedupIndexEntries == shared.dedupIndexEntries,
+              "unlink or root switch invalidated an old reader's body or weak-index entry");
+    }
+    const auto end = engine.stats();
+    check(end.privatePayloadBytes == base.privatePayloadBytes && end.dedupIndexEntries == base.dedupIndexEntries &&
+          end.dedupIndexBytes == base.dedupIndexBytes && end.dedupUniqueBytes == base.dedupUniqueBytes &&
+          end.dedupPending == 0 && end.dedupInFlight == 0,
+          "last release did not retire payload and weak-index entry without a new lookup");
+    check(read(*b, tracked, body.size()) == body, "retiring the temporary body invalidated the tracked checkpoint");
+    std::cout << "PASS temporary-sharing-lifecycle sealedPayload=" << firstAllocation - base.privatePayloadBytes
+              << " duplicatePayload=" << before.privatePayloadBytes - firstAllocation << '\n';
+}
+
+static void temporarySharingSparse() {
+    constexpr uint64_t tailOffset = (uint64_t{1} << 40) + 256 * 1024;
+    constexpr auto path = "deps/item.bin";
+    Fixture f;
+    f.add(".gitignore", "deps/\n");
+    auto engine = f.engine();
+    const auto base = engine.stats();
+    const auto a = engine.openView("sparse-a", 1), b = engine.openView("sparse-b", 1);
+    a->create("deps", directoryMode);
+    b->create("deps", directoryMode);
+    {
+        auto h = a->create(path, fileMode);
+        put(*a, h, blockSize - 1, "left");
+        put(*a, h, tailOffset - 1, "end");
+        a->truncate(h, tailOffset + 23);
+    }
+    a->checkpoint();
+    const auto one = engine.stats();
+    {
+        auto h = b->create(path, executableMode);
+        put(*b, h, blockSize - 1, "l");
+        put(*b, h, blockSize, "eft");
+        put(*b, h, tailOffset - 1, "endgarbage");
+        b->truncate(h, tailOffset + 2);
+        b->truncate(h, tailOffset + 23);
+        put(*b, h, tailOffset + 8, std::string(5, '\0'));
+    }
+    const auto before = engine.stats();
+    const auto original = b->stat(path);
+    b->checkpoint();
+    const auto shared = engine.stats();
+    check(shared.dedupHits == one.dedupHits + 1 && shared.dedupIndexEntries == one.dedupIndexEntries &&
+          shared.privatePayloadBytes == one.privatePayloadBytes && shared.privatePayloadBytes < before.privatePayloadBytes &&
+          shared.dedupHashBytes - one.dedupHashBytes <= 6 * detail::ioChunk &&
+          shared.dedupCompareBytes - one.dedupCompareBytes <= 6 * detail::ioChunk,
+          "sparse sharing depended on segmentation or scanned the logical hole");
+    checkSameInfo(original, b->stat(path));
+    for (auto* view : {a.get(), b.get()}) {
+        check(view->stat(path).size == tailOffset + 23 &&
+              read(*view, path, 6, blockSize - 2) == std::string("\0left\0", 6) &&
+              read(*view, path, blockSize, tailOffset / 2) == std::string(blockSize, '\0') &&
+              read(*view, path, 25, tailOffset - 1) == "end" + std::string(21, '\0') &&
+              read(*view, path, 1, tailOffset + 23).empty(),
+              "sharing a large sparse body changed a hole, logical extent, or truncated tail");
+    }
+
+    {
+        auto h = b->open(path, true);
+        put(*b, h, tailOffset, "X");
+    }
+    b->checkpoint();
+    const auto different = engine.stats();
+    check(different.dedupHits == shared.dedupHits && different.dedupIndexEntries == shared.dedupIndexEntries + 1 &&
+          read(*a, path, 3, tailOffset - 1) == "end" && read(*b, path, 3, tailOffset - 1) == "eXd",
+          "different bytes at the same path and size were treated as the same sparse body");
+    for (auto* view : {a.get(), b.get()}) {
+        removeAt(*view, path);
+        view->checkpoint();
+    }
+    const auto end = engine.stats();
+    check(end.privatePayloadBytes == base.privatePayloadBytes && end.dedupIndexEntries == base.dedupIndexEntries &&
+          end.dedupIndexBytes == base.dedupIndexBytes, "sparse page removal did not retire both variants");
+    std::cout << "PASS temporary-sharing-sparse logicalBytes=" << tailOffset + 23
+              << " uniquePayload=" << shared.privatePayloadBytes << '\n';
+}
+
+static void temporarySharingWideCounters() {
+    constexpr uint64_t maximum = UINT64_MAX, huge = INT64_MAX;
+    struct Sample { const char* path; uint64_t size; const char* head; };
+    const Sample samples[]{{"deps/huge-a", huge, "a"}, {"deps/huge-b", huge, "b"},
+                           {"deps/one", 1, "x"}, {"deps/two", 2, "yz"}};
+    Fixture f;
+    f.add(".gitignore", "deps/\n");
+    auto engine = f.engine();
+    const auto base = engine.stats();
+    const auto a = engine.openView("wide-original", 1), b = engine.openView("wide-copies", 1);
+    a->create("deps", directoryMode);
+    b->create("deps", directoryMode);
+    const auto writeSparse = [](View& view, const Sample& file) {
+        auto h = view.create(file.path, fileMode);
+        put(view, h, 0, file.head);
+        view.truncate(h, file.size);
+    };
+    for (size_t i = 0; i < 3; ++i) writeSparse(*a, samples[i]);
+    a->checkpoint();
+    const auto full = engine.stats();
+    check(full.dedupUniqueBytes == maximum && full.dedupUniqueBytesHigh == 0 &&
+          full.dedupIndexEntries == base.dedupIndexEntries + 3 &&
+          read(*a, samples[0].path, 1, huge - 1) == std::string(1, '\0') &&
+          read(*a, samples[0].path, 1, huge).empty(), "exact UINT64_MAX or the sparse maximum extent was miscounted");
+
+    writeSparse(*a, samples[3]);
+    a->checkpoint();
+    for (const auto& file : samples) writeSparse(*b, file);
+    b->checkpoint();
+    const auto carried = engine.stats();
+    check(carried.dedupUniqueBytes == 1 && carried.dedupUniqueBytesHigh == 1 &&
+          carried.dedupUniquePeakBytes == 1 && carried.dedupUniquePeakBytesHigh == 1 &&
+          carried.dedupMatchedBytes == 1 && carried.dedupMatchedBytesHigh == 1 &&
+          carried.dedupHits == base.dedupHits + 4 && carried.dedupIndexEntries == base.dedupIndexEntries + 4 &&
+          carried.privatePayloadBytes <= blockSize,
+          "live, peak, or matched totals lost precision at the 64-bit boundary");
+    for (const auto& file : samples)
+        check(read(*b, file.path, std::string_view(file.head).size()) == file.head,
+              "sharing picked the wrong sparsely backed body with an extreme length");
+    for (const auto& file : samples) removeAt(*b, file.path);
+    b->checkpoint();
+    removeAt(*a, samples[3].path);
+    a->checkpoint();
+    const auto borrowed = engine.stats();
+    check(borrowed.dedupUniqueBytes == maximum && borrowed.dedupUniqueBytesHigh == 0 &&
+          borrowed.dedupUniquePeakBytes == 1 && borrowed.dedupUniquePeakBytesHigh == 1 &&
+          borrowed.dedupMatchedBytes == 1 && borrowed.dedupMatchedBytesHigh == 1,
+          "last-reference retirement did not borrow across the logical counter boundary");
+    for (size_t i = 0; i < 3; ++i) removeAt(*a, samples[i].path);
+    a->checkpoint();
+    const auto end = engine.stats();
+    check(end.dedupUniqueBytes == 0 && end.dedupUniqueBytesHigh == 0 &&
+          end.dedupIndexEntries == base.dedupIndexEntries && end.privatePayloadBytes == base.privatePayloadBytes,
+          "retiring all sparse bodies did not zero both limbs or release their payloads");
+    std::cout << "PASS temporary-sharing-wide exact UINT64_MAX, carry, borrow and peak\n";
+}
+
+static void temporarySharingSources() {
+    constexpr auto path = "deps/mixed.bin";
+    const std::string prefix(blockSize, 'p'), zeros(blockSize, '\0'), inherited(blockSize, 'r');
+    const auto body = prefix + zeros + inherited + "tail" + std::string(17, '\0');
+    Fixture f;
+    f.add(".gitignore", "deps/\n");
+    f.add("source.txt", prefix + std::string(blockSize, 's') + inherited + std::string(21, 's'));
+    f.add("foreign.txt", prefix + std::string(blockSize, 'f') + inherited + std::string(21, 'f'));
+    f.add("bad.txt", std::string(body.size(), 'b'), fileMode, true);
+    {
+        std::fstream bad(f.objects / f.entries.back().object, std::ios::in | std::ios::out | std::ios::binary);
+        bad.put('x');
+        bad.close();
+        check(bad.good(), "could not damage the fully overwritten source");
+    }
+    auto engine = f.engine();
+    const auto base = engine.stats();
+    const auto view = [&](std::string_view group) {
+        auto result = engine.openView(group, 1);
+        result->create("deps", directoryMode);
+        return result;
+    };
+    const auto moveWithSource = [&](View& target, std::string_view source) {
+        {
+            auto h = target.open(source);
+            target.rename(h, source, path, false);
+        }
+        auto writer = target.open(path, true);
+        target.truncate(writer, 3 * blockSize);
+        put(target, writer, blockSize, zeros); // This range must hide nonzero immutable source bytes.
+        put(target, writer, 3 * blockSize, "tail");
+        target.truncate(writer, body.size());
+    };
+    const auto a = view("source-a"), b = view("source-b"), covered = view("source-covered"), foreign = view("source-foreign");
+    moveWithSource(*a, "source.txt");
+    a->checkpoint();
+    const auto first = engine.stats();
+    moveWithSource(*b, "source.txt");
+    const auto bInfo = b->stat(path);
+    b->checkpoint();
+    const auto same = engine.stats();
+    check(same.privatePayloadBytes == first.privatePayloadBytes && same.dedupHits == first.dedupHits + 1 &&
+          same.dedupIndexEntries == first.dedupIndexEntries && read(*b, path, body.size()) == body,
+          "same-source equality revived bytes behind explicit zeros or retained the duplicate payload");
+    checkSameInfo(bInfo, b->stat(path));
+
+    moveWithSource(*covered, "source.txt");
+    {
+        auto writer = covered->open(path, true);
+        put(*covered, writer, 0, prefix);
+    }
+    const auto beforeCovered = engine.stats();
+    covered->checkpoint();
+    const auto afterCovered = engine.stats();
+    check(afterCovered.dedupHits == same.dedupHits && afterCovered.dedupIndexEntries == same.dedupIndexEntries + 1 &&
+          afterCovered.privatePayloadBytes == beforeCovered.privatePayloadBytes && read(*covered, path, body.size()) == body,
+          "an equal-source winner introduced an origin dependency over a privately covered range");
+
+    moveWithSource(*foreign, "foreign.txt");
+    foreign->checkpoint();
+    const auto independent = engine.stats();
+    check(independent.dedupHits == afterCovered.dedupHits &&
+          independent.dedupIndexEntries == afterCovered.dedupIndexEntries + 1 &&
+          read(*foreign, path, body.size()) == body,
+          "sharing introduced a foreign source dependency or changed a mixed-source body");
+
+    const auto hole = view("source-free");
+    {
+        auto writer = hole->create(path, fileMode);
+        put(*hole, writer, 0, prefix);
+        put(*hole, writer, 2 * blockSize, inherited);
+        put(*hole, writer, 3 * blockSize, "tail");
+        hole->truncate(writer, body.size());
+    }
+    hole->checkpoint();
+    for (auto* old : {a.get(), b.get(), covered.get(), foreign.get()}) {
+        removeAt(*old, path);
+        old->checkpoint();
+    }
+    const auto selfContained = engine.stats();
+    check(selfContained.dedupIndexEntries == base.dedupIndexEntries + 1 && read(*hole, path, body.size()) == body,
+          "the source-free candidate disappeared with source-dependent candidates");
+    const auto mixed = view("source-over-hole");
+    moveWithSource(*mixed, "source.txt");
+    mixed->checkpoint();
+    const auto matchedHole = engine.stats();
+    check(matchedHole.dedupHits == selfContained.dedupHits + 1 &&
+          matchedHole.privatePayloadBytes == selfContained.privatePayloadBytes && read(*mixed, path, body.size()) == body,
+          "a source-hiding zero range did not match an actual hole without exposing the old source");
+
+    const auto repaired = view("source-damaged");
+    rejects(Code::corrupt, [&] { read(*repaired, "bad.txt", 1); });
+    {
+        auto h = repaired->open("bad.txt");
+        repaired->rename(h, "bad.txt", path, false);
+    }
+    {
+        auto writer = repaired->open(path, true);
+        put(*repaired, writer, 0, body);
+    }
+    const auto point = repaired->checkpoint();
+    check(point.changes.empty() && read(*repaired, path, body.size()) == body &&
+          engine.stats().dedupHits == matchedHole.dedupHits + 1 &&
+          engine.stats().privatePayloadBytes == selfContained.privatePayloadBytes,
+          "a complete overwrite read the corrupt old source or published ignored content");
+    for (auto* old : {hole.get(), mixed.get(), repaired.get()}) {
+        removeAt(*old, path);
+        old->checkpoint();
+    }
+    const auto retired = engine.stats();
+    check(retired.dedupIndexEntries == base.dedupIndexEntries && retired.privatePayloadBytes == base.privatePayloadBytes,
+          "mixed-source bodies remained pinned after their last pages were released");
+    std::cout << "PASS temporary-sharing-sources explicitZero, sourceCoverage, foreignSource and coveredCorruption\n";
+}
+
+static void fillPrivateResident(Engine& engine, View& view, std::string_view path) {
+    const auto budget = engine.stats().privateResidentBudgetBytes;
+    check(budget >= detail::ioChunk, "fixture cannot fit one complete private extent");
+    auto fill = view.create(path, fileMode);
+    const std::string body(detail::ioChunk, 'p');
+    for (size_t offset = 0; offset < budget; offset += body.size())
+        put(view, fill, offset, std::string_view(body).substr(0, std::min(body.size(), budget - offset)));
+    check(engine.stats().privateResidentBytes == budget, "fixture did not fill the declared resident allowance");
+}
+
+static void disjointWritersAcrossSpill() {
+    constexpr auto path = "text.txt";
+    const std::string original(detail::ioChunk, 'a');
+    auto expected = original;
+    expected[0] = 'B';
+    expected[5] = 'D';
+    expected[7] = 'Z';
+    for (const bool spill : {false, true}) {
+        Fixture f;
+        f.add(path, original);
+        auto engine = f.engine();
+        auto view = engine.openView("disjoint-writers", 1);
+        if (spill) fillPrivateResident(engine, *view, "pressure.bin");
+        const auto start = engine.stats();
+        auto first = view->open(path, true), second = view->open(path, true);
+        auto third = view->open(path, true), overlap = view->open(path, true);
+        for (auto* writer : {&first, &second, &third, &overlap})
+            check(read(*view, *writer, original.size()) == original, "writers did not observe the same full text");
+        auto proposal = original;
+        proposal[0] = 'B';
+        put(*view, first, 0, proposal);
+        const auto afterFirst = engine.stats();
+        if (spill) {
+            check(afterFirst.temporaryWriteBytes >= start.temporaryWriteBytes + original.size() &&
+                  afterFirst.temporaryUsedBytes >= start.temporaryUsedBytes + original.size(),
+                  "the first whole-file write did not actually spill");
+        } else check(afterFirst.temporaryUsedBytes == 0, "the resident control unexpectedly spilled");
+        proposal[0] = original[0];
+        proposal[5] = 'D';
+        put(*view, second, 0, proposal);
+        const auto afterSecond = engine.stats();
+        if (spill) check(afterSecond.temporaryReadBytes >= afterFirst.temporaryReadBytes + original.size(),
+                         "whole-file reconciliation did not actually read the spilled preimage");
+        else check(afterSecond.temporaryReadBytes == 0, "resident reconciliation read from temporary backing");
+        put(*view, third, 7, "Z");
+        rejects(Code::stale, [&] { put(*view, overlap, 5, "X"); });
+        check(read(*view, path, expected.size()) == expected, "disjoint writers did not preserve all three edits");
+        std::cout << "PASS disjoint-writers " << (spill ? "spilled" : "resident")
+                  << " reconciliationPoolRead=" << afterSecond.temporaryReadBytes - afterFirst.temporaryReadBytes << '\n';
+    }
+}
+
+static void streamIgnoreRules() {
+    Fixture f;
+    f.add(".gitignore", "*.skip\n");
+    auto engine = f.engine();
+    auto view = engine.openView("stream-rules", 1);
+    constexpr size_t directories = 3;
+    constexpr size_t commentBytes = 3 * 1024 * 1024;
+    std::string comment(detail::ioChunk, 'c');
+    const std::string spaces(detail::ioChunk, ' ');
+    const auto create = [&](std::string_view path, std::string_view bytes) {
+        auto writer = view->create(path, fileMode);
+        put(*view, writer, 0, bytes);
+    };
+    create("root.skip", "root exclusion");
+    for (size_t i = 0; i < directories; ++i) {
+        const auto directory = "nested-" + std::to_string(i);
+        view->create(directory, directoryMode);
+        const auto name = "hidden-" + std::to_string(i) + ".tmp";
+        {
+            auto rule = view->create(directory + "/.gitignore", fileMode);
+            comment[0] = '#';
+            comment[1] = static_cast<char>('0' + i);
+            for (size_t offset = 0; offset < commentBytes; offset += comment.size())
+                put(*view, rule, offset, comment);
+            const auto suffix = "\r\n!keep.skip\r\n" + name;
+            put(*view, rule, commentBytes, suffix);
+            auto at = commentBytes + suffix.size();
+            for (size_t window = 0; window < 2; ++window, at += spaces.size())
+                put(*view, rule, at, spaces);
+            put(*view, rule, at, "\r\nend.tmp");
+        }
+        create(directory + '/' + name, "nested exclusion");
+        create(directory + "/end.tmp", "rule without a terminal newline");
+        create(directory + "/keep.skip", "nested negation");
+        create(directory + "/hidden-" + std::to_string((i + 1) % directories) + ".tmp", "different scope");
+    }
+    const auto point = view->checkpoint();
+    const auto stats = engine.stats();
+    check(stats.bufferPeakBytes < commentBytes / 2, "checkpoint buffered an entire large ignore rule source");
+    check(stats.privateBufferPeakBytes <= stats.privateBufferBudgetBytes && stats.privateBufferBytes == 0,
+          "streamed ignore capture exceeded or leaked private reservations");
+    const auto saved = engine.openSnapshot("streamed-rules", point.changes);
+    rejects(Code::notFound, [&] { saved->open("root.skip"); });
+    for (size_t i = 0; i < directories; ++i) {
+        const auto directory = "nested-" + std::to_string(i);
+        rejects(Code::notFound, [&] { saved->open(directory + "/hidden-" + std::to_string(i) + ".tmp"); });
+        rejects(Code::notFound, [&] { saved->open(directory + "/end.tmp"); });
+        check(read(*saved, directory + "/keep.skip") == "nested negation", "nested negation did not take effect");
+        check(read(*saved, directory + "/hidden-" + std::to_string((i + 1) % directories) + ".tmp") == "different scope",
+              "nested rule affected another scope");
+    }
+    std::cout << "PASS streamed-ignore-rules commentBytes=" << directories * commentBytes
+              << " bufferPeak=" << stats.bufferPeakBytes << " privateBufferPeak=" << stats.privateBufferPeakBytes << '\n';
+}
+
+#ifdef OMP_WORKSPACE_TEMPORARY_TEST
+struct SharingReadPause {
+    std::mutex lock;
+    std::condition_variable changed;
+    bool entered = false, released = false, timedOut = false;
+};
+
+struct SharingReadHook {
+    explicit SharingReadHook(detail::TemporaryTestHook hook) : previous(detail::temporaryTestHook.exchange(hook)) {}
+    ~SharingReadHook() { detail::temporaryTestHook.store(previous); }
+    const detail::TemporaryTestHook previous;
+};
+
+static detail::TemporaryTestAction shortSharingRead(detail::TemporaryTestPhase phase, uint64_t, size_t length) {
+    return phase == detail::TemporaryTestPhase::beforeRead
+        ? detail::TemporaryTestAction{length - 1, 0}
+        : detail::TemporaryTestAction{};
+}
+
+struct SharingPeerFault {
+    uint64_t start = 0;
+    size_t length = 0;
+    bool interrupted = false;
+};
+
+static thread_local SharingPeerFault* sharingPeer = nullptr;
+
+static detail::TemporaryTestAction interruptSharingPeer(detail::TemporaryTestPhase phase, uint64_t offset, size_t length) {
+    if (!sharingPeer) return {};
+    if (phase == detail::TemporaryTestPhase::beforeWrite) {
+        sharingPeer->start = offset;
+        sharingPeer->length = length;
+    } else if (phase == detail::TemporaryTestPhase::beforeRead && !sharingPeer->interrupted &&
+               offset >= sharingPeer->start && offset - sharingPeer->start < sharingPeer->length) {
+        sharingPeer->interrupted = true;
+        return {length - 1, 0};
+    }
+    return {};
+}
+
+static thread_local SharingReadPause* sharingReadPause = nullptr;
+
+static detail::TemporaryTestAction pauseSharingRead(detail::TemporaryTestPhase phase, uint64_t, size_t) {
+    if (!sharingReadPause || phase != detail::TemporaryTestPhase::beforeRead) return {};
+    auto& gate = *sharingReadPause;
+    std::unique_lock lock(gate.lock);
+    if (gate.entered) return {};
+    gate.entered = true;
+    gate.changed.notify_all();
+    gate.timedOut = !gate.changed.wait_for(lock, std::chrono::seconds(5), [&] { return gate.released; });
+    return {};
+}
+
+template<class Interrupt>
+static void interruptSharingRead(View& view, const CheckpointControl& control, Code expected, Interrupt interrupt) {
+    SharingReadPause gate;
+    const SharingReadHook hook(pauseSharingRead);
+    auto pending = std::async(std::launch::async, [&] {
+        sharingReadPause = &gate;
+        return view.checkpoint(nullptr, control);
+    });
+
+    std::exception_ptr failure;
+    {
+        std::unique_lock lock(gate.lock);
+        if (gate.changed.wait_for(lock, std::chrono::seconds(5), [&] { return gate.entered; })) {
+            lock.unlock();
+            try { interrupt(); }
+            catch (...) { failure = std::current_exception(); }
+            lock.lock();
+        }
+        gate.released = true;
+        gate.changed.notify_all();
+    }
+    if (failure) std::rethrow_exception(failure);
+    rejects(expected, [&] { pending.get(); });
+    check(gate.entered && !gate.timedOut, "fixture did not interrupt a real pool read or that read held up a live edit");
+}
+
+static void temporarySharingInterrupted() {
+    constexpr auto path = "deps/staged.bin";
+    const std::string original(2 * detail::ioChunk, 'q');
+    Fixture f;
+    f.add(".gitignore", "deps/\n");
+    auto engine = f.engine();
+    const auto a = engine.openView("interrupt-winner", 1), b = engine.openView("interrupt-duplicate", 1);
+    auto pressure = engine.openView("interrupt-pressure", 1);
+    fillPrivateResident(engine, *pressure, "pressure.bin");
+    const auto floor = engine.stats();
+    auto before = b->checkpoint();
+    a->create("deps", directoryMode);
+    b->create("deps", directoryMode);
+    SharingPeerFault peer;
+    sharingPeer = &peer;
+    {
+        const SharingReadHook hook(interruptSharingPeer);
+        auto h = a->create(path, fileMode);
+        put(*a, h, 0, original);
+    }
+    a->checkpoint();
+    const auto initialWinner = engine.stats();
+    const auto createDuplicate = [&] {
+        auto h = b->create(path, executableMode);
+        put(*b, h, 0, original);
+    };
+    createDuplicate();
+    const auto beforePeer = engine.stats();
+    check(peer.length == original.size() && beforePeer.temporaryUsedBytes >= floor.temporaryUsedBytes + 2 * original.size(),
+          "the incumbent and its duplicate did not actually spill");
+    {
+        const SharingReadHook hook(interruptSharingPeer);
+        rejects(Code::io, [&] { b->checkpoint(); });
+    }
+    sharingPeer = nullptr;
+    const auto afterPeer = engine.stats();
+    check(peer.interrupted && afterPeer.dedupIndexEntries == initialWinner.dedupIndexEntries &&
+          afterPeer.dedupHits == initialWinner.dedupHits && afterPeer.dedupPending == beforePeer.dedupPending &&
+          afterPeer.privatePayloadBytes == beforePeer.privatePayloadBytes && afterPeer.dedupInFlight == 0 &&
+          b->checkpointStatus().checkpointId == before.id && read(*b, path, original.size()) == original,
+          "a transient incumbent-only fault retired the healthy candidate, registered it as unique, or advanced its receipt");
+    b->checkpoint();
+    const auto peerRetry = engine.stats();
+    check(peerRetry.dedupHits == initialWinner.dedupHits + 1 &&
+          peerRetry.dedupIndexEntries == initialWinner.dedupIndexEntries &&
+          peerRetry.privatePayloadBytes == initialWinner.privatePayloadBytes &&
+          peerRetry.dedupPending == floor.dedupPending,
+          "the unmodified candidate did not share after its incumbent became readable");
+    removeAt(*b, path);
+    before = b->checkpoint();
+
+    const auto one = engine.stats();
+    createDuplicate();
+    const auto two = engine.stats();
+    const auto originalInfo = b->stat(path);
+    const auto originalSeq = b->sequence();
+    check(two.temporaryUsedBytes >= floor.temporaryUsedBytes + 2 * original.size() &&
+          one.dedupPending == floor.dedupPending && two.dedupPending == floor.dedupPending + 1,
+          "the ignored candidates did not spill or the intended duplicate was not pending");
+
+    {
+        const SharingReadHook hook(shortSharingRead);
+        rejects(Code::io, [&] { b->checkpoint(); });
+    }
+    const auto afterShort = engine.stats();
+    check(afterShort.dedupHits == one.dedupHits && afterShort.dedupIndexEntries == one.dedupIndexEntries &&
+          afterShort.dedupPending == two.dedupPending && afterShort.privateBufferBytes == 0 &&
+          afterShort.dedupInFlight == 0 && afterShort.privatePayloadBytes == two.privatePayloadBytes &&
+          b->sequence() == originalSeq && b->checkpointStatus().checkpointId == before.id,
+          "a short read published an ignored candidate or failed to release its scratch buffers");
+    checkSameInfo(originalInfo, b->stat(path));
+
+    std::atomic_bool cancelled{false};
+    interruptSharingRead(*b, CheckpointControl{&cancelled}, Code::cancelled, [&] {
+        cancelled.store(true);
+    });
+    const auto afterCancel = engine.stats();
+    check(afterCancel.privatePayloadBytes == two.privatePayloadBytes && afterCancel.dedupHits == one.dedupHits &&
+          afterCancel.dedupIndexEntries == one.dedupIndexEntries && afterCancel.dedupPending == two.dedupPending &&
+          afterCancel.dedupInFlight == 0 && afterCancel.privateBufferBytes == 0 &&
+          b->sequence() == originalSeq && b->checkpointStatus().checkpointId == before.id &&
+          read(*b, path, original.size()) == original,
+          "cancellation adopted an unverified body, leaked resources or advanced the prior receipt");
+    checkSameInfo(originalInfo, b->stat(path));
+
+    constexpr auto offset = blockSize - 1;
+    Info editedInfo{};
+    uint64_t editedSeq = 0;
+    interruptSharingRead(*b, {}, Code::stale, [&] {
+        auto writer = b->open(path, true);
+        put(*b, writer, offset, "Z");
+        editedInfo = b->stat(writer);
+        editedSeq = b->sequence();
+    });
+    auto winningEdit = original;
+    winningEdit[offset] = 'Z';
+    const auto afterStale = engine.stats();
+    check(afterStale.dedupHits == one.dedupHits && afterStale.dedupIndexEntries == one.dedupIndexEntries &&
+          afterStale.dedupPending == two.dedupPending && afterStale.dedupInFlight == 0 &&
+          editedSeq > originalSeq && b->sequence() == editedSeq && b->checkpointStatus().checkpointId == before.id &&
+          read(*b, path, original.size()) == winningEdit && read(*a, path, original.size()) == original,
+          "stale sealing overwrote a later write, advanced the journal, or leaked a candidate");
+    checkSameInfo(editedInfo, b->stat(path));
+    b->checkpoint();
+    const auto retried = engine.stats();
+    check(retried.dedupIndexEntries == one.dedupIndexEntries + 1 && retried.dedupHits == one.dedupHits &&
+          retried.dedupPending == floor.dedupPending, "the changed candidate did not seal independently on retry");
+
+    {
+        auto writer = b->open(path, true);
+        put(*b, writer, offset, std::string_view(original).substr(offset, 1));
+    }
+    b->checkpoint();
+    const auto settled = engine.stats();
+    check(settled.dedupHits == one.dedupHits + 1 && settled.dedupIndexEntries == one.dedupIndexEntries &&
+          settled.privatePayloadBytes == one.privatePayloadBytes && settled.dedupPending == floor.dedupPending &&
+          settled.dedupInFlight == 0 && settled.privateBufferBytes == 0 && settled.temporaryPendingBytes == 0 &&
+          read(*b, path, original.size()) == original,
+          "retry failed to share spilled bytes or release stale allocations");
+    for (auto* view : {a.get(), b.get()}) {
+        removeAt(*view, path);
+        view->checkpoint();
+    }
+    removeAt(*pressure, "pressure.bin");
+    pressure->checkpoint();
+    const auto retired = engine.stats();
+    check(retired.temporaryUsedBytes == 0 && retired.privatePayloadBytes == 0 && retired.dedupPending == 0 &&
+          retired.dedupIndexEntries == floor.dedupIndexEntries && retired.dedupIndexBytes == floor.dedupIndexBytes,
+          "last release did not retire spilled content and its weak-index entry");
+    std::cout << "PASS temporary-sharing-interrupted spilled=" << two.temporaryUsedBytes - floor.temporaryUsedBytes
+              << " settledPayload=" << settled.privatePayloadBytes - floor.privatePayloadBytes << '\n';
+}
+
+static constexpr unsigned flushEdits = 6;
+struct FlushProgress {
+    std::mutex lock;
+    std::condition_variable changed;
+    unsigned requested = 0, finished = 0;
+    bool done = false;
+};
+static thread_local FlushProgress* flushing = nullptr;
+
+static detail::TemporaryTestAction pauseFlushRead(detail::TemporaryTestPhase phase, uint64_t, size_t) {
+    if (!flushing || phase != detail::TemporaryTestPhase::beforeRead) return {};
+    auto& progress = *flushing;
+    std::unique_lock lock(progress.lock);
+    if (progress.requested == flushEdits) return {};
+    const auto attempt = ++progress.requested;
+    progress.changed.notify_all();
+    check(progress.changed.wait_for(lock, std::chrono::seconds(5), [&] { return progress.finished == attempt; }),
+          "an independent edit could not progress while native flush was reading");
+    return {};
+}
+
+static void boundedFlushProgress() {
+    constexpr auto group = "flush-progress";
+    constexpr auto path = "contended.txt";
+    const std::string original(detail::ioChunk, 'a');
+    Fixture f;
+    f.add(".gitignore", "*.tmp\n");
+    f.add(path, original);
+    auto engine = f.engine();
+    auto view = engine.openView(group, 1);
+    const auto confirmed = view->checkpoint();
+    fillPrivateResident(engine, *view, "pressure.tmp");
+    std::string latest(original.size(), 'b');
+    {
+        auto writer = view->open(path, true);
+        put(*view, writer, 0, latest);
+    }
+    check(engine.stats().temporaryUsedBytes >= latest.size(), "flush source did not spill");
+    const auto tail = f.journal / (detail::hashOf(f.baseline + '\0' + group) + ".tail");
+    const auto dirtyTail = detail::readManifest(tail);
+    check(dirtyTail.find(confirmed.id) != std::string::npos, "dirty tail did not retain the prior receipt");
+
+    FlushProgress progress;
+    auto editor = std::async(std::launch::async, [&] {
+        for (unsigned attempt = 1; attempt <= flushEdits; ++attempt) {
+            {
+                std::unique_lock lock(progress.lock);
+                progress.changed.wait(lock, [&] { return progress.requested >= attempt || progress.done; });
+                if (progress.done) return;
+            }
+            latest[0] = static_cast<char>('b' + attempt);
+            {
+                auto writer = view->open(path, true);
+                put(*view, writer, 0, latest);
+            }
+            {
+                std::lock_guard lock(progress.lock);
+                progress.finished = attempt;
+                progress.changed.notify_all();
+            }
+        }
+    });
+    const auto oldHook = detail::temporaryTestHook.exchange(pauseFlushRead);
+    flushing = &progress;
+    std::exception_ptr failed;
+    try { rejects(Code::writersPending, [&] { view->flush(); }); }
+    catch (...) { failed = std::current_exception(); }
+    flushing = nullptr;
+    detail::temporaryTestHook = oldHook;
+    {
+        std::lock_guard lock(progress.lock);
+        progress.done = true;
+        progress.changed.notify_all();
+    }
+    editor.get();
+    if (failed) std::rethrow_exception(failed);
+    check(progress.finished >= 2 && progress.finished < flushEdits,
+          "contended flush did not stop retrying despite continued editing");
+    check(detail::readManifest(tail) == dirtyTail, "contended flush changed the last confirmed receipt");
+    check(read(*view, path, latest.size()) == latest, "contended flush lost the independently edited body");
+    const auto retry = view->checkpoint();
+    check(retry.id != confirmed.id && changed(retry, path).object == detail::hashOf(latest),
+          "quiescent retry did not confirm the winning body");
+    std::cout << "PASS bounded-flush-progress concurrentEdits=" << progress.finished << '\n';
+}
+#endif
+
+#ifdef OMP_WORKSPACE_CLONE_TEST
+constexpr const char* clonePath = "clone.bin";
+
+struct CloneTrace {
+    std::optional<CloneEvent> attempt;
+    std::array<char, 64> digest{};
+    std::atomic_bool cancelled = false;
+    bool cancelOnAttempt = false;
+    void (*atEvent)(void*, const CloneEvent&) noexcept = nullptr;
+    void* context = nullptr;
+
+    CheckpointControl control() {
+        return {&cancelled, [](void* ctx, const CloneEvent& event) noexcept {
+            auto& trace = *static_cast<CloneTrace*>(ctx);
+            if (event.outcome == CloneOutcome::verified) {
+                if (event.digest.size() == trace.digest.size())
+                    std::copy(event.digest.begin(), event.digest.end(), trace.digest.begin());
+            } else {
+                trace.attempt = event;
+                if (trace.cancelOnAttempt) trace.cancelled.store(true);
+            }
+            if (trace.atEvent) trace.atEvent(trace.context, event);
+        }, this};
+    }
+};
+
+static std::string cloneBody() {
+    std::string body(detail::blobLimit * 2 + 17, '\0');
+    for (size_t i = 0; i < body.size(); ++i) body[i] = static_cast<char>('a' + (i / 19) % 26);
+    return body;
+}
+static Checkpoint initialCloneSource(View& view, const std::string& body) {
+    auto writer = view.create(clonePath, fileMode);
+    put(view, writer, 0, body);
+    writer.releaseWriter();
+    CloneTrace trace;
+    auto point = view.checkpoint(nullptr, trace.control());
+    check(!trace.attempt, "first save had no independent clone source");
+    return point;
+}
+static void editClone(View& view, size_t offset, std::string_view patch) {
+    auto writer = view.open(clonePath, true);
+    put(view, writer, offset, patch);
+}
+
+// More than half the payload is distinct new data; the untouched prefix
+// and the unaligned end still need the ordinary loose source.
+constexpr size_t clonePatchStart = blockSize + 13;
+constexpr size_t clonePatchSize = detail::blobLimit * 3 / 2;
+static std::string denseClonePatch(uint32_t seed) {
+    std::string patch(clonePatchSize, '\0');
+    for (auto& byte : patch) {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        byte = static_cast<char>(seed & 0xff);
+    }
+    return patch;
+}
+
+static void applyDenseClonePatch(View& view, std::string& expected, uint32_t seed) {
+    const auto patch = denseClonePatch(seed);
+    editClone(view, clonePatchStart, patch);
+    expected.replace(clonePatchStart, patch.size(), patch);
+}
+static size_t physicalObjects(const Fixture& fixture) {
+    size_t count = 0;
+    for (const auto& file : fs::directory_iterator(fixture.objects)) {
+        check(file.is_regular_file() && detail::isHash(file.path().filename().u8string()), "a temporary clone target leaked");
+        ++count;
+    }
+    return count;
+}
+static std::string readObject(const Fixture& fixture, const Entry& entry) {
+    const detail::StoreDirectory directory(fixture.objects);
+    return detail::readManifest(detail::openData(directory, entry.object.c_str()));
+}
+static void checkedSave(const Fixture& fixture, const Checkpoint& point, const std::string& body, const CloneTrace& trace) {
+    const auto& entry = changed(point, clonePath);
+    check(entry.size == body.size() && entry.object == detail::hashOf(body), "checkpoint installed the wrong digest or extent");
+    check(std::string_view(trace.digest.data(), trace.digest.size()) == entry.object, "verified target digest was not observed");
+    detail::ContentCatalog catalog(fixture.root);
+    const auto full = catalog.lookupFull(entry.object, entry.size);
+    check(full && !full->blob, "the dense edit did not publish a full loose object");
+    catalog.finishLookup(entry.object, *full);
+    check(!catalog.lookupDelta(entry.object, entry.size), "dense checkpoint also registered a delta");
+    check(readObject(fixture, entry) == body, "published clone or fallback contained unexpected bytes");
+}
+static bool checkCloneEvidence(const Fixture& fixture, const Checkpoint& old, const Checkpoint& next,
+                               const CloneTrace& trace) {
+    check(trace.attempt.has_value(), "dense checkpoint did not try cloning its eligible loose source");
+    const auto& event = *trace.attempt;
+    const auto& source = changed(old, clonePath).object;
+    const auto& target = changed(next, clonePath).object;
+    const auto platform =
+#ifdef _WIN32
+        "FSCTL_DUPLICATE_EXTENTS_TO_FILE";
+#elif defined(__APPLE__)
+        "fclonefileat";
+#else
+        "FICLONE";
+#endif
+    std::cout << "CLONE method=" << platform << " outcome=" << static_cast<int>(event.outcome)
+              << " bytes=" << event.bytes << " code=" << event.systemError << " native=" << event.nativeCall
+              << " digest=" << target << '\n';
+    if (event.outcome != CloneOutcome::cloned) {
+        check(event.outcome == CloneOutcome::unsupported || event.outcome == CloneOutcome::crossVolume ||
+              event.outcome == CloneOutcome::ineligible, "unexpected native clone outcome");
+        check(event.bytes == 0, "a single small test operation unexpectedly completed partial native ranges");
+        return false;
+    }
+    check(event.nativeCall && !event.systemError && event.bytes > 0, "a reported clone hit did not clone a native range");
+    const detail::StoreDirectory directory(fixture.objects);
+    auto a = detail::openData(directory, source.c_str()), b = detail::openData(directory, target.c_str());
+    const auto sourceIdentity = detail::cloneIdentity(a.identity()), targetIdentity = detail::cloneIdentity(b.identity());
+    check(sourceIdentity != targetIdentity && sourceIdentity == std::make_pair(event.sourceVolume, event.sourceFile) &&
+          targetIdentity == std::make_pair(event.targetVolume, event.targetFile), "native clone did not use independent persisted identities");
+    std::cout << "HIT source=" << event.sourceVolume << ':' << event.sourceFile << " target="
+              << event.targetVolume << ':' << event.targetFile << '\n';
+    return true;
+}
+
+static void checkpointNativeClone() {
+    Fixture f;
+    auto engine = f.engine();
+    auto view = engine.openView("clone", 1), peer = engine.openView("clone-peer", 1);
+    const auto original = cloneBody();
+    const auto first = initialCloneSource(*view, original);
+    initialCloneSource(*peer, original);
+    const auto retained = engine.openSnapshot("original", first.changes);
+
+    auto expected = original;
+    applyDenseClonePatch(*view, expected, 0xe319582a);
+    CloneTrace update;
+    const auto second = view->checkpoint(nullptr, update.control());
+    checkedSave(f, second, expected, update);
+    const auto hit = checkCloneEvidence(f, first, second, update);
+#ifdef _WIN32
+    if (hit) check(update.attempt->bytes < original.size(), "Windows clone did not leave the noncluster tail for byte writes");
+#endif
+    check(read(*peer, clonePath, original.size()) == original && read(*retained, clonePath, original.size()) == original,
+          "local patch changed the source or a peer view");
+    CloneTrace noChange;
+    check(view->checkpoint(nullptr, noChange.control()).id == second.id && !noChange.attempt,
+          "no-change checkpoint did not reuse its object");
+
+    constexpr size_t cut = detail::blobLimit * 7 / 4 + 39;
+    {
+        auto writer = view->open(clonePath, true);
+        view->truncate(writer, cut);
+        view->truncate(writer, expected.size() + 9);
+        put(*view, writer, cut + 77, "x");
+    }
+    expected.resize(cut);
+    expected.resize(original.size() + 9, '\0');
+    expected[cut + 77] = 'x';
+    applyDenseClonePatch(*view, expected, 0x648af937);
+    CloneTrace regrow;
+    const auto third = view->checkpoint(nullptr, regrow.control());
+    checkedSave(f, third, expected, regrow);
+    if (checkCloneEvidence(f, second, third, regrow) || hit)
+        std::cout << "PASS real checkpoint clone hit\n";
+    else
+        std::cout << "SKIP real checkpoint clone hit: volume or file pair cannot clone\n";
+
+    auto other = engine.openView("clone-race", 1);
+    initialCloneSource(*other, original);
+    expected = original;
+    applyDenseClonePatch(*other, expected, 0xb0e695cf);
+    editClone(*peer, clonePatchStart, std::string_view(expected).substr(clonePatchStart, clonePatchSize));
+    const auto before = physicalObjects(f);
+    struct Race {
+        std::mutex lock;
+        std::condition_variable ready;
+        int writers = 0;
+        bool timeout = false;
+    } race;
+    CloneTrace a, b;
+    for (auto* trace : {&a, &b}) {
+        trace->context = &race;
+        trace->atEvent = [](void* ctx, const CloneEvent& event) noexcept {
+            if (event.outcome != CloneOutcome::verified) return;
+            auto& race = *static_cast<Race*>(ctx);
+            std::unique_lock lock(race.lock);
+            if (++race.writers == 2) race.ready.notify_all();
+            else if (!race.ready.wait_for(lock, std::chrono::seconds(8), [&] { return race.writers == 2; }))
+                race.timeout = true;
+        };
+    }
+    auto secondWriter = std::async(std::launch::async, [&] { return peer->checkpoint(nullptr, b.control()); });
+    const auto one = other->checkpoint(nullptr, a.control()), two = secondWriter.get();
+    check(!race.timeout && race.writers == 2, "same-digest saves did not race before publication");
+    checkedSave(f, one, expected, a);
+    checkedSave(f, two, expected, b);
+    check(physicalObjects(f) == before + 1 && readObject(f, changed(first, clonePath)) == original,
+          "same-digest race damaged the source or left more than one durable object");
+    std::cout << "PASS checkpoint native clone bytes, truncate/regrow and same-digest race\n";
+}
+
+static void checkpointCloneFailures() {
+    Fixture f;
+    auto engine = f.engine();
+    auto view = engine.openView("clone-faults", 1);
+    const auto original = cloneBody();
+    auto confirmed = initialCloneSource(*view, original);
+    const auto source = confirmed;
+    auto expected = original;
+#ifdef _WIN32
+    constexpr unsigned unsupported = ERROR_INVALID_FUNCTION, crossDevice = ERROR_NOT_SAME_DEVICE;
+    constexpr unsigned misaligned = ERROR_INVALID_PARAMETER;
+    constexpr unsigned diskFull = ERROR_DISK_FULL, denied = ERROR_ACCESS_DENIED;
+#else
+    constexpr unsigned unsupported = ENOTSUP, crossDevice = EXDEV;
+    constexpr unsigned misaligned = EINVAL;
+    constexpr unsigned diskFull = ENOSPC, denied = EACCES;
+#endif
+    const auto tail = f.journal / (detail::hashOf(f.baseline + '\0' + "clone-faults") + ".tail");
+    auto receipts = [&] {
+        size_t count = 0;
+        for (const auto& file : fs::directory_iterator(f.journal))
+            if (file.path().extension() == ".receipt") ++count;
+        return count;
+    };
+    auto saveFailure = [&](CloneTrace& trace, Code code, unsigned error) {
+        const auto oldTail = detail::readManifest(tail);
+        const auto oldObjects = physicalObjects(f), oldReceipts = receipts();
+        detail::cloneErrorForTest = error;
+        try {
+            rejects(code, [&] { view->checkpoint(nullptr, trace.control()); });
+        } catch (...) {
+            detail::cloneErrorForTest = 0;
+            throw;
+        }
+        detail::cloneErrorForTest = 0;
+        check(detail::readManifest(tail) == oldTail && receipts() == oldReceipts && physicalObjects(f) == oldObjects,
+              "failed save published a target or advanced the confirmed journal");
+        if (error) check(trace.attempt && trace.attempt->outcome == CloneOutcome::failed &&
+                         trace.attempt->systemError == error, "native error was hidden or mislabeled as fallback");
+    };
+    auto retry = [&] {
+        CloneTrace trace;
+        confirmed = view->checkpoint(nullptr, trace.control());
+        checkedSave(f, confirmed, expected, trace);
+    };
+    auto edit = [&](char value) { applyDenseClonePatch(*view, expected, 0xc85ad400u + static_cast<unsigned char>(value)); };
+
+    edit('1');
+    retry();
+    CloneTrace distinct;
+    edit('2');
+    confirmed = view->checkpoint(nullptr, distinct.control());
+    checkedSave(f, confirmed, expected, distinct);
+    check(distinct.attempt.has_value(), "dense checkpoint did not evaluate volume capability");
+    const auto& attempt = *distinct.attempt;
+    switch (attempt.outcome) {
+        case CloneOutcome::unsupported:
+        case CloneOutcome::crossVolume:
+            std::cout << "PASS real volume fallback code=" << attempt.systemError << " native=" << attempt.nativeCall
+                      << " reason=" << (attempt.outcome == CloneOutcome::unsupported ? "unsupported" : "cross-volume") << '\n';
+            break;
+        case CloneOutcome::ineligible:
+            std::cout << "SKIP real unsupported-path evidence: file pair is ineligible, code=" << attempt.systemError << '\n';
+            break;
+        case CloneOutcome::cloned:
+            std::cout << "SKIP real unsupported-path evidence: this volume supports checkpoint cloning\n";
+            break;
+        default:
+            throw std::runtime_error("unexpected outcome for a completed dense checkpoint");
+    }
+
+    for (const auto& [error, reason, value] : {
+        std::tuple<unsigned, CloneOutcome, char>{unsupported, CloneOutcome::unsupported, '3'},
+        {crossDevice, CloneOutcome::crossVolume, '4'}, {misaligned, CloneOutcome::ineligible, '%'}}) {
+        edit(value);
+        CloneTrace trace;
+        detail::cloneErrorForTest = error;
+        confirmed = view->checkpoint(nullptr, trace.control());
+        detail::cloneErrorForTest = 0;
+        check(trace.attempt && trace.attempt->outcome == reason && trace.attempt->systemError == error &&
+              !trace.attempt->nativeCall, "injected capability error was not classified as an independent-copy fallback");
+        checkedSave(f, confirmed, expected, trace);
+    }
+
+    for (const auto& [error, value] : {std::make_pair(diskFull, '5'), std::make_pair(denied, '6')}) {
+        edit(value);
+        CloneTrace trace;
+        saveFailure(trace, Code::io, error);
+        retry();
+    }
+    edit('7');
+    CloneTrace stop;
+    stop.cancelOnAttempt = true;
+    saveFailure(stop, Code::io, 0);
+    check(stop.attempt.has_value(), "cancellation did not reach an attempted clone");
+    if (stop.attempt->outcome == CloneOutcome::cloned) {
+        check(stop.attempt->nativeCall && stop.attempt->bytes > 0, "partial-target cancellation lacked native evidence");
+        std::cout << "PASS cancellation discarded cloned extents before publication\n";
+    } else
+        std::cout << "SKIP partial-target clone cancellation: native operation unavailable; cancellation still fenced publication\n";
+    retry();
+
+    edit('8');
+    CloneTrace afterWriting;
+    afterWriting.context = &afterWriting.cancelled;
+    afterWriting.atEvent = [](void* ctx, const CloneEvent& event) noexcept {
+        if (event.outcome == CloneOutcome::verified) static_cast<std::atomic_bool*>(ctx)->store(true);
+    };
+    saveFailure(afterWriting, Code::io, 0);
+    retry();
+
+    edit('9');
+    const auto preimage = changed(confirmed, clonePath);
+    struct Revoke {
+        const Fixture& fixture;
+        const Entry& input;
+        std::exception_ptr error;
+    } revoke{f, preimage, {}};
+    CloneTrace lostSource;
+    lostSource.context = &revoke;
+    lostSource.atEvent = [](void* ctx, const CloneEvent& event) noexcept {
+        if (event.outcome != CloneOutcome::verified) return;
+        auto& state = *static_cast<Revoke*>(ctx);
+        try {
+            const auto path = state.fixture.objects / state.input.object;
+#ifdef _WIN32
+            check(!MoveFileExW(path.c_str(), (state.fixture.root / "revoked").c_str(), 0),
+                  "an immutable source handle did not prevent Windows path replacement");
+            editCatalog(state.fixture, "DELETE FROM content_objects WHERE digest = '" + state.input.object + "'");
+#else
+            fs::rename(path, state.fixture.root / "revoked");
+            // Leave the same number of visible files but give the name a different inode.
+            fs::copy_file(state.fixture.root / "revoked", path);
+#endif
+        } catch (...) { state.error = std::current_exception(); }
+    };
+    saveFailure(lostSource, Code::corrupt, 0);
+    if (revoke.error) std::rethrow_exception(revoke.error);
+#ifdef _WIN32
+    check(detail::ContentCatalog(f.root).insert(preimage.object, preimage.size), "could not restore fixture's source registration");
+#else
+    fs::rename(f.root / "revoked", f.objects / preimage.object);
+#endif
+    check(readObject(f, changed(source, clonePath)) == original, "failure or its retry modified the original source");
+    retry();
+#ifndef _WIN32
+    edit('0');
+    auto lease = tail;
+    lease.replace_extension(".lease");
+    CloneTrace lostLease;
+    lostLease.context = &lease;
+    lostLease.atEvent = [](void* ctx, const CloneEvent& event) noexcept {
+        if (event.outcome != CloneOutcome::verified) return;
+        const auto& path = *static_cast<fs::path*>(ctx);
+        std::error_code error;
+        fs::rename(path, path.parent_path() / "previous-lease", error);
+    };
+    saveFailure(lostLease, Code::staleGeneration, 0);
+    fs::rename(lease.parent_path() / "previous-lease", lease);
+    retry();
+#endif
+    std::cout << "PASS clone fallback and failure preserved confirmed journal, source and retry\n";
+}
+
+static void gitFlushRetry(const fs::path& storage) {
+    const std::string original(blockSize * 2 + 1, 'g');
+    const auto baseline = detail::hashOf("Git flush retry baseline");
+    const std::vector<Entry> entries{
+        {clonePath, detail::hashOf(original), original.size(), fileMode},
+        {"other.txt", detail::hashOf("unrelated"), 9, fileMode},
+    };
+    for (const auto deferred : {false, true}) {
+        auto expected = original;
+        expected[0] = 'G';
+        if (deferred) expected[1] = 'I';
+        const auto journal = storage / (deferred ? "checkpoints-release" : "checkpoints-flush");
+        const auto open = [&] { return Engine(storage / "objects", journal, baseline, entries); };
+        std::string confirmed;
+        {
+            auto engine = open();
+            auto view = engine.openView("git-flush", 1);
+            editClone(*view, 0, "G");
+            unsigned attempts = 0;
+            detail::unlockedGitCheckpointForTest = [&] {
+                // Another write wins the tree lock before every preflight result.
+                check(++attempts <= 2, "unrelated edits starved Git-backed flush");
+                auto other = view->open("other.txt", true);
+                put(*view, other, 0, attempts == 1 ? "U" : "R");
+                // Also supersede a prepared file once in the deferred case.
+                if (deferred && attempts == 1) editClone(*view, 1, "I");
+            };
+            if (deferred) view->flushReleasedWriters();
+            else view->flush();
+            detail::unlockedGitCheckpointForTest = {};
+            check(attempts == (deferred ? 2u : 1u), "flush did not reselect only the superseded Git-backed files");
+            for (const auto& file : fs::directory_iterator(journal)) {
+                if (file.path().extension() != ".receipt") continue;
+                check(confirmed.empty(), "flush published multiple receipts");
+                confirmed = file.path().stem().u8string();
+            }
+            check(!confirmed.empty(), "flush never published the current revision");
+        }
+        auto restarted = open();
+        const auto restored = restarted.openView("git-flush", 2, confirmed);
+        check(read(*restored, clonePath, expected.size()) == expected &&
+              read(*restored, "other.txt") == (deferred ? "Rnrelated" : "Unrelated"),
+              "recovered flush lost the Git-backed or intervening edit");
+    }
+    std::cout << "PASS Git-backed flush retained matching file revisions under repeated edits\n";
+}
+
+constexpr size_t vectorBaseSize = 393230;
+constexpr size_t vectorVisible = detail::blobLimit + 100;
+constexpr size_t vectorSize = 524329;
+constexpr size_t truncateSize = detail::blobLimit + 113;
+constexpr char vectorBlob[] = "\0D1\0\x7f\x80\xff";
+
+static std::string vectorPatchBytes() {
+    std::string bytes(vectorSize, '\0');
+    std::fill_n(bytes.begin(), vectorVisible, 'A');
+    std::fill_n(bytes.begin() + 4095, 11, '\0');
+    std::fill_n(bytes.begin() + detail::blobLimit - 6, 12, 'q');
+    std::fill_n(bytes.begin() + detail::blobLimit + 140, 6, 'q');
+    return bytes;
+}
+
+static std::string persistVector(detail::Objects& objects, std::string_view bytes) {
+    return objects.persist(bytes.size(), [&](uint64_t at, unsigned char* output, size_t count) {
+        std::memcpy(output, bytes.data() + at, count);
+    });
+}
+
+static void assertVectorRead(detail::Objects& objects, std::string_view bytes) {
+    const auto digest = detail::hashOf(bytes);
+    std::string full(bytes.size(), '\0');
+    objects.read(digest, bytes.size(), 0, full.data(), full.size());
+    check(full == bytes, "native full read differed from the interoperable bytes");
+    for (const size_t offset : {size_t{0}, size_t{4093}, detail::blobLimit - 9, vectorVisible - 2,
+                               detail::blobLimit + 139, bytes.size() - 1}) {
+        if (offset >= bytes.size()) continue;
+        std::array<char, 37> range{};
+        const auto length = std::min(range.size(), bytes.size() - offset);
+        objects.read(digest, bytes.size(), offset, range.data(), length);
+        check(std::string_view(range.data(), length) == bytes.substr(offset, length),
+              "native range differed from the interoperable bytes");
+    }
+    objects.read(digest, bytes.size(), bytes.size(), nullptr, 0);
+}
+
+template<size_t N>
+static void persistVectorDelta(detail::Objects& objects, const detail::Objects::FrozenInput& base,
+                               std::string_view bytes, const std::array<detail::DeltaEdit, N>& ranges) {
+    const auto digest = objects.persistFrozen(bytes.size(), base,
+        [&, i = size_t{0}]() mutable -> std::optional<detail::DeltaEdit> {
+            if (i == ranges.size()) return {};
+            return ranges[i++];
+        }, [&](uint64_t at, unsigned char* output, size_t count) {
+            std::memcpy(output, bytes.data() + at, count);
+        }, [] {}, {}, [](bool usesGit) { check(!usesGit, "loose fixture acquired Git state"); }, [] {});
+    check(digest == detail::hashOf(bytes), "native frozen save did not produce the expected digest");
+    assertVectorRead(objects, bytes);
+}
+
+static void writeContentVectors(const fs::path& storage) {
+    detail::Objects objects(storage / "objects");
+    const std::string base(vectorBaseSize, 'A');
+    const auto baseDigest = persistVector(objects, base);
+    const std::string_view blob(vectorBlob, sizeof(vectorBlob) - 1);
+    check(persistVector(objects, blob) == detail::hashOf(blob), "native full BLOB save returned the wrong digest");
+    const auto patch = vectorPatchBytes();
+    constexpr auto boundary = detail::blobLimit;
+    persistVectorDelta(objects, {baseDigest, base.size(), vectorVisible}, patch, std::array<detail::DeltaEdit, 3>{
+        {{4095, 11, true}, {boundary - 6, 12, false}, {boundary + 140, 6, false}}});
+    persistVectorDelta(objects, {baseDigest, base.size(), truncateSize}, std::string_view(base).substr(0, truncateSize),
+                       std::array<detail::DeltaEdit, 0>{});
+
+    auto overlap = patch;
+    overlap.resize(boundary + 145);
+    overlap.resize(patch.size() + 17, '\0');
+    overlap.replace(boundary - 5, 3, 3, '\0');
+    overlap.replace(boundary - 2, 4, "rrrr");
+    overlap.replace(boundary + 141, 3, "sss");
+    persistVectorDelta(objects, {detail::hashOf(patch), patch.size(), boundary + 145}, overlap,
+                       std::array<detail::DeltaEdit, 3>{
+                           {{boundary - 5, 3, true}, {boundary - 2, 4, false}, {boundary + 141, 3, false}}});
+
+    detail::Objects reader(storage / "objects");
+    const std::array<std::string_view, 2> targets{patch, overlap};
+    const std::array<std::string, 2> digests{detail::hashOf(patch), detail::hashOf(overlap)};
+    const auto alternate = [&] {
+        for (size_t i = 0; i < targets.size(); ++i) {
+            for (const size_t offset : {size_t{0}, boundary + 1}) {
+                std::array<char, 5> bytes{};
+                reader.read(digests[i], targets[i].size(), offset, bytes.data(), bytes.size());
+                check(std::string_view(bytes.data(), bytes.size()) == targets[i].substr(offset, bytes.size()),
+                      "alternating cached D1 reads returned wrong base or fragment bytes");
+            }
+        }
+    };
+    alternate();
+    const auto warm = reader.stats();
+    check(warm.validatedObjectBytes >= 2 * base.size(), "warmup did not independently verify both delta bases");
+    for (int i = 0; i < 3; ++i) alternate();
+    const auto hot = reader.stats();
+    check(hot.validatedObjects == warm.validatedObjects && hot.validatedObjectBytes == warm.validatedObjectBytes,
+          "alternating small D1 reads repeated whole-object validation on unchanged targets");
+    std::cout << "PASS native content vectors persisted full, zero-range and overlapping delta bytes\n";
+}
+
+static void readContentVectors(const fs::path& storage) {
+    detail::Objects objects(storage / "objects");
+    const std::string base(vectorBaseSize, 'A');
+    const auto patch = vectorPatchBytes();
+    assertVectorRead(objects, base);
+    assertVectorRead(objects, std::string_view(base).substr(0, truncateSize));
+    assertVectorRead(objects, {vectorBlob, sizeof(vectorBlob) - 1});
+    assertVectorRead(objects, patch);
+
+    const auto digest = detail::hashOf(patch);
+    const auto fragment = detail::hashOf("qqqqqq");
+    editCatalog(storage, "UPDATE content_objects SET body=zeroblob(size) WHERE digest='" + fragment + "'");
+    char first = '\0';
+    rejects(Code::corrupt, [&] { objects.read(digest, patch.size(), 0, &first, 1); }, fragment);
+    rejects(Code::corrupt, [&] { objects.verify(digest, patch.size()); }, fragment);
+    rejects(Code::corrupt, [&] { persistVector(objects, patch); }, fragment);
+    assertVectorRead(objects, std::string_view(base).substr(0, truncateSize));
+    std::cout << "PASS native rejected a corrupted non-hit fragment after warm reads\n";
+}
+
+static void readVectorWithUnsafeFragmentId(const fs::path& storage) {
+    detail::Objects objects(storage / "objects");
+    const auto patch = vectorPatchBytes();
+    const auto digest = detail::hashOf(patch);
+    char first = '\0';
+    rejects(Code::corrupt, [&] { objects.read(digest, patch.size(), 0, &first, 1); }, "unsafe object row ID");
+    std::cout << "PASS native rejected a required fragment with an unsafe row ID\n";
+}
+
+static void checkpointRejectsUnsafeRowId() {
+    Fixture f;
+    constexpr auto sentinel = "existing unrelated BLOB";
+    f.add("sentinel", sentinel);
+    auto engine = f.engine();
+    const auto view = engine.openView("row-id", 1);
+    const auto original = cloneBody();
+    const auto initial = initialCloneSource(*view, original);
+    const auto tail = f.journal / (detail::hashOf(f.baseline + '\0' + "row-id") + ".tail");
+    editCatalog(f, "UPDATE content_objects SET id=9007199254740991 WHERE digest='" + detail::hashOf(sentinel) + "'");
+
+    const std::string_view patch = "new sparse fragment";
+    auto expected = original;
+    expected.replace(blockSize, patch.size(), patch);
+    editClone(*view, blockSize, patch);
+    const auto dirtyTail = detail::readManifest(tail);
+    rejects(Code::corrupt, [&] { view->checkpoint(); }, "unsafe object row ID");
+    const auto status = view->checkpointStatus();
+    check(status.checkpointId == initial.id && status.dirty && detail::readManifest(tail) == dirtyTail,
+          "unsafe delta fragment ID advanced or erased the confirmed checkpoint");
+    const detail::ContentCatalog catalog(f.root);
+    check(!catalog.lookupWinner(detail::hashOf(expected)) && !catalog.lookupWinner(detail::hashOf(patch)),
+          "failed delta registration left a visible target or fragment");
+    check(read(*view, clonePath, expected.size()) == expected &&
+          readObject(f, changed(initial, clonePath)) == original,
+          "failed delta registration damaged the current draft or the confirmed source");
+    std::cout << "PASS unsafe generated fragment row ID rolled back without publishing a checkpoint\n";
+}
+#endif
 
 static uint64_t revisionOf(const Checkpoint& checkpoint, std::string_view path) {
     for (const auto& entry : checkpoint.revisions) if (entry.path == path) return entry.revision;
@@ -177,11 +1598,11 @@ static void lowCacheBudget(const Fixture& f) {
           "direct runs and cached pages did not preserve the original bytes");
     auto edit = a->open("large.bin", true);
     put(*a, edit, 1, "X");
-    check(engine.stats().dirtyBytes == blockSize && read(*a, edit, 3) == "qXq" &&
+    check(engine.stats().privateResidentBytes == blockSize && read(*a, edit, 3) == "qXq" &&
           read(*b, other, 3) == "qqq", "cache pressure changed dirty data or the peer");
     edit.releaseWriter();
     const auto checkpoint = a->checkpoint();
-    check(engine.stats().dirtyBytes == 0 && engine.stats().dirtyPeakBytes == blockSize &&
+    check(engine.stats().privateResidentBytes == 0 && engine.stats().privateResidentPeakBytes == blockSize &&
           read(*engine.openView("limited", 2, checkpoint.id), "large.bin", 3) == "qXq",
           "low budget caused a loss of durable draft data");
 
@@ -660,6 +2081,218 @@ static void unicodeAndRenameFences(Engine& engine) {
     rejects(Code::notFound, [&] { view->stat("targets/d/x"); });
 }
 
+static void ignoredNamespaceTombstone() {
+    Fixture f;
+    f.add(".gitignore", "deps/\n");
+    auto engine = f.engine();
+    const auto view = engine.openView("ignored-namespace-tombstone", 1);
+    constexpr auto target = "deps/d/x";
+    constexpr auto source = "replace";
+    view->create("deps", directoryMode);
+    view->create("deps/d", directoryMode);
+    {
+        auto original = view->create(target, fileMode);
+        put(*view, original, 0, "ignored target");
+        auto replacement = view->create(source, fileMode);
+        put(*view, replacement, 0, "replacement bytes");
+    }
+    const auto expectProjected = [](const Checkpoint& point) {
+        const auto ignored = [](const auto& item) {
+            return item.path == "deps" || item.path.compare(0, 5, "deps/") == 0;
+        };
+        check(std::none_of(point.changes.begin(), point.changes.end(), ignored) &&
+              std::none_of(point.revisions.begin(), point.revisions.end(), ignored),
+              "checkpoint persisted ignored paths or their namespace revisions");
+    };
+    const auto initial = view->checkpoint();
+    expectProjected(initial);
+    check(changed(initial, source).object == detail::hashOf("replacement bytes"), "replacement source was not checkpointed");
+
+    auto stale = view->open(source);
+    const auto sourceId = view->stat(stale).fileId;
+    {
+        auto original = view->open(target);
+        view->remove(original, target);
+    }
+    expectProjected(view->checkpoint());
+
+    rejects(Code::stale, [&] { view->rename(stale, source, target, true); });
+    check(view->stat(source).fileId == sourceId && read(*view, source) == "replacement bytes",
+          "stale rename changed the replacement source");
+    rejects(Code::notFound, [&] { view->stat(target); });
+
+    auto fresh = view->open(source);
+    view->rename(fresh, source, target, true);
+    rejects(Code::notFound, [&] { view->stat(source); });
+    check(view->stat(target).fileId == sourceId && read(*view, target) == "replacement bytes",
+          "fresh rename did not move the original identity and bytes");
+    std::cout << "PASS ignored namespace tombstone fences stale rename after checkpoint\n";
+}
+
+static void carriedIndexSurvivesMove() {
+    constexpr auto group = "ignored-index-owner";
+    constexpr auto body = "indexed payload";
+    Fixture f;
+    f.add(".gitignore", "deps/\nmoved/\n");
+    f.add("sibling.txt", "before");
+    f.add("seed.txt", body);
+    auto engine = f.engine();
+    auto view = engine.openView(group, 1);
+    const auto& seed = f.entries.back();
+    view = engine.switchView(group, 1, view->sequence(), {
+        {"D", {}, 0, directoryMode},
+        {"D/x", seed.object, seed.size, executableMode},
+    }).first;
+    const auto installed = view->stat("D/x");
+    check(installed.revision > 0, "fixture did not install an indexed child with a logical revision");
+    {
+        auto directory = view->open("D");
+        view->rename(directory, "D", "deps", false);
+    }
+    auto incoming = view->checkpoint().changes;
+    const auto savedChild = std::find_if(incoming.begin(), incoming.end(), [](const Entry& entry) { return entry.path == "D/x"; });
+    check(savedChild != incoming.end() && savedChild->object == seed.object, "checkpoint did not preserve the indexed move origin");
+    const auto before = view->stat("deps/x");
+    check(before.fileId == installed.fileId && before.revision > 0, "ignored directory lost its indexed child before the switch");
+    const auto peer = engine.openView("incoming-sibling", 1);
+    {
+        auto writer = peer->open("sibling.txt", true);
+        put(*peer, writer, 0, "after!");
+    }
+    incoming.push_back(changed(peer->checkpoint(), "sibling.txt"));
+
+    // Do not retain any handle or shared pointer to the old view across the switch.
+    view = engine.switchView(group, 1, view->sequence(), incoming).first;
+    const auto carried = view->stat("deps/x");
+    check(carried.fileId == before.fileId && carried.revision == before.revision &&
+          carried.size == before.size && carried.mode == before.mode && read(*view, "deps/x") == body,
+          "switch lost the inherited child's revision, identity, mode, or body");
+    check(read(*view, "sibling.txt") == "after!", "switch did not install the unrelated sibling update");
+    view->create("moved", directoryMode);
+    {
+        auto child = view->open("deps/x");
+        view->rename(child, "deps/x", "moved/x", false);
+    }
+    {
+        auto directory = view->open("deps");
+        check(view->list(directory).empty(), "moving the inherited child left the original directory nonempty");
+        view->remove(directory, "deps");
+    }
+
+    const auto checkMoved = [&] {
+        rejects(Code::notFound, [&] { view->stat("deps"); });
+        const auto moved = view->stat("moved/x");
+        check(moved.fileId == installed.fileId && moved.mode == executableMode && moved.size == seed.size &&
+              read(*view, "moved/x") == body, "moved child lost its indexed data after removing its former parent");
+        return moved.revision;
+    };
+    const auto movedRevision = checkMoved();
+    view->checkpoint();
+    check(checkMoved() == movedRevision, "refreezing the moved child changed its logical revision");
+    std::cout << "PASS moved ignored child retains its original index after switch and refreeze\n";
+}
+
+static void restrictedNamespaceLexicalOrder() {
+    constexpr auto child = "deps/d/a";
+    constexpr auto adjacent = "deps/d-/keep";
+    for (const bool protectShorter : {false, true}) {
+        Fixture f;
+        f.add(".gitignore", "deps/\n");
+        auto engine = f.engine();
+        const auto view = engine.openView("restricted-namespace-lexical-order", 1);
+        view->create("deps", directoryMode);
+        view->create("deps/d", directoryMode);
+        view->create("deps/d-", directoryMode);
+        const auto create = [&](std::string_view path, std::string_view bytes) {
+            auto writer = view->create(path, fileMode);
+            put(*view, writer, 0, bytes);
+        };
+        const auto remove = [&](std::string_view path) {
+            auto handle = view->open(path);
+            view->remove(handle, path);
+        };
+
+        create(child, "child");
+        create(adjacent, "adjacent");
+        const auto protectedLive = protectShorter ? "deps/d/keep" : adjacent;
+        const auto protectedBody = protectShorter ? "protected sibling" : "adjacent";
+        if (protectShorter) {
+            create(protectedLive, protectedBody);
+            view->protectPaths({child, protectedLive});
+            check(changed(view->checkpoint(), child).object == detail::hashOf("child"),
+                  "protected child was not confirmed before deletion");
+            remove(adjacent);
+            remove("deps/d-");
+        } else {
+            view->protectPaths({protectedLive});
+        }
+
+        remove(child);
+        const auto deleted = view->sequence();
+        const auto saved = view->checkpoint();
+        check(changed(saved, protectedLive).object == detail::hashOf(protectedBody),
+              "lexical namespace projection lost the protected live path");
+        const auto ignored = [&](const auto& item) {
+            return protectShorter ? item.path == "deps/d-" || item.path == adjacent
+                                  : item.path == "deps/d" || item.path == child;
+        };
+        check(std::none_of(saved.changes.begin(), saved.changes.end(), ignored) &&
+              std::none_of(saved.revisions.begin(), saved.revisions.end(), ignored),
+              "lexical namespace projection persisted an ignored path or tombstone");
+        if (protectShorter) check(revisionOf(saved, child) == deleted, "ignored d- erased the protected d/a tombstone");
+        std::cout << "PASS restricted namespace lexical order: protected " << (protectShorter ? "d" : "d-") << '\n';
+    }
+}
+
+static void ignoredDirectoryRenameProjection() {
+    constexpr auto group = "ignored-directory-rename";
+    constexpr auto keep = "p/keep.txt";
+    Fixture f;
+    f.add(".gitignore", "*.tmp\n");
+    const auto checkProjection = [&](const Checkpoint& point) {
+        const auto skipped = [](const auto& item) {
+            return item.path == "p/d" || item.path == "p/e" ||
+                   item.path.compare(0, 4, "p/d/") == 0 || item.path.compare(0, 4, "p/e/") == 0;
+        };
+        check(std::none_of(point.changes.begin(), point.changes.end(), skipped) &&
+              std::none_of(point.revisions.begin(), point.revisions.end(), skipped),
+              "checkpoint recorded a path or namespace revision for the ignored-only directory move");
+        check(changed(point, keep).object == detail::hashOf("retained sibling"),
+              "checkpoint lost the ordinary sibling of the ignored-only directory");
+    };
+    Checkpoint saved;
+    {
+        auto engine = f.engine();
+        const auto view = engine.openView(group, 1);
+        view->create("p", directoryMode);
+        view->create("p/d", directoryMode);
+        {
+            auto ordinary = view->create(keep, fileMode);
+            put(*view, ordinary, 0, "retained sibling");
+            auto hidden = view->create("p/d/x.tmp", fileMode);
+            put(*view, hidden, 0, "transient child");
+        }
+        {
+            auto directory = view->open("p/d");
+            view->rename(directory, "p/d", "p/e", false);
+        }
+        checkProjection(view->checkpoint());
+        saved = view->checkpoint();
+        checkProjection(saved);
+        check(read(*view, "p/e/x.tmp") == "transient child" && read(*view, keep) == "retained sibling",
+              "checkpoint changed live contents instead of only projecting durable paths");
+    }
+
+    auto restarted = f.engine();
+    const auto restored = restarted.openView(group, 2, saved.id);
+    rejects(Code::notFound, [&] { restored->stat("p/d"); });
+    rejects(Code::notFound, [&] { restored->stat("p/e"); });
+    check(read(*restored, keep) == "retained sibling" && restored->stat(keep).fileId == changed(saved, keep).fileId,
+          "cold reopen lost the ordinary sibling's bytes or identity");
+    checkProjection(restored->capture());
+    std::cout << "PASS ignored-only directory rename emits no durable namespace revision\n";
+}
+
 static void deleteFences(Engine& engine) {
     const auto view = engine.openView("delete", 1);
     auto stale = view->open("src/x.txt"), writer = view->open("src/x.txt", true);
@@ -752,11 +2385,13 @@ static void objectIntegrity(Fixture& fixture, Engine& engine) {
     check(afterCommit.validatedObjects == warmLoose.validatedObjects &&
           afterCommit.validatedObjectBytes == warmLoose.validatedObjectBytes,
           "an unrelated catalog commit repeated verification of an unchanged pinned loose object");
+#ifdef _WIN32
     const auto writer = CreateFileW(object.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     const auto error = GetLastError();
     detail::DiskFile guard(writer);
     check(writer == INVALID_HANDLE_VALUE && error == ERROR_SHARING_VIOLATION, "a cached object identity did not exclude writers");
+#endif
     for (size_t i = 0; i < 72; ++i)
         check(read(*view, "integrity/fill-" + std::to_string(i)) == "page " + std::to_string(i), "cache did not preserve object bytes");
     std::ofstream damage(object, std::ios::binary | std::ios::trunc);
@@ -769,13 +2404,13 @@ static void objectIntegrity(Fixture& fixture, Engine& engine) {
         std::ofstream wrong(replacement, std::ios::binary);
         wrong << "gone";
     }
-    check(MoveFileExW(replacement.c_str(), object.c_str(), MOVEFILE_REPLACE_EXISTING), "could not replace the object");
+    fs::rename(replacement, object);
     rejects(Code::corrupt, [&] { read(*view, "integrity/evicted", 2); });
     {
         std::ofstream restored(replacement, std::ios::binary);
         restored << "good";
     }
-    check(MoveFileExW(replacement.c_str(), object.c_str(), MOVEFILE_REPLACE_EXISTING), "could not reinstall the object");
+    fs::rename(replacement, object);
     check(read(*view, "integrity/evicted", 2) == "go", "reinstalled immutable bytes did not rebind to the digest");
 }
 
@@ -823,9 +2458,6 @@ static void retainedDecoderCorpus() {
 
 static void sharedRetainedObjects(Fixture& fixture) {
     constexpr size_t size = 4096, budget = 6144;
-    editCatalog(fixture,
-        "CREATE TABLE retained_content_sources (id TEXT PRIMARY KEY,byte_length INTEGER,kind TEXT,snapshot_id TEXT,"
-        "object_format TEXT,object_id TEXT,byte_semantics TEXT,compressed_bytes BLOB) WITHOUT ROWID", 0);
     const auto registerSource = [&](char byte, std::string_view compressed, const std::string& oid, const char* format) {
         const auto id = detail::hashOf(std::string(size, byte));
         const auto snapshot = detail::hashOf(unhex(compressed));
@@ -885,7 +2517,7 @@ static void sharedRetainedObjects(Fixture& fixture) {
             "',compressed_bytes=X'" + replacement + "' WHERE id='" + second + "'");
         rejects(Code::corrupt, [&] { catalog.completeRetained(second, *inFlight.retained, verified.data()); });
         const auto current = catalog.lookupRead(second);
-        check(!current.object && current.retained && current.retained->snapshotId == snapshot,
+        check(!current.object && current.retained && current.retained->snapshot() == snapshot,
               "an obsolete in-flight proof wrote CAS or consumed the current source");
     }
     check(read(*a, "second.bin", size) == std::string(size, 'B'), "SHA-256 Git source did not materialize after replacement");
@@ -961,6 +2593,7 @@ static void explicitDiscard(Fixture& fixture) {
           "explicit discard without a confirmed receipt did not return to baseline");
 }
 
+#ifdef _WIN32
 static Engine crashEngine(const fs::path& root) {
     const auto object = detail::hashOf("abcdefgh");
     return Engine(root / "objects", root / "checkpoints", detail::hashOf("crash baseline"),
@@ -995,7 +2628,70 @@ static void abruptStop(const Fixture& fixture, const fs::path& executable) {
 }
 
 int wmain(int argc, wchar_t** argv) {
+#else
+int main(int argc, char** argv) {
+#endif
     try {
+        if (argc > 1) {
+            const auto name = fs::path(argv[1]).u8string();
+            if (name.compare(0, 10, "temporary-") == 0) {
+                if (argc != 2) throw std::runtime_error("temporary core fixture does not take arguments: " + name);
+                if (name == "temporary-disjoint-writers") disjointWritersAcrossSpill();
+                else if (name == "temporary-stream-ignore") streamIgnoreRules();
+                else if (name == "temporary-namespace-tombstone") ignoredNamespaceTombstone();
+                else if (name == "temporary-carried-index-owner") carriedIndexSurvivesMove();
+                else if (name == "temporary-namespace-lexical-order") restrictedNamespaceLexicalOrder();
+                else if (name == "temporary-namespace-ignored-rename") ignoredDirectoryRenameProjection();
+                else if (name == "temporary-sharing-lifecycle") temporarySharingLifecycle();
+                else if (name == "temporary-sharing-sparse") temporarySharingSparse();
+                else if (name == "temporary-sharing-wide") temporarySharingWideCounters();
+                else if (name == "temporary-sharing-sources") temporarySharingSources();
+                else if (name == "temporary-sharing-interrupted") {
+#ifdef OMP_WORKSPACE_TEMPORARY_TEST
+                    temporarySharingInterrupted();
+#else
+                    throw std::runtime_error("temporary-sharing-interrupted requires OMP_WORKSPACE_TEMPORARY_TEST");
+#endif
+                } else if (name == "temporary-flush-progress") {
+#ifdef OMP_WORKSPACE_TEMPORARY_TEST
+                    boundedFlushProgress();
+#else
+                    throw std::runtime_error("temporary-flush-progress requires OMP_WORKSPACE_TEMPORARY_TEST");
+#endif
+                } else throw std::runtime_error("unknown temporary core fixture: " + name);
+                return 0;
+            }
+        }
+#ifdef OMP_WORKSPACE_CLONE_TEST
+        if (argc == 3) {
+            const auto name = fs::path(argv[1]).u8string();
+            if (name == "git-flush-retry") {
+                gitFlushRetry(argv[2]);
+                return 0;
+            }
+            if (name == "write-content-vectors") {
+                writeContentVectors(argv[2]);
+                return 0;
+            }
+            if (name == "read-content-vectors") {
+                readContentVectors(argv[2]);
+                return 0;
+            }
+            if (name == "read-vector-with-unsafe-fragment-id") {
+                readVectorWithUnsafeFragmentId(argv[2]);
+                return 0;
+            }
+        }
+        if (argc == 2) {
+            const auto name = fs::path(argv[1]).u8string();
+            if (name == "checkpoint-native-clone") checkpointNativeClone();
+            else if (name == "clone-fallback-and-failure") checkpointCloneFailures();
+            else if (name == "checkpoint-rejects-unsafe-row-id") checkpointRejectsUnsafeRowId();
+            else throw std::runtime_error("unknown core fixture: " + name);
+            return 0;
+        }
+#endif
+#ifdef _WIN32
         if (argc == 3) {
             auto engine = crashEngine(argv[1]);
             const std::wstring id(argv[2]);
@@ -1064,6 +2760,9 @@ int wmain(int argc, wchar_t** argv) {
         std::cout << "PASS durable restore, generation fencing, abrupt stop and uncertain/corrupt recovery\n";
         explicitDiscard(fixture);
         std::cout << "PASS non-publishing capture and explicit discard of a closed provider's uncertain tail\n";
+#else
+        throw std::runtime_error("select a portable clone fixture");
+#endif
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         return 1;
