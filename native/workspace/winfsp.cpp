@@ -1,11 +1,10 @@
 #include "winfsp.hpp"
 #include "core-budget.hpp"
+#include "windows-user.hpp"
 
 #include <winfsp/winfsp.h>
 #include <sddl.h>
 #include <bcrypt.h>
-#include <shellapi.h>
-#include <objbase.h>
 #include <winternl.h>
 #include <algorithm>
 #include <array>
@@ -130,9 +129,9 @@ struct LocalMemory {
     ~LocalMemory() { if (address) LocalFree(address); }
 };
 
-WinHandle processToken(HANDLE process) {
+WinHandle processToken(HANDLE process, DWORD access = TOKEN_QUERY) {
     HANDLE token;
-    if (!OpenProcessToken(process, TOKEN_QUERY, &token))
+    if (!OpenProcessToken(process, access, &token))
         throw Failure("WINFSP_SECURITY", "Could not open provider identity token.");
     return WinHandle{token};
 }
@@ -299,15 +298,11 @@ static uint32_t preflight() {
     return version;
 }
 
-int runMountManager(int argc, char** argv) {
-    try { return mountManagerChild(argc, argv); }
-    catch (const Failure& error) { return std::strcmp(error.code, mountPathFailed) == 0 ? helperBadTemp : helperRejected; }
-    catch (const std::exception&) { return helperRejected; }
-}
+void attachElevatedHost(char** argv) { attachHost(argv); }
 
 struct Mount::State {
     FSP_FILE_SYSTEM* fs = nullptr;
-    MountManagerHelper mountManager;
+    FSP_FILE_SYSTEM_OPERATION_GUARD* enter = nullptr;
     std::optional<PinnedTemp> directMount;
     bool started = false;
     std::atomic_bool stopped{false};
@@ -352,6 +347,7 @@ struct Mount::State {
     // standby indefinitely without issuing Close. A metadata-only open/close
     // lets FlushAndPurgeOnCleanup run again; only the real Close retires a handle.
     void drainSections() {
+        workspace::windows::useUserToken();
         std::unique_lock guard(releaseLock);
         while (!stopPurge) {
             released.wait(guard, [&] { return stopPurge || (purging && cleanedFiles); });
@@ -383,8 +379,8 @@ struct Mount::State {
     }
 
     ~State() { unmount(); }
-    bool unmount() noexcept {
-        if (!fs) return true;
+    void unmount() noexcept {
+        if (!fs) return;
         if (purgeWorker.joinable()) {
             {
                 std::lock_guard guard(releaseLock);
@@ -393,14 +389,14 @@ struct Mount::State {
             released.notify_all();
             purgeWorker.join();
         }
-        const auto removed = mountManager.stop();
-        // WinFsp releases its own delete-on-close junction handle.
-        api().FspFileSystemRemoveMountPoint(fs);
+        {
+            workspace::windows::ProcessAccess access;
+            api().FspFileSystemRemoveMountPoint(fs);
+        }
         directMount.reset();
         if (started) api().FspFileSystemStopDispatcher(fs);
         api().FspFileSystemDelete(fs);
         fs = nullptr;
-        return removed;
     }
     static State& get(FSP_FILE_SYSTEM* fs) { return *static_cast<State*>(fs->UserContext); }
     static const FSP_FILE_SYSTEM_INTERFACE& callbacks();
@@ -408,8 +404,6 @@ struct Mount::State {
     void operational() const {
         if (!fs || stopped)
             throw Failure("PROVIDER_LOST", "WinFsp dispatcher stopped; workspace results are unconfirmed.");
-        if (!mountManager.running())
-            throw Failure("PROVIDER_LOST", "WinFsp Mount Manager helper exited; workspace results are unconfirmed.");
     }
 
     Path path(std::wstring_view name) const {
@@ -877,8 +871,18 @@ Mount::Mount(std::string instance, const std::filesystem::path& parent, detail::
         state.directory = mountPath(dosPath(temp.handle), nonce);
     }
     auto attachPath = probeOnly ? state.directory : L"\\\\.\\" + state.directory;
-    check(api().FspFileSystemPreflight(device, attachPath.data()), "WINFSP_UNAVAILABLE",
-        "WinFsp driver or the private directory mount point is unavailable");
+    if (!probeOnly && !workspace::windows::userToken)
+        throw Failure(elevationFailed, "Start the Windows workspace through the elevated Conductor launch.");
+    if (!probeOnly) {
+        state.directMount.emplace(temp.handle, nonce, state.acl.address);
+        requireWin(same(mountPath(state.directMount->path, nonce), state.directory), mountPathFailed,
+            "The workspace TEMP path changed before the WinFsp mount.");
+    }
+    {
+        workspace::windows::ProcessAccess access;
+        check(api().FspFileSystemPreflight(device, attachPath.data()), "WINFSP_UNAVAILABLE",
+            "WinFsp driver or the private directory mount point is unavailable");
+    }
     FSP_FSCTL_VOLUME_PARAMS params{};
     params.Version = sizeof params;
     params.SectorSize = 512;
@@ -895,20 +899,18 @@ Mount::Mount(std::string instance, const std::filesystem::path& parent, detail::
     wcscpy_s(params.FileSystemName, L"Conductor");
     check(api().FspFileSystemCreate(device, &params, &State::callbacks(), &state.fs), "WINFSP_MOUNT", "Cannot create WinFsp volume");
     state.fs->UserContext = &state;
+    state.enter = state.fs->EnterOperation;
+    state.fs->EnterOperation = [](FSP_FILE_SYSTEM* fs, FSP_FSCTL_TRANSACT_REQ* request, FSP_FSCTL_TRANSACT_RSP* response) -> NTSTATUS {
+        workspace::windows::useUserToken();
+        const auto enter = State::get(fs).enter;
+        return enter ? enter(fs, request, response) : STATUS_SUCCESS;
+    };
     check(api().FspFileSystemStartDispatcher(state.fs, 0), "WINFSP_MOUNT", "Cannot start WinFsp dispatcher");
     state.started = true;
-    if (probeOnly || isElevated(GetCurrentProcess())) {
-        if (!probeOnly) {
-            state.directMount.emplace(temp.handle, nonce, state.acl.address);
-            requireWin(same(mountPath(state.directMount->path, nonce), state.directory), mountPathFailed,
-                "The provider's TEMP path changed before the WinFsp mount.");
-        }
+    {
+        workspace::windows::ProcessAccess access;
         check(api().FspFileSystemSetMountPointEx(state.fs, attachPath.data(), state.acl.address),
             "WINFSP_MOUNT", "Cannot attach WinFsp to the private directory mount point");
-    } else {
-        const auto pins = pinDirectories(state.directory.substr(0, state.directory.rfind(L'\\')));
-        requireWin(sameFile(temp.handle, pins.back().handle), mountPathFailed, "The provider's TEMP directory was replaced.");
-        state.mountManager.start(state.fs->VolumeHandle, temp.handle, nonce);
     }
     state.mounted = {narrow(state.directory), state.identity(state.directory, volumeRootId, !probeOnly), nullptr};
 }
@@ -1029,7 +1031,7 @@ void Mount::close(std::function<void()> onIdle) {
         }
         state.closing = true;
     }
-    if (!state.unmount()) throw Failure("PROVIDER_LOST", "WinFsp Mount Manager helper did not confirm mount cleanup.");
+    state.unmount();
 }
 
 uint32_t probe() {

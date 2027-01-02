@@ -254,7 +254,7 @@ live('keeps shared switched directories independent across WinFsp handles and re
   });
 }, 20_000);
 
-function expectUnelevated(pid: number) {
+function expectElevation(pid: number, expected: boolean) {
   const kernel = dlopen('kernel32.dll', {
     OpenProcess: { args: ['u32', 'i32', 'u32'], returns: 'u64' },
     CloseHandle: { args: ['u64'], returns: 'i32' },
@@ -270,7 +270,7 @@ function expectUnelevated(pid: number) {
     expect(security.symbols.OpenProcessToken(owner, 8, ptr(token))).not.toBe(0); // TOKEN_QUERY
     expect(security.symbols.GetTokenInformation(token[0], 20, ptr(elevated), 4, ptr(size))).not.toBe(0); // TokenElevation
     expect(size[0]).toBe(4);
-    expect(elevated[0], `PID ${pid} must run without elevation`).toBe(0);
+    expect(elevated[0], `Unexpected elevation for PID ${pid}`).toBe(Number(expected));
   } finally {
     if (token[0]) kernel.symbols.CloseHandle(token[0]);
     if (owner) kernel.symbols.CloseHandle(owner);
@@ -279,8 +279,20 @@ function expectUnelevated(pid: number) {
   }
 }
 
+function workspaceGitPid(pid: number) {
+  const children = Bun.spawnSync(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command',
+    `Get-CimInstance Win32_Process -Filter "ParentProcessId=${pid}" -ErrorAction Stop | Select-Object Name,ProcessId | ConvertTo-Json -Compress`],
+    { windowsHide: true });
+  expect(children.exitCode, children.stderr.toString()).toBe(0);
+  const rows: { Name: string; ProcessId: number }[] = [JSON.parse(children.stdout.toString())].flat();
+  expect(rows.some(row => row.Name === 'omp-workspace.exe')).toBe(false);
+  const git = rows.find(row => row.Name === 'git.exe');
+  if (!git) throw new Error('Expected a live Git object reader.');
+  return git.ProcessId;
+}
+
 live('resolves Node realpaths on WinFsp and refuses to unmount a held directory', async () => {
-  expectUnelevated(process.pid);
+  expectElevation(process.pid, false);
   await withWorkspace(async workspace => {
     const view = await workspace.openView('group-a', 1);
     const { pid, backend, mountRoot } = await workspace.status();
@@ -288,7 +300,9 @@ live('resolves Node realpaths on WinFsp and refuses to unmount a held directory'
     expect(dirname(view.cwd)).toBe(mountRoot);
     expect(pid).not.toBe(process.pid);
     const identity = processIdentity(pid);
-    expectUnelevated(pid);
+    expectElevation(pid, true);
+    expect(readFileSync(join(view.cwd, 'shared.txt'), 'utf8')).toBe('original');
+    expectElevation(workspaceGitPid(pid), false);
     const child = Bun.spawn(['node', '--input-type=module', '-e', `
       import { readFile, realpath, writeFile } from 'node:fs/promises';
       const paths = await Promise.all(['.', 'hot', 'hot/input.txt'].map(path => realpath(path)));
@@ -669,6 +683,25 @@ live('WinFsp directory mounts give teams independent leases, captures and crash 
   }
 }, 15_000);
 
+live('cancellation after elevation stops the exact process before mounting', async () => {
+  const baseline = fixture();
+  const cancel = new AbortController();
+  const reason = new Error('Cancelled before hello');
+  let owner: { pid: number; identity: string } | undefined;
+  try {
+    const result = await mountWorkspace(baseline, 1, {
+      instance: crypto.randomUUID(), signal: cancel.signal,
+      onSpawn(process) {
+        owner = process;
+        expect(processOwnerState(owner.pid, owner.identity)).toBe('active');
+        cancel.abort(reason);
+      },
+    }).catch(error => error);
+    expect(result).toBe(reason);
+    expect(processOwnerState(owner!.pid, owner!.identity)).toBe('stopped');
+  } finally { rmSync(baseline.root, { recursive: true, force: true }); }
+}, 180_000);
+
 live('does not reuse cached control success after the owning WinFsp provider dies', async () => {
   const baseline = fixture();
   try {
@@ -687,12 +720,59 @@ live('does not reuse cached control success after the owning WinFsp provider die
       const provider = kernel.symbols.OpenProcess(0x00100000, false, status.pid);
       expect(BigInt(provider)).not.toBe(0n);
       try {
-        process.kill(status.pid);
-        expect(kernel.symbols.WaitForSingleObject(provider, 5_000)).toBe(0);
+        // The ordinary host cannot terminate an administrator process by PID.
+        // Disconnect both streams and observe the exact mounted process exit.
+        if (!('abort' in workspace) || typeof workspace.abort !== 'function') throw new Error('Missing owner transport.');
+        await workspace.abort();
+        expect(kernel.symbols.WaitForSingleObject(provider, 0)).toBe(0);
       } finally { kernel.symbols.CloseHandle(provider); }
       await expectRefusal(workspace.status(), 'PROVIDER_LOST');
       await expectRefusal(workspace.openView('group-a', 1), 'PROVIDER_LOST');
       expect(existsSync(status.mountRoot)).toBe(false);
     } finally { kernel.close(); }
   } finally { rmSync(baseline.root, { recursive: true, force: true }); }
-});
+}, 180_000);
+
+live('releases the mounted workspace and Git reader when its host dies during status verification', async () => {
+  const { root } = fixture();
+  const owner = Bun.spawn([process.execPath, '-e', `
+    import { prepareBaseline } from './src/baseline/baseline.ts';
+    import { mountWorkspace } from './src/workspace/workspace.ts';
+    const mount = await mountWorkspace(prepareBaseline(process.argv[1]), 1);
+    const { cwd } = await mount.openView('orphan-test', 1);
+    if (await Bun.file(cwd + '/shared.txt').text() !== 'original') throw new Error('Unexpected mounted bytes.');
+    const { pid, mountRoot } = await mount.status();
+    console.log(JSON.stringify({ pid, mountRoot }));
+    for (;;) await mount.status();
+  `, root], { cwd: dirname(import.meta.dir), stdout: 'pipe', stderr: 'inherit', windowsHide: true });
+  try {
+    const { value } = await owner.stdout.getReader().read();
+    if (!value) throw new Error(`Host exited before mounting: ${await owner.exited}`);
+    const { pid, mountRoot } = JSON.parse(Buffer.from(value).toString()) as { pid: number; mountRoot: string };
+    const identity = processIdentity(pid);
+    const gitPid = workspaceGitPid(pid);
+    const gitIdentity = processIdentity(gitPid);
+    expect(existsSync(mountRoot)).toBe(true);
+    const kernel = dlopen('kernel32.dll', {
+      OpenProcess: { args: ['u32', 'bool', 'u32'], returns: 'u64' },
+      WaitForSingleObject: { args: ['u64', 'u32'], returns: 'u32' },
+      CloseHandle: { args: ['u64'], returns: 'bool' },
+    });
+    const handles = [pid, gitPid].map(id => kernel.symbols.OpenProcess(0x00100000, false, id));
+    try {
+      owner.kill('SIGKILL');
+      await owner.exited;
+      for (const handle of handles) expect(kernel.symbols.WaitForSingleObject(handle, 10_000)).toBe(0);
+    } finally {
+      for (const handle of handles) if (handle) kernel.symbols.CloseHandle(handle);
+      kernel.close();
+    }
+    expect(processOwnerState(pid, identity)).toBe('stopped');
+    expect(processOwnerState(gitPid, gitIdentity)).toBe('stopped');
+    expect(existsSync(mountRoot)).toBe(false);
+  } finally {
+    if (owner.exitCode === null) owner.kill();
+    await owner.exited;
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 180_000);

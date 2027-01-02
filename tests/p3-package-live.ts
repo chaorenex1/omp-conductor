@@ -137,10 +137,12 @@ function install(staging: string, evidence: string): Install {
   const manifest = join(pkg, dist, 'manifest.json');
   const metadata = JSON.parse(readFileSync(manifest, 'utf8'));
   const capability = `content-objects+collect-v3+discovery-fence-v${platform === 'darwin' ? 0 : 1}+mapping-attestation-v2+retained-sources-v1+directory-mount-v1` +
-    (windows ? '+mount-manager-v1' : '') +
+    (windows ? '+elevated-workspace-v1' : '') +
     '+writer-release-v1+mount-idle-v1+git-baseline-v1+ephemeral-ignore-v1+temporary-pool-v1+unified-budget-v1+live-checkpoint-status-v1+temporary-sharing-v1+content-delta-v1';
-  assert.deepEqual(metadata, { platform, arch, backend, protocol: 18, capability,
-    sha256: sha256(readFileSync(executable)), enabled: true });
+  assert.deepEqual(metadata, {
+    platform, arch, backend, protocol: 18, capability,
+    sha256: sha256(readFileSync(executable)), enabled: true
+  });
   if (!windows) assert(lstatSync(executable).mode & 0o111, 'npm stripped provider execute permission');
   // The real probe checkpoint exceeds MAX_PATH under a routine nested TEMP.
   const probeTempBase = join(staging, 'probe-temp-');
@@ -161,7 +163,7 @@ async function componentRefusals(root: string, staged: Install) {
   const { launcher, executable, manifest } = staged;
   const expected = readFileSync(manifest);
   const metadata = JSON.parse(expected.toString());
-  const previousCapability = windows ? metadata.capability.replace('+mount-manager-v1', '') :
+  const previousCapability = windows ? metadata.capability.replace('+elevated-workspace-v1', '+mount-manager-v1') :
     metadata.capability.replace(/\+content-delta-v1$/, '').replace('+collect-v3+', '+collect-v2+');
   assert.notEqual(previousCapability, metadata.capability);
   const program = readFileSync(executable);

@@ -1,5 +1,6 @@
 #ifdef _WIN32
 #include "winfsp.hpp"
+#include "windows-user.hpp"
 #include <windows.h>
 #include <bcrypt.h>
 #else
@@ -508,7 +509,7 @@ constexpr auto componentCapability = "content-objects+collect-v3"
 #endif
     "+mapping-attestation-v2+retained-sources-v1+directory-mount-v1"
 #ifdef _WIN32
-    "+mount-manager-v1"
+    "+elevated-workspace-v1"
 #endif
     "+writer-release-v1+mount-idle-v1"
     "+git-baseline-v1+ephemeral-ignore-v1+temporary-pool-v1+unified-budget-v1+live-checkpoint-status-v1"
@@ -757,6 +758,9 @@ class MountNotifications {
 public:
     MountNotifications(const Pipe& pipe, uint64_t epoch, Budget& budget, ControlWindow& window)
         : emitter_([this, &pipe, &budget, &window, epoch] {
+#ifdef _WIN32
+        workspace::windows::useUserToken();
+#endif
         try {
             std::unique_lock lock(mutex_);
             while (!stopped_) {
@@ -1348,6 +1352,23 @@ void probeCatalog() {
 
 int run() {
     const Pipe pipe;
+#ifdef _WIN32
+    if (workspace::windows::userToken) {
+        // ShellExecute cannot pass a private environment. Only accept these
+        // settings over the connected host handles, never via argv or a file.
+        std::vector<uint8_t> settings;
+        if (!pipe.receive(settings, 1024 * 1024)) return 2;
+        Input input(settings);
+        for (const auto name : {L"OMP_WORKSPACE_PIPE_KEY", L"TEMP", L"TMP", L"OMP_WORKSPACE_GIT_EXE",
+            L"OMP_WORKSPACE_GIT_COMMON_DIR", L"OMP_WORKSPACE_GIT_COMMON_IDENTITY",
+            L"OMP_WORKSPACE_GIT_OBJECT_FORMAT", L"OMP_WORKSPACE_GIT_ROOT_IDENTITY"}) {
+            const auto value = widen(input.text());
+            if (value.empty() || !SetEnvironmentVariableW(name, value.c_str()))
+                throw ProtocolError("Invalid Windows workspace launch setting.");
+        }
+        input.done();
+    }
+#endif
     const auto budget = std::make_shared<Budget>(detail::defaultBudgetBytes, detail::defaultIoHeadroomBytes, detail::defaultCompletionBytes);
     // Keep enough protected space to consume, reject and reply to control
     // requests and send lifecycle notifications even if file I/O is saturated.
@@ -1453,11 +1474,11 @@ int run() {
 int main(int argc, char** argv) {
     try {
 #ifdef _WIN32
-        if (argc > 1 && std::strcmp(argv[1], "--mount-manager") == 0) {
+        if (argc == 6 && std::strcmp(argv[1], "--workspace") == 0) {
             if (!SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32))
-                throw Failure("WINFSP_ELEVATION_FAILED",
-                    "Cannot restrict DLL search for the workspace mount helper (Win32 " + std::to_string(GetLastError()) + ").");
-            return workspace::mount::runMountManager(argc, argv);
+                throw Failure("WINFSP_ELEVATION_FAILED", "Cannot restrict workspace DLL search.");
+            workspace::mount::attachElevatedHost(argv);
+            return run();
         }
 #endif
         if (argc == 2 && std::strcmp(argv[1], "--discover") == 0) return discovery::run();

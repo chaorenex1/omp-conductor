@@ -4,6 +4,7 @@
 #include <climits>
 #ifdef _WIN32
 #include <cwchar>
+#include "windows-user.hpp"
 #else
 #include <csignal>
 #include <poll.h>
@@ -92,24 +93,11 @@ class GitBatchProcess {
         childError.adopt(CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &inheritable,
             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
         if (childError.value == INVALID_HANDLE_VALUE) systemFailure("opening Git batch diagnostics sink");
-        HANDLE handles[] = {childInput.value, childOutput.value, childError.value};
-        SIZE_T bytes = 0;
-        InitializeProcThreadAttributeList(nullptr, 1, 0, &bytes);
-        if (!bytes) systemFailure("sizing Git batch handle list");
-        const auto storage = std::make_unique<unsigned char[]>(bytes);
-        const auto list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.get());
-        if (!InitializeProcThreadAttributeList(list, 1, 0, &bytes)) systemFailure("initializing Git batch handle list");
-        const std::unique_ptr<std::remove_pointer_t<LPPROC_THREAD_ATTRIBUTE_LIST>, decltype(&DeleteProcThreadAttributeList)>
-            release(list, DeleteProcThreadAttributeList);
-        if (!UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles, sizeof handles, nullptr, nullptr))
-            systemFailure("restricting Git batch handle inheritance");
         STARTUPINFOEXW si{};
-        si.StartupInfo.cb = sizeof(si);
         si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
         si.StartupInfo.hStdInput = childInput.value;
         si.StartupInfo.hStdOutput = childOutput.value;
         si.StartupInfo.hStdError = childError.value;
-        si.lpAttributeList = list;
         std::wstring line = L"git --no-optional-locks --no-replace-objects";
         appendArgument(line, L"--git-dir=" + repo.native());
         if (ref.empty()) line += L" cat-file --batch";
@@ -139,9 +127,32 @@ class GitBatchProcess {
         if (!SetInformationJobObject(job_.value, JobObjectExtendedLimitInformation, &limits, sizeof limits))
             systemFailure("configuring local Git batch cleanup");
         PROCESS_INFORMATION process{};
-        if (!CreateProcessW(exe.c_str(), line.data(), nullptr, nullptr, TRUE,
-                CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED,
-                env.data(), repo.c_str(), &si.StartupInfo, &process)) systemFailure("starting local Git batch");
+        const DWORD flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED;
+        if (windows::userToken) {
+            // Secondary Logon transfers the three standard handles, not the
+            // caller's inheritable handle table. Git always gets the host token.
+            si.StartupInfo.cb = sizeof(STARTUPINFOW);
+            windows::ProcessAccess access;
+            if (!CreateProcessWithTokenW(windows::userToken, 0, exe.c_str(), line.data(),
+                    flags, env.data(), repo.c_str(), &si.StartupInfo, &process))
+                systemFailure("starting local Git batch as the workspace user");
+        } else {
+            HANDLE handles[] = {childInput.value, childOutput.value, childError.value};
+            SIZE_T bytes = 0;
+            InitializeProcThreadAttributeList(nullptr, 1, 0, &bytes);
+            if (!bytes) systemFailure("sizing Git batch handle list");
+            const auto storage = std::make_unique<unsigned char[]>(bytes);
+            const auto list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.get());
+            if (!InitializeProcThreadAttributeList(list, 1, 0, &bytes)) systemFailure("initializing Git batch handle list");
+            const std::unique_ptr<std::remove_pointer_t<LPPROC_THREAD_ATTRIBUTE_LIST>, decltype(&DeleteProcThreadAttributeList)>
+                release(list, DeleteProcThreadAttributeList);
+            if (!UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles, sizeof handles, nullptr, nullptr))
+                systemFailure("restricting Git batch handle inheritance");
+            si.StartupInfo.cb = sizeof(si);
+            si.lpAttributeList = list;
+            if (!CreateProcessW(exe.c_str(), line.data(), nullptr, nullptr, TRUE, flags | EXTENDED_STARTUPINFO_PRESENT,
+                    env.data(), repo.c_str(), &si.StartupInfo, &process)) systemFailure("starting local Git batch");
+        }
         child_.adopt(process.hProcess);
         Handle thread;
         thread.adopt(process.hThread);

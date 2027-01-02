@@ -15,6 +15,8 @@ npm.cmd install -g @chaorenex1/omp-conductor@latest
 omp-conductor.cmd --version
 ```
 
+用普通权限运行 `omp-conductor`。每个团队挂载工作区时，Windows 会请求以当前用户的管理员权限启动一个 `omp-workspace.exe`。它负责挂载和卸载，不再启动额外的挂载助手。Git 和项目文件操作仍使用普通用户权限。
+
 ### Linux x64（Debian 12 / Ubuntu 24.04）
 
 ```bash

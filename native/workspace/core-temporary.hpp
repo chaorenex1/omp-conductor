@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core-temporary-platform.hpp"
+#include "windows-user.hpp"
 
 #include <algorithm>
 #include <condition_variable>
@@ -212,7 +213,12 @@ private:
             if (const auto observer = temporaryTestOpened.load(std::memory_order_acquire)) observer(opened.nativeValue());
 #endif
             try {
-                reclaimer = std::thread([this] { reclaimLoop(); });
+                reclaimer = std::thread([this] {
+#ifdef _WIN32
+                    windows::useUserToken();
+#endif
+                    reclaimLoop();
+                });
             } catch (const std::system_error& error) {
                 throw Error(Code::resource, std::string("Starting temporary workspace reclamation: ") + error.what());
             }

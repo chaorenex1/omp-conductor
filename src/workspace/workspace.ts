@@ -1,4 +1,4 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { addAbortListener } from 'node:events';
 import { closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
@@ -7,7 +7,8 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { backend as workspaceBackend, driver, matchesWorkspaceProbe, protocol, providerPath, WorkspaceError } from '../../bin/workspace-component.mjs';
 export { workspaceBackend, WorkspaceError };
-import type { Readable } from 'node:stream';
+import type { Readable, Writable } from 'node:stream';
+import { launchWindowsWorkspace } from './windows-launch.ts';
 import type { BaseEntry, Baseline } from '../baseline/baseline.ts';
 import { digest, directoryIdentity } from '../baseline/baseline-git.ts';
 import { safeControl } from '../baseline/baseline-files.ts';
@@ -436,6 +437,31 @@ function decodeStats(response: Reader): WorkspaceStats {
   return stats;
 }
 
+interface WorkspaceProcess {
+  pid: number | undefined;
+  stdin: Writable;
+  stdout: Readable;
+  stderr?: Readable;
+  exited: Promise<number | null>;
+  abort(): void;
+}
+
+function launchUnixWorkspace(executable: string, env: NodeJS.ProcessEnv): WorkspaceProcess {
+  const child = spawn(executable, [], { env, stdio: 'pipe' });
+  const exited = Promise.withResolvers<number | null>();
+  child.once('exit', exited.resolve);
+  child.once('error', error => {
+    child.stdout.destroy(new WorkspaceTransportError(error.message));
+    exited.resolve(null);
+  });
+  return {
+    pid: child.pid, stdin: child.stdin, stdout: child.stdout, stderr: child.stderr, exited: exited.promise,
+    abort() {
+      if (child.exitCode === null && child.signalCode === null && !child.killed) child.kill();
+    },
+  };
+}
+
 class Control implements Workspace {
   private readonly reader: PipeReader;
   private readonly exited: Promise<number | null>;
@@ -450,23 +476,21 @@ class Control implements Workspace {
   private readonly writerListeners = new Set<(event: WorkspaceWritersReleased) => void>();
   private readonly idleListeners = new Set<() => void>();
 
-  constructor(private readonly provider: ChildProcessWithoutNullStreams, private readonly epoch: number,
+  constructor(private readonly provider: WorkspaceProcess, private readonly epoch: number,
     private readonly instance: string, private readonly teamId?: string) {
     this.reader = new PipeReader(provider.stdout, r => this.mountNotification(r));
-    const exit = Promise.withResolvers<number | null>();
-    this.exited = exit.promise;
-    provider.once('exit', code => {
+    this.exited = provider.exited.then(code => {
       this.writerListeners.clear();
       this.idleListeners.clear();
-      exit.resolve(code);
+      return code;
     });
-    provider.once('error', error => { this.reader.fail(new WorkspaceTransportError(error.message)); exit.resolve(null); });
     provider.stdin.on('error', error => this.reader.fail(new WorkspaceTransportError(error.message)));
-    provider.stderr.setEncoding('utf8').on('data', text => { this.diagnostic = (this.diagnostic + text).slice(-4096); });
+    provider.stderr?.setEncoding('utf8').on('data', text => { this.diagnostic = (this.diagnostic + text).slice(-4096); });
   }
 
   abort() {
-    if (this.provider.exitCode === null && this.provider.signalCode === null && !this.provider.killed) this.provider.kill();
+    this.provider.abort();
+    return this.exited;
   }
 
   async stopFailedStart() {
@@ -493,7 +517,7 @@ class Control implements Workspace {
       const timeout = setTimeout(() => {
         if (windowsMount) {
           deadline.reject(new WorkspaceTransportError(
-            'Windows workspace mounting timed out. Cancel any still-open administrator prompt before retrying the same team.'));
+            'Windows workspace did not finish mounting after elevation.'));
         } else {
           const action = Object.entries(Command).find(([, value]) => value === command)?.[0] ?? command;
           deadline.reject(new WorkspaceTransportError(`Workspace provider did not answer ${action} in time.`));
@@ -874,9 +898,6 @@ export async function mountWorkspace(baseline: Baseline, epoch: number, registra
   if (!fromProject || !isAbsolute(fromProject) && fromProject !== '..' && !fromProject.startsWith(`..${sep}`)) {
     throw new WorkspaceError('WORKSPACE_ROOT', 'The workspace temporary directory must be outside the real project.');
   }
-  const env = process.platform === 'win32'
-    ? { SystemRoot: process.env.SystemRoot, TEMP: temporary, TMP: temporary }
-    : { PATH: '/usr/bin:/bin:/usr/sbin:/sbin', TMPDIR: temporary };
   if (baseline.gitBaseline && baseline.gitBaseline.version !== 1) {
     throw new WorkspaceError('WORKSPACE_PROTOCOL', 'Unsupported Git workspace baseline version.');
   }
@@ -895,12 +916,10 @@ export async function mountWorkspace(baseline: Baseline, epoch: number, registra
   };
   const key = crypto.randomUUID();
   const instance = registration?.instance ?? crypto.randomUUID();
-  const provider = spawn(providerExe, [], {
-    env: { ...env, ...gitEnv, OMP_WORKSPACE_PIPE_KEY: key },
-    stdio: 'pipe', windowsHide: true,
-  });
+  const provider = process.platform === 'win32'
+    ? await launchWindowsWorkspace(providerExe, windowsHelloTimeout, signal)
+    : launchUnixWorkspace(providerExe, { PATH: '/usr/bin:/bin:/usr/sbin:/sbin', TMPDIR: temporary, ...gitEnv, OMP_WORKSPACE_PIPE_KEY: key });
   const control = new Control(provider, epoch, instance, teamId);
-  // The helper's authority is tied to the starting provider's lifetime.
   using cancellation = signal && addAbortListener(signal, () => control.abort());
   try {
     if (registration) {
@@ -911,6 +930,13 @@ export async function mountWorkspace(baseline: Baseline, epoch: number, registra
       registration.onSpawn({ pid, identity: processIdentity(pid) });
     }
     signal?.throwIfAborted();
+    if (process.platform === 'win32') {
+      const settings = new Writer();
+      for (const value of [key, temporary, temporary, gitEnv.OMP_WORKSPACE_GIT_EXE, gitEnv.OMP_WORKSPACE_GIT_COMMON_DIR,
+        gitEnv.OMP_WORKSPACE_GIT_COMMON_IDENTITY, gitEnv.OMP_WORKSPACE_GIT_OBJECT_FORMAT, gitEnv.OMP_WORKSPACE_GIT_ROOT_IDENTITY])
+        settings.text(value);
+      provider.stdin.write(settings.frame());
+    }
     await control.start(key, baseline, registration?.gitDeltaGrant);
     signal?.throwIfAborted();
     if (directoryIdentity(baseline.root) !== baseline.rootIdentity) {

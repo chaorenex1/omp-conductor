@@ -12,14 +12,15 @@ const temporarySharing = `${liveCheckpoint}+temporary-sharing-v1`;
 
 test.skipIf(!enabled)('requires ABI 18 and the complete platform-specific capabilities', () => {
   const windows = process.platform === 'win32';
-  const mountManager = '+mount-manager-v1+writer-release-v1';
+  const elevated = '+elevated-workspace-v1+writer-release-v1';
   const previous = temporarySharing.replace('+collect-v3+', '+collect-v2+');
   const ordinary = `${temporarySharing}+content-delta-v1`;
-  const managed = ordinary.replace('+writer-release-v1', mountManager);
+  const managed = ordinary.replace('+writer-release-v1', elevated);
+  expect(matchesWorkspaceProbe(`OMP-WORKSPACE 18 ${backend} 1 ${managed.replace('elevated-workspace', 'mount-manager')}`)).toBe(false);
   const current = windows ? managed : ordinary;
   for (const incomplete of [beforeGitBaseline, gitBaseline, ephemeralIgnore, temporaryPool, unifiedBudget, liveCheckpoint,
     temporarySharing, previous, `${previous}+content-delta-v1`]) {
-    const capability = windows ? incomplete.replace('+writer-release-v1', mountManager) : incomplete;
+    const capability = windows ? incomplete.replace('+writer-release-v1', elevated) : incomplete;
     expect(matchesWorkspaceProbe(`OMP-WORKSPACE 18 ${backend} 1 ${capability}`)).toBe(false);
   }
   expect(matchesWorkspaceProbe(`OMP-WORKSPACE 18 ${backend} 1 ${windows ? ordinary : managed}`)).toBe(false);

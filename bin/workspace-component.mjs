@@ -9,7 +9,7 @@ const fenceProtocolFor = platform => platform === 'darwin' ? 0 : 1;
 export const discoveryFenceProtocol = fenceProtocolFor(process.platform);
 const capabilityFor = platform =>
   `content-objects+collect-v${collectionProtocol}+discovery-fence-v${fenceProtocolFor(platform)}+mapping-attestation-v2+retained-sources-v1+directory-mount-v1` +
-  (platform === 'win32' ? '+mount-manager-v1' : '') +
+  (platform === 'win32' ? '+elevated-workspace-v1' : '') +
   '+writer-release-v1+mount-idle-v1+git-baseline-v1+ephemeral-ignore-v1+temporary-pool-v1+unified-budget-v1+live-checkpoint-status-v1+temporary-sharing-v1+content-delta-v1';
 export const target = `${process.platform}-${process.arch}`;
 export const native = fileURLToPath(new URL('../native/workspace/', import.meta.url));

@@ -3022,7 +3022,12 @@ static std::exception_ptr sealPending(Branch& branch, std::unique_lock<std::shar
 void Repo::scheduleSharing(const std::shared_ptr<Branch>& branch, ShareDelay delay) {
     std::lock_guard guard(sharingLock);
     if (sharingStopped.load() || branch->sharingQueued) return;
-    if (!sharingThread.joinable()) sharingThread = std::thread([this] { runSharing(); });
+    if (!sharingThread.joinable()) sharingThread = std::thread([this] {
+#ifdef _WIN32
+        windows::useUserToken();
+#endif
+        runSharing();
+    });
     sharingQueue.emplace(ShareClock::now() + delay, ShareTask{branch, delay});
     branch->sharingQueued = true;
     sharingReady.notify_one();
