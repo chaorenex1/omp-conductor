@@ -524,10 +524,10 @@ function compareTrees(base: Tree, ours: Tree, theirs: Tree, objects: Contributio
   const { nodes: C, paths: targetPaths } = index(theirs, 'theirs');
   if (conflicts.length) return failed();
 
-  // Only independently created virtual directories can share a namespace slot.
-  // Rekey before comparing children so nested joins do not depend on tree order.
+  // Only fresh directories can share a name. Keep the target identity so
+  // delivery verifies the existing directory rather than trying to create it.
   let joined: Map<string, string> | undefined;
-  if (branch && !branch.physicalPaths) for (const [path, local] of ours) {
+  if (branch) for (const [path, local] of ours) {
     if (local.mode !== directoryMode || !local.fileId || local.baseFileId) continue;
     const target = theirs.get(path);
     if (!target?.fileId || target.baseFileId || !equalEntry(local, target) || local.fileId === target.fileId) continue;

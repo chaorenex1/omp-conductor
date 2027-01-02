@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { digest, git } from '../src/baseline/baseline-git.ts';
@@ -15,6 +15,7 @@ import { pushBranch, saveBranch } from '../src/workspace/branch-state.ts';
 import { ledgerTransaction, recoverGroup, writeState } from '../src/workspace/checkpoints.ts';
 import { mountWorkspace, type Workspace } from '../src/workspace/workspace.ts';
 import { deliveryRepository, deliveryTeam, gitDeliveryTeam, saveMainline, type DeliveryTeam } from './fixtures/team-delivery.ts';
+import { sandbox, withEnvironment } from './fixtures/git-baseline.ts';
 
 const base = 'alpha=0; beta=0; user=0\n';
 const files = { 'a.txt': base, 'b.txt': 'original b\n', 'draft.txt': 'original draft\n' };
@@ -40,10 +41,15 @@ function readGitState(root: string) {
   };
 }
 
-async function mountDelivery({ baseline, lease, store }: DeliveryTeam) {
-  const provider = await mountWorkspace(baseline, lease.runEpoch, {
+// WinFsp pins TEMP while mounted. Keep it outside the protected repository's ancestry.
+function withMountTemp<T>(temp: string, start: () => Promise<T>) {
+  return withEnvironment({ TMP: temp, TEMP: temp, TMPDIR: temp }, start);
+}
+
+async function mountDelivery({ baseline, lease, store }: DeliveryTeam, temp: string) {
+  const provider = await withMountTemp(temp, () => mountWorkspace(baseline, lease.runEpoch, {
     instance: crypto.randomUUID(), teamId: lease.goalId, onSpawn() {},
-  });
+  }));
   try {
     return { provider, cwd: (await recoverGroup(store, provider, 'main')).cwd };
   } catch (error) {
@@ -53,6 +59,7 @@ async function mountDelivery({ baseline, lease, store }: DeliveryTeam) {
 }
 
 live('two mounted teams stage and deliver disjoint batches without touching drafts, staged data, or Git HEAD', async () => {
+  using mountArea = sandbox();
   const root = deliveryRepository(files, path => {
     writeFileSync(join(path, 'a.txt'), 'existing staged bytes\n');
     git(path, ['add', 'a.txt']).check();
@@ -71,7 +78,7 @@ live('two mounted teams stage and deliver disjoint batches without touching draf
       mounts.push(provider);
       return { provider, cwd: (await recoverGroup(store, provider, 'main')).cwd };
     };
-    const [one, two] = await Promise.all([start(a), start(b)]);
+    const [one, two] = await withMountTemp(mountArea.dir, () => Promise.all([start(a), start(b)]));
     expect(one.cwd).not.toBe(two.cwd);
     const index = readFileSync(a.baseline.repository.indexPath);
     expect(bytes(one.cwd, 'a.txt')).toBe(base);
@@ -137,7 +144,99 @@ live('two mounted teams stage and deliver disjoint batches without touching draf
   }
 }, 30_000);
 
+live('teams on an unborn branch reuse real and previously delivered directories without adopting replacements', async () => {
+  using area = sandbox();
+  const root = area.folder();
+  const temp = area.folder('mounts');
+  const teams: DeliveryTeam[] = [];
+  const mounts: Workspace[] = [];
+  const parent = '.omp/skills/x-search';
+  const shared = `${parent}/shared`;
+  const first = `${shared}/a.txt`, second = `${shared}/b.txt`;
+  const inode = (path: string) => statSync(join(root, path), { bigint: true }).ino;
+  try {
+    git(root, ['init', '-b', 'main', '--template=']).check();
+    const start = async (name: string, path: string) => {
+      const team = await gitDeliveryTeam(root, name);
+      teams.push(team);
+      const { provider, cwd } = await mountDelivery(team, temp);
+      mounts.push(provider);
+      mkdirSync(join(cwd, shared), { recursive: true });
+      writeFileSync(join(cwd, path), name);
+      await saveBranch(team.store, provider, team.lease, 'main', name, undefined, 'save');
+      return { ...team, provider, cwd };
+    };
+    const a = await start('Alpha', first), b = await start('Beta', second);
+    mkdirSync(join(root, parent), { recursive: true });
+    writeFileSync(join(root, parent, 'runtime.mjs'), 'local');
+    const parents = ['.omp', '.omp/skills', parent];
+    const before = parents.map(inode);
+    const delivered = await deliverTeam(a.store, a.lease, [first], 'first');
+    expect(delivered).toMatchObject({ state: 'delivered', written: [shared, first], accepted: [...parents, shared, first], remaining: [] });
+    const directory = inode(shared);
+    expect(await deliverTeam(b.store, b.lease, [second], 'second')).toMatchObject({
+      state: 'delivered', written: [second], accepted: [...parents, shared, second], remaining: [],
+    });
+    expect(await deliverTeam(a.store, a.lease, [first], 'first')).toEqual(delivered);
+    expect(await deliverTeam(b.store, b.lease, undefined, 'again')).toMatchObject({ state: 'no_change', written: [] });
+    expect(parents.map(inode)).toEqual(before);
+    expect(inode(shared)).toBe(directory);
+    expect(bytes(root, first)).toBe('Alpha');
+    expect(bytes(root, second)).toBe('Beta');
+    expect(bytes(root, `${parent}/runtime.mjs`)).toBe('local');
+
+    const added = `${shared}/new/child.txt`;
+    mkdirSync(join(a.cwd, shared, 'new'));
+    writeFileSync(join(a.cwd, added), 'new');
+    await saveBranch(a.store, a.provider, a.lease, 'main', 'Alpha', undefined, 'add-child');
+    renameSync(join(root, shared), join(root, 'original'));
+    mkdirSync(join(root, shared, 'new'), { recursive: true });
+    expect(await deliverTeam(a.store, a.lease, [added], 'replaced')).toMatchObject({ state: 'conflict', written: [] });
+    expect(existsSync(join(root, added))).toBe(false);
+    expect(bytes(root, 'original/a.txt')).toBe('Alpha');
+    expect(bytes(root, 'original/b.txt')).toBe('Beta');
+    expect(existsSync(a.baseline.repository.indexPath)).toBe(false);
+    expect(git(root, ['rev-parse', '--verify', '--quiet', 'HEAD']).code).toBe(1);
+  } finally {
+    try { await Promise.all(mounts.map(mount => mount.close())); }
+    finally { for (const team of teams) team.store.close(); }
+  }
+}, 30_000);
+
+live('a shared directory does not authorize overwriting an untracked file or following a directory link', async () => {
+  using area = sandbox();
+  const root = deliveryRepository({ 'tracked.txt': 'base' });
+  let team: DeliveryTeam | undefined;
+  let mount: Workspace | undefined;
+  try {
+    const { store, lease } = team = await gitDeliveryTeam(root, 'Collision');
+    const { provider, cwd } = await mountDelivery(team, area.dir);
+    mount = provider;
+    for (const dir of ['existing', 'linked']) {
+      mkdirSync(join(cwd, dir));
+      writeFileSync(join(cwd, dir, 'file.txt'), 'team');
+    }
+    await saveBranch(store, provider, lease, 'main', 'Collision', undefined, 'save');
+    mkdirSync(join(root, 'existing'));
+    writeFileSync(join(root, 'existing/file.txt'), 'user');
+    mkdirSync(join(root, 'elsewhere'));
+    symlinkSync(join(root, 'elsewhere'), join(root, 'linked'), process.platform === 'win32' ? 'junction' : 'dir');
+    const result = await deliverTeam(store, lease, undefined, 'collisions');
+    expect(result).toMatchObject({ state: 'conflict', written: [], accepted: [] });
+    expect(result.conflicts).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: 'occupied', path: 'existing/file.txt' }),
+      expect.objectContaining({ kind: 'structure', paths: expect.arrayContaining(['linked/file.txt']) }),
+    ]));
+    expect(bytes(root, 'existing/file.txt')).toBe('user');
+    expect(existsSync(join(root, 'elsewhere/file.txt'))).toBe(false);
+  } finally {
+    try { await mount?.close(); }
+    finally { team?.store.close(); rmSync(root, { recursive: true, force: true }); }
+  }
+}, 30_000);
+
 live('git baseline independent delivery preserves index, local line endings, and same-path receipts', async () => {
+  using mountArea = sandbox();
   const original = 'stage=0\n--- staged boundary ---\ndisk=0\n=== disk boundary ===\nteam=0\n*** team boundary ***\nlater=0\n';
   const staged = original.replace('stage=0', 'stage=S');
   const initialRule = '# local configuration\r\ncache/\r\n# boundary\r\n*.tmp\r\n';
@@ -156,7 +255,7 @@ live('git baseline independent delivery preserves index, local line endings, and
     const initialGit = readGitState(root);
     const { store, lease, baseline } = team = await gitDeliveryTeam(root, 'Independent');
     expect(baseline.gitBaseline?.version).toBe(1);
-    const { provider, cwd } = await mountDelivery(team);
+    const { provider, cwd } = await mountDelivery(team, mountArea.dir);
     mount = provider;
     expect(bytes(cwd, 'nested/file.txt')).toBe(original);
     expect(bytes(cwd, '.gitignore')).toBe(initialRule);
@@ -213,6 +312,7 @@ live('git baseline independent delivery preserves index, local line endings, and
 }, 30_000);
 
 live('git baseline delivery detects an overlap hidden by prior accepted disk bytes', async () => {
+  using mountArea = sandbox();
   const root = deliveryRepository({ 'shared.txt': 'x=0\ny=0\n' }, path => {
     writeFileSync(join(path, 'shared.txt'), 'x=1\ny=0\n');
   });
@@ -220,7 +320,7 @@ live('git baseline delivery detects an overlap hidden by prior accepted disk byt
   let mount: Workspace | undefined;
   try {
     const { store, lease } = team = await gitDeliveryTeam(root, 'AcceptedDisk');
-    const { provider, cwd } = await mountDelivery(team);
+    const { provider, cwd } = await mountDelivery(team, mountArea.dir);
     mount = provider;
     writeFileSync(join(cwd, 'shared.txt'), 'x=0\ny=1\n');
     expect(await saveBranch(store, provider, lease, 'main', 'AcceptedDisk', undefined, 'first')).toMatchObject({ state: 'saved' });
@@ -247,6 +347,7 @@ live('git baseline delivery detects an overlap hidden by prior accepted disk byt
 }, 30_000);
 
 live('git baseline delivery normalizes checkout retirements but protects local and accepted byte preimages', async () => {
+  using mountArea = sandbox();
   const root = deliveryRepository({
     'witnessed.txt': 'original\n', 'checkout.txt': 'committed\n',
     'unchanged-crlf.txt': 'original\n', 'converted-to-lf.txt': 'original\n',
@@ -260,7 +361,7 @@ live('git baseline delivery normalizes checkout retirements but protects local a
   try {
     const initialGit = readGitState(root);
     const { store, lease } = team = await gitDeliveryTeam(root, 'Retirement');
-    const { provider, cwd } = await mountDelivery(team);
+    const { provider, cwd } = await mountDelivery(team, mountArea.dir);
     mount = provider;
     for (const path of ['witnessed.txt', 'unchanged-crlf.txt', 'converted-to-lf.txt']) writeFileSync(join(cwd, path), 'accepted\n');
     expect(await saveBranch(store, provider, lease, 'main', 'Retirement', undefined, 'prepare')).toMatchObject({ state: 'saved' });
@@ -327,7 +428,8 @@ if (child) test('child exits at a durable issuance boundary', async () => {
   }
   if (point === 'contested' || point === 'move_prefix') {
     expect(baseline.gitBaseline?.version).toBe(1);
-    const { provider, cwd } = await mountDelivery({ store, lease, baseline });
+    using area = sandbox();
+    const { provider, cwd } = await mountDelivery({ store, lease, baseline }, area.dir);
     try {
       if (point === 'contested') {
         for (const [path, text] of Object.entries(contestedFiles)) writeFileSync(join(cwd, path), text.replace('=0', '=1'));
@@ -437,7 +539,8 @@ live('git baseline delivery preserves CRLF on edited moves and binds their retir
     expect(bytes(root, 'b-target.txt')).toBe('X\r\n');
     expect(() => bytes(root, 'b-source.txt')).toThrow();
 
-    const { provider, cwd } = await mountDelivery({ store: control, lease, baseline: control.baseline() });
+    using area = sandbox();
+    const { provider, cwd } = await mountDelivery({ store: control, lease, baseline: control.baseline() }, area.dir);
     try {
       expect(bytes(cwd, 'a-target.txt')).toBe('A\nB\n');
       writeFileSync(join(cwd, 'a-target.txt'), 'A\nB\nC\n');
